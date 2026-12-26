@@ -11,6 +11,7 @@ from __future__ import annotations
 from copy import deepcopy
 import heapq
 import math
+import os
 from pathlib import Path
 import re
 import sys
@@ -23,8 +24,10 @@ from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import dijkstra
 from scipy.spatial import cKDTree
 
-# Auto-add local blender site-packages if available
-_EXTRA_SITE = "/Users/bugyaluwang/.local/share/codex-integrations/game-studio-local/blender-python-5.2.3/lib/python3.13/site-packages"
+# Auto-add local blender site-packages if available (env or user home, never hardcoded username)
+_EXTRA_SITE = os.environ.get("MONSTER_BPY_SITE_PACKAGES") or str(
+    Path.home() / ".local/share/codex-integrations/game-studio-local/blender-python-5.2.3/lib/python3.13/site-packages"
+)
 if _EXTRA_SITE not in sys.path and Path(_EXTRA_SITE).is_dir():
     sys.path.append(_EXTRA_SITE)
 

@@ -1,10 +1,12 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import {
   existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -16,6 +18,10 @@ import os from "node:os";
 import { z } from "zod";
 import { StudioCore, StudioError } from "./core.js";
 import { generationCapabilities } from "./generation.js";
+import {
+  inspectGlbDeformableFile,
+  selectSingleGlbFileFromRevision,
+} from "./glb-contract.js";
 import type {
   Asset,
   AssetRevision,
@@ -24,17 +30,31 @@ import type {
   WorkflowRun,
 } from "../shared/types.js";
 import {
-  CHARACTER_DAG_TEMPLATE,
+  MONSTER_ARCHETYPE_LABELS,
   MULTIVIEW_SLOT_META,
   TEXTURE_GROUP_IDS,
   TEXTURE_GROUP_LABELS,
+  areDagDependenciesSatisfied,
   createInitialCharacterDag,
   createInitialCharacterWorkflowState,
+  createInitialMonsterState,
+  createInitialWorkflowDag,
+  createInitialWorkflowState,
+  getUnmetDagDependencies,
+  getWorkflowTemplate,
+  normalizeMonsterGateId,
   recomputeCharacterDag,
+  resolveWorkflowTemplateId,
   syncDagToMacroSteps,
+  validateMonsterGate10Summary,
   type CharacterDagNode,
   type CharacterMeshComponent,
   type CharacterSpringGroup,
+  type CharacterTemplateId,
+  type MonsterArchetype,
+  type MonsterContactPadCoverage,
+  type MonsterGate10Item,
+  type MonsterGate10Summary,
   type MultiviewSlotKey,
   type TextureGroupId,
 } from "../shared/character-dag.js";
@@ -196,6 +216,609 @@ export function discoverLocalCharakuruProjects(): Array<{
   return results;
 }
 
+const monsterArchetypeSchema = z.enum([
+  "quadruped",
+  "biped",
+  "winged",
+  "manylegs",
+  "aberrant",
+]);
+
+function extractScalarMetrics(
+  raw: unknown,
+): Record<string, string | number | boolean> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const result: Record<string, string | number | boolean> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (
+      typeof v === "string" ||
+      typeof v === "number" ||
+      typeof v === "boolean"
+    ) {
+      result[k] = v;
+    }
+  }
+  return result;
+}
+
+function asFiniteNumber(v: unknown): number | undefined {
+  return typeof v === "number" && Number.isFinite(v) ? v : undefined;
+}
+
+function asStrictBoolean(v: unknown, field: string, errors: string[]): boolean | undefined {
+  if (v === undefined || v === null) return undefined;
+  if (typeof v !== "boolean") {
+    errors.push(`字段 ${field} 必须是布尔值，收到 ${typeof v}(${JSON.stringify(v)})`);
+    return undefined;
+  }
+  return v;
+}
+
+function readAliasedValue(
+  sources: Array<Record<string, unknown>>,
+  aliases: string[],
+  label: string,
+  errors: string[],
+): unknown {
+  let found: { value: unknown; key: string } | undefined;
+  for (const src of sources) {
+    for (const key of aliases) {
+      if (!Object.hasOwn(src, key) || src[key] === undefined) continue;
+      const val = src[key];
+      if (!found) {
+        found = { value: val, key };
+      } else if (JSON.stringify(found.value) !== JSON.stringify(val)) {
+        errors.push(
+          `字段 ${label} 存在别名/层级冲突（${found.key}=${JSON.stringify(found.value)} vs ${key}=${JSON.stringify(val)}）`,
+        );
+      }
+    }
+  }
+  return found?.value;
+}
+
+function assertMonsterGate1Passable(
+  core: StudioCore,
+  projectId: string,
+  run: WorkflowRun,
+): void {
+  const monster = run.dagState?.monster;
+  const rigNode = run.dag?.find((n) => n.key === "monster_rig_skinning");
+  const errors: string[] = [];
+  if (!rigNode || rigNode.status !== "succeeded" || rigNode.stale) {
+    errors.push("Stage 1 绑定节点尚未成功完成或已过期");
+  }
+  if (rigNode?.metrics?.gate1Passed === false) {
+    errors.push("Stage 1 指标标记 gate1Passed=false");
+  }
+  const rigRevId = monster?.rigRevisionId;
+  const auditRevId = monster?.stressAuditRevisionId;
+  if (!rigRevId) {
+    errors.push("缺少 Stage 1 绑定产物 revision（rigRevisionId）");
+  } else if (rigNode && !rigNode.outputRevisionIds.includes(rigRevId)) {
+    errors.push("rigRevisionId 与当前 Stage 1 节点输出不一致");
+  }
+  if (!auditRevId) {
+    errors.push("缺少 Gate 1 审计报告 revision（gate1_rig_report.json）");
+  } else {
+    if (rigNode && !rigNode.outputRevisionIds.includes(auditRevId)) {
+      errors.push("Gate 1 审计报告 revision 与当前 Stage 1 节点输出不一致");
+    }
+    try {
+      const f = core.assetFile(projectId, auditRevId, 0);
+      const parsed = JSON.parse(readFileSync(f.file, "utf8"));
+      if (!isObjectRecord(parsed)) {
+        errors.push("Gate 1 报告不是有效 JSON 对象");
+      } else {
+        if (
+          typeof parsed.schema !== "string" ||
+          !parsed.schema.startsWith("monster-vnext-gate1-report-")
+        ) {
+          errors.push(`Gate 1 报告 schema 非法：${String(parsed.schema)}`);
+        }
+        if (parsed.passed !== true) {
+          errors.push("Gate 1 报告结论为未通过（passed !== true）");
+        }
+        if (
+          isObjectRecord(parsed.gate1_deformation_audit) &&
+          parsed.gate1_deformation_audit.passed !== true
+        ) {
+          errors.push("Gate 1 形变压力审计未通过（gate1_deformation_audit.passed !== true）");
+        }
+      }
+    } catch (e) {
+      errors.push(
+        `读取或解析 Gate 1 报告失败：${e instanceof Error ? e.message : String(e)}`,
+      );
+    }
+  }
+  if (errors.length > 0) {
+    throw new StudioError(400, `Monster vNext Gate 1 硬阻断：${errors.join("；")}`);
+  }
+}
+
+function assertMonsterGate2Passable(
+  core: StudioCore,
+  projectId: string,
+  run: WorkflowRun,
+): void {
+  const monster = run.dagState?.monster;
+  const bakedRevId = monster?.bakedGlbRevisionId;
+  let actualGlbSha256: string | undefined;
+  let hasDeformableGlbMesh = false;
+  let hasAnimationData = false;
+  const preErrors: string[] = [];
+  if (bakedRevId) {
+    try {
+      const snap = core.snapshot(projectId);
+      const bakedRev = snap.assets
+        .flatMap((a) => a.revisions)
+        .find((r) => r.id === bakedRevId);
+      if (!bakedRev) {
+        preErrors.push(`烘焙 GLB revision 不存在：${bakedRevId}`);
+      } else {
+        const picked = selectSingleGlbFileFromRevision(
+          bakedRev.files,
+          `Monster 审计版本 ${bakedRevId}`,
+        );
+        if (picked.error || picked.index < 0) {
+          preErrors.push(picked.error || "烘焙版本缺少有效 GLB 文件");
+        } else {
+          const f = core.assetFile(projectId, bakedRevId, picked.index);
+          const glbInfo = inspectGlbDeformableFile(f.file);
+          actualGlbSha256 = glbInfo.sha256;
+          hasDeformableGlbMesh = glbInfo.hasDeformableSkin;
+          hasAnimationData = glbInfo.hasAnimationData;
+        }
+      }
+    } catch (e) {
+      preErrors.push(
+        `读取烘焙 GLB 失败：${e instanceof Error ? e.message : String(e)}`,
+      );
+    }
+  }
+  const errors = [
+    ...preErrors,
+    ...validateMonsterGate10Summary(monster?.gate10Summary, {
+      archetype: monster?.archetype,
+      actualGlbSha256,
+      hasDeformableGlbMesh,
+      hasAnimationData,
+      hasBakedGlbRevision: Boolean(bakedRevId),
+    }),
+  ];
+  if (errors.length > 0) {
+    throw new StudioError(400, `Monster vNext Gate 2 硬阻断：${errors.join("；")}`);
+  }
+}
+
+function resolveLocalMonsterRuntime(): {
+  sopScript: string;
+  monsterPython?: string;
+  blenderPython?: string;
+} {
+  const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+  const repoRoot = path.resolve(moduleDir, "../..");
+  const sopCandidates = [
+    path.join(repoRoot, "packages/monster/skills/monster-workflow/scripts/sop_vnext.py"),
+    path.join(process.cwd(), "packages/monster/skills/monster-workflow/scripts/sop_vnext.py"),
+  ];
+  const sopScript = sopCandidates.find((p) => existsSync(p)) || sopCandidates[0];
+  const pyCandidates = [
+    process.env.MONSTER_PYTHON,
+    path.join(repoRoot, "packages/monster/.venv/bin/python"),
+  ].filter((p): p is string => Boolean(p && existsSync(p)));
+
+  const bpCandidates: string[] = [];
+  if (process.env.MONSTER_BLENDER_PYTHON) bpCandidates.push(process.env.MONSTER_BLENDER_PYTHON);
+  if (process.env.BLENDER_PYTHON) bpCandidates.push(process.env.BLENDER_PYTHON);
+  const localBase = path.join(os.homedir(), ".local/share/codex-integrations/game-studio-local");
+  if (existsSync(localBase)) {
+    for (const name of readdirSync(localBase).sort().reverse()) {
+      if (name.startsWith("blender-python-")) {
+        const cand = path.join(localBase, name, "bin", "python");
+        if (existsSync(cand)) bpCandidates.push(cand);
+      }
+    }
+  }
+  return {
+    sopScript,
+    monsterPython: pyCandidates[0],
+    blenderPython: bpCandidates.find((p) => existsSync(p)),
+  };
+}
+
+function isObjectRecord(v: unknown): v is Record<string, unknown> {
+  return Boolean(v) && typeof v === "object" && !Array.isArray(v);
+}
+
+function parseGate10SummaryStrict(
+  payload?: Record<string, unknown>,
+  metrics?: Record<string, string | number | boolean>,
+): { summary?: MonsterGate10Summary; errors: string[] } {
+  const errors: string[] = [];
+  const rawSummary = isObjectRecord(payload?.gate10Summary)
+    ? payload!.gate10Summary
+    : undefined;
+  const rawGatesContainer = isObjectRecord(rawSummary?.gates)
+    ? rawSummary!.gates
+    : isObjectRecord(payload?.gates)
+      ? payload!.gates
+      : undefined;
+  const rawRoundtrip = isObjectRecord(rawSummary?.roundtrip)
+    ? rawSummary!.roundtrip
+    : isObjectRecord(payload?.roundtrip)
+      ? payload!.roundtrip
+      : undefined;
+  const rawBinaryChannels =
+    (isObjectRecord(rawRoundtrip?.binary_channels)
+      ? rawRoundtrip!.binary_channels
+      : undefined) ||
+    (isObjectRecord(rawSummary?.binary_channels)
+      ? rawSummary!.binary_channels
+      : undefined) ||
+    (isObjectRecord(payload?.binary_channels)
+      ? payload!.binary_channels
+      : undefined);
+
+  const orderedSources: Array<Record<string, unknown>> = [
+    ...(rawSummary ? [rawSummary] : []),
+    ...(rawGatesContainer ? [rawGatesContainer] : []),
+    ...(rawRoundtrip ? [rawRoundtrip] : []),
+    ...(payload ? [payload] : []),
+    ...(metrics ? [metrics as Record<string, unknown>] : []),
+  ];
+
+  // Collect raw gate items strictly without silent coercion
+  let items: MonsterGate10Item[] | undefined;
+  const rawItemsArr = Array.isArray(rawSummary?.items)
+    ? rawSummary!.items
+    : Array.isArray(payload?.items)
+      ? payload!.items
+      : undefined;
+  const rawGatesMap =
+    isObjectRecord(rawGatesContainer?.gates)
+      ? (rawGatesContainer!.gates as Record<string, unknown>)
+      : isObjectRecord(rawSummary?.gates) &&
+          Object.keys(rawSummary!.gates).some((k) => Boolean(normalizeMonsterGateId(k)))
+        ? (rawSummary!.gates as Record<string, unknown>)
+        : isObjectRecord(payload?.gates) &&
+            Object.keys(payload!.gates).some((k) => Boolean(normalizeMonsterGateId(k)))
+          ? (payload!.gates as Record<string, unknown>)
+          : undefined;
+
+  if (rawItemsArr && rawGatesMap) {
+    errors.push("审计报告同时包含 items 数组与 gates 映射，禁止混用");
+  }
+
+  if (rawItemsArr) {
+    items = [];
+    for (let idx = 0; idx < rawItemsArr.length; idx++) {
+      const raw = rawItemsArr[idx];
+      if (!isObjectRecord(raw)) {
+        errors.push(`门禁项 #${idx + 1} 格式非法`);
+        continue;
+      }
+      const rawIdStr = typeof raw.id === "string" ? raw.id.trim() : "";
+      const id = normalizeMonsterGateId(rawIdStr);
+      if (!rawIdStr) {
+        errors.push(`门禁项 #${idx + 1} 缺少有效 id`);
+        continue;
+      }
+      if (!id) {
+        errors.push(`门禁项键名不在标准白名单内：${rawIdStr}`);
+        continue;
+      }
+      const statusNorm =
+        typeof raw.status === "string" ? raw.status.trim().toLowerCase() : undefined;
+      if (
+        statusNorm !== undefined &&
+        statusNorm !== "pass" &&
+        statusNorm !== "fail" &&
+        statusNorm !== "unknown"
+      ) {
+        errors.push(`门禁项 ${id} status 非法：${JSON.stringify(raw.status)}`);
+      }
+      const passedBool = asStrictBoolean(raw.passed, `${id}.passed`, errors);
+      const passBool = asStrictBoolean(raw.pass, `${id}.pass`, errors);
+      if (passedBool !== undefined && passBool !== undefined && passedBool !== passBool) {
+        errors.push(`门禁项 ${id} 的 passed 与 pass 字段冲突`);
+      }
+      const resolvedBool = passedBool ?? passBool;
+      if (
+        statusNorm !== undefined &&
+        resolvedBool !== undefined &&
+        ((statusNorm === "pass") !== resolvedBool)
+      ) {
+        errors.push(`门禁项 ${id} 的 status=${statusNorm} 与 passed=${String(resolvedBool)} 冲突`);
+      }
+      const status: "pass" | "fail" | "unknown" =
+        statusNorm === "pass" || statusNorm === "fail" || statusNorm === "unknown"
+          ? statusNorm
+          : resolvedBool === true
+            ? "pass"
+            : resolvedBool === false
+              ? "fail"
+              : "unknown";
+      items.push({
+        id,
+        label: typeof raw.label === "string" && raw.label ? raw.label : id,
+        passed: status === "pass" && resolvedBool === true,
+        status,
+        value:
+          typeof raw.value === "string" || typeof raw.value === "number"
+            ? raw.value
+            : undefined,
+        threshold: typeof raw.threshold === "string" ? raw.threshold : undefined,
+        detail: typeof raw.detail === "string" ? raw.detail : undefined,
+      });
+    }
+  } else if (rawGatesMap) {
+    items = [];
+    for (const [rawId, g] of Object.entries(rawGatesMap)) {
+      if (!isObjectRecord(g)) {
+        errors.push(`门禁项 ${rawId} 格式非法`);
+        continue;
+      }
+      const id = normalizeMonsterGateId(rawId);
+      if (!id) {
+        errors.push(`门禁项键名不在标准白名单内：${rawId}`);
+        continue;
+      }
+      const statusNorm =
+        typeof g.status === "string" ? g.status.trim().toLowerCase() : undefined;
+      if (
+        statusNorm !== undefined &&
+        statusNorm !== "pass" &&
+        statusNorm !== "fail" &&
+        statusNorm !== "unknown"
+      ) {
+        errors.push(`门禁项 ${id} status 非法：${JSON.stringify(g.status)}`);
+      }
+      const passBool = asStrictBoolean(g.pass, `${id}.pass`, errors);
+      const passedBool = asStrictBoolean(g.passed, `${id}.passed`, errors);
+      if (passedBool !== undefined && passBool !== undefined && passedBool !== passBool) {
+        errors.push(`门禁项 ${id} 的 passed 与 pass 字段冲突`);
+      }
+      const resolvedBool = passBool ?? passedBool;
+      if (
+        statusNorm !== undefined &&
+        resolvedBool !== undefined &&
+        ((statusNorm === "pass") !== resolvedBool)
+      ) {
+        errors.push(`门禁项 ${id} 的 status=${statusNorm} 与 pass=${String(resolvedBool)} 冲突`);
+      }
+      const status: "pass" | "fail" | "unknown" =
+        statusNorm === "pass" || statusNorm === "fail" || statusNorm === "unknown"
+          ? statusNorm
+          : resolvedBool === true
+            ? "pass"
+            : resolvedBool === false
+              ? "fail"
+              : "unknown";
+      items.push({
+        id,
+        label: id,
+        passed: status === "pass" && resolvedBool === true,
+        status,
+        value:
+          typeof g.value === "string" || typeof g.value === "number"
+            ? g.value
+            : undefined,
+        threshold: typeof g.threshold === "string" ? g.threshold : undefined,
+        detail: typeof g.detail === "string" ? g.detail : undefined,
+      });
+    }
+  }
+
+  const rawPassed = readAliasedValue(
+    orderedSources,
+    ["passed", "passed_count", "gate10Passed"],
+    "passed",
+    errors,
+  );
+  const rawTotal = readAliasedValue(
+    orderedSources,
+    ["total", "total_gates", "gate10Total"],
+    "total",
+    errors,
+  );
+  const rawAllPassed = readAliasedValue(
+    orderedSources,
+    ["allPassed", "all_passed"],
+    "allPassed",
+    errors,
+  );
+  const rawSolverPresent = readAliasedValue(
+    orderedSources,
+    ["solverEvidencePresent", "solver_evidence_present"],
+    "solverEvidencePresent",
+    errors,
+  );
+  const rawGlbSha = readAliasedValue(
+    orderedSources,
+    ["glbSha256", "glb_sha256"],
+    "glbSha256",
+    errors,
+  );
+  const rawP95 = readAliasedValue(
+    orderedSources,
+    ["p95FootSlipMms", "p95_foot_slip_mms"],
+    "p95FootSlipMms",
+    errors,
+  );
+  const rawStanceCount = readAliasedValue(
+    orderedSources,
+    ["stanceSampleCount", "stance_sample_count"],
+    "stanceSampleCount",
+    errors,
+  );
+  const rawHasSkin = readAliasedValue(
+    orderedSources,
+    ["hasDeformableSkin", "has_deformable_skin"],
+    "hasDeformableSkin",
+    errors,
+  );
+  const rawStretch = readAliasedValue(
+    orderedSources,
+    ["maxStretchRatio", "real_anim_p99_edge_stretch"],
+    "maxStretchRatio",
+    errors,
+  );
+  const rawFloorPen = readAliasedValue(
+    orderedSources,
+    ["minGroundClearanceMm", "real_mesh_max_floor_pen_mm"],
+    "minGroundClearanceMm",
+    errors,
+  );
+  const rawLoopErr = readAliasedValue(
+    orderedSources,
+    ["loopClosureErrorMm", "loop_closure_mesh_vert_err_mm"],
+    "loopClosureErrorMm",
+    errors,
+  );
+  const rawPropDrift = readAliasedValue(
+    orderedSources,
+    ["maxPropDriftMm", "max_prop_drift_mm"],
+    "maxPropDriftMm",
+    errors,
+  );
+  const rawCov = readAliasedValue(
+    orderedSources,
+    ["contactPadCoverage", "contact_pad_coverage"],
+    "contactPadCoverage",
+    errors,
+  );
+
+  const explicitAllPassed = asStrictBoolean(rawAllPassed, "allPassed", errors);
+  const solverEvidencePresent = asStrictBoolean(
+    rawSolverPresent,
+    "solverEvidencePresent",
+    errors,
+  );
+  const hasDeformableSkin = asStrictBoolean(rawHasSkin, "hasDeformableSkin", errors);
+  const passedClaimed = asFiniteNumber(rawPassed);
+  const totalClaimed = asFiniteNumber(rawTotal);
+  const p95FootSlipMms = asFiniteNumber(rawP95);
+  const stanceSampleCount = asFiniteNumber(rawStanceCount);
+  const childTranslationTracks =
+    asFiniteNumber(
+      readAliasedValue(orderedSources, ["childTranslationTracks"], "childTranslationTracks", errors),
+    ) ?? asFiniteNumber(rawBinaryChannels?.non_root_translation_channels);
+  const childScaleTracks =
+    asFiniteNumber(
+      readAliasedValue(orderedSources, ["childScaleTracks"], "childScaleTracks", errors),
+    ) ?? asFiniteNumber(rawBinaryChannels?.scale_channels);
+  const interpenetrationPairs = asFiniteNumber(
+    readAliasedValue(orderedSources, ["interpenetrationPairs"], "interpenetrationPairs", errors),
+  );
+  const glbSha256 = typeof rawGlbSha === "string" ? rawGlbSha.trim() : undefined;
+
+  let contactPadCoverage: MonsterContactPadCoverage | undefined;
+  if (rawCov !== undefined) {
+    if (!isObjectRecord(rawCov)) {
+      errors.push("contactPadCoverage 格式非法");
+    } else {
+      const covComplete = asStrictBoolean(
+        rawCov.complete,
+        "contactPadCoverage.complete",
+        errors,
+      );
+      const covSamples =
+        asFiniteNumber(rawCov.stanceSampleCount) ??
+        asFiniteNumber(rawCov.stance_sample_count);
+      if (
+        rawCov.stanceSampleCount !== undefined &&
+        rawCov.stance_sample_count !== undefined &&
+        rawCov.stanceSampleCount !== rawCov.stance_sample_count
+      ) {
+        errors.push("contactPadCoverage 的 stanceSampleCount 与 stance_sample_count 冲突");
+      }
+      if (
+        covSamples !== undefined &&
+        stanceSampleCount !== undefined &&
+        covSamples !== stanceSampleCount
+      ) {
+        errors.push(
+          `支撑样本数冲突（coverage=${covSamples} vs summary=${stanceSampleCount}）`,
+        );
+      }
+      contactPadCoverage = {
+        archetype: typeof rawCov.archetype === "string" ? rawCov.archetype : null,
+        required: Array.isArray(rawCov.required) ? rawCov.required.map(String) : [],
+        present: Array.isArray(rawCov.present) ? rawCov.present.map(String) : [],
+        missing: Array.isArray(rawCov.missing) ? rawCov.missing.map(String) : [],
+        stanceSampleCount: covSamples ?? stanceSampleCount ?? 0,
+        complete: covComplete === true,
+      };
+    }
+  }
+
+  const hasAnySignal = Boolean(
+    items ||
+      passedClaimed !== undefined ||
+      totalClaimed !== undefined ||
+      explicitAllPassed !== undefined ||
+      solverEvidencePresent !== undefined ||
+      glbSha256 !== undefined ||
+      p95FootSlipMms !== undefined ||
+      contactPadCoverage !== undefined,
+  );
+  if (!hasAnySignal) {
+    return { summary: undefined, errors };
+  }
+
+  const itemsPassedCount = items ? items.filter((i) => i.passed && i.status === "pass").length : 0;
+  const itemsTotalCount = items ? items.length : 0;
+  if (
+    passedClaimed !== undefined &&
+    items !== undefined &&
+    passedClaimed !== itemsPassedCount
+  ) {
+    errors.push(
+      `报告总分与逐项重算不一致（passed=${passedClaimed} vs items=${itemsPassedCount}）`,
+    );
+  }
+  const resolvedTotal = items !== undefined ? itemsTotalCount : (totalClaimed ?? 0);
+  const resolvedPassed = items !== undefined ? itemsPassedCount : (passedClaimed ?? 0);
+  const recomputedAllPassed =
+    errors.length === 0 &&
+    items !== undefined &&
+    itemsTotalCount === 10 &&
+    itemsPassedCount === 10 &&
+    (explicitAllPassed === undefined || explicitAllPassed === true);
+
+  return {
+    summary: {
+      schema:
+        typeof rawSummary?.schema === "string"
+          ? rawSummary.schema
+          : typeof payload?.schema === "string"
+            ? payload.schema
+            : "monster-vnext-10gate-audit-v3",
+      passed: errors.length > 0 ? Math.min(resolvedPassed, 9) : resolvedPassed,
+      total: resolvedTotal,
+      allPassed: recomputedAllPassed,
+      glbSha256,
+      solverEvidencePresent,
+      stanceSampleCount: contactPadCoverage?.stanceSampleCount ?? stanceSampleCount,
+      p95FootSlipMms,
+      hasDeformableSkin,
+      contactPadCoverage,
+      maxStretchRatio: asFiniteNumber(rawStretch),
+      minGroundClearanceMm: asFiniteNumber(rawFloorPen),
+      loopClosureErrorMm: asFiniteNumber(rawLoopErr),
+      childTranslationTracks,
+      childScaleTracks,
+      interpenetrationPairs,
+      maxPropDriftMm: asFiniteNumber(rawPropDrift),
+      items,
+      updatedAt: now(),
+    },
+    errors,
+  };
+}
+
 export function createStandaloneCharacterRun(
   core: StudioCore,
   input: unknown,
@@ -203,18 +826,126 @@ export function createStandaloneCharacterRun(
   const a = z
     .object({
       projectId: z.string().min(1).max(100),
-      characterName: z.string().trim().min(1).max(120).default("新角色"),
-      stylePrompt: z
-        .string()
-        .max(10000)
-        .default("二次元 3D 角色，MToon 卡通渲染，VRM 1.0 标准人形绑定"),
+      templateId: z.enum(["character_whole", "monster_vnext"]).optional(),
+      characterName: z.string().trim().min(1).max(120).optional(),
+      stylePrompt: z.string().max(10000).optional(),
       sourceImageRevisionId: z.string().optional(),
+      sourceModelRevisionId: z.string().optional(),
+      archetype: monsterArchetypeSchema.optional(),
     })
     .parse(input);
 
+  const templateId: CharacterTemplateId = a.templateId || "character_whole";
   const snap = core.snapshot(a.projectId);
   const canvas = snap.canvases.find((c) => !c.archived) || snap.canvases[0];
   if (!canvas) throw new StudioError(400, "项目缺少可用画布");
+
+  if (templateId === "monster_vnext") {
+    const monsterName = a.characterName || "新怪物";
+    const archetype: MonsterArchetype = a.archetype || "quadruped";
+    const stylePrompt =
+      a.stylePrompt ??
+      "Monster vNext 怪物绑定与双轨动作：拓扑契约骨架净化 + 0.9s 流形测地扩散 + 可微时空联合求解 + 10 项生产硬门禁";
+
+    let modelRev: AssetRevision | undefined;
+    if (a.sourceModelRevisionId) {
+      modelRev = snap.assets
+        .filter((asset) => !asset.archived && asset.kind === "model")
+        .flatMap((asset) => asset.revisions)
+        .find((r) => r.id === a.sourceModelRevisionId);
+      if (!modelRev) {
+        throw new StudioError(400, "请选择项目中可用的静态怪物模型 (.glb) 版本");
+      }
+    }
+
+    const briefRev = core.importFiles(
+      a.projectId,
+      [
+        {
+          name: "monster-brief.md",
+          bytes: Buffer.from(
+            `# ${monsterName} Monster vNext 制作契约\n\n- 生物原型：${MONSTER_ARCHETYPE_LABELS[archetype]} (${archetype})\n- 管线目标：${stylePrompt}\n- 流程拓扑：8 节点 · 4 阶段 · 2 道 3D 人工门禁 (monster-vnext-v1.0.0)\n`,
+            "utf8",
+          ),
+        },
+      ],
+      {
+        name: `${monsterName} 拓扑契约说明`,
+        sourceRef: "Monster vNext 工作流创建",
+      },
+    );
+
+    const inputRevisionIds = modelRev
+      ? [modelRev.id, briefRev.id]
+      : [briefRev.id];
+
+    const patched = core.canvasPatch({
+      projectId: a.projectId,
+      canvasId: canvas.id,
+      target: "graph",
+      expectedRevision: canvas.graphRevision,
+      ops: [
+        {
+          op: "instantiate",
+          templateId: "monster_vnext",
+          inputRevisionIds,
+          position: {
+            x: 240 + snap.runs.length * 60,
+            y: 120 + snap.runs.length * 40,
+          },
+        },
+      ],
+    });
+    const instance = patched.instances[patched.instances.length - 1];
+    const plan = core.prepare({
+      projectId: a.projectId,
+      canvasId: patched.id,
+      instanceId: instance.id,
+    });
+    const run = core.start({
+      projectId: a.projectId,
+      planId: plan.id,
+      expectedRevision: patched.graphRevision,
+      idempotencyKey: `monster-standalone-${randomUUID()}`,
+    });
+
+    const tmpl = getWorkflowTemplate("monster_vnext");
+    run.templateId = "monster_vnext";
+    run.templateVersion = tmpl.version;
+    run.dagState = createInitialWorkflowState("monster_vnext", {
+      characterName: monsterName,
+      stylePrompt,
+      archetype,
+      sourceModelRevisionId: modelRev?.id,
+      sourceModelRelativePath: modelRev?.files[0]?.relativePath,
+    });
+    run.dag = createInitialWorkflowDag("monster_vnext", inputRevisionIds);
+
+    const rootNode = run.dag[0];
+    rootNode.outputRevisionIds = inputRevisionIds;
+    rootNode.status = modelRev ? "succeeded" : "awaiting_manual";
+    rootNode.stale = false;
+    rootNode.completedInputStamp = rootNode.inputStamp || "init";
+    rootNode.note = modelRev
+      ? `已导入静态模型并锁定生物原型：${monsterName} (${MONSTER_ARCHETYPE_LABELS[archetype]})`
+      : "请先选择或上传静态怪物 .glb 模型并确认拓扑契约";
+    rootNode.metrics = {
+      archetype,
+      hasSourceModel: Boolean(modelRev),
+    };
+    if (modelRev && run.steps[0]) {
+      run.steps[0].outputRevisionIds = inputRevisionIds;
+      run.steps[0].status = "succeeded";
+      run.steps[0].stale = false;
+    }
+    recomputeCharacterDag(run);
+    run.revision++;
+    return saveRun(core, a.projectId, run);
+  }
+
+  const characterName = a.characterName || "新角色";
+  const stylePrompt =
+    a.stylePrompt ?? "二次元 3D 角色，MToon 卡通渲染，VRM 1.0 标准人形绑定";
 
   let imageRev: AssetRevision | undefined;
   if (a.sourceImageRevisionId) {
@@ -231,13 +962,13 @@ export function createStandaloneCharacterRun(
       {
         name: "brief.md",
         bytes: Buffer.from(
-          `# ${a.characterName} 角色制作企划\n\n- 风格与管线目标：${a.stylePrompt}\n- 流程拓扑：22 节点并行角色工作流 DAG\n`,
+          `# ${characterName} 角色制作企划\n\n- 风格与管线目标：${stylePrompt}\n- 流程拓扑：22 节点并行角色工作流 DAG\n`,
           "utf8",
         ),
       },
     ],
     {
-      name: `${a.characterName} 企划说明`,
+      name: `${characterName} 企划说明`,
       sourceRef: "角色工作流独立页创建",
     },
   );
@@ -276,8 +1007,8 @@ export function createStandaloneCharacterRun(
   });
 
   run.dagState = createInitialCharacterWorkflowState(
-    a.characterName,
-    a.stylePrompt,
+    characterName,
+    stylePrompt,
     imageRev?.id,
     imageRev?.files[0]?.relativePath,
   );
@@ -290,7 +1021,7 @@ export function createStandaloneCharacterRun(
   rootNode.stale = false;
   rootNode.completedInputStamp = rootNode.inputStamp || "init";
   rootNode.note = imageRev
-    ? `已冻结原画与企划：${a.characterName}`
+    ? `已冻结原画与企划：${characterName}`
     : "请先选择或上传角色原画";
   run.steps[0].outputRevisionIds = [briefRev.id];
   run.steps[0].status = "succeeded";
@@ -343,8 +1074,11 @@ export function listClaimableDagNodes(core: StudioCore, input: unknown) {
 
   for (const run of runs) {
     recomputeCharacterDag(run);
+    const byKey = new Map((run.dag || []).map((n) => [n.key, n]));
     for (const node of run.dag || []) {
       if (a.stageGroup && node.stageGroup !== a.stageGroup) continue;
+      if (node.mode === "review") continue;
+      if (!areDagDependenciesSatisfied(node, byKey)) continue;
       const leaseExpired = Boolean(
         node.lease && Date.parse(node.lease.expiresAt) < nowMs,
       );
@@ -380,7 +1114,11 @@ export function listClaimableDagNodes(core: StudioCore, input: unknown) {
           claimEndpoint: `/api/projects/${a.projectId}/character-workflow/claim`,
           progressEndpoint: `/api/projects/${a.projectId}/character-workflow/progress`,
           submitEndpoint: `/api/projects/${a.projectId}/character-workflow/submit`,
-          expectedSkill: node.agentSkill || "character-workflow",
+          expectedSkill:
+            node.agentSkill ||
+            (resolveWorkflowTemplateId(run) === "monster_vnext"
+              ? "monster-workflow"
+              : "character-workflow"),
         },
       });
     }
@@ -416,12 +1154,12 @@ export function claimDagNode(core: StudioCore, input: unknown): WorkflowRun {
   recomputeCharacterDag(run);
   const node = run.dag?.find((n) => n.key === a.nodeKey);
   if (!node) throw new StudioError(404, `DAG 节点不存在：${a.nodeKey}`);
+  if (node.mode === "review") {
+    throw new StudioError(400, `人工审核门禁关卡 ${a.nodeKey} 禁止认领，请通过 decide-gate 决策`);
+  }
 
   const byKey = new Map((run.dag || []).map((n) => [n.key, n]));
-  const unmetDeps = node.dependsOn.filter((dep) => {
-    const parent = byKey.get(dep);
-    return !parent || parent.status !== "succeeded" || parent.stale;
-  });
+  const unmetDeps = getUnmetDagDependencies(node, byKey).map((d) => d.key);
   if (unmetDeps.length > 0) {
     throw new StudioError(
       409,
@@ -532,6 +1270,9 @@ export function submitDagNodeOutput(
       fileRefs: z.array(z.string()).default([]),
       note: z.string().max(4000).optional(),
       expectedRevision: z.number().int().optional(),
+      metrics: z
+        .record(z.union([z.string(), z.number(), z.boolean()]))
+        .optional(),
       payload: z.record(z.unknown()).optional(),
     })
     .parse(input);
@@ -543,8 +1284,26 @@ export function submitDagNodeOutput(
       `版本冲突：当前版本 ${run.revision}，请求版本 ${a.expectedRevision}`,
     );
   }
+  recomputeCharacterDag(run);
   const node = run.dag?.find((n) => n.key === a.nodeKey);
   if (!node) throw new StudioError(404, `DAG 节点不存在：${a.nodeKey}`);
+  if (node.mode === "review") {
+    throw new StudioError(
+      400,
+      `人工审核门禁关卡 ${a.nodeKey} 禁止通过 submit 接口跳过，请使用 decide-gate 决策`,
+    );
+  }
+  const templateIdForSubmit = resolveWorkflowTemplateId(run);
+  if (templateIdForSubmit === "monster_vnext") {
+    const byKeyPre = new Map((run.dag || []).map((n) => [n.key, n]));
+    const unmet = getUnmetDagDependencies(node, byKeyPre).map((d) => d.key);
+    if (unmet.length > 0) {
+      throw new StudioError(
+        409,
+        `Monster vNext 节点 ${a.nodeKey} 前置依赖未满足：${unmet.join(", ")}`,
+      );
+    }
+  }
 
   const submittedRevs = [...a.revisionIds];
   if (a.fileRefs.length > 0) {
@@ -567,6 +1326,24 @@ export function submitDagNodeOutput(
   const revById = new Map<string, AssetRevision>();
   for (const asset of snap.assets) {
     for (const r of asset.revisions) revById.set(r.id, r);
+  }
+  if (templateIdForSubmit === "monster_vnext") {
+    const missingRevs = submittedRevs.filter((id) => !revById.has(id));
+    if (missingRevs.length > 0) {
+      throw new StudioError(
+        400,
+        `提交的 revision 不存在于当前项目：${missingRevs.join(", ")}`,
+      );
+    }
+    if (
+      submittedRevs.length === 0 &&
+      !(a.nodeKey === "monster_intake" && state.monster?.sourceModelRevisionId)
+    ) {
+      throw new StudioError(
+        400,
+        `Monster vNext 产出节点 ${a.nodeKey} 必须提交至少一个真实产物 revision（禁止空提交回填输入）`,
+      );
+    }
   }
 
   // Update domain state based on nodeKey
@@ -732,11 +1509,279 @@ export function submitDagNodeOutput(
     if (submittedRevs[1]) {
       state.vrmDelivery.blendRevisionId = submittedRevs[1];
     }
+  } else if (a.nodeKey.startsWith("monster_")) {
+    const monster = (state.monster ||= createInitialMonsterState());
+    const payloadMetrics = extractScalarMetrics(a.payload?.metrics);
+    const mergedMetrics: Record<string, string | number | boolean> = {
+      ...extractScalarMetrics(a.payload),
+      ...payloadMetrics,
+      ...(a.metrics || {}),
+    };
+
+    if (a.nodeKey === "monster_intake") {
+      if (submittedRevs[0]) {
+        const rev = revById.get(submittedRevs[0]);
+        monster.sourceModelRevisionId = submittedRevs[0];
+        monster.sourceModelRelativePath = rev?.files[0]?.relativePath;
+        monster.activePreviewRevisionId = submittedRevs[0];
+      }
+      if (monsterArchetypeSchema.safeParse(a.payload?.archetype).success) {
+        monster.archetype = a.payload!.archetype as MonsterArchetype;
+      }
+      if (
+        a.payload?.topologySpec &&
+        typeof a.payload.topologySpec === "object" &&
+        !Array.isArray(a.payload.topologySpec)
+      ) {
+        monster.topologySpec = {
+          ...(monster.topologySpec || {}),
+          ...(a.payload.topologySpec as NonNullable<
+            typeof monster.topologySpec
+          >),
+        };
+      }
+      mergedMetrics.archetype = monster.archetype;
+      mergedMetrics.hasSourceModel = Boolean(monster.sourceModelRevisionId);
+    } else if (a.nodeKey === "monster_rig_skinning") {
+      const revName = (rid: string) =>
+        (revById.get(rid)?.files[0]?.name || "").toLowerCase();
+      const glbPreviewRev = submittedRevs.find((rid) => revName(rid).endsWith(".glb"));
+      const blendRev = submittedRevs.find((rid) => revName(rid).endsWith(".blend"));
+      const npzRev = submittedRevs.find((rid) => revName(rid).endsWith(".npz"));
+      const jsonRev = submittedRevs.find((rid) =>
+        revName(rid).endsWith(".json") && revName(rid).includes("gate1"),
+      ) || submittedRevs.find((rid) => revName(rid).endsWith(".json"));
+      const primaryRigRev = blendRev || glbPreviewRev || submittedRevs[0];
+      if (primaryRigRev) {
+        const rev = revById.get(primaryRigRev);
+        monster.rigRevisionId = primaryRigRev;
+        monster.rigRelativePath = rev?.files[0]?.relativePath;
+        monster.activePreviewRevisionId = glbPreviewRev || primaryRigRev;
+      }
+      if (npzRev || submittedRevs[1]) {
+        monster.hullRevisionId = npzRev || submittedRevs[1];
+      }
+      if (jsonRev || submittedRevs[2]) {
+        monster.stressAuditRevisionId = jsonRev || submittedRevs[2];
+      }
+      if (Array.isArray(a.payload?.removedParasiticBones)) {
+        monster.removedParasiticBones = a.payload.removedParasiticBones.map(
+          String,
+        );
+        if (mergedMetrics.removedParasiticBonesCount === undefined) {
+          mergedMetrics.removedParasiticBonesCount =
+            monster.removedParasiticBones.length;
+        }
+      }
+      // Strictly inspect accompanying gate1_rig_report.json when submitted
+      const effectiveGate1JsonRev = jsonRev;
+      if (effectiveGate1JsonRev) {
+        try {
+          const jPath = core.assetFile(a.projectId, effectiveGate1JsonRev, 0).file;
+          const jParsed = JSON.parse(readFileSync(jPath, "utf8"));
+          if (isObjectRecord(jParsed) && typeof jParsed.passed === "boolean") {
+            mergedMetrics.gate1Passed =
+              jParsed.passed &&
+              (!isObjectRecord(jParsed.gate1_deformation_audit) ||
+                jParsed.gate1_deformation_audit.passed === true);
+          } else {
+            mergedMetrics.gate1Passed = false;
+          }
+        } catch {
+          mergedMetrics.gate1Passed = false;
+        }
+      } else if (mergedMetrics.gate1Passed === undefined) {
+        mergedMetrics.gate1Passed = false;
+      }
+      if (mergedMetrics.gate1Passed === false) {
+        // Keep diagnostic artifacts registered for inspection, but fail the node so Gate 1 cannot accept!
+        targetNode.outputRevisionIds = [...new Set(submittedRevs)];
+        targetNode.metrics = { ...(targetNode.metrics || {}), ...mergedMetrics };
+        targetNode.status = "failed";
+        targetNode.stale = false;
+        targetNode.note =
+          a.note || "Gate 1 自动审计未通过（gate1Passed=false），诊断产物已保留，禁止进入动作阶段";
+        delete targetNode.lease;
+        targetNode.updatedAt = now();
+        recomputeCharacterDag(run);
+        run.revision++;
+        return saveRun(core, a.projectId, run);
+      }
+    } else if (a.nodeKey === "monster_track_retarget") {
+      if (submittedRevs.length) {
+        monster.retargetRevisionIds = [
+          ...new Set([...submittedRevs, ...monster.retargetRevisionIds]),
+        ];
+        monster.motionRevisionIds = [
+          ...new Set([...submittedRevs, ...monster.motionRevisionIds]),
+        ];
+        monster.activePreviewRevisionId = submittedRevs[0];
+      }
+    } else if (a.nodeKey === "monster_track_video_recon") {
+      if (submittedRevs.length) {
+        monster.videoReconRevisionIds = [
+          ...new Set([...submittedRevs, ...monster.videoReconRevisionIds]),
+        ];
+        monster.motionRevisionIds = [
+          ...new Set([...submittedRevs, ...monster.motionRevisionIds]),
+        ];
+        monster.activePreviewRevisionId = submittedRevs[0];
+      }
+    } else if (a.nodeKey === "monster_spatiotemporal_solve") {
+      const glbRev = submittedRevs.find((rid) =>
+        (revById.get(rid)?.files[0]?.name || "").toLowerCase().endsWith(".glb"),
+      );
+      const primarySolved = glbRev || submittedRevs[0];
+      if (primarySolved) {
+        monster.solvedMotionRevisionId = primarySolved;
+        monster.motionRevisionIds = [
+          ...new Set([primarySolved, ...monster.motionRevisionIds]),
+        ];
+        monster.activePreviewRevisionId = primarySolved;
+      }
+    } else if (a.nodeKey === "monster_10gate_audit") {
+      const glbRev = submittedRevs.find((rid) =>
+        revById.get(rid)?.files.some((f) => f.name.toLowerCase().endsWith(".glb")),
+      );
+      const auditJsonRev = submittedRevs.find((rid) =>
+        revById.get(rid)?.files.some((f) => f.name.toLowerCase().endsWith(".json")),
+      );
+      const bakedRevId = glbRev || submittedRevs[0];
+      if (bakedRevId) {
+        monster.bakedGlbRevisionId = bakedRevId;
+        monster.motionRevisionIds = [
+          ...new Set([bakedRevId, ...monster.motionRevisionIds]),
+        ];
+        monster.activePreviewRevisionId = bakedRevId;
+      }
+      // ALWAYS clear previous gate10 summary & stale metrics before parsing new evidence!
+      monster.gate10Summary = undefined;
+      if (targetNode.metrics) {
+        for (const k of [
+          "gate10Passed",
+          "gate10Total",
+          "allPassed",
+          "maxStretchRatio",
+          "minGroundClearanceMm",
+          "loopClosureErrorMm",
+          "childTranslationTracks",
+          "childScaleTracks",
+          "interpenetrationPairs",
+          "p95FootSlipMms",
+          "gate10ParseError",
+        ]) {
+          delete targetNode.metrics[k];
+        }
+      }
+
+      // If an audit JSON file revision was submitted, parse it as authoritative evidence
+      let fileAuditPayload: Record<string, unknown> | undefined;
+      if (auditJsonRev) {
+        const revObj = revById.get(auditJsonRev);
+        const jIdx = revObj?.files.findIndex((f) =>
+          f.name.toLowerCase().endsWith(".json"),
+        );
+        if (jIdx !== undefined && jIdx >= 0) {
+          try {
+            const fPath = core.assetFile(a.projectId, auditJsonRev, jIdx).file;
+            const parsedFile = JSON.parse(readFileSync(fPath, "utf8"));
+            if (isObjectRecord(parsedFile)) {
+              fileAuditPayload = parsedFile;
+            }
+          } catch {
+            fileAuditPayload = undefined;
+          }
+        }
+      }
+
+      const inlineParsed = parseGate10SummaryStrict(a.payload, mergedMetrics);
+      const fileParsed = fileAuditPayload
+        ? parseGate10SummaryStrict(fileAuditPayload)
+        : undefined;
+      if (inlineParsed.summary && fileParsed?.summary) {
+        if (
+          inlineParsed.summary.glbSha256 &&
+          fileParsed.summary.glbSha256 &&
+          inlineParsed.summary.glbSha256.toLowerCase() !==
+            fileParsed.summary.glbSha256.toLowerCase()
+        ) {
+          throw new StudioError(
+            400,
+            "提交的 inline gate10Summary 与附带 audit.json 的 GLB SHA-256 冲突",
+          );
+        }
+      }
+      const chosen = fileParsed?.summary ? fileParsed : inlineParsed;
+      if (chosen.errors.length > 0) {
+        mergedMetrics.gate10ParseError = chosen.errors.join("; ");
+      }
+      if (chosen.summary) {
+        monster.gate10Summary = chosen.summary;
+        mergedMetrics.gate10Passed = chosen.summary.passed;
+        mergedMetrics.gate10Total = chosen.summary.total;
+        mergedMetrics.allPassed = chosen.summary.allPassed;
+        if (chosen.summary.maxStretchRatio !== undefined) {
+          mergedMetrics.maxStretchRatio = chosen.summary.maxStretchRatio;
+        }
+        if (chosen.summary.minGroundClearanceMm !== undefined) {
+          mergedMetrics.minGroundClearanceMm =
+            chosen.summary.minGroundClearanceMm;
+        }
+        if (chosen.summary.loopClosureErrorMm !== undefined) {
+          mergedMetrics.loopClosureErrorMm = chosen.summary.loopClosureErrorMm;
+        }
+        if (chosen.summary.childTranslationTracks !== undefined) {
+          mergedMetrics.childTranslationTracks =
+            chosen.summary.childTranslationTracks;
+        }
+        if (chosen.summary.childScaleTracks !== undefined) {
+          mergedMetrics.childScaleTracks = chosen.summary.childScaleTracks;
+        }
+        if (chosen.summary.interpenetrationPairs !== undefined) {
+          mergedMetrics.interpenetrationPairs =
+            chosen.summary.interpenetrationPairs;
+        }
+        if (chosen.summary.p95FootSlipMms !== undefined) {
+          mergedMetrics.p95FootSlipMms = chosen.summary.p95FootSlipMms;
+        }
+      }
+      // Re-auditing ALWAYS invalidates any previous Gate 2 approval so old approvals never apply to a new GLB!
+      const deliveryGate = run.dag?.find((n) => n.key === "monster_delivery_gate");
+      if (deliveryGate) {
+        deliveryGate.status = "awaiting_review";
+        deliveryGate.stale = false;
+        deliveryGate.outputRevisionIds = [];
+        delete deliveryGate.completedInputStamp;
+        deliveryGate.inputRevisionIds = bakedRevId ? [bakedRevId] : [];
+        deliveryGate.note = "已更新烘焙 GLB 与审计证据，请重新执行 Gate 2 审核";
+        deliveryGate.updatedAt = now();
+      }
+      run.status = "active";
+    }
+
+    if (Object.keys(mergedMetrics).length > 0) {
+      targetNode.metrics = {
+        ...(targetNode.metrics || {}),
+        ...mergedMetrics,
+      };
+    }
+  } else {
+    const extraMetrics = {
+      ...extractScalarMetrics(a.payload?.metrics),
+      ...(a.metrics || {}),
+    };
+    if (Object.keys(extraMetrics).length > 0) {
+      targetNode.metrics = {
+        ...(targetNode.metrics || {}),
+        ...extraMetrics,
+      };
+    }
   }
 
   if (submittedRevs.length > 0) {
     targetNode.outputRevisionIds = [...new Set(submittedRevs)];
   } else if (
+    templateIdForSubmit !== "monster_vnext" &&
     targetNode.outputRevisionIds.length === 0 &&
     targetNode.inputRevisionIds.length > 0
   ) {
@@ -886,12 +1931,7 @@ export function decideDagGate(core: StudioCore, input: unknown): WorkflowRun {
     .object({
       projectId: z.string().min(1).max(100),
       runId: z.string().min(1).max(100),
-      nodeKey: z.enum([
-        "images_gate",
-        "candidates_gate",
-        "proportions_gate",
-        "motion_gate",
-      ]),
+      nodeKey: z.string().min(1).max(100),
       decision: z.enum(["accept", "request_changes"]),
       comment: z.string().max(4000).default(""),
       actor: z.enum(["user", "delegated_agent"]).default("user"),
@@ -909,8 +1949,28 @@ export function decideDagGate(core: StudioCore, input: unknown): WorkflowRun {
   recomputeCharacterDag(run);
   const node = run.dag?.find((n) => n.key === a.nodeKey);
   if (!node) throw new StudioError(404, "审核关卡不存在");
+  if (node.mode !== "review") {
+    throw new StudioError(400, `节点 ${a.nodeKey} 不是审核门禁关卡`);
+  }
   if (a.decision === "request_changes" && !a.comment.trim()) {
     throw new StudioError(400, "打回返修必须填写具体修改意见");
+  }
+
+  if (a.decision === "accept") {
+    const byKey = new Map((run.dag || []).map((n) => [n.key, n]));
+    if (!areDagDependenciesSatisfied(node, byKey)) {
+      const unmet = getUnmetDagDependencies(node, byKey).map((d) => d.key);
+      throw new StudioError(
+        409,
+        `审核关卡 ${a.nodeKey} 上游依赖未完成或已过期（${unmet.join(", ")}），禁止通过`,
+      );
+    }
+    if (node.status !== "awaiting_review" || node.stale) {
+      throw new StudioError(
+        409,
+        `审核关卡 ${a.nodeKey} 当前状态为 ${node.status}${node.stale ? " (stale)" : ""}，仅允许在 awaiting_review 状态通过`,
+      );
+    }
   }
 
   if (a.nodeKey === "candidates_gate" && a.decision === "accept") {
@@ -925,18 +1985,29 @@ export function decideDagGate(core: StudioCore, input: unknown): WorkflowRun {
     }
   }
 
+  if (a.nodeKey === "monster_rig_gate" && a.decision === "accept") {
+    assertMonsterGate1Passable(core, a.projectId, run);
+  }
+
+  if (a.nodeKey === "monster_delivery_gate" && a.decision === "accept") {
+    assertMonsterGate2Passable(core, a.projectId, run);
+  }
+
+  const scope: ReviewDecision["scope"] =
+    a.nodeKey === "motion_gate"
+      ? "deformation"
+      : a.nodeKey === "proportions_gate" ||
+          a.nodeKey === "monster_delivery_gate"
+        ? "final"
+        : "appearance";
+
   const review: ReviewDecision = {
     id: uid("review"),
     runId: run.id,
     stepKey: node.legacyStepKey,
     inputRevisionIds: [...node.inputRevisionIds],
     outputRevisionIds: [...node.inputRevisionIds],
-    scope:
-      a.nodeKey === "motion_gate"
-        ? "deformation"
-        : a.nodeKey === "proportions_gate"
-          ? "final"
-          : "appearance",
+    scope,
     decision: a.decision,
     actor: a.actor,
     comment:
@@ -956,6 +2027,7 @@ export function decideDagGate(core: StudioCore, input: unknown): WorkflowRun {
     node.status = "pending";
     node.stale = true;
     node.note = `返修要求：${a.comment}`;
+    run.status = "active";
     for (const depKey of node.dependsOn) {
       const parent = run.dag?.find((n) => n.key === depKey);
       if (parent) {
@@ -963,6 +2035,25 @@ export function decideDagGate(core: StudioCore, input: unknown): WorkflowRun {
         parent.status =
           parent.mode === "agent" ? "awaiting_agent" : "awaiting_manual";
         parent.note = `因 ${node.title} 打回需重做：${a.comment}`;
+      }
+    }
+    if (a.nodeKey === "monster_rig_gate" && run.dagState?.monster) {
+      run.dagState.monster.gate10Summary = undefined;
+      run.dagState.monster.bakedGlbRevisionId = undefined;
+      for (const dsKey of [
+        "monster_track_retarget",
+        "monster_track_video_recon",
+        "monster_spatiotemporal_solve",
+        "monster_10gate_audit",
+        "monster_delivery_gate",
+      ]) {
+        const ds = run.dag?.find((n) => n.key === dsKey);
+        if (ds) {
+          ds.stale = true;
+          ds.status = "pending";
+          delete ds.completedInputStamp;
+          delete ds.lease;
+        }
       }
     }
   }
@@ -1430,7 +2521,419 @@ export function updateDagVrmMeta(
   return saveRun(core, a.projectId, run);
 }
 
-export function advanceDagNode(core: StudioCore, input: unknown): WorkflowRun {
+export function updateMonsterConfig(
+  core: StudioCore,
+  input: unknown,
+): WorkflowRun {
+  const a = z
+    .object({
+      projectId: z.string().min(1).max(100),
+      runId: z.string().min(1).max(100),
+      archetype: monsterArchetypeSchema.optional(),
+      sourceModelRevisionId: z.string().optional(),
+      activePreviewRevisionId: z.string().optional(),
+      topologySpec: z
+        .object({
+          forwardAxis: z.string().max(16).optional(),
+          upAxis: z.string().max(16).optional(),
+          limbChains: z.array(z.string().max(80)).max(32).optional(),
+          notes: z.string().max(2000).optional(),
+        })
+        .optional(),
+      expectedRevision: z.number().int().optional(),
+    })
+    .parse(input);
+
+  const run = getRunOrFail(core, a.projectId, a.runId);
+  if (resolveWorkflowTemplateId(run) !== "monster_vnext") {
+    throw new StudioError(400, "该运行不是 Monster vNext 怪物工作流");
+  }
+  if (a.expectedRevision !== undefined && run.revision !== a.expectedRevision) {
+    throw new StudioError(
+      409,
+      `版本冲突：当前版本 ${run.revision}，请求版本 ${a.expectedRevision}`,
+    );
+  }
+  const state = run.dagState!;
+  const monster = (state.monster ||= createInitialMonsterState());
+
+  const prevArchetype = monster.archetype;
+  const prevTopology = JSON.stringify(monster.topologySpec || {});
+  if (a.archetype) {
+    monster.archetype = a.archetype;
+  }
+  if (a.topologySpec) {
+    monster.topologySpec = {
+      ...(monster.topologySpec || {}),
+      ...a.topologySpec,
+    };
+  }
+  const configChanged =
+    (Boolean(a.archetype) && monster.archetype !== prevArchetype) ||
+    (Boolean(a.topologySpec) &&
+      JSON.stringify(monster.topologySpec || {}) !== prevTopology);
+  if (a.activePreviewRevisionId) {
+    monster.activePreviewRevisionId = a.activePreviewRevisionId;
+  }
+  if (
+    (a.sourceModelRevisionId &&
+      a.sourceModelRevisionId !== monster.sourceModelRevisionId) ||
+    configChanged
+  ) {
+    monster.gate10Summary = undefined;
+    monster.bakedGlbRevisionId = undefined;
+    if (configChanged && !a.sourceModelRevisionId) {
+      for (const n of run.dag || []) {
+        if (n.key === "monster_intake") continue;
+        n.stale = n.outputRevisionIds.length > 0 || n.status === "succeeded";
+        n.status = "pending";
+        delete n.completedInputStamp;
+        delete n.lease;
+      }
+      run.status = "active";
+    }
+  }
+
+  if (
+    a.sourceModelRevisionId &&
+    a.sourceModelRevisionId !== monster.sourceModelRevisionId
+  ) {
+    if (run.dag?.some((n) => n.status === "running")) {
+      throw new StudioError(409, "请等待当前节点制作结束后再更换静态怪物模型");
+    }
+    const snap = core.snapshot(a.projectId);
+    const modelAsset = snap.assets.find(
+      (asset) =>
+        !asset.archived &&
+        asset.kind === "model" &&
+        asset.revisions.some((rev) => rev.id === a.sourceModelRevisionId),
+    );
+    const modelRev = modelAsset?.revisions.find(
+      (rev) => rev.id === a.sourceModelRevisionId,
+    );
+    if (!modelAsset || !modelRev) {
+      throw new StudioError(400, "请选择项目中可用的静态怪物模型 (.glb) 版本");
+    }
+    const oldSourceId = monster.sourceModelRevisionId;
+    const replaceSource = (ids: string[]) => [
+      modelRev.id,
+      ...ids.filter((id) => id !== oldSourceId && id !== modelRev.id),
+    ];
+    run.inputRevisionIds = replaceSource(run.inputRevisionIds);
+    if (run.inputSnapshot) {
+      run.inputSnapshot.revisionIds = replaceSource(
+        run.inputSnapshot.revisionIds,
+      );
+      run.inputSnapshot.items = [
+        ...run.inputSnapshot.items.filter(
+          (item) => !oldSourceId || item.revisionId !== oldSourceId,
+        ),
+        {
+          title: modelAsset.name,
+          type: "asset",
+          role: "reference",
+          assetId: modelAsset.id,
+          revisionId: modelRev.id,
+          version: modelRev.number,
+          kind: "model",
+          files: modelRev.files,
+        },
+      ];
+    }
+    monster.sourceModelRevisionId = modelRev.id;
+    monster.sourceModelRelativePath = modelRev.files[0]?.relativePath;
+    monster.activePreviewRevisionId = modelRev.id;
+
+    const intakeNode = run.dag?.find((n) => n.key === "monster_intake");
+    if (intakeNode) {
+      intakeNode.inputRevisionIds = replaceSource(intakeNode.inputRevisionIds);
+      intakeNode.outputRevisionIds = replaceSource(
+        intakeNode.outputRevisionIds,
+      );
+      intakeNode.status = "succeeded";
+      intakeNode.stale = false;
+      intakeNode.note = `已采用静态怪物模型：${modelAsset.name} (${MONSTER_ARCHETYPE_LABELS[monster.archetype]})`;
+      intakeNode.metrics = {
+        archetype: monster.archetype,
+        hasSourceModel: true,
+      };
+      delete intakeNode.lease;
+      for (const node of run.dag || []) {
+        if (node === intakeNode) continue;
+        node.stale =
+          node.outputRevisionIds.length > 0 || node.status === "succeeded";
+        node.status = "pending";
+        delete node.lease;
+      }
+      run.status = "active";
+      recomputeCharacterDag(run);
+      intakeNode.completedInputStamp = intakeNode.inputStamp;
+    }
+  } else {
+    const intakeNode = run.dag?.find((n) => n.key === "monster_intake");
+    if (intakeNode) {
+      intakeNode.metrics = {
+        ...(intakeNode.metrics || {}),
+        archetype: monster.archetype,
+        hasSourceModel: Boolean(monster.sourceModelRevisionId),
+      };
+    }
+  }
+
+  recomputeCharacterDag(run);
+  run.revision++;
+  return saveRun(core, a.projectId, run);
+}
+
+async function runLocalMonsterSkinAsync(
+  core: StudioCore,
+  projectId: string,
+  runId: string,
+  nodeKey: string,
+): Promise<WorkflowRun> {
+  const run0 = getRunOrFail(core, projectId, runId);
+  const state0 = run0.dagState!;
+  const monster0 = state0.monster!;
+  if (!monster0.sourceModelRevisionId) {
+    throw new StudioError(400, "缺少源模型 revision，无法执行本地骨架净化与测地蒙皮");
+  }
+  const runtime = resolveLocalMonsterRuntime();
+  if (!existsSync(runtime.sopScript) || !runtime.blenderPython) {
+    throw new StudioError(
+      409,
+      "未检测到本地 Monster vNext 执行环境（sop_vnext.py 与 blender-python）。节点保持等待真实 revision，禁止生成占位假绿灯。",
+    );
+  }
+  const srcFile = core.assetFile(projectId, monster0.sourceModelRevisionId, 0).file;
+  const workDir = path.resolve(
+    core.snapshot(projectId).project.root,
+    "scratch",
+    "work",
+    runId,
+    "vnext",
+  );
+  mkdirSync(workDir, { recursive: true });
+  const outReportPath = path.join(workDir, "gate1_rig_report.json");
+  const forwardRaw = monster0.topologySpec?.forwardAxis;
+  const forwardAxis =
+    forwardRaw === "+Y" || forwardRaw === "-Y" ? forwardRaw : "auto";
+  const timeoutMs = Number(process.env.MONSTER_LOCAL_TIMEOUT_MS || 180_000);
+  const leaseSeconds = Math.max(60, Math.ceil(timeoutMs / 1000) + 30);
+
+  claimDagNode(core, {
+    projectId,
+    runId,
+    nodeKey,
+    agentId: "local-monster-runner",
+    agentName: "Local Monster vNext Runner",
+    leaseSeconds,
+  });
+
+  const args = [
+    runtime.sopScript,
+    "skin",
+    srcFile,
+    "--out-dir",
+    workDir,
+    "--archetype",
+    monster0.archetype,
+    `--forward-axis=${forwardAxis}`,
+    "--export-preview-glb",
+    "--out-json",
+    outReportPath,
+    "--in-process",
+  ];
+
+  const { exitCode, stderrTail, timedOut, spawnErr } = await new Promise<{
+    exitCode: number | null;
+    stderrTail: string;
+    timedOut: boolean;
+    spawnErr?: string;
+  }>((resolve) => {
+    let settled = false;
+    let stderr = "";
+    let timedOutFlag = false;
+    const finish = (
+      code: number | null,
+      errMsg?: string,
+    ) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      dagWorkers.delete(`${runId}:${nodeKey}`);
+      resolve({
+        exitCode: code,
+        stderrTail: stderr.slice(-2000),
+        timedOut: timedOutFlag,
+        spawnErr: errMsg,
+      });
+    };
+    let child: ChildProcess;
+    try {
+      child = spawn(runtime.blenderPython!, args, {
+        env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
+        stdio: ["ignore", "ignore", "pipe"],
+      });
+    } catch (e) {
+      finish(null, e instanceof Error ? e.message : String(e));
+      return;
+    }
+    dagWorkers.set(`${runId}:${nodeKey}`, child);
+    const timer = setTimeout(() => {
+      timedOutFlag = true;
+      try {
+        child.kill("SIGKILL");
+      } catch {}
+      finish(null, `本地执行超时（>${timeoutMs}ms）`);
+    }, timeoutMs);
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderr = (stderr + chunk.toString("utf8")).slice(-4000);
+    });
+    child.once("error", (err) => {
+      finish(null, err.message);
+    });
+    child.once("close", (code) => {
+      finish(code);
+    });
+  });
+
+  if (spawnErr || timedOut || (exitCode !== 0 && exitCode !== 2)) {
+    const errMsg =
+      spawnErr ||
+      (timedOut ? `本地执行超时（>${timeoutMs}ms）` : `sop_vnext.py skin 异常退出（code=${exitCode}）：${stderrTail}`);
+    failDagNode(core, { projectId, runId, nodeKey, error: errMsg });
+    throw new StudioError(500, errMsg);
+  }
+
+  let report: Record<string, unknown>;
+  try {
+    if (!existsSync(outReportPath)) {
+      throw new Error(
+        `未生成固定报告文件：${outReportPath}${stderrTail ? ` | stderr: ${stderrTail}` : ""}`,
+      );
+    }
+    const parsed = JSON.parse(readFileSync(outReportPath, "utf8"));
+    if (!isObjectRecord(parsed)) throw new Error("Gate 1 报告不是 JSON 对象");
+    if (typeof parsed.schema !== "string" || !parsed.schema.startsWith("monster-vnext-gate1-report-")) {
+      throw new Error(`Gate 1 报告 schema 非法：${String(parsed.schema)}`);
+    }
+    if (typeof parsed.passed !== "boolean") {
+      throw new Error("Gate 1 报告缺少布尔字段 passed");
+    }
+    report = parsed;
+  } catch (e) {
+    const msg = `Gate 1 报告校验失败：${e instanceof Error ? e.message : String(e)}`;
+    failDagNode(core, { projectId, runId, nodeKey, error: msg });
+    throw new StudioError(500, msg);
+  }
+
+  const realWorkDir = realpathSync(workDir);
+  const ensureInsideWorkDir = (candidate: unknown, label: string): string => {
+    if (typeof candidate !== "string" || !candidate) {
+      throw new Error(`Gate 1 报告缺少路径字段 ${label}`);
+    }
+    const resolved = realpathSync(candidate);
+    const rel = path.relative(realWorkDir, resolved);
+    if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+      throw new Error(`输出文件越出工作目录：${label}=${candidate}`);
+    }
+    return resolved;
+  };
+
+  let blendPath: string;
+  let npzPath: string;
+  let padsPath: string | undefined;
+  let previewGlbPath: string | undefined;
+  let blendBytes: Buffer;
+  let npzBytes: Buffer;
+  let padsBytes: Buffer | undefined;
+  let previewGlbBytes: Buffer | undefined;
+  let reportBytes: Buffer;
+  try {
+    blendPath = ensureInsideWorkDir(report.out_blend, "out_blend");
+    npzPath = ensureInsideWorkDir(report.out_rig_npz, "out_rig_npz");
+    blendBytes = readFileSync(blendPath);
+    npzBytes = readFileSync(npzPath);
+    reportBytes = readFileSync(outReportPath);
+    if (typeof report.out_contact_pads === "string" && existsSync(report.out_contact_pads)) {
+      padsPath = ensureInsideWorkDir(report.out_contact_pads, "out_contact_pads");
+      padsBytes = readFileSync(padsPath);
+    }
+    if (typeof report.out_preview_glb === "string" && existsSync(report.out_preview_glb)) {
+      previewGlbPath = ensureInsideWorkDir(report.out_preview_glb, "out_preview_glb");
+      previewGlbBytes = readFileSync(previewGlbPath);
+    }
+  } catch (e) {
+    const msg = `Gate 1 输出文件核验失败（已取消登记）：${e instanceof Error ? e.message : String(e)}`;
+    failDagNode(core, { projectId, runId, nodeKey, error: msg });
+    throw new StudioError(500, msg);
+  }
+
+  // All output buffers validated first — now register cleanly
+  const revIds: string[] = [];
+  if (previewGlbBytes) {
+    const previewRev = core.importFiles(
+      projectId,
+      [{ name: "rig_preview.glb", bytes: previewGlbBytes }],
+      { name: `${state0.characterName} - 绑定预览 GLB`, runId, sourceRef: "DAG:monster_rig_skinning" },
+    );
+    revIds.push(previewRev.id);
+  }
+  const rigRev = core.importFiles(
+    projectId,
+    [{ name: "rig_vnext_geodesic.blend", bytes: blendBytes }],
+    { name: `${state0.characterName} - 测地重绑`, runId, sourceRef: "DAG:monster_rig_skinning" },
+  );
+  revIds.push(rigRev.id);
+  const hullRev = core.importFiles(
+    projectId,
+    [{ name: "vnext_rig_data.npz", bytes: npzBytes }],
+    { name: `${state0.characterName} - ConvexHull Rig Data`, runId, sourceRef: "DAG:monster_rig_skinning" },
+  );
+  revIds.push(hullRev.id);
+  if (padsBytes) {
+    const padsRev = core.importFiles(
+      projectId,
+      [{ name: "contact_pads.json", bytes: padsBytes }],
+      { name: `${state0.characterName} - 足垫接触定义`, runId, sourceRef: "DAG:monster_rig_skinning" },
+    );
+    revIds.push(padsRev.id);
+  }
+  const auditRev = core.importFiles(
+    projectId,
+    [{ name: "gate1_rig_report.json", bytes: reportBytes }],
+    { name: `${state0.characterName} - Gate 1 报告`, runId, sourceRef: "DAG:monster_rig_skinning" },
+  );
+  revIds.push(auditRev.id);
+
+  const purify = isObjectRecord(report.purify) ? report.purify : {};
+  const skinning = isObjectRecord(report.skinning) ? report.skinning : {};
+  const gate1 = isObjectRecord(report.gate1_deformation_audit) ? report.gate1_deformation_audit : {};
+  const removedList = Array.isArray(purify.removed_parasitic_bones)
+    ? purify.removed_parasitic_bones.map(String)
+    : [];
+
+  return submitDagNodeOutput(core, {
+    projectId,
+    runId,
+    nodeKey,
+    revisionIds: revIds,
+    note: `本地测地重绑完成（Gate 1: ${report.passed ? "PASS" : "FAIL"}）`,
+    metrics: {
+      boneCount: asFiniteNumber(purify.kept_bones) ?? 0,
+      removedParasiticBonesCount: removedList.length,
+      geodesicDiffusionSec: asFiniteNumber(skinning.elapsed_sec) ?? 0,
+      maxInfluences: asFiniteNumber(skinning.max_influences) ?? 4,
+      stressMaxStretch: asFiniteNumber(gate1.peak_max_edge_stretch) ?? 0,
+      gate1Passed: Boolean(report.passed),
+    },
+    payload: {
+      removedParasiticBones: removedList,
+    },
+  });
+}
+
+export function advanceCharacterDagNodeSync(core: StudioCore, input: unknown): WorkflowRun {
   const a = z
     .object({
       projectId: z.string().min(1).max(100),
@@ -1444,8 +2947,13 @@ export function advanceDagNode(core: StudioCore, input: unknown): WorkflowRun {
   const node = run.dag?.find((n) => n.key === a.nodeKey);
   if (!node) throw new StudioError(404, `DAG 节点不存在：${a.nodeKey}`);
 
-  if (!run.dagState?.views.original.revisionId)
+  const templateId = resolveWorkflowTemplateId(run);
+  if (templateId === "monster_vnext") {
+    throw new StudioError(409, "Monster vNext 本地节点必须通过异步 advanceDagNode 执行");
+  }
+  if (!run.dagState?.views.original.revisionId) {
     throw new StudioError(400, "请先选择或上传角色原画");
+  }
 
   if (node.mode === "review") {
     return decideDagGate(core, {
@@ -1462,8 +2970,94 @@ export function advanceDagNode(core: StudioCore, input: unknown): WorkflowRun {
     return dispatchDagNodeToCodex(core, a.projectId, run, node);
   }
 
-  // Execute deterministic local synthesis / operator so the DAG node produces real immutable revisions
   const state = run.dagState!;
+  return advanceCharacterLocalNodeSync(core, a.projectId, run, node, state);
+}
+
+export async function advanceDagNode(core: StudioCore, input: unknown): Promise<WorkflowRun> {
+  const a = z
+    .object({
+      projectId: z.string().min(1).max(100),
+      runId: z.string().min(1).max(100),
+      nodeKey: z.string().min(1).max(100),
+      executor: z.enum(["local", "codex"]).default("local"),
+    })
+    .parse(input);
+
+  const run = getRunOrFail(core, a.projectId, a.runId);
+  const node = run.dag?.find((n) => n.key === a.nodeKey);
+  if (!node) throw new StudioError(404, `DAG 节点不存在：${a.nodeKey}`);
+
+  const templateId = resolveWorkflowTemplateId(run);
+  if (
+    templateId === "character_whole" &&
+    !run.dagState?.views.original.revisionId
+  )
+    throw new StudioError(400, "请先选择或上传角色原画");
+  if (
+    templateId === "monster_vnext" &&
+    !run.dagState?.monster?.sourceModelRevisionId
+  )
+    throw new StudioError(400, "请先选择或上传静态怪物 .glb 模型");
+
+  if (node.mode === "review") {
+    return decideDagGate(core, {
+      projectId: a.projectId,
+      runId: a.runId,
+      nodeKey: a.nodeKey,
+      decision: "accept",
+      comment: "工作台快捷审核通过",
+      actor: "user",
+    });
+  }
+
+  if (a.executor === "codex" && generationCapabilities().available) {
+    return dispatchDagNodeToCodex(core, a.projectId, run, node);
+  }
+
+  const state = run.dagState!;
+  if (templateId === "monster_vnext") {
+    const monster = (state.monster ||= createInitialMonsterState());
+    if (a.nodeKey === "monster_intake") {
+      const createdRevIds = monster.sourceModelRevisionId
+        ? [monster.sourceModelRevisionId]
+        : [];
+      return submitDagNodeOutput(core, {
+        projectId: a.projectId,
+        runId: a.runId,
+        nodeKey: a.nodeKey,
+        revisionIds: createdRevIds,
+        note: `已完成：${node.title}`,
+        metrics: {
+          archetype: monster.archetype,
+          hasSourceModel: Boolean(monster.sourceModelRevisionId),
+        },
+      });
+    }
+
+    if (a.nodeKey === "monster_rig_skinning") {
+      return await runLocalMonsterSkinAsync(core, a.projectId, a.runId, a.nodeKey);
+    }
+
+    throw new StudioError(
+      409,
+      `节点 ${a.nodeKey} 需通过真实外部 Agent 或本地 CLI (npm run monster:sop -- vnext ...) 提交真实产物 revision；生产路径禁止生成占位 GLB 或默认 10/10 假绿灯。`,
+    );
+  }
+
+  return advanceCharacterLocalNodeSync(core, a.projectId, run, node, state);
+}
+
+function advanceCharacterLocalNodeSync(
+  core: StudioCore,
+  projectId: string,
+  run: WorkflowRun,
+  node: CharacterDagNode,
+  state: NonNullable<WorkflowRun["dagState"]>,
+): WorkflowRun {
+  const a = { projectId, runId: run.id, nodeKey: node.key };
+
+  // Execute deterministic local synthesis / operator so the DAG node produces real immutable revisions
   const origRevId = state.views.original.revisionId;
   let baseImgBytes = makeValidPngBytes();
   if (origRevId) {
@@ -1650,7 +3244,7 @@ export function advanceDagNode(core: StudioCore, input: unknown): WorkflowRun {
   });
 }
 
-export function autoAdvanceToNextGate(
+export function autoAdvanceCharacterDagSync(
   core: StudioCore,
   input: unknown,
 ): { run: WorkflowRun; advancedNodes: string[]; stoppedAtGate?: string } {
@@ -1697,7 +3291,74 @@ export function autoAdvanceToNextGate(
     }
 
     for (const node of readyWorkNodes) {
-      run = advanceDagNode(core, {
+      run = advanceCharacterDagNodeSync(core, {
+        projectId: a.projectId,
+        runId: run.id,
+        nodeKey: node.key,
+        executor: "local",
+      });
+      advancedNodes.push(node.key);
+    }
+  }
+
+  const nextGate = (run.dag || []).find(
+    (n) => n.mode === "review" && n.status === "awaiting_review",
+  );
+  return {
+    run,
+    advancedNodes,
+    stoppedAtGate: nextGate?.key,
+  };
+}
+
+export async function autoAdvanceToNextGate(
+  core: StudioCore,
+  input: unknown,
+): Promise<{ run: WorkflowRun; advancedNodes: string[]; stoppedAtGate?: string }> {
+  const a = z
+    .object({
+      projectId: z.string().min(1).max(100),
+      runId: z.string().min(1).max(100),
+    })
+    .parse(input);
+
+  let run = getRunOrFail(core, a.projectId, a.runId);
+  const advancedNodes: string[] = [];
+
+  for (let pass = 0; pass < 12; pass++) {
+    recomputeCharacterDag(run);
+    const readyReview = (run.dag || []).find(
+      (n) => n.mode === "review" && n.status === "awaiting_review",
+    );
+    if (readyReview && advancedNodes.length > 0) {
+      return {
+        run,
+        advancedNodes,
+        stoppedAtGate: readyReview.key,
+      };
+    }
+
+    const readyWorkNodes = (run.dag || []).filter(
+      (n) =>
+        n.mode !== "review" &&
+        (n.status === "awaiting_agent" ||
+          n.status === "awaiting_manual" ||
+          (n.status === "succeeded" && n.stale)),
+    );
+
+    if (readyWorkNodes.length === 0) {
+      if (readyReview) {
+        return {
+          run,
+          advancedNodes,
+          stoppedAtGate: readyReview.key,
+        };
+      }
+      break;
+    }
+
+    for (const node of readyWorkNodes) {
+      run = await advanceDagNode(core, {
         projectId: a.projectId,
         runId: run.id,
         nodeKey: node.key,
@@ -1756,7 +3417,7 @@ function dispatchDagNodeToCodex(
   );
   const prompt = `执行 Open Game Studio 角色工作流 DAG 节点任务。
 项目: ${projectId}；运行: ${run.id}；角色: ${run.dagState?.characterName}
-节点: ${node.key} (${node.title})；对应技能约定: ${node.agentSkill || "character-workflow"}
+节点: ${node.key} (${node.title})；对应技能约定: ${node.agentSkill || (resolveWorkflowTemplateId(run) === "monster_vnext" ? "monster-workflow" : "character-workflow")}
 任务说明: ${node.description}
 输出目录: ${outDir}
 请将生成的真实产物保存到输出目录并返回 JSON: {"fileRefs":["绝对路径"],"summary":"执行摘要"}。`;
@@ -1791,23 +3452,63 @@ function dispatchDagNodeToCodex(
     );
     closeSync(log);
     dagWorkers.set(`${run.id}:${node.key}`, child);
+    let settled = false;
+    const isMonster = resolveWorkflowTemplateId(run) === "monster_vnext";
+    const failOnce = (errMsg: string) => {
+      if (settled) return;
+      settled = true;
+      dagWorkers.delete(`${run.id}:${node.key}`);
+      failDagNode(core, { projectId, runId: run.id, nodeKey: node.key, error: errMsg });
+    };
     child.stdin?.on("error", () => {});
     child.stdin?.end(prompt);
-    child.once("exit", (code) => {
+    child.once("error", (err) => {
+      failOnce(`Codex worker 启动失败：${err.message}`);
+    });
+    child.once("close", (code) => {
+      if (settled) return;
+      settled = true;
       dagWorkers.delete(`${run.id}:${node.key}`);
       try {
         if (code === 0 && existsSync(resultPath)) {
           const parsed = JSON.parse(readFileSync(resultPath, "utf8"));
+          const fileRefs: string[] = Array.isArray(parsed.fileRefs)
+            ? parsed.fileRefs.filter((f: unknown): f is string => typeof f === "string")
+            : [];
+          let extraPayload: Record<string, unknown> | undefined;
+          if (node.key === "monster_10gate_audit") {
+            const jsonCandidates = [
+              ...fileRefs.filter((f) => f.toLowerCase().endsWith(".json")),
+              path.join(outDir, "audit.json"),
+            ];
+            for (const jPath of jsonCandidates) {
+              if (!existsSync(jPath)) continue;
+              try {
+                const rawJson = JSON.parse(readFileSync(jPath, "utf8"));
+                if (isObjectRecord(rawJson) && parseGate10SummaryStrict(rawJson).summary) {
+                  extraPayload = { gate10Summary: rawJson };
+                  break;
+                }
+              } catch {}
+            }
+          }
           submitDagNodeOutput(core, {
             projectId,
             runId: run.id,
             nodeKey: node.key,
-            fileRefs: Array.isArray(parsed.fileRefs) ? parsed.fileRefs : [],
+            fileRefs,
             note: String(parsed.summary || "Codex 执行完成"),
+            payload: extraPayload,
+          });
+        } else if (isMonster) {
+          failDagNode(core, {
+            projectId,
+            runId: run.id,
+            nodeKey: node.key,
+            error: `Codex 执行未完成（code=${code}），Monster vNext 禁止自动伪造本地占位结果`,
           });
         } else {
-          // Fallback to local deterministic completion so the user is never blocked
-          advanceDagNode(core, {
+          advanceCharacterDagNodeSync(core, {
             projectId,
             runId: run.id,
             nodeKey: node.key,
@@ -2350,6 +4051,88 @@ with zipfile.ZipFile(zp, 'r') as z:
   return saveRun(core, a.projectId, run);
 }
 
+export function skipDagNode(core: StudioCore, input: unknown): WorkflowRun {
+  const a = z
+    .object({
+      projectId: z.string().min(1).max(100),
+      runId: z.string().min(1).max(100),
+      nodeKey: z.string().min(1).max(100),
+      reason: z.string().max(1000).default("单轨运行跳过"),
+      expectedRevision: z.number().int().optional(),
+    })
+    .parse(input);
+  const run = getRunOrFail(core, a.projectId, a.runId);
+  if (a.expectedRevision !== undefined && run.revision !== a.expectedRevision) {
+    throw new StudioError(
+      409,
+      `版本冲突：当前版本 ${run.revision}，请求版本 ${a.expectedRevision}`,
+    );
+  }
+  const node = run.dag?.find((n) => n.key === a.nodeKey);
+  if (!node) throw new StudioError(404, "节点不存在");
+  if (node.mode === "review") {
+    throw new StudioError(400, "人工审核门禁关卡禁止跳过");
+  }
+  const templateId = resolveWorkflowTemplateId(run);
+  if (templateId === "monster_vnext") {
+    const allowedOptional = new Set([
+      "monster_track_retarget",
+      "monster_track_video_recon",
+    ]);
+    if (!allowedOptional.has(a.nodeKey)) {
+      throw new StudioError(
+        400,
+        `Monster vNext 仅允许跳过可选动作源轨道（Track A / Track B），禁止跳过关键节点：${a.nodeKey}`,
+      );
+    }
+    const siblingKey =
+      a.nodeKey === "monster_track_retarget"
+        ? "monster_track_video_recon"
+        : "monster_track_retarget";
+    const sibling = run.dag?.find((n) => n.key === siblingKey);
+    if (sibling?.status === "skipped") {
+      throw new StudioError(
+        409,
+        "禁止同时跳过轨道 A 与轨道 B；至少须保留一条有效动作源轨道",
+      );
+    }
+    const clearedIds = new Set(node.outputRevisionIds);
+    node.outputRevisionIds = [];
+    if (run.dagState?.monster) {
+      if (a.nodeKey === "monster_track_retarget") {
+        run.dagState.monster.retargetRevisionIds = [];
+      } else {
+        run.dagState.monster.videoReconRevisionIds = [];
+      }
+      if (clearedIds.size > 0) {
+        run.dagState.monster.motionRevisionIds =
+          run.dagState.monster.motionRevisionIds.filter(
+            (id) => !clearedIds.has(id),
+          );
+      }
+    }
+    for (const dsKey of [
+      "monster_spatiotemporal_solve",
+      "monster_10gate_audit",
+      "monster_delivery_gate",
+    ]) {
+      const ds = run.dag?.find((n) => n.key === dsKey);
+      if (ds && ds.status === "succeeded") {
+        ds.stale = true;
+        delete ds.completedInputStamp;
+      }
+    }
+  }
+  node.status = "skipped";
+  node.stale = false;
+  node.note = a.reason;
+  delete node.lease;
+  node.updatedAt = now();
+  recomputeCharacterDag(run);
+  run.revision++;
+  return saveRun(core, a.projectId, run);
+}
+
 export function dispatchCharacterWorkflowRoute(
   core: StudioCore,
   projectId: string,
@@ -2373,6 +4156,8 @@ export function dispatchCharacterWorkflowRoute(
       return reportDagNodeProgress(core, payload);
     case "submit":
       return submitDagNodeOutput(core, payload);
+    case "skip-node":
+      return skipDagNode(core, payload);
     case "fail":
       return failDagNode(core, payload);
     case "decide-gate":
@@ -2387,6 +4172,8 @@ export function dispatchCharacterWorkflowRoute(
       return updateDagClassification(core, payload);
     case "update-vrm-meta":
       return updateDagVrmMeta(core, payload);
+    case "update-monster-config":
+      return updateMonsterConfig(core, payload);
     case "advance-node":
       return advanceDagNode(core, payload);
     case "auto-advance":

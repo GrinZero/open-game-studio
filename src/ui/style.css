@@ -5641,3 +5641,173 @@ html[data-mcp-app] .workspace {
 .project-live-sync.reconnecting {
   color: var(--accent-orange);
 }
+
+/* Monster vNext Workflow Workbench */
+.char-drawer-head-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.char-template-switcher {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.monster-preview-stage {
+  position: relative;
+  width: 100%;
+  min-height: 260px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.monster-preview-stage.tall {
+  min-height: 360px;
+}
+
+.monster-preview-stage .char-slot-placeholder {
+  aspect-ratio: auto;
+  flex: 1;
+  min-height: 260px;
+  border: none;
+}
+
+.monster-pill-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.monster-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+  gap: 8px;
+}
+
+.monster-metrics-grid.compact {
+  grid-template-columns: repeat(auto-fit, minmax(115px, 1fr));
+}
+
+.monster-metric-card {
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.monster-metric-card small {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  word-break: break-word;
+}
+
+.monster-metric-card strong {
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.monster-parasitic-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+}
+
+.monster-parasitic-box small {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.monster-tag-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.monster-gate-column {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.monster-gate-card {
+  padding: 12px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px dashed rgba(245, 158, 11, 0.55);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.monster-gate-card strong {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.monster-gate-input,
+.monster-gate-textarea {
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: 6px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-default);
+  color: var(--text-primary);
+  font-size: 12px;
+  box-sizing: border-box;
+}
+
+.monster-gate-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.monster-gate-actions .button.danger,
+.char-node-actions .button.danger {
+  border-color: rgba(239, 68, 68, 0.5);
+  color: #f87171;
+  background: rgba(239, 68, 68, 0.1);
+}
+
+.monster-gate-actions .button.danger:hover:not(:disabled),
+.char-node-actions .button.danger:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.2);
+}
+
+.monster-review-history {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-default);
+}
+
+.monster-review-history small {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.monster-review-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+

@@ -39,8 +39,10 @@ def resolve_monster_root(script_dir: Path = SCRIPT_DIR) -> Path:
         script_dir.parents[2] / "packages" / "monster",  # <repo>/skills/monster-workflow/scripts -> <repo>/packages/monster
         script_dir.parents[4] / "runtime" / "packages" / "monster",  # plugins/game-studio/skills/... -> runtime/packages/monster
         Path.home() / ".local/share/codex-integrations/game-studio-local/runtime/packages/monster",
-        Path("/Users/bugyaluwang/project/codex-game-studio/packages/monster"),
     ]
+    env_monster_root = os.environ.get("MONSTER_PACKAGE_ROOT")
+    if env_monster_root:
+        candidates.insert(0, Path(env_monster_root))
     py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
     for v_cand in candidates:
         for sp in sorted((v_cand / ".venv" / "lib").glob(f"{py_ver}/site-packages")):

@@ -25,7 +25,7 @@ npm run monster:package
 npm run monster:sop -- --help
 ```
 
-全流程 SOP 的本地执行层已固化在 [monster_sop.py](../scripts/monster_sop.py)，包含 9 个标准子命令，各子命令与职责如下；脚本复用与按需补充原则见 [Monster 工作流](../SKILL.md)：
+全流程 SOP 的本地执行层已固化在 [monster_sop.py](../scripts/monster_sop.py)，包含 10 个标准子命令，各子命令与职责如下；脚本复用与按需补充原则见 [Monster 工作流](../SKILL.md)：
 
 | 子命令 | 固化脚本 | 覆盖 SOP 阶段与核心职责 |
 | --- | --- | --- |
@@ -38,6 +38,7 @@ npm run monster:sop -- --help
 | `deliver` | [sop_delivery.py](../scripts/sop_delivery.py) | 阶段五自动校验 G3 硬门禁、3 次重试极线同步失败硬终止阻断、当批独立清单 `batch_manifest.json` 过滤、本地真实 Blender GLB 回读逐帧核对与 `:loop` 实际 Action 小数起止帧首尾接缝检测（`compute_loop_seam_metrics`）及 `delivery_review.html` |
 | `colab-guard` | [sop_colab_guard.py](../scripts/sop_colab_guard.py) | 阶段六跨会话租约表 `active_sessions.json`、阶段前置释放校验（仅允许在 `stage1_candidates_fetched` 或 `final_batch_approved` 释放，视频审阅/迭代期间硬阻断释放）与安全下线核验 |
 | `formal-gate` | [sop_formal_gate.py](../scripts/sop_formal_gate.py) | 形式化数学门禁（$\mathcal{P}_1$ $\mathrm{SO}(3)$/限角盒/骨长与偏移守恒、$\mathcal{P}_2$ 非中性/随机/边界姿态像素重建与解析雅可比完备性、$\mathcal{P}_3$ 折叠不变量、$\mathcal{P}_4$ 实测网格表面接触收据） |
+| `vnext` | [sop_vnext.py](../scripts/sop_vnext.py) | **Monster vNext** 全本地/混合高效管线：`skin`（拓扑净化＋内蕴测地拉普拉斯蒙皮＋连续 Top-4 软阈值＋逐骨 3D ConvexHull 守卫＋Gate 1 体检）、`solve`（单一可微时空求解器）、`retarget`（Track A 跨形态 3D 重定向）、`video-recon`（Track B 零训练视频逆向）、`bake-glb`（洁净引擎级 GLB 烘焙＋TRS 通道清洗）、`audit-glb`（GLB 二进制通道卫生检查与 10 项生产门禁独立回环审计） |
 
 ### 本地预检与真实证据
 
@@ -65,15 +66,19 @@ SkinTokens 的 `uv` 活动缓存使用 VM 本地目录；`scripts/uv_cache_sessi
 
 ## 实际 API 与边界
 
-先检查所部署版本的 `contracts/protocol.json`、Worker 源码与实际 endpoint。当前协议版本为 1，提供 `heartbeat`、`rig_candidates`、`train_monster_probe`、`reexam_only`、`generate_actions_batch`、`shutdown` 共 6 个注册端点。
+先检查所部署版本的 `contracts/protocol.json`、Worker 源码与实际 endpoint。当前协议版本为 1，提供 `heartbeat`、`rig_candidates`、`train_monster_probe`、`reexam_only`、`generate_actions_batch`、`shutdown` 共 6 个原有同步端点，以及 `submit_job`、`poll_job`、`cancel_job` 共 3 个非阻塞异步作业端点（共计 9 个注册端点）。
+`bootstrap-skintokens.sh` 已解除 RTX 6000 Blackwell `(12, 0)` 硬锁，启动时自动检测当前 CUDA GPU 算力（SM80+）动态编译/适配缓存键。
 
-`integration/monster_client.py` 提供 Python 客户端和 `npm run monster:call`（首次调用自动准备 `packages/monster/.venv`，默认自动发现本机 Google Drive 挂载的 `endpoint_registry.json` 或 `var/monster/endpoint_registry.json`）。认证是 Gradio 用户名/密码；登记文件的 `token` 作为密码使用。登记文件是私密运行数据，不加入 Git 或审阅材料。客户端在真实心跳上核对协议版本。
+`integration/monster_client.py` 提供 Python 客户端和 `npm run monster:call`（首次调用自动准备 `packages/monster/.venv`，默认自动发现本机 Google Drive 挂载的 `endpoint_registry.json` 或 `var/monster/endpoint_registry.json`）。认证是 Gradio 用户名/密码；登记文件的 `token` 作为密码使用。登记文件是私密运行数据，不加入 Git 或审阅材料。客户端在真实心跳上核对协议版本，支持 `submit` / `poll` / `cancel` 异步作业命令。
 
-本机可执行状态查询或零重训快速复考：
+本机可执行状态查询、异步作业管理、vNext 10 项门禁评测或零重训快速复考：
 
 ```sh
 npm run monster:call -- status
+npm run monster:call -- submit noop <monster_id> --payload '{"ping":true}'
+npm run monster:call -- poll <job_id>
 npm run monster:call -- reexam --monster_id <id>
+npm run monster:eval -- vnext-audit --glb <path/to/action.glb>
 ```
 
 `rig_candidates` 支持直接从 Google Drive U1 持久目录（`MyDrive/MonsterStudio/monsters/<id>/u1/rig_input_variant.glb`）读取输入并归档全部 4 套 `candidate_0..3.glb` 至 Drive。
@@ -112,4 +117,4 @@ python worker/dinov2_pose_trainer.py --mode train --synth_dir /data/synth --meta
 
 ## 输入朝向与 Stage 1 蒙皮架构
 
-预检→U1→Stage 1→G1 统一以用户确认的正视侧视朝向与输入网格为唯一依据，网格清理绝不自动旋转。Stage 1 采用 `SkinTokens + skeleton.analyse + 默认焊接后 Bone Heat (--skinning_mode bone_heat) + 可选启用来自 SkinTokens 的智能蒙皮权重折叠 (--skinning_mode skintokens)` 架构，支持通过 `--skinning_mode` 选择蒙皮算法。
+预检→U1→Stage 1→G1 统一以用户确认的正视侧视朝向与输入网格为唯一依据，网格清理绝不自动旋转。Stage 1 支持 `--skinning_mode geodesic_vnext`（Monster vNext 内蕴测地拉普拉斯＋连续 Top-4 软阈值蒙皮，推荐生产使用）、默认焊接后 Bone Heat (`--skinning_mode bone_heat`) 以及可选启用来自 SkinTokens 的智能蒙皮权重折叠 (`--skinning_mode skintokens`)。工作台同时原生支持 8 节点 2 关卡 `monster_vnext` 模板与既有 23 节点 `character_whole` 模板。

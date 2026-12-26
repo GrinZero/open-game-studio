@@ -6,8 +6,8 @@ import path from "node:path";
 import { z } from "zod";
 import { StudioCore, StudioError } from "./core.js";
 import {
-  CHARACTER_DAG_TEMPLATE,
   MULTIVIEW_SLOT_META,
+  isKnownDagNodeKey,
   type MultiviewSlotKey,
 } from "../shared/character-dag.js";
 import {
@@ -69,7 +69,10 @@ export function prepareCharacterSession(
   if (!run) throw new StudioError(404, "角色制作记录不存在");
   if (run.revision !== args.expectedRevision)
     throw new StudioError(409, "角色进度已更新，请核对当前目标后重新打开会话");
-  if (!CHARACTER_DAG_TEMPLATE.some((node) => node.key === args.nodeKey))
+  const hasNode = run.dag?.length
+    ? run.dag.some((node) => node.key === args.nodeKey)
+    : isKnownDagNodeKey(args.nodeKey);
+  if (!hasNode)
     throw new StudioError(400, "角色制作步骤不存在");
   if (
     args.slotKey &&

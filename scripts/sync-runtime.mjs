@@ -5,6 +5,7 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { spawnSync } from "node:child_process";
@@ -12,6 +13,7 @@ import path from "node:path";
 import os from "node:os";
 import { runtimeCopyFilter } from "./runtime-copy.mjs";
 import { exportPackageSkills } from "./export-package-skills.mjs";
+import { syncSkillsRoot } from "./sync-skill-mirror.mjs";
 const repo = process.cwd();
 const base = path.join(
   os.homedir(),
@@ -74,23 +76,18 @@ for (const plugin of [path.join(base, "plugins/game-studio"), cache]) {
   ).mcpServers["game-studio"];
   if (installed.cwd !== runtime)
     throw new Error(`Plugin runtime differs: ${plugin}`);
-  cpSync(path.join(repo, "skills"), path.join(plugin, "skills"), {
-    recursive: true,
+  syncSkillsRoot(path.join(repo, "skills"), path.join(plugin, "skills"), {
+    allowedRoot: plugin,
+    skipUnmanaged: true,
   });
 }
 const globalAgentSkills = path.join(os.homedir(), ".agents/skills");
 if (existsSync(globalAgentSkills)) {
-  for (const skill of readdirSync(path.join(repo, "skills"), {
-    withFileTypes: true,
-  })) {
-    if (!skill.isDirectory()) continue;
-    const targetSkill = path.join(globalAgentSkills, skill.name);
-    if (existsSync(targetSkill)) {
-      cpSync(path.join(repo, "skills", skill.name), targetSkill, {
-        recursive: true,
-      });
-    }
-  }
+  syncSkillsRoot(path.join(repo, "skills"), globalAgentSkills, {
+    allowedRoot: globalAgentSkills,
+    onlyExisting: true,
+    skipUnmanaged: true,
+  });
 }
 const stamp = {
   build: readFileSync(path.join(repo, "src/shared/version.ts"), "utf8").match(

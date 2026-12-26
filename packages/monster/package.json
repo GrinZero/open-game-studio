@@ -1,6 +1,6 @@
 {
   "name": "@open-game-studio/monster",
-  "version": "0.3.17",
+  "version": "0.4.0",
   "private": true,
   "description": "Monster rigging, pose training and animation worker, Colab deployment and client integration",
   "scripts": {

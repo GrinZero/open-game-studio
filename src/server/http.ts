@@ -133,9 +133,9 @@ app.get("/api/projects/:id/character-workflow/claimable", (req, res) =>
     }),
   ),
 );
-app.post("/api/projects/:id/character-workflow/:action", (req, res) =>
+app.post("/api/projects/:id/character-workflow/:action", async (req, res) =>
   res.json(
-    dispatchCharacterWorkflowRoute(
+    await dispatchCharacterWorkflowRoute(
       core,
       req.params.id,
       req.params.action,
@@ -173,8 +173,8 @@ app.post("/api/projects/:id/import-paths", (req, res) => {
     }),
   );
 });
-app.post("/api/tools/:tool", (req, res) =>
-  res.json(dispatch(core, req.params.tool, req.body)),
+app.post("/api/tools/:tool", async (req, res) =>
+  res.json(await dispatch(core, req.params.tool, req.body)),
 );
 const upload = multer({
   storage: multer.memoryStorage(),

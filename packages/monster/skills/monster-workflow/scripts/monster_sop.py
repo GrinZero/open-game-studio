@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """monster_sop.py — Unified Executable SOP Entry Point for the Monster Workflow Skill.
 
-Provides a single deterministic CLI covering all 7 MonsterStudio SOP modules so the Agent never
+Provides a single deterministic CLI covering all 10 MonsterStudio SOP modules so the Agent never
 needs to write ad-hoc Python/Blender/FFmpeg/JSON glue code:
 
   1. `gate`         -> `sop_gate.py`         (Audit ledger, SHA-256 fingerprints, graded invalidation, hard gates)
@@ -18,6 +18,7 @@ needs to write ad-hoc Python/Blender/FFmpeg/JSON glue code:
 from __future__ import annotations
 
 import importlib
+import os
 import sys
 from pathlib import Path
 
@@ -37,8 +38,10 @@ def _ensure_venv_site_packages() -> None:
     candidate_roots = [
         SCRIPT_DIR.parents[2],  # packages/monster
         Path.home() / ".local/share/codex-integrations/game-studio-local/runtime/packages/monster",
-        Path("/Users/bugyaluwang/project/codex-game-studio/packages/monster"),
     ]
+    env_monster_root = os.environ.get("MONSTER_PACKAGE_ROOT")
+    if env_monster_root:
+        candidate_roots.insert(0, Path(env_monster_root))
     py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
     for root in candidate_roots:
         venv_lib = root / ".venv" / "lib"
@@ -60,6 +63,7 @@ DISPATCH_MODULES = {
     "deliver": "sop_delivery",
     "colab-guard": "sop_colab_guard",
     "formal-gate": "sop_formal_gate",
+    "vnext": "sop_vnext",
 }
 
 
@@ -76,6 +80,7 @@ def print_usage() -> None:
         "  deliver       Stage 5 current-batch verification, local GLB round-trip & loop-seam check\n"
         "  colab-guard   Stage 6 cross-session lease registry & stage-gated safe Colab shutdown\n"
         "  formal-gate   Formal verification hard gate (P1 SO(3)/limit/FK, P2 Oracle completeness, P3 collapse invariance, P4 surface contact)\n"
+        "  vnext         Monster vNext local production pipeline (skin / solve / retarget / video-recon / bake-glb / audit-glb)\n"
     )
 
 

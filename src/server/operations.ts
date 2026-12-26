@@ -14,7 +14,7 @@ import {
   controlGeneration,
 } from "./generation.js";
 import {
-  CHARACTER_DAG_TEMPLATE,
+  isKnownDagNodeKey,
   type CharacterDagNode,
 } from "../shared/character-dag.js";
 import {
@@ -22,7 +22,9 @@ import {
   reportDagNodeProgress,
   submitDagNodeOutput,
   advanceDagNode,
+  advanceCharacterDagNodeSync,
   autoAdvanceToNextGate,
+  autoAdvanceCharacterDagSync,
   selectDagCandidate,
   importCharakitArchive,
   listClaimableDagNodes,
@@ -261,6 +263,11 @@ export const tools = {
       stepKey: id,
       revisionIds: z.array(id),
       expectedRevision: z.number().int(),
+      note: z.string().max(4000).optional(),
+      metrics: z
+        .record(z.union([z.string(), z.number(), z.boolean()]))
+        .optional(),
+      payload: z.record(z.unknown()).optional(),
     }),
   },
   job_control: {
@@ -476,9 +483,11 @@ export function dispatch(
     case "workflow_decide":
       return core.decide(a);
     case "workflow_submit_artifact": {
-      const isDagNodeKey = CHARACTER_DAG_TEMPLATE.some(
-        (n) => n.key === a.stepKey,
-      );
+      const snap = core.snapshot(a.projectId);
+      const targetRun = snap.runs.find((r) => r.id === a.runId);
+      const isDagNodeKey = targetRun?.dag
+        ? targetRun.dag.some((n) => n.key === a.stepKey)
+        : isKnownDagNodeKey(a.stepKey);
       if (isDagNodeKey) {
         return submitDagNodeOutput(core, {
           projectId: a.projectId,
@@ -486,6 +495,9 @@ export function dispatch(
           nodeKey: a.stepKey,
           revisionIds: a.revisionIds,
           expectedRevision: a.expectedRevision,
+          note: a.note,
+          metrics: a.metrics,
+          payload: a.payload,
         });
       }
       return core.submit(a);
@@ -501,9 +513,22 @@ export function dispatch(
       if (a.action === "claim_dag_node") return claimDagNode(core, a);
       if (a.action === "progress_dag_node")
         return reportDagNodeProgress(core, a);
-      if (a.action === "advance_dag_node") return advanceDagNode(core, a);
-      if (a.action === "auto_advance_dag")
-        return autoAdvanceToNextGate(core, a);
+      if (a.action === "advance_dag_node") {
+        const snap = core.snapshot(a.projectId);
+        const target = snap.runs.find((r) => r.id === a.runId);
+        if (target && target.templateId === "monster_vnext") {
+          return advanceDagNode(core, a);
+        }
+        return advanceCharacterDagNodeSync(core, a);
+      }
+      if (a.action === "auto_advance_dag") {
+        const snap = core.snapshot(a.projectId);
+        const target = snap.runs.find((r) => r.id === a.runId);
+        if (target && target.templateId === "monster_vnext") {
+          return autoAdvanceToNextGate(core, a);
+        }
+        return autoAdvanceCharacterDagSync(core, a);
+      }
       if (a.action === "select_candidate") return selectDagCandidate(core, a);
       if (a.action === "import_charakit") return importCharakitArchive(core, a);
       return core.rerun(a);

@@ -42,12 +42,18 @@ import type {
   WorkflowRun,
 } from "../shared/types";
 import {
-  CHARACTER_DAG_TEMPLATE,
+  CHARACTER_WHOLE_NODE_POSITIONS,
+  MONSTER_ARCHETYPE_LABELS,
+  MONSTER_VNEXT_NODE_POSITIONS,
   MULTIVIEW_SLOT_META,
   TEXTURE_GROUP_IDS,
   TEXTURE_GROUP_LABELS,
+  getWorkflowTemplate,
+  resolveWorkflowTemplateId,
   type CharacterDagNode,
   type CharacterStageGroup,
+  type CharacterTemplateId,
+  type MonsterArchetype,
   type MultiviewSlotKey,
   type TextureGroupId,
 } from "../shared/character-dag";
@@ -141,73 +147,23 @@ interface LocalCharakuruProjectInfo {
   updatedAt: string;
 }
 
-const STAGE_TABS: Array<{
-  key: CharacterStageGroup;
-  title: string;
-  subtitle: string;
-  gateKey?: string;
-}> = [
-  {
-    key: "reference",
-    title: "1. 多视图与平衡参考",
-    subtitle: "8向部位图 + 全身三视图 + 水平线对齐",
-    gateKey: "images_gate",
-  },
-  {
-    key: "candidate",
-    title: "2. 头/身 3D 候选四选一",
-    subtitle: "头×4 + 身×4 对比选型与非破坏分支",
-    gateKey: "candidates_gate",
-  },
-  {
-    key: "texture",
-    title: "3. 部件拆解与五组重贴图",
-    subtitle: "连通域拆解 + 5组4K贴图 + 独立摇摆组",
-  },
-  {
-    key: "proportions",
-    title: "4. 头身比例与关节 Marker",
-    subtitle: "三视图叠加 + 身高标尺 + 61点关节校准",
-    gateKey: "proportions_gate",
-  },
-  {
-    key: "rig",
-    title: "5. 骨架蒙皮与 90 帧物理",
-    subtitle: "Humanoid映射 + 素体权重 + SpringBone检验",
-    gateKey: "motion_gate",
-  },
-  {
-    key: "delivery",
-    title: "6. VRM 1.0 动作预览与交付",
-    subtitle: "VRMA动作 + 物理开关 + 元数据打包",
-  },
+const DAG_NODE_POSITIONS: Record<string, { x: number; y: number }> = {
+  ...CHARACTER_WHOLE_NODE_POSITIONS,
+  ...MONSTER_VNEXT_NODE_POSITIONS,
+};
+
+const MONSTER_ARCHETYPE_OPTIONS: MonsterArchetype[] = [
+  "quadruped",
+  "biped",
+  "winged",
+  "manylegs",
+  "aberrant",
 ];
 
-const DAG_NODE_POSITIONS: Record<string, { x: number; y: number }> = {
-  source_illustration: { x: 20, y: 150 },
-  head_multiview: { x: 250, y: 70 },
-  body_multiview: { x: 250, y: 230 },
-  balance_three_views: { x: 480, y: 150 },
-  images_gate: { x: 700, y: 150 },
-  head_candidates: { x: 930, y: 70 },
-  body_candidates: { x: 930, y: 230 },
-  candidates_gate: { x: 1160, y: 150 },
-  mesh_segmentation: { x: 1390, y: 150 },
-  part_classification: { x: 1620, y: 150 },
-  uv_guide_prep: { x: 1850, y: 150 },
-  retexture_hair: { x: 2090, y: 10 },
-  retexture_head: { x: 2090, y: 85 },
-  retexture_upper_body: { x: 2090, y: 160 },
-  retexture_lower_body: { x: 2090, y: 235 },
-  retexture_accessories: { x: 2090, y: 310 },
-  mtoon_assembly: { x: 2340, y: 150 },
-  proportions_gate: { x: 2570, y: 150 },
-  humanoid_rig: { x: 2800, y: 150 },
-  weight_transfer: { x: 3030, y: 150 },
-  spring_verify: { x: 3260, y: 150 },
-  motion_gate: { x: 3490, y: 150 },
-  vrm_export: { x: 3720, y: 150 },
-};
+function formatMetricValue(value: string | number | boolean): string {
+  if (typeof value === "boolean") return value ? "是" : "否";
+  return String(value);
+}
 
 const statusLabelMap: Record<string, string> = {
   pending: "等待前置",
@@ -413,13 +369,43 @@ export function CharacterWorkflowPage({
     [runs, activeRunId],
   );
 
+  const templateId = resolveWorkflowTemplateId(run);
+  const template = getWorkflowTemplate(templateId);
+  const isMonster = templateId === "monster_vnext";
+  const stageTabs = template.stageTabs;
+
   const launchedNode = run?.dag?.find((node) => node.key === launchNodeKey);
   const [activeStage, setActiveStage] = useState<CharacterStageGroup>(
-    launchedNode?.stageGroup || "reference",
+    launchedNode?.stageGroup || template.defaultStage,
   );
   const [selectedNodeKey, setSelectedNodeKey] = useState<string>(
-    launchedNode?.key || "head_multiview",
+    launchedNode?.key || template.defaultNodeKey,
   );
+  const effectiveStage: CharacterStageGroup = stageTabs.some(
+    (tab) => tab.key === activeStage,
+  )
+    ? activeStage
+    : launchedNode?.stageGroup &&
+        stageTabs.some((tab) => tab.key === launchedNode.stageGroup)
+      ? launchedNode.stageGroup
+      : template.defaultStage;
+
+  useEffect(() => {
+    if (!run) return;
+    const hit = launchNodeKey
+      ? run.dag?.find((node) => node.key === launchNodeKey)
+      : undefined;
+    if (hit) {
+      setActiveStage(hit.stageGroup);
+      setSelectedNodeKey(hit.key);
+      return;
+    }
+    if (!stageTabs.some((tab) => tab.key === activeStage)) {
+      setActiveStage(template.defaultStage);
+      setSelectedNodeKey(template.defaultNodeKey);
+    }
+  }, [run?.id, templateId, launchNodeKey]);
+
   const guideRef = useRef<HTMLLIElement>(null);
   useEffect(() => {
     guideRef.current?.scrollIntoView({ block: "center" });
@@ -432,11 +418,21 @@ export function CharacterWorkflowPage({
   const [showAgentProtocol, setShowAgentProtocol] = useState(false);
   const [showFlow, setShowFlow] = useState(false);
   const [showCreateModal, setShowCreateModal] = useState(false);
+  const [newTemplateId, setNewTemplateId] =
+    useState<CharacterTemplateId>("character_whole");
   const [newCharName, setNewCharName] = useState("新二次元角色");
   const [newCharPrompt, setNewCharPrompt] = useState(
     "日系二次元 3D 角色，MToon 赛璐璐材质，VRM 1.0 标准 55 骨骼 + SpringBone 物理摇摆",
   );
   const [newCharImageRevId, setNewCharImageRevId] = useState("");
+  const [newMonsterName, setNewMonsterName] = useState("四足熔岩巨兽");
+  const [newMonsterArchetype, setNewMonsterArchetype] =
+    useState<MonsterArchetype>("quadruped");
+  const [newMonsterModelRevId, setNewMonsterModelRevId] = useState("");
+  const [newMonsterPrompt, setNewMonsterPrompt] = useState(
+    "拓扑契约骨架净化 + 0.9s 流形测地扩散蒙皮 + 双轨动作时空求解 + 10 项硬门禁",
+  );
+  const [monsterPreviewRevId, setMonsterPreviewRevId] = useState<string>("");
   const [sourcePickerRunId, setSourcePickerRunId] = useState<string>();
   const [replacementSourceRevId, setReplacementSourceRevId] = useState("");
   const [codexTarget, setCodexTarget] = useState<{
@@ -450,6 +446,10 @@ export function CharacterWorkflowPage({
     Record<string, string>
   >({});
   const [componentFilter, setComponentFilter] = useState<string>("all");
+
+  useEffect(() => {
+    setMonsterPreviewRevId("");
+  }, [run?.id, effectiveStage]);
 
   useEffect(() => {
     request<{ projects: LocalCharakuruProjectInfo[] }>(
@@ -507,6 +507,11 @@ export function CharacterWorkflowPage({
     [s.assets],
   );
 
+  const modelAssets = useMemo(
+    () => s.assets.filter((a) => !a.archived && a.kind === "model"),
+    [s.assets],
+  );
+
   const revLookup = useMemo(() => {
     const map = new Map<string, { asset: Asset; rev: AssetRevision }>();
     for (const a of s.assets) {
@@ -545,6 +550,10 @@ export function CharacterWorkflowPage({
     }
     if (key === "source_illustration") {
       openSourceDialog();
+      return;
+    }
+    if (key === "monster_intake") {
+      focusNode("monster_intake");
       return;
     }
     setSelectedNodeKey(key);
@@ -639,6 +648,7 @@ export function CharacterWorkflowPage({
     const created = await invokeAction<WorkflowRun>(
       "create",
       {
+        templateId: "character_whole",
         characterName: newCharName.trim() || "新角色",
         stylePrompt: newCharPrompt,
         sourceImageRevisionId: newCharImageRevId || undefined,
@@ -649,6 +659,89 @@ export function CharacterWorkflowPage({
       onSelectRun(created.id);
       setShowCreateModal(false);
       setNewCharImageRevId("");
+      setNewTemplateId("character_whole");
+    }
+  }
+
+  async function handleCreateMonsterRun() {
+    if (!newMonsterModelRevId) {
+      setErrorMsg("请先选择或上传静态怪物 .glb 模型");
+      return;
+    }
+    const created = await invokeAction<WorkflowRun>(
+      "create",
+      {
+        templateId: "monster_vnext",
+        characterName: newMonsterName.trim() || "新怪物",
+        stylePrompt: newMonsterPrompt,
+        sourceModelRevisionId: newMonsterModelRevId,
+        archetype: newMonsterArchetype,
+      },
+      `已创建 Monster vNext 工作流：${newMonsterName}`,
+    );
+    if (created?.id) {
+      onSelectRun(created.id);
+      setActiveStage("monster_rig");
+      setSelectedNodeKey("monster_rig_skinning");
+      setShowCreateModal(false);
+      setNewMonsterModelRevId("");
+      setNewTemplateId("character_whole");
+    }
+  }
+
+  async function handleGateDecision(
+    nodeKey: string,
+    decision: "accept" | "request_changes",
+    defaultAcceptComment: string,
+    successMsg: string,
+  ) {
+    if (!run) return;
+    if (decision === "request_changes" && !gateComment.trim()) {
+      setErrorMsg("打回返修必须填写具体修改意见");
+      return;
+    }
+    const updated = await invokeAction<WorkflowRun>(
+      "decide-gate",
+      {
+        runId: run.id,
+        nodeKey,
+        decision,
+        comment:
+          gateComment.trim() ||
+          (decision === "accept" ? defaultAcceptComment : ""),
+        expectedRevision: run.revision,
+      },
+      successMsg,
+    );
+    if (updated) {
+      setGateComment("");
+    }
+  }
+
+  async function handleExportMonsterBundle() {
+    if (!run || !state?.monster) return;
+    const revId =
+      state.monster.bakedGlbRevisionId || state.monster.solvedMotionRevisionId;
+    if (!revId) {
+      openNodeTask("monster_10gate_audit");
+      return;
+    }
+    setBusy(true);
+    setErrorMsg("");
+    try {
+      await call("export_bundle", {
+        projectId: s.project.id,
+        runId: run.id,
+        expectedRevision: run.revision,
+        revisionIds: [revId],
+        idempotencyKey: `monster-export-${run.id}-${run.revision}`,
+      });
+      await refresh();
+      notify("已导出 Monster vNext 交付包并写入 .game-studio/exports");
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -754,8 +847,15 @@ export function CharacterWorkflowPage({
             <Workflow size={20} />
             <h1>角色制作</h1>
             <span className="char-badge accent">
-              {completedDagCount} / {dagNodes.length || 23} 步骤已完成
+              {completedDagCount} / {dagNodes.length || template.dag.length}{" "}
+              步骤已完成
             </span>
+            {isMonster && (
+              <span className="char-badge branch">
+                Monster vNext ·{" "}
+                {MONSTER_ARCHETYPE_LABELS[state?.monster?.archetype || "quadruped"]}
+              </span>
+            )}
             {run?.branchFrom && (
               <button
                 type="button"
@@ -775,9 +875,9 @@ export function CharacterWorkflowPage({
             )}
           </div>
           <p className="char-subtitle">
-            从单张角色立绘到可商用 VRM 1.0 成品：支持头/身并行多视图、4×2
-            候选分支选型、168+ 部件自动分群、5 路并行 4K 贴图、61 点关节 Marker
-            与 90 帧 SpringBone 物理验证。
+            {isMonster
+              ? template.description
+              : "从单张角色立绘到可商用 VRM 1.0 成品：支持头/身并行多视图、4×2 候选分支选型、168+ 部件自动分群、5 路并行 4K 贴图、61 点关节 Marker 与 90 帧 SpringBone 物理验证。"}
           </p>
         </div>
 
@@ -791,6 +891,9 @@ export function CharacterWorkflowPage({
             >
               {runs.map((r) => (
                 <option key={r.id} value={r.id}>
+                  {resolveWorkflowTemplateId(r) === "monster_vnext"
+                    ? "[Monster vNext] "
+                    : ""}
                   {r.dagState?.characterName || "角色制作"} · {r.id.slice(0, 8)}
                   {r.branchFrom ? ` [分支:${r.branchFrom.candidateId}]` : ""} (
                   {
@@ -806,7 +909,10 @@ export function CharacterWorkflowPage({
           <button
             type="button"
             className="button small"
-            onClick={() => setShowCreateModal(!showCreateModal)}
+            onClick={() => {
+              if (!showCreateModal) setNewTemplateId("character_whole");
+              setShowCreateModal(!showCreateModal);
+            }}
           >
             <Sparkles size={14} />
             新建角色
@@ -866,7 +972,31 @@ export function CharacterWorkflowPage({
       {showCreateModal && (
         <div className="char-drawer-card">
           <div className="char-drawer-head">
-            <h3>新建角色 / 导入 .charakit 归档</h3>
+            <div className="char-drawer-head-left">
+              <h3>新建工作流 / 导入归档</h3>
+              <div
+                className="char-template-switcher"
+                role="group"
+                aria-label="工作流模板选择"
+              >
+                <button
+                  type="button"
+                  className={`button small ${newTemplateId === "character_whole" ? "primary" : ""}`}
+                  aria-pressed={newTemplateId === "character_whole"}
+                  onClick={() => setNewTemplateId("character_whole")}
+                >
+                  角色全流程 (23 节点)
+                </button>
+                <button
+                  type="button"
+                  className={`button small ${newTemplateId === "monster_vnext" ? "primary" : ""}`}
+                  aria-pressed={newTemplateId === "monster_vnext"}
+                  onClick={() => setNewTemplateId("monster_vnext")}
+                >
+                  怪物绑定与动作 (Monster vNext)
+                </button>
+              </div>
+            </div>
             <button
               type="button"
               className="button small"
@@ -875,92 +1005,202 @@ export function CharacterWorkflowPage({
               收起
             </button>
           </div>
-          <div className="char-create-grid">
-            <div className="char-create-col">
-              <h4>选择原画，创建角色</h4>
-              <label className="field">
-                角色名称
-                <input
-                  value={newCharName}
-                  onChange={(e) => setNewCharName(e.target.value)}
-                  placeholder="例如：星铸巡林者"
+          {newTemplateId === "character_whole" ? (
+            <div className="char-create-grid">
+              <div className="char-create-col">
+                <h4>选择原画，创建角色</h4>
+                <label className="field">
+                  角色名称
+                  <input
+                    value={newCharName}
+                    onChange={(e) => setNewCharName(e.target.value)}
+                    placeholder="例如：星铸巡林者"
+                  />
+                </label>
+                <CharacterSourcePicker
+                  projectId={s.project.id}
+                  assets={imageAssets}
+                  value={newCharImageRevId}
+                  disabled={busy}
+                  onChange={setNewCharImageRevId}
+                  onUpload={(file) =>
+                    uploadSourceImage(file, setNewCharImageRevId)
+                  }
                 />
-              </label>
-              <CharacterSourcePicker
-                projectId={s.project.id}
-                assets={imageAssets}
-                value={newCharImageRevId}
-                disabled={busy}
-                onChange={setNewCharImageRevId}
-                onUpload={(file) =>
-                  uploadSourceImage(file, setNewCharImageRevId)
-                }
-              />
-              <label className="field">
-                风格与规格要求
-                <textarea
-                  rows={2}
-                  value={newCharPrompt}
-                  onChange={(e) => setNewCharPrompt(e.target.value)}
-                />
-              </label>
-              <button
-                type="button"
-                className="button small primary"
-                disabled={busy || !newCharImageRevId}
-                onClick={handleCreateRun}
-              >
-                <Play size={14} />
-                创建角色
-              </button>
-            </div>
-            <div className="char-create-col">
-              <h4>从 Charakuru (.charakit) 归档迁移</h4>
-              {localCharakuru.map((item) => (
-                <div key={item.id} className="char-local-project-item">
-                  <div>
-                    <strong>{item.name}</strong>
-                    <code className="mono">{item.archivePath}</code>
-                    <small>
-                      {item.hasVrm ? "含导出 avatar.vrm · " : ""}
-                      {item.hasBlend ? "含绑定 avatar.blend" : ""}
-                    </small>
+                <label className="field">
+                  风格与规格要求
+                  <textarea
+                    rows={2}
+                    value={newCharPrompt}
+                    onChange={(e) => setNewCharPrompt(e.target.value)}
+                  />
+                </label>
+                <button
+                  type="button"
+                  className="button small primary"
+                  disabled={busy || !newCharImageRevId}
+                  onClick={handleCreateRun}
+                >
+                  <Play size={14} />
+                  创建角色
+                </button>
+              </div>
+              <div className="char-create-col">
+                <h4>从 Charakuru (.charakit) 归档迁移</h4>
+                {localCharakuru.map((item) => (
+                  <div key={item.id} className="char-local-project-item">
+                    <div>
+                      <strong>{item.name}</strong>
+                      <code className="mono">{item.archivePath}</code>
+                      <small>
+                        {item.hasVrm ? "含导出 avatar.vrm · " : ""}
+                        {item.hasBlend ? "含绑定 avatar.blend" : ""}
+                      </small>
+                    </div>
+                    <button
+                      type="button"
+                      className="button small primary"
+                      disabled={busy}
+                      onClick={() =>
+                        handleImportCharakit(
+                          item.archivePath,
+                          "青绿衣装少女 (Charakuru)",
+                        )
+                      }
+                    >
+                      导入此项目
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    className="button small primary"
+                ))}
+                <label className="field">
+                  或指定任意本地 .charakit 归档绝对路径
+                  <div style={{ display: "flex", gap: "8px" }}>
+                    <input
+                      value={customCharakitPath}
+                      onChange={(e) => setCustomCharakitPath(e.target.value)}
+                      placeholder="/path/to/project.charakit"
+                    />
+                    <button
+                      type="button"
+                      className="button small"
+                      disabled={busy || !customCharakitPath.trim()}
+                      onClick={() => handleImportCharakit(customCharakitPath)}
+                    >
+                      导入归档
+                    </button>
+                  </div>
+                </label>
+              </div>
+            </div>
+          ) : (
+            <div className="char-create-grid">
+              <div className="char-create-col">
+                <h4>选择静态怪物 .glb 模型，创建 Monster vNext 工作流</h4>
+                <label className="field">
+                  怪物名称
+                  <input
+                    aria-label="怪物名称"
+                    value={newMonsterName}
+                    onChange={(e) => setNewMonsterName(e.target.value)}
+                    placeholder="例如：四足熔岩巨兽"
+                  />
+                </label>
+                <label className="field">
+                  生物原型 (Archetype)
+                  <select
+                    aria-label="生物原型"
+                    value={newMonsterArchetype}
                     disabled={busy}
-                    onClick={() =>
-                      handleImportCharakit(
-                        item.archivePath,
-                        "青绿衣装少女 (Charakuru)",
-                      )
+                    onChange={(e) =>
+                      setNewMonsterArchetype(e.target.value as MonsterArchetype)
                     }
                   >
-                    导入此项目
-                  </button>
-                </div>
-              ))}
-              <label className="field">
-                或指定任意本地 .charakit 归档绝对路径
-                <div style={{ display: "flex", gap: "8px" }}>
-                  <input
-                    value={customCharakitPath}
-                    onChange={(e) => setCustomCharakitPath(e.target.value)}
-                    placeholder="/path/to/project.charakit"
-                  />
-                  <button
-                    type="button"
-                    className="button small"
-                    disabled={busy || !customCharakitPath.trim()}
-                    onClick={() => handleImportCharakit(customCharakitPath)}
+                    {MONSTER_ARCHETYPE_OPTIONS.map((arch) => (
+                      <option key={arch} value={arch}>
+                        {MONSTER_ARCHETYPE_LABELS[arch]}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="field">
+                  静态怪物模型 (.glb)
+                  <select
+                    aria-label="静态怪物模型"
+                    value={newMonsterModelRevId}
+                    disabled={busy}
+                    onChange={(e) => setNewMonsterModelRevId(e.target.value)}
                   >
-                    导入归档
-                  </button>
+                    <option value="">请选择项目中的静态 .glb 模型</option>
+                    {modelAssets.map((asset) => (
+                      <optgroup key={asset.id} label={asset.name}>
+                        {asset.revisions.map((rev) => (
+                          <option key={rev.id} value={rev.id}>
+                            {asset.name} · v{rev.number}
+                          </option>
+                        ))}
+                      </optgroup>
+                    ))}
+                  </select>
+                </label>
+                <label className="field">
+                  或上传静态怪物模型 (.glb)
+                  <input
+                    aria-label="或上传静态怪物模型"
+                    type="file"
+                    accept=".glb,.gltf,model/gltf-binary"
+                    disabled={busy}
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      e.target.value = "";
+                      if (file)
+                        void uploadSourceImage(file, setNewMonsterModelRevId);
+                    }}
+                  />
+                </label>
+                <label className="field">
+                  拓扑契约与动作目标
+                  <textarea
+                    rows={2}
+                    value={newMonsterPrompt}
+                    onChange={(e) => setNewMonsterPrompt(e.target.value)}
+                  />
+                </label>
+                <button
+                  type="button"
+                  className="button small primary"
+                  disabled={busy || !newMonsterModelRevId}
+                  onClick={handleCreateMonsterRun}
+                >
+                  <Play size={14} />
+                  创建 Monster vNext 工作流
+                </button>
+              </div>
+              <div className="char-create-col">
+                <h4>静态模型 3D 预览与 8 节点流程概览</h4>
+                <div className="monster-preview-stage">
+                  {newMonsterModelRevId ? (
+                    <RevisionModelViewer
+                      projectId={s.project.id}
+                      revisionId={newMonsterModelRevId}
+                      name={newMonsterName || "静态怪物模型"}
+                    />
+                  ) : (
+                    <div className="char-slot-placeholder">
+                      <Box size={24} />
+                      <span>选择或上传静态 .glb 模型后可实时旋转检视</span>
+                    </div>
+                  )}
                 </div>
-              </label>
+                <p className="panel-hint">
+                  4 阶段 · 8 节点 · 2 道 3D 人工门禁：模型与拓扑契约 →
+                  骨架净化与 0.9s 流形测地扩散 → <strong>Gate 1</strong> →
+                  双轨动作（3D 重定向 ∥ Zero-Train 视频重建）→ PyTorch
+                  可微时空联合求解 → 10 项硬门禁审计 → <strong>Gate 2</strong>
+                  。
+                </p>
+              </div>
             </div>
-          </div>
+          )}
         </div>
       )}
 
@@ -1077,35 +1317,73 @@ export function CharacterWorkflowPage({
       ) : (
         <>
           <section className="character-next-actions" aria-label="现在该做什么">
-            <div>
-              <span className="character-guide-kicker">现在该做什么</span>
-              <h2>
-                {state.views.original.revisionId
-                  ? "先确认原画，再完成下面的制作"
-                  : "先准备角色原画"}
-              </h2>
-              <p>
-                左侧对话提出要求，制作结果会自动更新到这里。 原画 → 多视图 → 3D
-                候选 → 拆解贴图 → 比例与绑定 → 动作检查 → 交付
-              </p>
-              {state.views.original.revisionId && (
+            {isMonster ? (
+              <div>
+                <span className="character-guide-kicker">
+                  Monster vNext · 现在该做什么
+                </span>
+                <h2>
+                  {state.monster?.sourceModelRevisionId
+                    ? "推进绑定、双轨动作求解与两道 3D 门禁验收"
+                    : "先导入静态怪物 .glb 模型与拓扑契约"}
+                </h2>
                 <p>
-                  当前原画：
-                  <strong>
-                    {revLookup.get(state.views.original.revisionId)?.asset
-                      .name || "已选图片"}
-                  </strong>
-                  。请确认它就是要制作的角色。
+                  模型与拓扑契约 → 骨架净化与测地蒙皮 → Gate 1 形变审核 →
+                  双轨动作（3D 重定向 ∥ Zero-Train 视频重建）→ 时空联合求解 → 10
+                  项硬门禁 → Gate 2 入库放行
                 </p>
-              )}
-              <button
-                type="button"
-                className="button small"
-                onClick={openSourceDialog}
-              >
-                查看或更换原画
-              </button>
-            </div>
+                {state.monster?.sourceModelRevisionId && (
+                  <p>
+                    静态源模型：
+                    <strong>
+                      {revLookup.get(state.monster.sourceModelRevisionId)?.asset
+                        .name || "已选 .glb 模型"}
+                    </strong>{" "}
+                    · 生物原型：
+                    <strong>
+                      {MONSTER_ARCHETYPE_LABELS[state.monster.archetype]}
+                    </strong>
+                  </p>
+                )}
+                <button
+                  type="button"
+                  className="button small"
+                  onClick={() => focusNode("monster_intake")}
+                >
+                  查看模型与拓扑契约
+                </button>
+              </div>
+            ) : (
+              <div>
+                <span className="character-guide-kicker">现在该做什么</span>
+                <h2>
+                  {state.views.original.revisionId
+                    ? "先确认原画，再完成下面的制作"
+                    : "先准备角色原画"}
+                </h2>
+                <p>
+                  左侧对话提出要求，制作结果会自动更新到这里。 原画 → 多视图 →
+                  3D 候选 → 拆解贴图 → 比例与绑定 → 动作检查 → 交付
+                </p>
+                {state.views.original.revisionId && (
+                  <p>
+                    当前原画：
+                    <strong>
+                      {revLookup.get(state.views.original.revisionId)?.asset
+                        .name || "已选图片"}
+                    </strong>
+                    。请确认它就是要制作的角色。
+                  </p>
+                )}
+                <button
+                  type="button"
+                  className="button small"
+                  onClick={openSourceDialog}
+                >
+                  查看或更换原画
+                </button>
+              </div>
+            )}
             <div className="character-next-list">
               {dagNodes
                 .filter((node) => {
@@ -1131,7 +1409,9 @@ export function CharacterWorkflowPage({
                         ? "去检查并审核"
                         : node.key === "source_illustration"
                           ? "选择或生成原画"
-                          : `与 Codex 制作${node.title.replace("生成", "")}`}
+                          : node.key === "monster_intake"
+                            ? "导入静态怪物模型"
+                            : `与 Codex 制作${node.title.replace("生成", "")}`}
                     </button>
                   </div>
                 ))}
@@ -1187,6 +1467,7 @@ export function CharacterWorkflowPage({
                     </div>
                   </div>
                   <ReactFlow
+                    key={`${run.id}-${templateId}`}
                     nodes={flowNodes}
                     edges={flowEdges}
                     nodeTypes={dagNodeTypes}
@@ -1250,6 +1531,21 @@ export function CharacterWorkflowPage({
                         </code>
                       </div>
                     </div>
+                    {selectedDagNode.metrics &&
+                      Object.keys(selectedDagNode.metrics).length > 0 && (
+                        <div className="char-node-kv">
+                          {Object.entries(selectedDagNode.metrics).map(
+                            ([mk, mv]) => (
+                              <div key={mk}>
+                                <small>{mk}</small>
+                                <code className="mono">
+                                  {formatMetricValue(mv)}
+                                </code>
+                              </div>
+                            ),
+                          )}
+                        </div>
+                      )}
                     {selectedDagNode.lease && (
                       <div className="char-node-lease-box">
                         <strong>
@@ -1262,6 +1558,14 @@ export function CharacterWorkflowPage({
                     <p className="character-node-guidance">
                       {nodeGuidance(run, selectedDagNode.key).reason}
                     </p>
+                    {selectedDagNode.mode === "review" && (
+                      <input
+                        className="monster-gate-input"
+                        value={gateComment}
+                        onChange={(e) => setGateComment(e.target.value)}
+                        placeholder="填写审核意见（打回返修时必填）…"
+                      />
+                    )}
                     <div className="char-node-actions">
                       {selectedDagNode.mode !== "review" ? (
                         <button
@@ -1278,35 +1582,54 @@ export function CharacterWorkflowPage({
                             ? "前往前置步骤"
                             : selectedDagNode.key === "source_illustration"
                               ? "选择或生成原画"
-                              : "与 Codex 制作此步骤"}
+                              : selectedDagNode.key === "monster_intake"
+                                ? "查看模型与拓扑契约"
+                                : "与 Codex 制作此步骤"}
                         </button>
                       ) : (
-                        <button
-                          type="button"
-                          className="button small primary"
-                          disabled={
-                            busy ||
-                            !nodeGuidance(run, selectedDagNode.key).ready ||
-                            nodeGuidance(run, selectedDagNode.key).complete
-                          }
-                          onClick={() =>
-                            invokeAction(
-                              "decide-gate",
-                              {
-                                runId: run.id,
-                                nodeKey: selectedDagNode.key,
-                                decision: "accept",
-                                comment:
-                                  gateComment ||
-                                  `审核通过：${selectedDagNode.title}`,
-                              },
-                              `已通过审核关卡：${selectedDagNode.title}`,
-                            )
-                          }
-                        >
-                          <CheckCircle2 size={13} />
-                          通过此审核关卡
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            className="button small primary"
+                            disabled={
+                              busy ||
+                              !nodeGuidance(run, selectedDagNode.key).ready ||
+                              nodeGuidance(run, selectedDagNode.key).complete
+                            }
+                            onClick={() =>
+                              handleGateDecision(
+                                selectedDagNode.key,
+                                "accept",
+                                `审核通过：${selectedDagNode.title}`,
+                                `已通过审核关卡：${selectedDagNode.title}`,
+                              )
+                            }
+                          >
+                            <CheckCircle2 size={13} />
+                            通过此审核关卡
+                          </button>
+                          <button
+                            type="button"
+                            className="button small danger"
+                            disabled={
+                              busy ||
+                              (!nodeGuidance(run, selectedDagNode.key).ready &&
+                                !nodeGuidance(run, selectedDagNode.key)
+                                  .complete)
+                            }
+                            onClick={() =>
+                              handleGateDecision(
+                                selectedDagNode.key,
+                                "request_changes",
+                                "",
+                                `已打回返修：${selectedDagNode.title}`,
+                              )
+                            }
+                          >
+                            <AlertTriangle size={13} />
+                            打回返修
+                          </button>
+                        </>
                       )}
                     </div>
                   </div>
@@ -1314,9 +1637,9 @@ export function CharacterWorkflowPage({
               </div>
             </>
           )}
-          {/* 6 Stage Navigation Tabs */}
+          {/* Stage Navigation Tabs (dynamic per workflow template) */}
           <div className="char-stage-tabs" role="tablist">
-            {STAGE_TABS.map((tab) => {
+            {stageTabs.map((tab) => {
               const stageNodes = dagNodes.filter(
                 (n) => n.stageGroup === tab.key,
               );
@@ -1328,8 +1651,8 @@ export function CharacterWorkflowPage({
                   key={tab.key}
                   type="button"
                   role="tab"
-                  aria-selected={activeStage === tab.key}
-                  className={`char-stage-tab ${activeStage === tab.key ? "active" : ""}`}
+                  aria-selected={effectiveStage === tab.key}
+                  className={`char-stage-tab ${effectiveStage === tab.key ? "active" : ""}`}
                   onClick={() => setActiveStage(tab.key)}
                 >
                   <div className="char-stage-tab-top">
@@ -1349,18 +1672,20 @@ export function CharacterWorkflowPage({
             id="character-stage-guide"
             aria-label="本阶段操作指引"
           >
-            <h2>{STAGE_TABS.find((tab) => tab.key === activeStage)?.title}</h2>
+            <h2>
+              {stageTabs.find((tab) => tab.key === effectiveStage)?.title}
+            </h2>
             <p>
               <strong>你需要做：</strong>
-              {CHARACTER_STAGE_GUIDANCE[activeStage].task}
+              {CHARACTER_STAGE_GUIDANCE[effectiveStage].task}
             </p>
             <p>
               <strong>完成后：</strong>
-              {CHARACTER_STAGE_GUIDANCE[activeStage].after}
+              {CHARACTER_STAGE_GUIDANCE[effectiveStage].after}
             </p>
             <ol className="character-stage-checklist">
               {dagNodes
-                .filter((node) => node.stageGroup === activeStage)
+                .filter((node) => node.stageGroup === effectiveStage)
                 .map((node) => {
                   const guidance = nodeGuidance(run, node.key);
                   return (
@@ -1410,15 +1735,1045 @@ export function CharacterWorkflowPage({
                                 ? "查看审核内容"
                                 : node.key === "source_illustration"
                                   ? "选择或生成"
-                                  : "与 Codex 制作"}
+                                  : node.key === "monster_intake"
+                                    ? "配置模型"
+                                    : "与 Codex 制作"}
                       </button>
                     </li>
                   );
                 })}
             </ol>
           </section>
+
+          {/* MONSTER VNEXT STAGE 1: Intake & Topology Contract */}
+          {isMonster && effectiveStage === "monster_intake" && (
+            <div className="char-workbench-panel">
+              <div className="char-workbench-head">
+                <div>
+                  <h2>阶段 1 · 静态怪物模型导入与拓扑契约 (Topology Spec)</h2>
+                  <p>
+                    导入静态怪物 .glb 模型并锁定生物原型、正朝向与肢体拓扑契约，为下游骨架净化与流形测地蒙皮提供统一基准。
+                  </p>
+                </div>
+                <div className="char-workbench-controls">
+                  {state.monster?.sourceModelRevisionId && (
+                    <button
+                      type="button"
+                      className="button small"
+                      onClick={() =>
+                        triggerDownload(
+                          s.project.id,
+                          state.monster!.sourceModelRevisionId!,
+                          0,
+                        )
+                      }
+                    >
+                      <Download size={14} />
+                      下载静态源模型
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="button small primary"
+                    onClick={() => setActiveStage("monster_rig")}
+                  >
+                    <ChevronRight size={14} />
+                    前往绑定与测地蒙皮
+                  </button>
+                </div>
+              </div>
+
+              <div className="char-split-two">
+                <div className="char-subpanel">
+                  <h3>静态怪物 3D 预览视口</h3>
+                  <div className="monster-preview-stage tall">
+                    {state.monster?.sourceModelRevisionId ? (
+                      <RevisionModelViewer
+                        projectId={s.project.id}
+                        revisionId={state.monster.sourceModelRevisionId}
+                        name={`${state.characterName} 静态模型`}
+                      />
+                    ) : (
+                      <div className="char-slot-placeholder">
+                        <Box size={28} />
+                        <span>尚未绑定静态 .glb 模型，请在右侧选择或上传</span>
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                <div className="char-subpanel">
+                  <h3>生物原型与源模型配置</h3>
+                  <div className="char-vrm-meta-form">
+                    <label className="field">
+                      生物原型 (Archetype)
+                      <select
+                        value={state.monster?.archetype || "quadruped"}
+                        disabled={busy}
+                        onChange={(e) =>
+                          invokeAction(
+                            "update-monster-config",
+                            {
+                              runId: run.id,
+                              archetype: e.target.value,
+                              expectedRevision: run.revision,
+                            },
+                            "已更新怪物生物原型契约",
+                          )
+                        }
+                      >
+                        {MONSTER_ARCHETYPE_OPTIONS.map((arch) => (
+                          <option key={arch} value={arch}>
+                            {MONSTER_ARCHETYPE_LABELS[arch]}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="field">
+                      更换静态怪物模型 (.glb)
+                      <select
+                        value={state.monster?.sourceModelRevisionId || ""}
+                        disabled={busy}
+                        onChange={(e) => {
+                          if (!e.target.value) return;
+                          void invokeAction(
+                            "update-monster-config",
+                            {
+                              runId: run.id,
+                              sourceModelRevisionId: e.target.value,
+                              expectedRevision: run.revision,
+                            },
+                            "已更新静态怪物模型，下游节点已标记需重跑",
+                          );
+                        }}
+                      >
+                        <option value="">请选择静态 .glb 模型</option>
+                        {modelAssets.map((asset) => (
+                          <optgroup key={asset.id} label={asset.name}>
+                            {asset.revisions.map((rev) => (
+                              <option key={rev.id} value={rev.id}>
+                                {asset.name} · v{rev.number}
+                              </option>
+                            ))}
+                          </optgroup>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="field">
+                      或上传新的静态 .glb 模型
+                      <input
+                        type="file"
+                        accept=".glb,.gltf,model/gltf-binary"
+                        disabled={busy}
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          e.target.value = "";
+                          if (!file) return;
+                          void uploadSourceImage(file, (revId) => {
+                            void invokeAction(
+                              "update-monster-config",
+                              {
+                                runId: run.id,
+                                sourceModelRevisionId: revId,
+                                expectedRevision: run.revision,
+                              },
+                              "已上传并采用新的静态怪物模型",
+                            );
+                          });
+                        }}
+                      />
+                    </label>
+                  </div>
+                  <div className="char-node-kv">
+                    <div>
+                      <small>前向 / 上向基准轴</small>
+                      <code className="mono">
+                        {state.monster?.topologySpec?.forwardAxis || "+Z"} /{" "}
+                        {state.monster?.topologySpec?.upAxis || "+Y"}
+                      </code>
+                    </div>
+                    <div>
+                      <small>静态模型版本 ID</small>
+                      <code className="mono">
+                        {state.monster?.sourceModelRevisionId || "未绑定"}
+                      </code>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* MONSTER VNEXT STAGE 2: Rigging, Geodesic Skinning & Gate 1 */}
+          {isMonster &&
+            effectiveStage === "monster_rig" &&
+            (() => {
+              const rigNode = dagNodes.find(
+                (n) => n.key === "monster_rig_skinning",
+              );
+              const gate1Node = dagNodes.find(
+                (n) => n.key === "monster_rig_gate",
+              );
+              const gate1Guidance = nodeGuidance(run, "monster_rig_gate");
+              const rigReviews = s.reviews.filter(
+                (r) => r.runId === run.id && r.stepKey === "rig_gate",
+              );
+              const isGlbRev = (revId?: string) => {
+                if (!revId) return false;
+                const rev = s.assets
+                  .flatMap((a) => a.revisions)
+                  .find((r) => r.id === revId);
+                return Boolean(
+                  rev?.files.some((f) =>
+                    /\.(glb|vrm)$/i.test(f.name || f.relativePath || ""),
+                  ),
+                );
+              };
+              const previewOptions = [
+                isGlbRev(state.monster?.activePreviewRevisionId)
+                  ? {
+                      id: state.monster!.activePreviewRevisionId!,
+                      label: "绑定预览 GLB",
+                    }
+                  : null,
+                isGlbRev(state.monster?.rigRevisionId)
+                  ? {
+                      id: state.monster!.rigRevisionId!,
+                      label: "绑定骨架与蒙皮 GLB",
+                    }
+                  : null,
+                isGlbRev(state.monster?.hullRevisionId)
+                  ? {
+                      id: state.monster!.hullRevisionId!,
+                      label: "3D ConvexHull 底壳",
+                    }
+                  : null,
+                isGlbRev(state.monster?.sourceModelRevisionId)
+                  ? {
+                      id: state.monster!.sourceModelRevisionId!,
+                      label: "静态源模型",
+                    }
+                  : null,
+              ]
+                .filter((x): x is { id: string; label: string } => Boolean(x))
+                .filter((x, i, arr) => arr.findIndex((y) => y.id === x.id) === i);
+              const activePreview =
+                (monsterPreviewRevId && isGlbRev(monsterPreviewRevId)
+                  ? monsterPreviewRevId
+                  : "") ||
+                previewOptions[0]?.id ||
+                "";
+              return (
+                <div className="char-workbench-panel">
+                  <div className="char-workbench-head">
+                    <div>
+                      <h2>
+                        阶段 2 · 拓扑契约骨架净化、流形测地蒙皮与 Gate 1
+                        形变门禁
+                      </h2>
+                      <p>
+                        0.9s 流形测地扩散 + Continuous Top-4 蒙皮 + 3D
+                        ConvexHull 底壳 + 16 帧形变压力审计；在 3D
+                        视口检视后决定放行或打回返修。
+                      </p>
+                    </div>
+                    <div className="char-workbench-controls">
+                      <button
+                        type="button"
+                        className="button small"
+                        disabled={
+                          busy ||
+                          !nodeGuidance(run, "monster_rig_skinning").ready
+                        }
+                        onClick={() => openNodeTask("monster_rig_skinning")}
+                      >
+                        <Bone size={14} />
+                        与 Codex 执行骨架净化与测地蒙皮
+                      </button>
+                      {state.monster?.rigRevisionId && (
+                        <button
+                          type="button"
+                          className="button small"
+                          onClick={() =>
+                            triggerDownload(
+                              s.project.id,
+                              state.monster!.rigRevisionId!,
+                              0,
+                            )
+                          }
+                        >
+                          <Download size={14} />
+                          下载绑定 GLB
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="char-split-two">
+                    <div className="char-subpanel">
+                      <div className="char-subpanel-head">
+                        <h3>3D 绑定与底壳检视视口</h3>
+                        <div className="monster-pill-bar">
+                          {previewOptions.map((opt) => (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              className={`button small ${activePreview === opt.id ? "primary" : ""}`}
+                              onClick={() => setMonsterPreviewRevId(opt.id)}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <div className="monster-preview-stage tall">
+                        {activePreview ? (
+                          <RevisionModelViewer
+                            projectId={s.project.id}
+                            revisionId={activePreview}
+                            name={`${state.characterName} 绑定预览`}
+                          />
+                        ) : (
+                          <div className="char-slot-placeholder">
+                            {emptyNode("monster_rig_skinning")}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="char-subpanel monster-gate-column">
+                      <h3>骨架净化指标与 16 帧极限形变压力审计</h3>
+                      {rigNode?.metrics &&
+                      Object.keys(rigNode.metrics).length > 0 ? (
+                        <div className="monster-metrics-grid">
+                          {Object.entries(rigNode.metrics).map(([k, v]) => (
+                            <div key={k} className="monster-metric-card">
+                              <small>{k}</small>
+                              <strong className="mono">
+                                {formatMetricValue(v)}
+                              </strong>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <p className="panel-hint">
+                          尚未回填骨架净化与形变指标；完成后会自动展示骨骼数、测地扩散耗时与最大拉伸比。
+                        </p>
+                      )}
+
+                      {state.monster?.removedParasiticBones &&
+                        state.monster.removedParasiticBones.length > 0 && (
+                          <div className="monster-parasitic-box">
+                            <small>
+                              已清理寄生骨清单 (
+                              {state.monster.removedParasiticBones.length} 根)
+                            </small>
+                            <div className="monster-tag-list">
+                              {state.monster.removedParasiticBones.map((b) => (
+                                <span key={b} className="char-badge">
+                                  {b}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                      <div className="monster-gate-card">
+                        <div className="char-view-card-head">
+                          <strong>
+                            <ShieldCheck size={14} /> Gate 1 ·
+                            绑定与极限形变人工门禁
+                          </strong>
+                          <span
+                            className={`char-badge ${gate1Guidance.complete ? "green" : gate1Node?.stale ? "" : "accent"}`}
+                          >
+                            {gate1Guidance.complete
+                              ? "已通过放行"
+                              : gate1Node?.stale
+                                ? "已打回返修 (Stale)"
+                                : gate1Guidance.ready
+                                  ? "待人工决策"
+                                  : "等待绑定完成"}
+                          </span>
+                        </div>
+                        <p className="panel-hint">{gate1Guidance.reason}</p>
+                        <textarea
+                          rows={2}
+                          className="monster-gate-textarea"
+                          value={gateComment}
+                          onChange={(e) => setGateComment(e.target.value)}
+                          placeholder="填写 Gate 1 审核意见（通过时选填；打回返修时请写明具体问题，如：左前腿根部拉丝/寄生骨未清净）…"
+                        />
+                        <div className="monster-gate-actions">
+                          <button
+                            type="button"
+                            className="button small primary"
+                            disabled={
+                              busy ||
+                              !gate1Guidance.ready ||
+                              gate1Guidance.complete
+                            }
+                            onClick={() =>
+                              handleGateDecision(
+                                "monster_rig_gate",
+                                "accept",
+                                "Gate 1 通过：净化骨架与 16 帧形变压力审计达标",
+                                "已通过 Gate 1 绑定审核，并行解锁双轨动作制作",
+                              )
+                            }
+                          >
+                            <Check size={14} />
+                            通过 Gate 1 绑定审核
+                          </button>
+                          <button
+                            type="button"
+                            className="button small danger"
+                            disabled={
+                              busy ||
+                              (!gate1Guidance.ready && !gate1Guidance.complete)
+                            }
+                            onClick={() =>
+                              handleGateDecision(
+                                "monster_rig_gate",
+                                "request_changes",
+                                "",
+                                "已打回 Gate 1，上游绑定与下游动作节点已标记返修",
+                              )
+                            }
+                          >
+                            <AlertTriangle size={14} />
+                            打回返修
+                          </button>
+                        </div>
+                        {rigReviews.length > 0 && (
+                          <div className="monster-review-history">
+                            <small>Gate 1 审计记录</small>
+                            {rigReviews
+                              .slice(-3)
+                              .reverse()
+                              .map((rev) => (
+                                <div
+                                  key={rev.id}
+                                  className="monster-review-row"
+                                >
+                                  <span
+                                    className={`char-badge ${rev.decision === "accept" ? "green" : ""}`}
+                                  >
+                                    {rev.decision === "accept"
+                                      ? "通过"
+                                      : "打回返修"}
+                                  </span>
+                                  <span>{rev.comment}</span>
+                                </div>
+                              ))}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
+
+          {/* MONSTER VNEXT STAGE 3: Dual-Track Motion & Spatiotemporal Solve */}
+          {isMonster &&
+            effectiveStage === "monster_motion" &&
+            (() => {
+              const trackA = dagNodes.find(
+                (n) => n.key === "monster_track_retarget",
+              );
+              const trackB = dagNodes.find(
+                (n) => n.key === "monster_track_video_recon",
+              );
+              const solveNode = dagNodes.find(
+                (n) => n.key === "monster_spatiotemporal_solve",
+              );
+              const isGlbRev = (revId?: string) => {
+                if (!revId) return false;
+                const rev = s.assets
+                  .flatMap((a) => a.revisions)
+                  .find((r) => r.id === revId);
+                return Boolean(
+                  rev?.files.some((f) =>
+                    /\.(glb|vrm)$/i.test(f.name || f.relativePath || ""),
+                  ),
+                );
+              };
+              const motionCandidates = [
+                isGlbRev(state.monster?.solvedMotionRevisionId)
+                  ? {
+                      id: state.monster!.solvedMotionRevisionId!,
+                      label: "时空联合求解动作 GLB",
+                    }
+                  : null,
+                ...(state.monster?.retargetRevisionIds || [])
+                  .filter((id) => isGlbRev(id))
+                  .map((id, i) => ({
+                    id,
+                    label: `轨道 A 重定向 #${i + 1}`,
+                  })),
+                ...(state.monster?.videoReconRevisionIds || [])
+                  .filter((id) => isGlbRev(id))
+                  .map((id, i) => ({
+                    id,
+                    label: `轨道 B 视频重建 #${i + 1}`,
+                  })),
+                isGlbRev(state.monster?.rigRevisionId)
+                  ? { id: state.monster!.rigRevisionId!, label: "绑定骨架 GLB" }
+                  : null,
+                isGlbRev(state.monster?.sourceModelRevisionId)
+                  ? { id: state.monster!.sourceModelRevisionId!, label: "静态源模型 GLB" }
+                  : null,
+              ].filter((x): x is { id: string; label: string } => Boolean(x));
+              const activePreview =
+                (monsterPreviewRevId && isGlbRev(monsterPreviewRevId)
+                  ? monsterPreviewRevId
+                  : "") ||
+                motionCandidates[0]?.id ||
+                "";
+
+              return (
+                <div className="char-workbench-panel">
+                  <div className="char-workbench-head">
+                    <div>
+                      <h2>阶段 3 · 双轨并行动作制作与 PyTorch 可微时空联合求解</h2>
+                      <p>
+                        轨道 A（3D 动作库跨形态重定向）与轨道 B（Zero-Train
+                        单/双视角视频 3D 重建）并行执行，汇聚到可微时空联合求解消除穿模、穿地与循环跳帧。
+                      </p>
+                    </div>
+                    <div className="char-workbench-controls">
+                      <button
+                        type="button"
+                        className="button small"
+                        disabled={
+                          busy ||
+                          !nodeGuidance(run, "monster_track_retarget").ready
+                        }
+                        onClick={() => openNodeTask("monster_track_retarget")}
+                      >
+                        轨道 A · 3D 重定向
+                      </button>
+                      <button
+                        type="button"
+                        className="button small"
+                        disabled={
+                          busy ||
+                          !nodeGuidance(run, "monster_track_video_recon").ready
+                        }
+                        onClick={() =>
+                          openNodeTask("monster_track_video_recon")
+                        }
+                      >
+                        轨道 B · 视频 3D 重建
+                      </button>
+                      <button
+                        type="button"
+                        className="button small primary"
+                        disabled={
+                          busy ||
+                          !nodeGuidance(run, "monster_spatiotemporal_solve")
+                            .ready
+                        }
+                        onClick={() =>
+                          openNodeTask("monster_spatiotemporal_solve")
+                        }
+                      >
+                        <Cpu size={14} />
+                        执行时空联合求解
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="char-split-two">
+                    {[
+                      {
+                        node: trackA,
+                        key: "monster_track_retarget",
+                        badge: "并行轨道 A",
+                        revs: state.monster?.retargetRevisionIds || [],
+                      },
+                      {
+                        node: trackB,
+                        key: "monster_track_video_recon",
+                        badge: "并行轨道 B",
+                        revs: state.monster?.videoReconRevisionIds || [],
+                      },
+                    ].map(({ node, key, badge, revs }) => (
+                      <div key={key} className="char-subpanel">
+                        <div className="char-view-card-head">
+                          <h3>
+                            {badge} · {node?.title}
+                          </h3>
+                          <span
+                            className={`char-badge ${node?.status === "succeeded" && !node.stale ? "green" : "accent"}`}
+                          >
+                            {node?.stale
+                              ? "需重跑 (Stale)"
+                              : statusLabelMap[node?.status || "pending"]}
+                          </span>
+                        </div>
+                        <p className="panel-hint">{node?.description}</p>
+                        {node?.metrics &&
+                          Object.keys(node.metrics).length > 0 && (
+                            <div className="monster-metrics-grid compact">
+                              {Object.entries(node.metrics).map(([k, v]) => (
+                                <div key={k} className="monster-metric-card">
+                                  <small>{k}</small>
+                                  <strong className="mono">
+                                    {formatMetricValue(v)}
+                                  </strong>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        <div className="monster-tag-list">
+                          {revs.length > 0 ? (
+                            revs.map((rid, idx) => (
+                              <button
+                                key={rid}
+                                type="button"
+                                className={`button small ${activePreview === rid ? "primary" : ""}`}
+                                onClick={() => setMonsterPreviewRevId(rid)}
+                              >
+                                <Eye size={12} />
+                                预览产物 #{idx + 1}
+                              </button>
+                            ))
+                          ) : (
+                            <span className="panel-hint">
+                              {nodeGuidance(run, key).reason}
+                            </span>
+                          )}
+                          {node && node.status !== "skipped" && (
+                            <button
+                              type="button"
+                              className="button small"
+                              disabled={
+                                busy ||
+                                (key === "monster_track_retarget"
+                                  ? trackB?.status === "skipped"
+                                  : trackA?.status === "skipped")
+                              }
+                              onClick={() =>
+                                invokeAction(
+                                  "skip-node",
+                                  {
+                                    runId: run.id,
+                                    nodeKey: key,
+                                    reason: `单轨运行：跳过${badge}`,
+                                    expectedRevision: run.revision,
+                                  },
+                                  `已跳过${badge}，可仅凭另一轨进入时空联合求解`,
+                                )
+                              }
+                            >
+                              跳过此轨（单轨运行）
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="char-split-two">
+                    <div className="char-subpanel">
+                      <div className="char-subpanel-head">
+                        <h3>动作 3D 预览视口</h3>
+                        <div className="monster-pill-bar">
+                          {motionCandidates.slice(0, 4).map((opt) => (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              className={`button small ${activePreview === opt.id ? "primary" : ""}`}
+                              onClick={() => setMonsterPreviewRevId(opt.id)}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <div className="monster-preview-stage tall">
+                        {activePreview ? (
+                          <RevisionModelViewer
+                            projectId={s.project.id}
+                            revisionId={activePreview}
+                            name={`${state.characterName} 动作预览`}
+                          />
+                        ) : (
+                          <div className="char-slot-placeholder">
+                            {emptyNode("monster_spatiotemporal_solve")}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="char-subpanel">
+                      <div className="char-view-card-head">
+                        <h3>PyTorch 可微时空联合求解指标</h3>
+                        <span
+                          className={`char-badge ${solveNode?.status === "succeeded" && !solveNode.stale ? "green" : "accent"}`}
+                        >
+                          {solveNode?.stale
+                            ? "需重跑 (Stale)"
+                            : statusLabelMap[solveNode?.status || "pending"]}
+                        </span>
+                      </div>
+                      <p className="panel-hint">
+                        Swing-Twist 解剖限位 + 胶囊体防穿模 + 3D ConvexHull
+                        零穿地 + 傅里叶 C∞ 循环闭合。
+                      </p>
+                      {solveNode?.metrics &&
+                      Object.keys(solveNode.metrics).length > 0 ? (
+                        <div className="monster-metrics-grid">
+                          {Object.entries(solveNode.metrics).map(([k, v]) => (
+                            <div key={k} className="monster-metric-card">
+                              <small>{k}</small>
+                              <strong className="mono">
+                                {formatMetricValue(v)}
+                              </strong>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <p className="panel-hint">
+                          {nodeGuidance(run, "monster_spatiotemporal_solve").reason}
+                        </p>
+                      )}
+                      {state.monster?.solvedMotionRevisionId && (
+                        <button
+                          type="button"
+                          className="button small"
+                          onClick={() =>
+                            triggerDownload(
+                              s.project.id,
+                              state.monster!.solvedMotionRevisionId!,
+                              0,
+                            )
+                          }
+                        >
+                          <Download size={14} />
+                          下载联合求解动作 GLB
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
+
+          {/* MONSTER VNEXT STAGE 4: 10-Gate Hard Audit & Gate 2 Final Delivery */}
+          {isMonster &&
+            effectiveStage === "monster_delivery" &&
+            (() => {
+              const auditNode = dagNodes.find(
+                (n) => n.key === "monster_10gate_audit",
+              );
+              const gate2Node = dagNodes.find(
+                (n) => n.key === "monster_delivery_gate",
+              );
+              const gate2Guidance = nodeGuidance(run, "monster_delivery_gate");
+              const summary = state.monster?.gate10Summary;
+              const deliveryReviews = s.reviews.filter(
+                (r) => r.runId === run.id && r.stepKey === "delivery",
+              );
+              const finalRevId =
+                state.monster?.bakedGlbRevisionId ||
+                state.monster?.solvedMotionRevisionId ||
+                state.monster?.rigRevisionId;
+
+              return (
+                <div className="char-workbench-panel">
+                  <div className="char-workbench-head">
+                    <div>
+                      <h2>
+                        阶段 4 · 纯净 GLB 烘焙、10 项生产硬门禁与 Gate 2 入库放行
+                      </h2>
+                      <p>
+                        0 子骨平移/缩放轨纯净烘焙 + 独立重导入 10
+                        项硬门禁自动校验；在 3D
+                        视口播放验收最终动作并放行入库。
+                      </p>
+                    </div>
+                    <div className="char-workbench-controls">
+                      <button
+                        type="button"
+                        className="button small"
+                        disabled={
+                          busy ||
+                          !nodeGuidance(run, "monster_10gate_audit").ready
+                        }
+                        onClick={() => openNodeTask("monster_10gate_audit")}
+                      >
+                        <ShieldCheck size={14} />
+                        与 Codex 运行 10 项硬门禁审计
+                      </button>
+                      {state.monster?.bakedGlbRevisionId && (
+                        <button
+                          type="button"
+                          className="button small"
+                          onClick={() =>
+                            triggerDownload(
+                              s.project.id,
+                              state.monster!.bakedGlbRevisionId!,
+                              0,
+                            )
+                          }
+                        >
+                          <Download size={14} />
+                          下载纯净烘焙 GLB
+                        </button>
+                      )}
+                      {state.monster?.bakedGlbRevisionId && (
+                        <button
+                          type="button"
+                          className="button small"
+                          disabled={busy}
+                          onClick={handleExportMonsterBundle}
+                        >
+                          <PackageCheck size={14} />
+                          导出交付 Manifest
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="char-split-two">
+                    <div className="char-subpanel">
+                      <h3>最终 3D 动作实时播放视口</h3>
+                      <div className="monster-preview-stage tall">
+                        {finalRevId ? (
+                          <RevisionModelViewer
+                            projectId={s.project.id}
+                            revisionId={finalRevId}
+                            name={`${state.characterName} 最终动作成品`}
+                          />
+                        ) : (
+                          <div className="char-slot-placeholder">
+                            {emptyNode("monster_10gate_audit")}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="char-subpanel monster-gate-column">
+                      <div className="char-view-card-head">
+                        <h3>10 项生产硬门禁自动审计结果</h3>
+                        <span
+                          className={`char-badge ${summary?.allPassed ? "green" : summary ? "" : "accent"}`}
+                        >
+                          {summary
+                            ? `${summary.passed} / ${summary.total} 项通过`
+                            : statusLabelMap[auditNode?.status || "pending"]}
+                        </span>
+                      </div>
+
+                      {summary ? (
+                        <>
+                          <div className="monster-metrics-grid compact">
+                            {summary.maxStretchRatio !== undefined && (
+                              <div className="monster-metric-card">
+                                <small>最大拉伸比</small>
+                                <strong className="mono">
+                                  {summary.maxStretchRatio}
+                                </strong>
+                              </div>
+                            )}
+                            {summary.minGroundClearanceMm !== undefined && (
+                              <div className="monster-metric-card">
+                                <small>最小离地间隙</small>
+                                <strong className="mono">
+                                  {summary.minGroundClearanceMm} mm
+                                </strong>
+                              </div>
+                            )}
+                            {summary.loopClosureErrorMm !== undefined && (
+                              <div className="monster-metric-card">
+                                <small>循环闭合误差</small>
+                                <strong className="mono">
+                                  {summary.loopClosureErrorMm} mm
+                                </strong>
+                              </div>
+                            )}
+                            {summary.childTranslationTracks !== undefined && (
+                              <div className="monster-metric-card">
+                                <small>子骨平移轨</small>
+                                <strong className="mono">
+                                  {summary.childTranslationTracks}
+                                </strong>
+                              </div>
+                            )}
+                            {summary.childScaleTracks !== undefined && (
+                              <div className="monster-metric-card">
+                                <small>子骨缩放轨</small>
+                                <strong className="mono">
+                                  {summary.childScaleTracks}
+                                </strong>
+                              </div>
+                            )}
+                            {summary.interpenetrationPairs !== undefined && (
+                              <div className="monster-metric-card">
+                                <small>穿模对数</small>
+                                <strong className="mono">
+                                  {summary.interpenetrationPairs}
+                                </strong>
+                              </div>
+                            )}
+                          </div>
+                          {summary.items && summary.items.length > 0 && (
+                            <div className="char-component-table-wrap">
+                              <table className="char-table">
+                                <thead>
+                                  <tr>
+                                    <th>编号</th>
+                                    <th>门禁检查项</th>
+                                    <th>实测值</th>
+                                    <th>阈值</th>
+                                    <th>状态</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {summary.items.map((item) => (
+                                    <tr key={item.id}>
+                                      <td className="mono">{item.id}</td>
+                                      <td>{item.label}</td>
+                                      <td className="mono">
+                                        {item.value ?? "-"}
+                                      </td>
+                                      <td className="mono">
+                                        {item.threshold ?? "-"}
+                                      </td>
+                                      <td>
+                                        <span
+                                          className={`char-badge ${item.passed ? "green" : ""}`}
+                                        >
+                                          {item.passed ? "PASS" : "FAIL"}
+                                        </span>
+                                      </td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          )}
+                        </>
+                      ) : auditNode?.metrics &&
+                        Object.keys(auditNode.metrics).length > 0 ? (
+                        <div className="monster-metrics-grid">
+                          {Object.entries(auditNode.metrics).map(([k, v]) => (
+                            <div key={k} className="monster-metric-card">
+                              <small>{k}</small>
+                              <strong className="mono">
+                                {formatMetricValue(v)}
+                              </strong>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <p className="panel-hint">
+                          {nodeGuidance(run, "monster_10gate_audit").reason}
+                        </p>
+                      )}
+
+                      <div className="monster-gate-card">
+                        <div className="char-view-card-head">
+                          <strong>
+                            <PackageCheck size={14} /> Gate 2 ·
+                            最终动作验收与入库放行
+                          </strong>
+                          <span
+                            className={`char-badge ${gate2Guidance.complete ? "green" : gate2Node?.stale ? "" : "accent"}`}
+                          >
+                            {gate2Guidance.complete
+                              ? "已放行入库"
+                              : gate2Node?.stale
+                                ? "已打回返修 (Stale)"
+                                : gate2Guidance.ready
+                                  ? "待人工放行"
+                                  : "等待 10 项审计"}
+                          </span>
+                        </div>
+                        <p className="panel-hint">{gate2Guidance.reason}</p>
+                        <textarea
+                          rows={2}
+                          className="monster-gate-textarea"
+                          value={gateComment}
+                          onChange={(e) => setGateComment(e.target.value)}
+                          placeholder="填写 Gate 2 验收意见（打回返修时必填，例如：尾部循环末帧存在轻微抖动）…"
+                        />
+                        <div className="monster-gate-actions">
+                          <button
+                            type="button"
+                            className="button small primary"
+                            disabled={
+                              busy ||
+                              !gate2Guidance.ready ||
+                              gate2Guidance.complete
+                            }
+                            onClick={() =>
+                              handleGateDecision(
+                                "monster_delivery_gate",
+                                "accept",
+                                "Gate 2 通过：10 项硬门禁全绿，3D 动作播放验收合格，准予入库",
+                                "Gate 2 已放行入库，Monster vNext 工作流已完成",
+                              )
+                            }
+                          >
+                            <CheckCircle2 size={14} />
+                            通过 Gate 2 并入库放行
+                          </button>
+                          <button
+                            type="button"
+                            className="button small danger"
+                            disabled={
+                              busy ||
+                              (!gate2Guidance.ready && !gate2Guidance.complete)
+                            }
+                            onClick={() =>
+                              handleGateDecision(
+                                "monster_delivery_gate",
+                                "request_changes",
+                                "",
+                                "已打回 Gate 2，审计与烘焙节点已退回返修",
+                              )
+                            }
+                          >
+                            <AlertTriangle size={14} />
+                            打回返修
+                          </button>
+                        </div>
+                        {deliveryReviews.length > 0 && (
+                          <div className="monster-review-history">
+                            <small>Gate 2 放行记录</small>
+                            {deliveryReviews
+                              .slice(-3)
+                              .reverse()
+                              .map((rev) => (
+                                <div
+                                  key={rev.id}
+                                  className="monster-review-row"
+                                >
+                                  <span
+                                    className={`char-badge ${rev.decision === "accept" ? "green" : ""}`}
+                                  >
+                                    {rev.decision === "accept"
+                                      ? "放行入库"
+                                      : "打回返修"}
+                                  </span>
+                                  <span>{rev.comment}</span>
+                                </div>
+                              ))}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
+
           {/* STAGE 1: Reference & 8-View + 3 Balance Views */}
-          {activeStage === "reference" && (
+          {!isMonster && effectiveStage === "reference" && (
             <div className="char-workbench-panel">
               <div className="char-workbench-head">
                 <div>
@@ -1712,7 +3067,7 @@ export function CharacterWorkflowPage({
           )}
 
           {/* STAGE 2: Head ×4 & Body ×4 Candidates */}
-          {activeStage === "candidate" && (
+          {!isMonster && effectiveStage === "candidate" && (
             <div className="char-workbench-panel">
               <div className="char-workbench-head">
                 <div>
@@ -1943,7 +3298,7 @@ export function CharacterWorkflowPage({
           )}
 
           {/* STAGE 3: Mesh Segmentation, 5 Texture Groups & Independent Spring Groups */}
-          {activeStage === "texture" && (
+          {!isMonster && effectiveStage === "texture" && (
             <div className="char-workbench-panel">
               <div className="char-workbench-head">
                 <div>
@@ -2249,7 +3604,7 @@ export function CharacterWorkflowPage({
           )}
 
           {/* STAGE 4: Proportions, Height Ruler & 61 Joint Markers */}
-          {activeStage === "proportions" && (
+          {!isMonster && effectiveStage === "proportions" && (
             <div className="char-workbench-panel">
               <div className="char-workbench-head">
                 <div>
@@ -2490,7 +3845,7 @@ export function CharacterWorkflowPage({
           )}
 
           {/* STAGE 5: Humanoid Rig, Weight Transfer & 90-Frame Spring Verification */}
-          {activeStage === "rig" && (
+          {!isMonster && effectiveStage === "rig" && (
             <div className="char-workbench-panel">
               <div className="char-workbench-head">
                 <div>
@@ -2651,7 +4006,7 @@ export function CharacterWorkflowPage({
           )}
 
           {/* STAGE 6: VRM 1.0 Motion Preview & Metadata Delivery */}
-          {activeStage === "delivery" && (
+          {!isMonster && effectiveStage === "delivery" && (
             <div className="char-workbench-panel">
               <div className="char-workbench-head">
                 <div>

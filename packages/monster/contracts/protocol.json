@@ -30,6 +30,17 @@
     ],
     "shutdown": [
       "reason"
+    ],
+    "submit_job": [
+      "job_type",
+      "monster_id",
+      "payload_json"
+    ],
+    "poll_job": [
+      "job_id"
+    ],
+    "cancel_job": [
+      "job_id"
     ]
   },
   "file_outputs": {

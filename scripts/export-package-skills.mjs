@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   cpSync,
   existsSync,
@@ -41,7 +42,20 @@ export function exportPackageSkills(repo = process.cwd()) {
           return base !== "__pycache__" && !base.endsWith(".pyc");
         },
       });
-      writeFileSync(marker, JSON.stringify({ source: relative }, null, 2) + "\n");
+      const managedFiles = {};
+      const walk = (dir, prefix = "") => {
+        for (const entry of readdirSync(dir, { withFileTypes: true })) {
+          if (entry.name === ".package-skill.json" || entry.name === "__pycache__" || entry.name.endsWith(".pyc")) continue;
+          const full = path.join(dir, entry.name);
+          const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+          if (entry.isDirectory()) walk(full, rel);
+          else if (entry.isFile()) {
+            managedFiles[rel] = createHash("sha256").update(readFileSync(full)).digest("hex");
+          }
+        }
+      };
+      walk(target);
+      writeFileSync(marker, JSON.stringify({ source: relative, managedFiles }, null, 2) + "\n");
       exported.push({ name: skill.name, source: relative });
     }
   }

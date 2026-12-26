@@ -1,5 +1,6 @@
 import type {
   CharacterDagNode,
+  CharacterTemplateId,
   CharacterWorkflowState,
 } from "./character-dag.js";
 export type Engine = "godot" | "unity" | "unreal" | "other";
@@ -79,6 +80,7 @@ export interface StudioEdge {
 }
 export interface WorkflowInstance {
   id: string;
+  templateId?: CharacterTemplateId;
   templateVersion: string;
   name: string;
   inputRevisionIds: string[];
@@ -105,6 +107,8 @@ export interface CanvasInputSnapshot {
 }
 export interface WorkflowPlan {
   id: string;
+  templateId?: CharacterTemplateId;
+  templateVersion?: string;
   graphRevision: number;
   inputRevisionIds: string[];
   inputSnapshot: CanvasInputSnapshot;
@@ -144,6 +148,7 @@ export interface WorkflowRun {
   projectId: string;
   canvasId: string;
   instanceId: string;
+  templateId?: CharacterTemplateId;
   templateVersion: string;
   graphRevision: number;
   inputRevisionIds: string[];

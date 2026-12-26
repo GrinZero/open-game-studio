@@ -53,7 +53,7 @@ export async function uiRequest(
     /^\/api\/projects\/([\w-]+)\/character-workflow\/([\w-]+)$/,
   );
   if (method === "POST" && charAction)
-    return dispatchCharacterWorkflowRoute(
+    return await dispatchCharacterWorkflowRoute(
       core,
       charAction[1],
       charAction[2],

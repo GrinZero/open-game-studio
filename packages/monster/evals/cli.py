@@ -47,6 +47,7 @@ from evals.runners.tier1_fast_solver import execute_tier1_fast  # noqa: E402
 from evals.runners.tier2_perception_infer import execute_tier2_infer  # noqa: E402
 from evals.runners.tier3_full_blender import execute_tier3_full_blender  # noqa: E402
 from evals.solvers.latest_solver import run_latest_solver  # noqa: E402
+from evals.vnext_gates import audit_glb_binary_hygiene, load_and_evaluate_report_json  # noqa: E402
 
 
 def _cmd_dataset(args: argparse.Namespace) -> int:
@@ -171,6 +172,24 @@ def _cmd_audit_sampling(args: argparse.Namespace) -> int:
     return 0 if report["passed"] else 2
 
 
+def _cmd_vnext_audit(args: argparse.Namespace) -> int:
+    if args.glb:
+        report = audit_glb_binary_hygiene(args.glb)
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0 if report["passed"] else 2
+    if args.roundtrip_json:
+        report = load_and_evaluate_report_json(
+            args.roundtrip_json,
+            solver_metrics_json=args.solver_metrics_json,
+            is_loop=bool(args.loop),
+            root_motion_mode=args.root_motion_mode,
+            archetype=args.archetype,
+        )
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0 if report["all_passed"] else 2
+    raise ValueError("Specify --glb or --roundtrip-json for vnext-audit")
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="monster-eval",
@@ -226,6 +245,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_aud.add_argument("--samples", type=int, default=DEFAULT_SYNTH_SAMPLES, help="Number of poses to sample (default: 5000)")
     p_aud.add_argument("--seed", type=int, default=42, help="Random seed")
 
+    # vnext-audit subcommand
+    p_vn = sub.add_parser(
+        "vnext-audit",
+        help="Run Monster vNext binary GLB hygiene check or full 10-gate production acceptance audit",
+    )
+    p_vn.add_argument("--glb", default=None, help="Path to baked GLB for zero-Blender binary channel audit")
+    p_vn.add_argument("--roundtrip-json", default=None, help="Path to Blender roundtrip metrics JSON for 10-gate evaluation")
+    p_vn.add_argument("--solver-metrics-json", default=None, help="Optional solver metrics JSON")
+    p_vn.add_argument("--loop", action="store_true", help="Evaluate loop-closure gates")
+    p_vn.add_argument("--root-motion-mode", choices=("root_motion", "in_place"), default="root_motion")
+    p_vn.add_argument("--archetype", default=None, help="Character archetype (quadruped, biped, winged, manylegs)")
+
     return parser
 
 
@@ -240,6 +271,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_diagnose(args)
     if args.command == "audit-sampling":
         return _cmd_audit_sampling(args)
+    if args.command == "vnext-audit":
+        return _cmd_vnext_audit(args)
     parser.print_help()
     return 1
 

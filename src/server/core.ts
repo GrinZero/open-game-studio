@@ -27,6 +27,7 @@ import type {
   ProjectSnapshot,
   ReviewDecision,
   StudioNode,
+  WorkflowInstance,
   WorkflowRun,
   WorkflowStep,
 } from "../shared/types.js";
@@ -36,11 +37,20 @@ import {
   resolveCanvasInputs,
 } from "../shared/canvas-inputs.js";
 import {
-  createInitialCharacterDag,
-  createInitialCharacterWorkflowState,
+  createInitialMonsterState,
+  createInitialWorkflowDag,
+  createInitialWorkflowState,
+  getWorkflowTemplate,
+  resolveWorkflowTemplateId,
   syncDagToMacroSteps,
   syncMacroStepsToDag,
+  validateMonsterGate10Summary,
+  type CharacterTemplateId,
 } from "../shared/character-dag.js";
+import {
+  inspectGlbDeformableFile,
+  selectSingleGlbFileFromRevision,
+} from "./glb-contract.js";
 
 export class StudioError extends Error {
   constructor(
@@ -92,75 +102,49 @@ const edgeSchema = z.object({
   target: idSchema,
   kind: z.literal("reference"),
 });
-const templateVersion = "character-v1.0.0";
-const phases: Array<{
-  key: string;
-  title: string;
-  mode: WorkflowStep["mode"];
-  note: string;
-}> = [
-  {
-    key: "brief",
-    title: "角色目标",
-    mode: "agent",
-    note: "写明造型、引擎与质量目标，提交 Brief 文档。",
-  },
-  {
-    key: "reference",
-    title: "制作参考",
-    mode: "manual",
-    note: "导入一致的角色参考图或多视图。",
-  },
-  {
-    key: "candidate",
-    title: "模型候选",
-    mode: "manual",
-    note: "尚未接入模型服务。请导入一个或多个 GLB 候选。",
-  },
-  {
-    key: "appearance",
-    title: "候选审核",
-    mode: "review",
-    note: "浏览候选不会改变选择。明确采用一个版本，或反馈返修。",
-  },
-  {
-    key: "assembly",
-    title: "整理与组装",
-    mode: "manual",
-    note: "提交同一次制作的可编辑 Blend 与 GLB 文件集。",
-  },
-  {
-    key: "rig",
-    title: "绑定与变形",
-    mode: "manual",
-    note: "提交绑定后的 Blend 与 GLB。实际变形质量在下一步审核。",
-  },
-  {
-    key: "deformation",
-    title: "变形审核",
-    mode: "review",
-    note: "在制作工具中检查肩、肘、髋、膝与服饰，记录真实观察。",
-  },
-  {
-    key: "delivery",
-    title: "成果交接",
-    mode: "local",
-    note: "组织固定版本、校验 hash 并导出 manifest。引擎验收保持未验证。",
-  },
-];
+const defaultTemplate = getWorkflowTemplate("character_whole");
+const templateIdSchema = z.enum(["character_whole", "monster_vnext"]);
+function initialStepStatus(mode: WorkflowStep["mode"]): WorkflowStep["status"] {
+  return mode === "review"
+    ? "awaiting_review"
+    : mode === "agent"
+      ? "awaiting_agent"
+      : "awaiting_manual";
+}
 function ensureRunDag(r: WorkflowRun, fromLegacyMacro = false): WorkflowRun {
+  const templateId = resolveWorkflowTemplateId(r);
+  const template = getWorkflowTemplate(templateId);
   const hadDag = Boolean(r.dag && r.dag.length);
+  if (!r.templateVersion) {
+    r.templateVersion = template.version;
+  }
   if (!r.dag || !r.dag.length) {
-    r.dag = createInitialCharacterDag(r.inputRevisionIds || []);
+    r.dag = createInitialWorkflowDag(templateId, r.inputRevisionIds || []);
   }
   if (!r.dagState) {
     const firstImgItem = r.inputSnapshot?.items.find((i) => i.kind === "image");
-    r.dagState = createInitialCharacterWorkflowState(
-      firstImgItem?.title || "角色制作",
-      r.inputSnapshot?.prompt || "",
-      firstImgItem?.revisionId,
-      firstImgItem?.files?.[0]?.relativePath,
+    const firstModelItem = r.inputSnapshot?.items.find(
+      (i) => i.kind === "model",
     );
+    r.dagState = createInitialWorkflowState(templateId, {
+      characterName:
+        firstModelItem?.title ||
+        firstImgItem?.title ||
+        (templateId === "monster_vnext" ? "怪物制作" : "角色制作"),
+      stylePrompt: r.inputSnapshot?.prompt || "",
+      initialImageRevisionId: firstImgItem?.revisionId,
+      initialImagePath: firstImgItem?.files?.[0]?.relativePath,
+      sourceModelRevisionId: firstModelItem?.revisionId,
+      sourceModelRelativePath: firstModelItem?.files?.[0]?.relativePath,
+    });
+  } else if (templateId === "monster_vnext" && !r.dagState.monster) {
+    const firstModelItem = r.inputSnapshot?.items.find(
+      (i) => i.kind === "model",
+    );
+    r.dagState.monster = createInitialMonsterState({
+      sourceModelRevisionId: firstModelItem?.revisionId,
+      sourceModelRelativePath: firstModelItem?.files?.[0]?.relativePath,
+    });
   }
   if (r.dagState?.importedCharakit) {
     for (const n of r.dag) {
@@ -274,6 +258,7 @@ const supportedExtensions = new Set([
   ".vrma",
   ".fbx",
   ".blend",
+  ".npz",
   ".charakit",
   ".png",
   ".jpg",
@@ -462,6 +447,14 @@ function identify(
     if (bytes.length < 12 || bytes.toString("ascii", 0, 7) !== "BLENDER")
       fail("Blend 文件头无效；压缩 Blend 暂不支持");
     return { kind: "source", mime: "application/octet-stream", role: "source" };
+  }
+  if (ext === ".npz") {
+    if (
+      bytes.length < 22 ||
+      !bytes.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 0x03, 0x04]))
+    )
+      fail("NPZ 归档文件头无效（需为标准 ZIP/NumPy 归档）");
+    return { kind: "source", mime: "application/x-npz", role: "source" };
   }
   const imageMatch =
     (ext === ".png" &&
@@ -1997,10 +1990,24 @@ export class StudioCore {
                   }),
                 ]),
               ];
-              const inst = {
+              const requestedTemplateId =
+                op.templateId !== undefined
+                  ? templateIdSchema.parse(op.templateId)
+                  : undefined;
+              const resolvedTemplate = getWorkflowTemplate(
+                requestedTemplateId || defaultTemplate.id,
+              );
+              const workflowTitle =
+                resolvedTemplate.id === "monster_vnext"
+                  ? "怪物绑定与动作"
+                  : "角色制作";
+              const inst: WorkflowInstance = {
                 id: uid("wf"),
-                name: "角色制作",
-                templateVersion,
+                name: workflowTitle,
+                ...(requestedTemplateId
+                  ? { templateId: requestedTemplateId }
+                  : {}),
+                templateVersion: resolvedTemplate.version,
                 inputRevisionIds: inputRevisionIds.filter(
                   (id) =>
                     !sources.some(
@@ -2016,7 +2023,7 @@ export class StudioCore {
                 id: nodeId,
                 type: "workflow",
                 position: position.parse(op.position),
-                data: { title: "角色制作", instanceId: inst.id },
+                data: { title: workflowTitle, instanceId: inst.id },
               });
               for (const source of sources)
                 c.edges.push({
@@ -2121,13 +2128,16 @@ export class StudioCore {
         );
         if (!inputSnapshot.items.length)
           fail("制作分组没有输入，请先连接素材或便签");
+        const resolvedTemplateId = resolveWorkflowTemplateId(i);
+        const resolvedTemplate = getWorkflowTemplate(resolvedTemplateId);
         const plan = {
           id: uid("plan"),
           ...a,
           graphRevision: c.graphRevision,
           inputRevisionIds: inputSnapshot.revisionIds,
           inputSnapshot,
-          templateVersion,
+          ...(i.templateId ? { templateId: resolvedTemplateId } : {}),
+          templateVersion: resolvedTemplate.version,
           createdAt: now(),
           executionMode: "manual_import",
           providerAvailable: false,
@@ -2166,6 +2176,8 @@ export class StudioCore {
           id: string;
           canvasId: string;
           instanceId: string;
+          templateId?: CharacterTemplateId;
+          templateVersion?: string;
           graphRevision: number;
           inputRevisionIds: string[];
           inputSnapshot?: CanvasInputSnapshot;
@@ -2173,6 +2185,7 @@ export class StudioCore {
         const c = get<Canvas>(db, "canvases", plan.canvasId);
         cas(c.graphRevision, a.expectedRevision);
         cas(c.graphRevision, plan.graphRevision);
+        const inst = c.instances.find((item) => item.id === plan.instanceId);
         const node = c.nodes.find((n) => n.data.instanceId === plan.instanceId);
         if (!node) fail("制作分组节点不存在");
         const inputSnapshot = this.freezeInputs(
@@ -2187,32 +2200,52 @@ export class StudioCore {
           )
         )
           fail("该制作分组已有活动运行，请继续已有运行", 409);
+        const resolvedTemplateId = resolveWorkflowTemplateId({
+          templateId: plan.templateId || inst?.templateId,
+          templateVersion: plan.templateVersion || inst?.templateVersion,
+        });
+        const resolvedTemplate = getWorkflowTemplate(resolvedTemplateId);
         const firstImgItem = inputSnapshot.items.find(
           (i) => i.kind === "image",
+        );
+        const firstModelItem = inputSnapshot.items.find(
+          (i) => i.kind === "model",
         );
         const run: WorkflowRun = ensureRunDag({
           id: uid("run"),
           projectId: a.projectId,
           canvasId: c.id,
           instanceId: plan.instanceId,
-          templateVersion,
+          templateId: resolvedTemplate.id,
+          templateVersion: resolvedTemplate.version,
           graphRevision: c.graphRevision,
           inputRevisionIds: [...inputSnapshot.revisionIds],
           inputSnapshot,
-          steps: phases.map((s, index) => ({
+          steps: resolvedTemplate.macroSteps.map((s, index) => ({
             ...s,
-            status: index === 0 ? "awaiting_agent" : "pending",
+            status: index === 0 ? initialStepStatus(s.mode) : "pending",
             inputRevisionIds: index === 0 ? [...inputSnapshot.revisionIds] : [],
             outputRevisionIds: [],
             stale: false,
           })),
-          dag: createInitialCharacterDag(inputSnapshot.revisionIds),
-          dagState: createInitialCharacterWorkflowState(
-            node.data.title || firstImgItem?.title || "角色制作",
-            inputSnapshot.prompt || "",
-            firstImgItem?.revisionId,
-            firstImgItem?.files?.[0]?.relativePath,
+          dag: createInitialWorkflowDag(
+            resolvedTemplate.id,
+            inputSnapshot.revisionIds,
           ),
+          dagState: createInitialWorkflowState(resolvedTemplate.id, {
+            characterName:
+              node.data.title ||
+              firstModelItem?.title ||
+              firstImgItem?.title ||
+              (resolvedTemplate.id === "monster_vnext"
+                ? "怪物制作"
+                : "角色制作"),
+            stylePrompt: inputSnapshot.prompt || "",
+            initialImageRevisionId: firstImgItem?.revisionId,
+            initialImagePath: firstImgItem?.files?.[0]?.relativePath,
+            sourceModelRevisionId: firstModelItem?.revisionId,
+            sourceModelRelativePath: firstModelItem?.files?.[0]?.relativePath,
+          }),
           status: "active",
           revision: 0,
           createdAt: now(),
@@ -2452,7 +2485,8 @@ export class StudioCore {
                   {
                     id: "rerun-inputs",
                     name: "返修输入",
-                    templateVersion,
+                    ...(old.templateId ? { templateId: old.templateId } : {}),
+                    templateVersion: old.templateVersion,
                     inputRevisionIds: r.inputRevisionIds,
                   },
                 ],
@@ -2550,14 +2584,79 @@ export class StudioCore {
           };
         }
         const run = a.runId ? get<WorkflowRun>(db, "runs", a.runId) : undefined;
+        const isMonsterRun = Boolean(
+          run && resolveWorkflowTemplateId(run) === "monster_vnext",
+        );
+        const deliveryIndex = run
+          ? (() => {
+              const idx = run.steps.findIndex((s) => s.key === "delivery");
+              return idx >= 0 ? idx : run.steps.length - 1;
+            })()
+          : -1;
+        const runReviews = run
+          ? rows<ReviewDecision>(db, "reviews").filter((d) => d.runId === run.id)
+          : [];
         if (run) {
           cas(run.revision, z.number().int().parse(a.expectedRevision));
-          if (
-            run.status !== "active" ||
-            run.steps[7].status !== "awaiting_manual" ||
-            json(a.revisionIds) !== json(run.steps[7].inputRevisionIds)
-          )
-            fail("导出版本必须与已审核的交接输入一致", 409);
+          const deliveryStep = run.steps[deliveryIndex];
+          if (isMonsterRun) {
+            const gateNode = run.dag?.find(
+              (n) => n.key === "monster_delivery_gate",
+            );
+            const sortedReq = [...new Set(a.revisionIds)].sort();
+            const expectedIds = [
+              ...new Set(
+                gateNode?.inputRevisionIds?.length
+                  ? gateNode.inputRevisionIds
+                  : deliveryStep?.inputRevisionIds || [],
+              ),
+            ].sort();
+            if (
+              !deliveryStep ||
+              !gateNode ||
+              (run.status !== "succeeded" && run.status !== "active")
+            ) {
+              fail("Monster vNext 交付运行状态无效，禁止导出", 409);
+            }
+            if (json(sortedReq) !== json(expectedIds) || sortedReq.length === 0) {
+              fail(
+                `导出版本必须与当前 Gate 2 交付版本完全一致（requested=${sortedReq.join(",") || "none"}, expected=${expectedIds.join(",") || "none"}）`,
+                409,
+              );
+            }
+            const matchingAccept = runReviews
+              .slice()
+              .reverse()
+              .find(
+                (r) =>
+                  r.stepKey === "delivery" &&
+                  r.scope === "final" &&
+                  r.decision === "accept" &&
+                  json([...new Set(r.inputRevisionIds)].sort()) === json(sortedReq),
+              );
+            if (
+              gateNode.status !== "succeeded" ||
+              gateNode.stale ||
+              !matchingAccept
+            ) {
+              fail(
+                "Monster vNext 正式导出前必须先通过 Gate 2 人工验收（禁止在 awaiting_review 未审批或版本变更后导出）",
+                409,
+              );
+            }
+          } else {
+            const readyStatuses =
+              deliveryStep?.mode === "review"
+                ? ["awaiting_review", "awaiting_manual"]
+                : ["awaiting_manual"];
+            if (
+              !deliveryStep ||
+              run.status !== "active" ||
+              !readyStatuses.includes(deliveryStep.status) ||
+              json(a.revisionIds) !== json(deliveryStep.inputRevisionIds)
+            )
+              fail("导出版本必须与已审核的交接输入一致", 409);
+          }
         }
         const revisions = a.revisionIds.map((id) =>
           get<AssetRevision>(db, "revisions", id),
@@ -2579,6 +2678,52 @@ export class StudioCore {
             return { ...metadata, bundlePath: metadata.relativePath };
           }),
         }));
+        if (isMonsterRun && run) {
+          const monster = run.dagState?.monster;
+          const bakedRevId = monster?.bakedGlbRevisionId;
+          if (!bakedRevId || !a.revisionIds.includes(bakedRevId)) {
+            fail(
+              `Monster vNext 导出列表必须包含当前最新烘焙 GLB（expected=${bakedRevId || "missing"}）`,
+              409,
+            );
+          }
+          let checkedGlbCount = 0;
+          for (const rev of revisions) {
+            const hasAnyGlb = rev.files.some((f) =>
+              f.name.toLowerCase().endsWith(".glb"),
+            );
+            if (!hasAnyGlb) continue;
+            const picked = selectSingleGlbFileFromRevision(
+              rev.files,
+              `Monster 导出版本 ${rev.id}`,
+            );
+            if (picked.error || picked.index < 0) {
+              fail(`Monster vNext Gate 2 硬阻断：${picked.error || "GLB 文件选择失败"}`, 400);
+            }
+            checkedGlbCount++;
+            const fileMeta = this.refreshFileMetadata(db, p, rev, picked.index);
+            const glbInfo = inspectGlbDeformableFile(fileMeta.file);
+            const gateErrors = validateMonsterGate10Summary(monster?.gate10Summary, {
+              archetype: monster?.archetype,
+              actualGlbSha256: glbInfo.sha256,
+              hasDeformableGlbMesh: glbInfo.hasDeformableSkin,
+              hasAnimationData: glbInfo.hasAnimationData,
+              hasBakedGlbRevision: true,
+            });
+            if (gateErrors.length > 0) {
+              fail(
+                `Monster vNext Gate 2 硬阻断（revision=${rev.id}）：${gateErrors.join("；")}`,
+                400,
+              );
+            }
+          }
+          if (checkedGlbCount !== 1) {
+            fail(
+              `Monster vNext 正式导出要求恰好 1 份 GLB 文件（实际=${checkedGlbCount}）`,
+              400,
+            );
+          }
+        }
         const visual = run ? ("passed" as const) : ("not_verified" as const);
         const portableBundle: ExportBundle = {
           id,
@@ -2596,6 +2741,7 @@ export class StudioCore {
           path.join(stage, "manifest.json"),
           json({
             schemaVersion: 1,
+            exportScope: run ? "accepted_workflow_delivery" : "raw_download_not_verified",
             bundle: portableBundle,
             projectId: p.id,
             engine: p.engine,
@@ -2606,9 +2752,7 @@ export class StudioCore {
               ? "用户已记录变形审核；不是自动视觉或引擎测试"
               : "未记录视觉审核",
             assets: records,
-            reviews: rows<ReviewDecision>(db, "reviews").filter(
-              (d) => d.runId === run?.id,
-            ),
+            reviews: runReviews,
           }),
         );
         renameSync(stage, dest);
@@ -2619,12 +2763,17 @@ export class StudioCore {
           revisionIds: a.revisionIds,
           runId: a.runId,
         });
-        if (run) {
-          run.steps[7].status = "succeeded";
-          run.steps[7].outputRevisionIds = a.revisionIds;
-          run.steps[7].stale = false;
-          this.advance(run, 7);
-          ensureRunDag(run);
+        if (
+          run &&
+          !isMonsterRun &&
+          deliveryIndex >= 0 &&
+          run.steps[deliveryIndex]
+        ) {
+          run.steps[deliveryIndex].status = "succeeded";
+          run.steps[deliveryIndex].outputRevisionIds = a.revisionIds;
+          run.steps[deliveryIndex].stale = false;
+          this.advance(run, deliveryIndex);
+          ensureRunDag(run, true);
           put(db, "runs", run);
         }
         event(db, "bundle.exported", { bundleId: id });
@@ -2664,6 +2813,8 @@ export class StudioCore {
             relativePath: f.relativePath,
             fileRef: path.join(s.project.root, f.relativePath),
             sha256: f.sha256,
+            mime: f.mime,
+            sizeBytes: f.sizeBytes,
           })),
         })),
       runs: s.runs.filter((r) =>

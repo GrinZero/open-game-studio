@@ -11,17 +11,20 @@ export UV_CACHE_DIR="${MONSTER_UV_CACHE_DIR:-$ROOT/cache_local/uv}"
 if [ "${MONSTER_UV_CACHE_SESSION:-0}" != 1 ]; then
   command -v uv >/dev/null || python -m pip install 'uv==0.9.5'
   UV_VERSION="$(uv --version | awk '{print $2}')"
-  CACHE_KEY="linux-x86_64-py311-torch291-cu130-sm120-bpy4515-uv${UV_VERSION}-${UPSTREAM}-${FLASH}"
+  GPU_CAP_RAW="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 | tr -d ' ' || echo '12.0')"
+  GPU_CAP_SM="${GPU_CAP_RAW/./}"
+  CACHE_KEY="linux-x86_64-py311-torch291-cu130-sm${GPU_CAP_SM}-bpy4515-uv${UV_VERSION}-${UPSTREAM}-${FLASH}"
   exec python "$SCRIPT_DIR/uv_cache_session.py" run \
     --cache-dir "$UV_CACHE_DIR" --drive-root "$CACHE/uv_snapshots" --key "$CACHE_KEY" \
     -- bash "$0" "$@"
 fi
 cd "$ROOT"
 nvidia-smi --query-gpu=name,memory.total --format=csv
-GPU_NAME="$(nvidia-smi --query-gpu=name --format=csv,noheader)"
+GPU_NAME="$(nvidia-smi --query-gpu=name --format=csv,noheader | head -n1)"
+GPU_CAP="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n1 | tr -d ' ')"
+GPU_SM="${GPU_CAP/./}"
 if [[ "$GPU_NAME" != *"6000 Blackwell"* ]]; then
-  echo '请选择 G4 GPU 后重新启动此环境。'
-  exit 1
+  echo "警告：当前 GPU 为 ${GPU_NAME} (SM${GPU_SM})，非 G4 RTX 6000 Blackwell (SM120)；将按检测到的算力 SM${GPU_SM} 自动适配安装（Monster vNext 推荐本地/通用算力，无需强绑 G4）。" >&2
 fi
 command -v uv >/dev/null || python -m pip install 'uv==0.9.5'
 if [ ! -d upstream/.git ]; then
@@ -34,7 +37,7 @@ fi
 PY="$ROOT/venv/bin/python"
 export CUDA_HOME=/usr/local/cuda
 export PATH="$ROOT/venv/bin:$CUDA_HOME/bin:$PATH"
-export MAX_JOBS=8 NVCC_THREADS=2 FLASH_ATTN_CUDA_ARCHS=120 TORCH_CUDA_ARCH_LIST=12.0
+export MAX_JOBS=8 NVCC_THREADS=2 FLASH_ATTN_CUDA_ARCHS="${GPU_SM:-120}" TORCH_CUDA_ARCH_LIST="${GPU_CAP:-12.0}"
 export FLASH_ATTENTION_FORCE_BUILD=TRUE
 TORCH_REQUIREMENT="torch==2.9.1"
 TORCH_WHEEL_NAME='torch-2.9.1+cu130-cp311-cp311-manylinux_2_28_x86_64.whl'
@@ -56,7 +59,7 @@ uv pip install --python "$PY" -r upstream/requirements.txt \
   transformers==4.57.6 diffusers==0.35.2 gradio==5.49.1 \
   numpy==1.26.4 scipy==1.15.3 scikit-image==0.24.0 threadpoolctl==3.6.0 opencv-python-headless==4.11.0.86 bpy==4.5.15 lightning==2.5.5 ninja packaging psutil wheel setuptools
 if [ ! -f flash-ready ]; then
-  WHEEL_DIR="$CACHE/wheels/py311-torch291-cu130-$FLASH"
+  WHEEL_DIR="$CACHE/wheels/py311-torch291-cu130-sm${GPU_SM:-120}-$FLASH"
   mkdir -p "$WHEEL_DIR"
   if ! compgen -G "$WHEEL_DIR/flash_attn*.whl" > /dev/null; then
     if [ ! -d flash-src/.git ]; then
@@ -71,13 +74,14 @@ if [ ! -f flash-ready ]; then
 import torch
 from flash_attn import flash_attn_func
 from torch.nn.functional import scaled_dot_product_attention
-assert torch.cuda.get_device_capability() == (12, 0), 'This environment targets G4 (SM120)'
+cap = torch.cuda.get_device_capability()
+assert cap >= (8, 0), f'FlashAttention-2 requires SM80+, detected {cap}'
 q = torch.randn(1, 64, 4, 64, device='cuda', dtype=torch.bfloat16)
 out = flash_attn_func(q, q, q)
 ref = scaled_dot_product_attention(q.transpose(1,2), q.transpose(1,2), q.transpose(1,2)).transpose(1,2)
 torch.testing.assert_close(out, ref, atol=.03, rtol=.03)
 assert torch.isfinite(out).all()
-print('G4 BF16 FlashAttention verified:', torch.cuda.get_device_name())
+print(f'CUDA SM{cap[0]}{cap[1]} BF16 FlashAttention verified:', torch.cuda.get_device_name())
 PY
   touch flash-ready
 fi

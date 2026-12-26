@@ -313,6 +313,38 @@ def verify_and_pack_delivery_batch(
     anim_root = Path(animations_dir) if animations_dir else (drv / "monsters" / monster_id / "animations")
     traj_root = Path(trajectories_dir) if trajectories_dir else (dirs["work_dir"] / "actions")
 
+    # Load rig metadata & joint limits so trajectory formal verification gate (P1/P4) actually runs!
+    rig_bones: dict[str, Any] | None = None
+    rig_is_v3_meta = False
+    joint_limits_profile: dict[str, Any] | None = None
+    for meta_cand in (
+        dirs["work_dir"] / "studio_rig_meta.json",
+        *sorted((dirs["work_dir"] / "rig").glob("*/selected/studio_rig_meta.json"), reverse=True),
+        drv / "monsters" / monster_id / "studio_rig_meta.json",
+    ):
+        if meta_cand.is_file():
+            try:
+                m_obj = json.loads(meta_cand.read_text(encoding="utf-8"))
+                if isinstance(m_obj, dict) and isinstance(m_obj.get("bones"), dict) and m_obj["bones"]:
+                    rig_bones = m_obj["bones"]
+                    rig_is_v3_meta = m_obj.get("reader_contract") == "monster-reader-v3"
+                    break
+            except Exception:
+                continue
+    for lim_cand in (
+        dirs["work_dir"] / "joint_limits.json",
+        *sorted((dirs["work_dir"] / "rig").glob("*/limits/*/joint_limits.json"), reverse=True),
+        drv / "monsters" / monster_id / "joint_limits.json",
+    ):
+        if lim_cand.is_file():
+            try:
+                l_obj = json.loads(lim_cand.read_text(encoding="utf-8"))
+                if isinstance(l_obj, dict):
+                    joint_limits_profile = l_obj
+                    break
+            except Exception:
+                continue
+
     batch_items: list[dict[str, Any]] = []
     for item in specs:
         act_name = item["name"]
@@ -328,10 +360,27 @@ def verify_and_pack_delivery_batch(
             if alt_traj.is_file():
                 traj_p = alt_traj
 
+        use_formal_rig = rig_is_v3_meta
+        if not use_formal_rig and traj_p.is_file():
+            try:
+                t_peek = json.loads(traj_p.read_text(encoding="utf-8"))
+                if t_peek.get("reader_contract") == "monster-reader-v3":
+                    use_formal_rig = True
+                else:
+                    frames_peek = t_peek.get("frames") or []
+                    if frames_peek and isinstance(frames_peek[0], dict):
+                        bones_peek = frames_peek[0].get("bones") or {}
+                        if any(isinstance(bv, dict) and "rot_mat_world" in bv for bv in bones_peek.values()):
+                            use_formal_rig = True
+            except Exception:
+                pass
+
         v_res = verify_animated_glb_and_loop_seam(
             glb_p,
             traj_p if traj_p.is_file() else None,
             is_loop=item["is_loop"],
+            rig_bones=rig_bones if use_formal_rig else None,
+            joint_limits_profile=joint_limits_profile if use_formal_rig else None,
         )
         batch_items.append({
             "spec": item["spec"],

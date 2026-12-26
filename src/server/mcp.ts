@@ -87,7 +87,7 @@ for (const [name, tool] of Object.entries(tools)) {
     extra: { _meta?: Record<string, unknown> },
   ): Promise<CallToolResult> => {
     try {
-      const result = dispatch(
+      const result = await dispatch(
         core,
         name,
         name === "studio_open" ? await openingArgs(args, extra._meta) : args,

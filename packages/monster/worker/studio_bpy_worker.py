@@ -28,6 +28,7 @@ import json
 import math
 import os
 import random
+import shutil
 import sys
 from pathlib import Path
 _dependency_dir=os.environ.get('MONSTER_BLENDER_DEPS')

@@ -1,5 +1,12 @@
 import type { ProjectSnapshot, WorkflowRun } from "./types";
-import type { MultiviewSlotKey, CharacterStageGroup } from "./character-dag";
+import {
+  MONSTER_ARCHETYPE_LABELS,
+  getUnmetDagDependencies,
+  resolveWorkflowTemplateId,
+  type CharacterStageGroup,
+  type CharacterTemplateId,
+  type MultiviewSlotKey,
+} from "./character-dag";
 import type { CodexContext } from "./codex-context";
 
 export function viewNodeKey(slotKey: MultiviewSlotKey) {
@@ -20,9 +27,8 @@ function nodeViews(run: WorkflowRun, nodeKey: string) {
 
 export function nodeGuidance(run: WorkflowRun, key: string) {
   const node = run.dag?.find((item) => item.key === key);
-  const blockedBy = (node?.dependsOn || [])
-    .map((dependency) => run.dag?.find((item) => item.key === dependency))
-    .filter((item) => item && (item.status !== "succeeded" || item.stale));
+  const byKey = new Map((run.dag || []).map((item) => [item.key, item]));
+  const blockedBy = node ? getUnmetDagDependencies(node, byKey) : [];
   const complete = node?.status === "succeeded" && !node.stale;
   const running = node?.status === "running";
   const ready = !!node && !running && !blockedBy.length;
@@ -33,10 +39,14 @@ export function nodeGuidance(run: WorkflowRun, key: string) {
       : blockedBy.length
         ? `先完成：${blockedBy.map((item) => item!.title).join("、")}。`
         : node?.mode === "review"
-          ? "结果已齐备，请检查本阶段的图片或模型，再确认通过。"
+          ? resolveWorkflowTemplateId(run) === "monster_vnext"
+            ? "结果已齐备，请在 3D 视口核查绑定形变或 10 项门禁指标，再决定通过或打回返修。"
+            : "结果已齐备，请检查本阶段的图片或模型，再确认通过。"
           : key === "source_illustration"
             ? "选择已有原画，或打开 Codex 会话生成一张。"
-            : "输入已齐备，可以在 Codex 对话中制作，进度与产物会自动同步。";
+            : key === "monster_intake"
+              ? "选择或上传静态怪物 .glb 模型，并锁定生物原型与拓扑契约。"
+              : "输入已齐备，可以在 Codex 对话中制作，进度与产物会自动同步。";
   const views = nodeViews(run, key);
   const filled = views.filter((slot) => slot.revisionId).length;
   if (!complete && ready && key !== "source_illustration" && filled)
@@ -73,7 +83,34 @@ export const CHARACTER_STAGE_GUIDANCE: Record<
     task: "动作审核通过后，填写作者、授权等元数据，再制作 VRM 成品包。",
     after: "预览真实 VRM，确认可播放和物理效果后下载交付。",
   },
+  monster_intake: {
+    task: "导入或选定静态怪物 .glb 模型，确认生物原型（四足/双足/飞翼/多足/异形）与朝向/肢体拓扑契约。",
+    after: "拓扑契约锁定后，自动解锁骨架净化与流形测地蒙皮阶段。",
+  },
+  monster_rig: {
+    task: "执行拓扑契约骨架净化、0.9s 流形测地扩散蒙皮、3D ConvexHull 底壳导出与 16 帧形变压力审计。",
+    after:
+      "在 3D 视口检视净化骨架、去寄生骨清单与形变热力指标；通过 Gate 1 后并行解锁双轨动作，不达标则打回返修。",
+  },
+  monster_motion: {
+    task: "并行执行轨道 A（原生 3D 动作库跨形态重定向）与轨道 B（Zero-Train 视频 3D 重建），再汇入 PyTorch 可微时空联合求解。",
+    after:
+      "确认防穿模、3D ConvexHull 零穿地与傅里叶 C∞ 循环闭合后，进入纯净 GLB 烘焙与 10 项硬门禁审计。",
+  },
+  monster_delivery: {
+    task: "执行纯净 GLB 烘焙（0 子骨平移/缩放轨）与独立重导入 10 项生产硬门禁自动校验，并在 3D 视口回放动作。",
+    after:
+      "确认 10 项硬门禁全部通过且 3D 动作观感达标后，通过 Gate 2 入库放行，完成交付。",
+  },
 };
+
+export function stageGuidance(
+  templateId: CharacterTemplateId,
+  stageGroup: CharacterStageGroup,
+): { task: string; after: string } {
+  void templateId;
+  return CHARACTER_STAGE_GUIDANCE[stageGroup];
+}
 
 export function characterCodexContext(
   s: ProjectSnapshot,
@@ -93,10 +130,21 @@ export function characterCodexContext(
   const title = options.slotKey
     ? run.dagState?.views[options.slotKey].label || nodeKey
     : node?.title || nodeKey;
+  const isMonster = resolveWorkflowTemplateId(run) === "monster_vnext";
+  const monsterFallbackIds =
+    isMonster && !node?.inputRevisionIds.length
+      ? [
+          run.dagState?.monster?.bakedGlbRevisionId,
+          run.dagState?.monster?.solvedMotionRevisionId,
+          run.dagState?.monster?.rigRevisionId,
+          run.dagState?.monster?.sourceModelRevisionId,
+        ].filter((id): id is string => Boolean(id))
+      : [];
   const ids = [
     ...new Set(
       options.referenceRevisionIds ?? [
         ...(node?.inputRevisionIds || []),
+        ...monsterFallbackIds,
         ...nodeViews(run, nodeKey).flatMap((slot) =>
           slot.revisionId ? [slot.revisionId] : [],
         ),
@@ -140,6 +188,12 @@ export function characterCodexContext(
         options.slotKey && options.slotKey !== "original"
           ? `只制作「${title}」这个槽位对应的一张图片；不要将整组拼图填入单张视图。`
           : undefined,
+        isMonster && run.dagState?.monster
+          ? `工作流模板：monster_vnext · 生物原型：${MONSTER_ARCHETYPE_LABELS[run.dagState.monster.archetype]}`
+          : undefined,
+        isMonster && node?.agentSkill
+          ? `对应技能契约：${node.agentSkill}`
+          : undefined,
         node?.description,
         ...(options.referenceRevisionIds === undefined
           ? nodeViews(run, nodeKey)
@@ -174,6 +228,9 @@ export function characterCodexContext(
       files: rev.files.map((file) => ({
         name: file.name,
         fileRef: `${s.project.root.replace(/\/$/, "")}/${file.relativePath}`,
+        mime: file.mime,
+        sizeBytes: file.sizeBytes,
+        sha256: file.sha256,
       })),
     })),
     runs: [run],

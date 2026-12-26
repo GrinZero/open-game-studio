@@ -11,8 +11,10 @@ from typing import Any
 import numpy as np
 from scipy.spatial import cKDTree
 
-# Auto-add local blender site-packages if available
-_EXTRA_SITE = "/Users/bugyaluwang/.local/share/codex-integrations/game-studio-local/blender-python-5.2.3/lib/python3.13/site-packages"
+# Auto-add local blender site-packages if available (env or user home, never hardcoded username)
+_EXTRA_SITE = os.environ.get("MONSTER_BPY_SITE_PACKAGES") or str(
+    Path.home() / ".local/share/codex-integrations/game-studio-local/blender-python-5.2.3/lib/python3.13/site-packages"
+)
 if _EXTRA_SITE not in sys.path and Path(_EXTRA_SITE).is_dir():
     sys.path.append(_EXTRA_SITE)
 
@@ -749,7 +751,7 @@ def prepare_candidate(
             valid_v += any(vg_names.get(g.group) in processed and g.weight > 1e-6 for g in vertex.groups)
     added_deform = set(processed) - set(raw_names)
 
-    # 5. Dual-Mode Skinning Binding
+    # 5. Multi-Mode Skinning Binding (vNext Intrinsic Geodesic / Bone Heat / SkinTokens)
     if all_canonical and not added_deform and (valid_v / max(1, total_v)) >= 0.5 and explicit_skinning_mode is None:
         binding_report = {
             "method": "preserved_input_weights",
@@ -757,6 +759,10 @@ def prepare_candidate(
             "weighted_fraction": float(valid_v / max(1, total_v)),
             "direct_coverage": float(valid_v / max(1, total_v)),
         }
+    elif skinning_mode == "geodesic_vnext":
+        from vnext_skinning import bind_geodesic_vnext_in_blender
+
+        binding_report = bind_geodesic_vnext_in_blender(meshes, arm)
     elif skinning_mode == "bone_heat":
         binding_report = _bind_welded_bone_heat(meshes, arm, height)
     else:  # "skintokens"

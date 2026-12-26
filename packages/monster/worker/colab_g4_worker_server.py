@@ -394,6 +394,7 @@ def api_train_monster_probe(
             exam_report_path = m_drive / "exam_report.json"
             progress_file = m_work / "training_progress.json"
 
+            limits_path = m_drive / "joint_limits.json"
             if not dataset_cache_matches(synth_dir, blend_path, meta_path, num_samples):
                 GUARD.touch(f"Stage2_Render3000:{monster_id}")
                 write_task_progress(
@@ -404,23 +405,23 @@ def api_train_monster_probe(
                     detail=f"正在生成 {num_samples} 姿态双视图...",
                     epochs=epochs,
                 )
-                subprocess.run(
-                    [
-                        py_bpy,
-                        str(bpy_worker),
-                        "--mode",
-                        "render_3000",
-                        "--blend_path",
-                        str(blend_path),
-                        "--meta_path",
-                        str(meta_path),
-                        "--out_dir",
-                        str(synth_dir),
-                        "--num_samples",
-                        str(int(num_samples)),
-                    ],
-                    check=True,
-                )
+                render_3000_cmd = [
+                    py_bpy,
+                    str(bpy_worker),
+                    "--mode",
+                    "render_3000",
+                    "--blend_path",
+                    str(blend_path),
+                    "--meta_path",
+                    str(meta_path),
+                    "--out_dir",
+                    str(synth_dir),
+                    "--num_samples",
+                    str(int(num_samples)),
+                ]
+                if limits_path.is_file():
+                    render_3000_cmd.extend(["--limits_path", str(limits_path)])
+                subprocess.run(render_3000_cmd, check=True)
                 idle_name = idle_split_filename()
                 shutil.copy2(synth_dir / idle_name, m_drive / idle_name)
                 _, _, comp_w, comp_h = studio_resolution()
@@ -495,23 +496,23 @@ def api_train_monster_probe(
                 detail="正在合成 96 帧连续动作视频测试集...",
                 epochs=epochs,
             )
-            subprocess.run(
-                [
-                    py_bpy,
-                    str(bpy_worker),
-                    "--mode",
-                    "render_exam",
-                    "--blend_path",
-                    str(blend_path),
-                    "--meta_path",
-                    str(meta_path),
-                    "--out_dir",
-                    str(exam_dir),
-                    "--exam_frames",
-                    "96",
-                ],
-                check=True,
-            )
+            render_exam_cmd = [
+                py_bpy,
+                str(bpy_worker),
+                "--mode",
+                "render_exam",
+                "--blend_path",
+                str(blend_path),
+                "--meta_path",
+                str(meta_path),
+                "--out_dir",
+                str(exam_dir),
+                "--exam_frames",
+                "96",
+            ]
+            if limits_path.is_file():
+                render_exam_cmd.extend(["--limits_path", str(limits_path)])
+            subprocess.run(render_exam_cmd, check=True)
             write_task_progress(
                 monster_id=monster_id,
                 stage="exam_inference",
@@ -625,7 +626,9 @@ def api_generate_actions_batch(
             with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED) as zf:
                 if bake_glb_on_cloud:
                     for act_name in batch_action_names:
-                        glb_p = m_drive / "animations" / f"{act_name}.glb"
+                        glb_p = m_drive / "animations" / f"{act_name}_animated.glb"
+                        if not glb_p.exists():
+                            glb_p = m_drive / "animations" / f"{act_name}.glb"
                         if glb_p.exists():
                             zf.write(glb_p, f"animations/{glb_p.name}")
                             summary.append(glb_p.name)
@@ -679,6 +682,140 @@ def api_generate_actions_batch(
 def api_shutdown(reason: str = "local_scheduler_explicit_shutdown") -> str:
     """Endpoint 4: Immediately releases the Colab G4 VM (`runtime.unassign()`)."""
     return json.dumps(GUARD.hard_unassign_colab(reason=reason), ensure_ascii=False, indent=2)
+
+
+ASYNC_JOB_LOCK = threading.Lock()
+ASYNC_JOBS: dict[str, dict[str, Any]] = {}
+
+
+def _snapshot_async_job(rec: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "job_id": rec["job_id"],
+        "job_type": rec["job_type"],
+        "monster_id": rec["monster_id"],
+        "status": rec["status"],
+        "cancel_requested": bool(rec.get("cancel_requested", False)),
+        "created_at": rec["created_at"],
+        "started_at": rec.get("started_at"),
+        "finished_at": rec.get("finished_at"),
+        "result": rec.get("result"),
+        "error": rec.get("error"),
+    }
+
+
+def _execute_async_job(job_id: str) -> None:
+    with ASYNC_JOB_LOCK:
+        rec = ASYNC_JOBS.get(job_id)
+        if not rec or rec.get("cancel_requested"):
+            if rec:
+                rec["status"] = "cancelled"
+                rec["finished_at"] = datetime.now(ZoneInfo("Asia/Taipei")).isoformat()
+            return
+        rec["status"] = "running"
+        rec["started_at"] = datetime.now(ZoneInfo("Asia/Taipei")).isoformat()
+        job_type = rec["job_type"]
+        monster_id = rec["monster_id"]
+        payload = dict(rec.get("payload") or {})
+
+    try:
+        if job_type == "noop":
+            res: Any = {"ok": True, "echo": payload}
+        elif job_type == "rig_candidates":
+            res = api_rig_candidates(
+                monster_id,
+                payload.get("input_glb_file"),
+                bool(payload.get("run_auto_audit", True)),
+            )
+        elif job_type == "train_monster_probe":
+            res = api_train_monster_probe(
+                monster_id,
+                payload.get("custom_blend_file"),
+                payload.get("custom_meta_json"),
+                int(payload.get("num_samples", 5000)),
+                int(payload.get("epochs", 15)),
+                bool(payload.get("auto_shutdown_after", False)),
+            )
+        elif job_type == "reexam_only":
+            res = api_reexam_only(
+                monster_id,
+                bool(payload.get("rerender_exam", False)),
+                bool(payload.get("auto_shutdown_after", False)),
+            )
+        elif job_type == "generate_actions_batch":
+            res = api_generate_actions_batch(
+                monster_id,
+                str(payload.get("actions_csv", "")),
+                bool(payload.get("bake_glb_on_cloud", True)),
+                bool(payload.get("auto_shutdown_after", False)),
+            )
+        else:
+            raise ValueError(f"Unsupported async job_type: {job_type!r}")
+
+        with ASYNC_JOB_LOCK:
+            rec = ASYNC_JOBS[job_id]
+            rec["result"] = res
+            rec["status"] = "cancelled" if rec.get("cancel_requested") else "completed"
+            rec["finished_at"] = datetime.now(ZoneInfo("Asia/Taipei")).isoformat()
+    except Exception as exc:  # noqa: BLE001
+        with ASYNC_JOB_LOCK:
+            rec = ASYNC_JOBS[job_id]
+            rec["error"] = f"{type(exc).__name__}: {exc}"
+            rec["status"] = "cancelled" if rec.get("cancel_requested") else "failed"
+            rec["finished_at"] = datetime.now(ZoneInfo("Asia/Taipei")).isoformat()
+
+
+def api_submit_job(job_type: str, monster_id: str, payload_json: str = "{}") -> str:
+    """Endpoint 5a: Submit a non-blocking background job and immediately return its job_id."""
+    try:
+        payload = json.loads(payload_json) if payload_json and payload_json.strip() else {}
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid payload_json: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("payload_json must decode to a JSON object")
+
+    job_id = f"mjob_{secrets.token_hex(8)}"
+    rec = {
+        "job_id": job_id,
+        "job_type": str(job_type).strip(),
+        "monster_id": str(monster_id).strip(),
+        "payload": payload,
+        "status": "queued",
+        "cancel_requested": False,
+        "created_at": datetime.now(ZoneInfo("Asia/Taipei")).isoformat(),
+        "started_at": None,
+        "finished_at": None,
+        "result": None,
+        "error": None,
+    }
+    with ASYNC_JOB_LOCK:
+        ASYNC_JOBS[job_id] = rec
+        snap = _snapshot_async_job(rec)
+
+    worker = threading.Thread(target=_execute_async_job, args=(job_id,), daemon=True)
+    worker.start()
+    return json.dumps(snap, ensure_ascii=False, indent=2)
+
+
+def api_poll_job(job_id: str) -> str:
+    """Endpoint 5b: Poll status, timestamps, and result/error of a submitted async job."""
+    with ASYNC_JOB_LOCK:
+        rec = ASYNC_JOBS.get(str(job_id).strip())
+        if rec is None:
+            return json.dumps({"error": "job_not_found", "job_id": str(job_id)}, ensure_ascii=False, indent=2)
+        return json.dumps(_snapshot_async_job(rec), ensure_ascii=False, indent=2)
+
+
+def api_cancel_job(job_id: str) -> str:
+    """Endpoint 5c: Request cancellation for a queued or running async job."""
+    with ASYNC_JOB_LOCK:
+        rec = ASYNC_JOBS.get(str(job_id).strip())
+        if rec is None:
+            return json.dumps({"error": "job_not_found", "job_id": str(job_id)}, ensure_ascii=False, indent=2)
+        rec["cancel_requested"] = True
+        if rec["status"] == "queued":
+            rec["status"] = "cancelled"
+            rec["finished_at"] = datetime.now(ZoneInfo("Asia/Taipei")).isoformat()
+        return json.dumps(_snapshot_async_job(rec), ensure_ascii=False, indent=2)
 
 
 def launch_headless_worker(port: int = 7865) -> None:
@@ -765,6 +902,19 @@ def launch_headless_worker(port: int = 7865) -> None:
             kill_btn = gr.Button("立即销毁并释放 Colab G4 实例", variant="stop")
             kill_out = gr.Code(language="json")
             kill_btn.click(api_shutdown, inputs=[kill_reason], outputs=[kill_out], api_name="shutdown")
+
+        with gr.Tab("5. 异步作业队列 (vNext Non-Blocking)"):
+            aj_type = gr.Textbox(label="Job Type", value="noop")
+            aj_mid = gr.Textbox(label="Monster ID", value="swamp_troll_01")
+            aj_payload = gr.Textbox(label="Payload JSON", value="{}")
+            aj_submit_btn = gr.Button("Submit Async Job")
+            aj_id = gr.Textbox(label="Job ID")
+            aj_poll_btn = gr.Button("Poll Async Job")
+            aj_cancel_btn = gr.Button("Cancel Async Job")
+            aj_out = gr.Code(language="json", label="Async Job State")
+            aj_submit_btn.click(api_submit_job, inputs=[aj_type, aj_mid, aj_payload], outputs=[aj_out], api_name="submit_job")
+            aj_poll_btn.click(api_poll_job, inputs=[aj_id], outputs=[aj_out], api_name="poll_job")
+            aj_cancel_btn.click(api_cancel_job, inputs=[aj_id], outputs=[aj_out], api_name="cancel_job")
 
     _, local_url, share_url = app.queue(max_size=8, default_concurrency_limit=1).launch(
         server_name="127.0.0.1",

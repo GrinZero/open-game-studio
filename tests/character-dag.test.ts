@@ -45,7 +45,7 @@ function setup() {
   };
 }
 
-test("角色工作流 DAG 支持并行多视图认领、租约互斥、自动推进、候选非破坏分支与完整交付", () => {
+test("角色工作流 DAG 支持并行多视图认领、租约互斥、自动推进、候选非破坏分支与完整交付", async () => {
   const x = setup();
   try {
     const source = importSource(x.core, x.p.id, "巡林者.png");
@@ -108,10 +108,11 @@ test("角色工作流 DAG 支持并行多视图认领、租约互斥、自动推
     );
 
     // Auto-advance completes ready work nodes and stops at Gate 1 (images_gate)
-    const step1 = autoAdvanceToNextGate(x.core, {
+    const step1 = await autoAdvanceToNextGate(x.core, {
       projectId: x.p.id,
       runId: run1.id,
     });
+    void step1;
     // head_multiview was running, let's submit it too
     submitDagNodeOutput(x.core, {
       projectId: x.p.id,
@@ -119,7 +120,7 @@ test("角色工作流 DAG 支持并行多视图认领、租约互斥、自动推
       nodeKey: "head_multiview",
       note: "头部四视图完成",
     });
-    const toGate1 = autoAdvanceToNextGate(x.core, {
+    const toGate1 = await autoAdvanceToNextGate(x.core, {
       projectId: x.p.id,
       runId: run1.id,
     });
@@ -133,7 +134,7 @@ test("角色工作流 DAG 支持并行多视图认领、租约互斥、自动推
       decision: "accept",
       comment: "8向视图对齐通过",
     });
-    const toGate2 = autoAdvanceToNextGate(x.core, {
+    const toGate2 = await autoAdvanceToNextGate(x.core, {
       projectId: x.p.id,
       runId: run1.id,
     });
@@ -147,7 +148,7 @@ test("角色工作流 DAG 支持并行多视图认领、租约互斥、自动推
       decision: "accept",
       comment: "采用 head-1 与 body-1",
     });
-    const toGate3 = autoAdvanceToNextGate(x.core, {
+    const toGate3 = await autoAdvanceToNextGate(x.core, {
       projectId: x.p.id,
       runId: run1.id,
     });
@@ -203,7 +204,7 @@ function importSource(core: StudioCore, projectId: string, name: string) {
   ]);
 }
 
-test("角色操作指引按前置、制作中和审核状态给出可执行的下一步", () => {
+test("角色操作指引按前置、制作中和审核状态给出可执行的下一步", async () => {
   const x = setup();
   try {
     const source = importSource(x.core, x.p.id, "角色.png");
@@ -233,10 +234,12 @@ test("角色操作指引按前置、制作中和审核状态给出可执行的�
     });
     assert.equal(nodeGuidance(run, "head_multiview").running, true);
     assert.equal(nodeGuidance(run, "head_multiview").ready, false);
-    run = autoAdvanceToNextGate(x.core, {
-      projectId: x.p.id,
-      runId: run.id,
-    }).run;
+    run = (
+      await autoAdvanceToNextGate(x.core, {
+        projectId: x.p.id,
+        runId: run.id,
+      })
+    ).run;
     assert.equal(nodeGuidance(run, "images_gate").ready, false);
   } finally {
     x.clean();
@@ -288,7 +291,7 @@ test("Codex 角色引用保留具体槽位、选定参考和回填位置，不�
   }
 });
 
-test("角色原画必须显式选择，不能自动采用项目首图或无效版本", () => {
+test("角色原画必须显式选择，不能自动采用项目首图或无效版本", async () => {
   const x = setup();
   try {
     importSource(x.core, x.p.id, "地图截图.png");
@@ -300,7 +303,7 @@ test("角色原画必须显式选择，不能自动采用项目首图或无效�
       draft.dag?.find((n) => n.key === "head_multiview")?.status,
       "pending",
     );
-    assert.throws(
+    await assert.rejects(
       () =>
         autoAdvanceToNextGate(x.core, { projectId: x.p.id, runId: draft.id }),
       /请先选择或上传角色原画/,
@@ -331,7 +334,7 @@ test("角色原画必须显式选择，不能自动采用项目首图或无效�
   }
 });
 
-test("更换原画固定新版本，保留旧资产并使下游制作和审核重新执行", () => {
+test("更换原画固定新版本，保留旧资产并使下游制作和审核重新执行", async () => {
   const x = setup();
   try {
     const oldSource = importSource(x.core, x.p.id, "旧原画.png");
@@ -341,10 +344,12 @@ test("更换原画固定新版本，保留旧资产并使下游制作和审核�
       sourceImageRevisionId: oldSource.id,
     });
     const initialRevision = run.revision;
-    run = autoAdvanceToNextGate(x.core, {
-      projectId: x.p.id,
-      runId: run.id,
-    }).run;
+    run = (
+      await autoAdvanceToNextGate(x.core, {
+        projectId: x.p.id,
+        runId: run.id,
+      })
+    ).run;
     const outputs = run.dag!.find(
       (n) => n.key === "head_multiview",
     )!.outputRevisionIds;
@@ -397,10 +402,12 @@ test("更换原画固定新版本，保留旧资产并使下游制作和审核�
     assert.equal(run.dagState?.views.head_front.revisionId, undefined);
     assert.ok(run.inputSnapshot?.revisionIds.includes(source.id));
     assert.ok(!run.inputSnapshot?.revisionIds.includes(oldSource.id));
-    run = autoAdvanceToNextGate(x.core, {
-      projectId: x.p.id,
-      runId: run.id,
-    }).run;
+    run = (
+      await autoAdvanceToNextGate(x.core, {
+        projectId: x.p.id,
+        runId: run.id,
+      })
+    ).run;
     assert.ok(!outputs.includes(run.dagState!.views.head_front.revisionId!));
     assert.equal(
       run.dag!.find((n) => n.key === "head_multiview")!.stale,

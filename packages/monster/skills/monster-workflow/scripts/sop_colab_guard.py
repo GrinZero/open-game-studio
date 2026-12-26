@@ -51,27 +51,47 @@ VALID_RELEASE_REASONS = (
 )
 
 
+DEFAULT_LEASE_TTL_SEC = float(os.environ.get("MONSTER_LEASE_TTL_SEC", "14400"))
+
+
 def _session_registry_paths(drive_root: Path | str | None = None) -> list[Path]:
+    local_var = REPO_ROOT / "var" / "monster" / "active_sessions.json"
     if drive_root is not None:
         drv = Path(drive_root).resolve()
-        return [drv / "runtime" / "active_sessions.json"]
-    drv = Path(
-        os.environ.get("MONSTER_DRIVE_ROOT")
-        or "/content/drive/MyDrive/MonsterStudio"
-    ).resolve()
-    local_var = REPO_ROOT / "var" / "monster" / "active_sessions.json"
-    drive_var = drv / "runtime" / "active_sessions.json"
-    return [local_var, drive_var]
+        drive_var = drv / "runtime" / "active_sessions.json"
+        return [local_var, drive_var] if drive_var != local_var else [local_var]
+    env_drv = os.environ.get("MONSTER_DRIVE_ROOT")
+    if env_drv:
+        drive_var = Path(env_drv).resolve() / "runtime" / "active_sessions.json"
+        return [local_var, drive_var] if drive_var != local_var else [local_var]
+    colab_drv = Path("/content/drive/MyDrive/MonsterStudio/runtime/active_sessions.json")
+    return [local_var, colab_drv] if colab_drv.parent.parent.exists() else [local_var]
 
 
-def load_active_sessions(drive_root: Path | str | None = None) -> dict[str, dict[str, Any]]:
+def _is_lease_expired(sinfo: dict[str, Any], now_unix: float | None = None) -> bool:
+    now = time.time() if now_unix is None else float(now_unix)
+    ttl = float(sinfo.get("ttl_sec", DEFAULT_LEASE_TTL_SEC) or DEFAULT_LEASE_TTL_SEC)
+    if ttl <= 0:
+        return False
+    updated = float(sinfo.get("updated_unix", 0.0) or 0.0)
+    return updated > 0.0 and (now - updated) > ttl
+
+
+def load_active_sessions(
+    drive_root: Path | str | None = None,
+    *,
+    prune_expired: bool = True,
+) -> dict[str, dict[str, Any]]:
     merged: dict[str, dict[str, Any]] = {}
+    now = time.time()
     for p in _session_registry_paths(drive_root):
         if p.is_file():
             try:
                 data = json.loads(p.read_text(encoding="utf-8"))
                 for sid, sinfo in data.get("sessions", {}).items():
                     if isinstance(sinfo, dict):
+                        if prune_expired and _is_lease_expired(sinfo, now):
+                            continue
                         if sid not in merged or float(sinfo.get("updated_unix", 0)) > float(merged[sid].get("updated_unix", 0)):
                             merged[sid] = sinfo
             except Exception:
@@ -85,7 +105,9 @@ def save_active_sessions(sessions: dict[str, dict[str, Any]], drive_root: Path |
     for p in _session_registry_paths(drive_root):
         try:
             p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            tmp = p.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            tmp.replace(p)
             written.append(str(p))
         except OSError:
             pass
@@ -100,10 +122,13 @@ def acquire_session_lease(
     endpoint_url: str | None = None,
     workspace_dir: Path | str | None = None,
     drive_root: Path | str | None = None,
+    ttl_sec: float | None = None,
 ) -> dict[str, Any]:
     sid = session_id or os.environ.get("MONSTER_SESSION_ID") or f"session_{monster_id}"
     ws = str(Path(workspace_dir or os.environ.get("MONSTER_PROJECT_ROOT") or Path.cwd()).resolve())
     sessions = load_active_sessions(drive_root)
+    now = time.time()
+    ttl = float(DEFAULT_LEASE_TTL_SEC if ttl_sec is None else ttl_sec)
     entry = {
         "session_id": sid,
         "monster_id": monster_id,
@@ -112,8 +137,10 @@ def acquire_session_lease(
         "workspace_dir": ws,
         "endpoint_url": endpoint_url or "",
         "status": "ACTIVE",
+        "ttl_sec": ttl,
+        "expires_unix": now + ttl if ttl > 0 else None,
         "updated_at": now_taipei_iso(),
-        "updated_unix": time.time(),
+        "updated_unix": now,
     }
     sessions[sid] = entry
     paths = save_active_sessions(sessions, drive_root)
@@ -215,13 +242,13 @@ def evaluate_safe_shutdown(
     ledger = load_ledger(monster_id, project_root=proj, drive_root=drv)
 
     if reason == "stage1_candidates_fetched":
-        local_cands = [
-            p for p in (
-                *(work_dir / "candidates").glob("candidate_*.glb"),
-                *(work_dir / "g1_candidates").glob("candidate_*_full.blend"),
-            )
-            if p.is_file() and p.stat().st_size > 0
+        candidate_globs = [
+            *(work_dir / "candidates").glob("candidate_*.glb"),
+            *(work_dir / "g1_candidates").glob("candidate_*_full.blend"),
+            *(work_dir / "rig").glob("*/candidates/candidate_*.glb"),
+            *(work_dir / "rig").glob("*/candidates/candidate_*_full.blend"),
         ]
+        local_cands = [p for p in candidate_globs if p.is_file() and p.stat().st_size > 0]
         if len(local_cands) < 4:
             blockers.append(
                 f"阶段二释放前提未满足：本地尚未取回并核验齐全部 4 套候选工程 (当前仅找到 {len(local_cands)} 个文件)"

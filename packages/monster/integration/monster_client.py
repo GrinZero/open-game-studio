@@ -166,6 +166,26 @@ class MonsterClient:
     def shutdown(self, reason="local_scheduler_explicit_shutdown"):
         return self._client.predict(reason, api_name="/shutdown")
 
+    def submit_job(self, job_type, identity, payload=None):
+        identity = monster_id(identity)
+        if not isinstance(job_type, str) or not job_type.strip():
+            raise ValueError("job_type must be a non-empty string")
+        payload_json = payload if isinstance(payload, str) else json.dumps(payload or {}, ensure_ascii=False)
+        raw = self._client.predict(job_type.strip(), identity, payload_json, api_name="/submit_job")
+        return json.loads(raw) if isinstance(raw, str) else raw
+
+    def poll_job(self, job_id):
+        if not isinstance(job_id, str) or not job_id.strip():
+            raise ValueError("job_id must be a non-empty string")
+        raw = self._client.predict(job_id.strip(), api_name="/poll_job")
+        return json.loads(raw) if isinstance(raw, str) else raw
+
+    def cancel_job(self, job_id):
+        if not isinstance(job_id, str) or not job_id.strip():
+            raise ValueError("job_id must be a non-empty string")
+        raw = self._client.predict(job_id.strip(), api_name="/cancel_job")
+        return json.loads(raw) if isinstance(raw, str) else raw
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -190,6 +210,14 @@ def main():
     animate.add_argument("actions")
     animate.add_argument("--no-cloud-bake", action="store_true")
     sub.add_parser("shutdown")
+    submit = sub.add_parser("submit", help="Submit a non-blocking async job to Worker")
+    submit.add_argument("job_type")
+    submit.add_argument("monster_id")
+    submit.add_argument("--payload", default="{}", help="JSON payload string for the job")
+    poll = sub.add_parser("poll", help="Poll status/result of an async job")
+    poll.add_argument("job_id")
+    cancel = sub.add_parser("cancel", help="Cancel a queued or running async job")
+    cancel.add_argument("job_id")
     args = parser.parse_args()
     if args.operation == "connect":
         result = save_registry(
@@ -212,6 +240,12 @@ def main():
         result = client.generate_actions_batch(
             args.monster_id, args.actions, bake_glb_on_cloud=not args.no_cloud_bake
         )
+    elif args.operation == "submit":
+        result = client.submit_job(args.job_type, args.monster_id, args.payload)
+    elif args.operation == "poll":
+        result = client.poll_job(args.job_id)
+    elif args.operation == "cancel":
+        result = client.cancel_job(args.job_id)
     else:
         result = client.shutdown()
     print(json.dumps(result, ensure_ascii=False, indent=2))
