@@ -39,7 +39,7 @@ import time
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from surface_contact import assert_surface_contact_quality
 
 
@@ -376,11 +376,23 @@ def register_new_monster(
 
 
 
-def reexam_existing_monster(monster_id: str, rerender_exam: bool = False) -> dict[str, Any]:
+def reexam_existing_monster(
+    monster_id: str,
+    rerender_exam: bool = False,
+    *,
+    progress_callback: Callable[[str, str, str, float, str], None] | None = None,
+    run_cmd_fn: Callable[[list[str]], Any] | None = None,
+) -> dict[str, Any]:
     """Fast Stage 4 Re-Exam & GLB Round-Trip Verification (0 synthetic renders, 0 DINOv2 retraining!).
     Uses the upgraded v2.2 Squared-Confidence Side-Occlusion Triangulator + Two-Stage Swing &
     Child-Plane Twist IK Solver to re-score `exam_gt.json` and bake `stage4_reexam_fixed.glb`.
     """
+    exec_cmd = run_cmd_fn or run_cmd
+
+    def _emit(stage: str, stage_display: str, detail: str, overall_pct: float, eta_str: str) -> None:
+        if progress_callback is not None:
+            progress_callback(stage, stage_display, detail, overall_pct, eta_str)
+
     monster_drive = DRIVE_ROOT / "monsters" / monster_id
     monster_work = WORK_ROOT / "work" / monster_id
     blend_path = monster_drive / "rigged_pruned.blend"
@@ -397,6 +409,7 @@ def reexam_existing_monster(monster_id: str, rerender_exam: bool = False) -> dic
     py_bpy = resolve_bpy_python()
 
     if rerender_exam or not (exam_dir / "exam_gt.json").exists():
+        _emit("reexam_rendering", "复考视频重新渲染", f"正在为 {monster_id} 重新渲染 96 帧考试视频序列...", 15.0, "渲染中")
         render_exam_cmd = [
             py_bpy,
             str(bpy_worker),
@@ -413,9 +426,10 @@ def reexam_existing_monster(monster_id: str, rerender_exam: bool = False) -> dic
         ]
         if limits_path.exists():
             render_exam_cmd.extend(["--limits_path", str(limits_path)])
-        run_cmd(render_exam_cmd)
+        exec_cmd(render_exam_cmd)
 
-    run_cmd(
+    _emit("reexam_inference", "快速复考推理", f"正在对 {monster_id} 执行 96 帧双视图姿态推理与骨骼误差评估...", 45.0, "推理中")
+    exec_cmd(
         [
             sys.executable,
             str(dino_worker),
@@ -432,6 +446,7 @@ def reexam_existing_monster(monster_id: str, rerender_exam: bool = False) -> dic
 
     pred_traj_json = exam_dir / "exam_pred_traj.json"
     if pred_traj_json.exists() and blend_path.exists():
+        _emit("reexam_baking", "复考 IK 烘焙", f"正在为 {monster_id} 烘焙复考预测轨迹 GLB...", 75.0, "烘焙中")
         bake_cmd = [
             py_bpy,
             str(bpy_worker),
@@ -448,8 +463,9 @@ def reexam_existing_monster(monster_id: str, rerender_exam: bool = False) -> dic
         ]
         if limits_path.exists():
             bake_cmd.extend(["--limits_path", str(limits_path)])
-        run_cmd(bake_cmd)
-        run_cmd(
+        exec_cmd(bake_cmd)
+        _emit("reexam_verifying", "复考 GLB 回读校验", f"正在回读验证 {monster_id} 的复考烘焙 GLB 误差...", 90.0, "校验中")
+        exec_cmd(
             [
                 py_bpy,
                 str(bpy_worker),

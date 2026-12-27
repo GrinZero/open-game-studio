@@ -6,6 +6,7 @@ import json
 import os
 import re
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -78,9 +79,36 @@ def save_registry(payload, destination=DEFAULT_REGISTRY, *, output_dir=None, **c
         "url": data["url"],
         "username": data["username"],
         "protocol_version": PROTOCOL["protocol_version"],
+        "worker_capabilities": client.capabilities,
         "registry": str(target),
         "output_dir": str(client.output_dir),
     }
+
+
+def _is_missing_endpoint_error(exc: BaseException, api_name: str) -> bool:
+    msg = str(exc).lower()
+    ep = api_name.lstrip("/").lower()
+    markers = (
+        "cannot find a function with",
+        "no api",
+        "invalid api",
+        "not found",
+        "unknown api",
+        "does not exist",
+        "endpoint",
+        ep,
+    )
+    return isinstance(exc, (ValueError, KeyError, LookupError)) and any(m in msg for m in markers)
+
+
+def _attach_warnings(result: Any, warnings: list[str]) -> Any:
+    if not warnings or not isinstance(result, dict):
+        return result
+    existing = list(result.get("capability_warnings") or [])
+    for w in warnings:
+        if w not in existing:
+            existing.append(w)
+    return {**result, "capability_warnings": existing}
 
 
 class MonsterClient:
@@ -107,6 +135,15 @@ class MonsterClient:
         status = self.heartbeat()
         if status.get("protocol_version") != PROTOCOL["protocol_version"]:
             raise ValueError("Incompatible Monster Worker; deploy the migrated release and reconnect")
+        self._last_heartbeat: dict[str, Any] = status
+
+    @property
+    def capabilities(self) -> dict[str, Any]:
+        caps = self._last_heartbeat.get("worker_capabilities")
+        return dict(caps) if isinstance(caps, dict) else {}
+
+    def has_capability(self, name: str) -> bool:
+        return bool(self.capabilities.get(name))
 
     @classmethod
     def from_registry(cls, registry_path=None, output_dir=None, **kwargs):
@@ -118,7 +155,9 @@ class MonsterClient:
         )
 
     def heartbeat(self):
-        return json.loads(self._client.predict(api_name="/heartbeat"))
+        status = json.loads(self._client.predict(api_name="/heartbeat"))
+        self._last_heartbeat = status
+        return status
 
     def _upload(self, file, suffix):
         path = Path(file).resolve()
@@ -129,8 +168,8 @@ class MonsterClient:
     def rig_candidates(self, identity, input_glb=None, run_auto_audit=True):
         identity = monster_id(identity)
         status = self.heartbeat()
-        if status.get('orientation_contract') != PROTOCOL['orientation_contract']:
-            raise ValueError('Worker lacks reviewed orientation protection; upgrade the Worker release before rig generation')
+        if status.get("orientation_contract") != PROTOCOL["orientation_contract"]:
+            raise ValueError("Worker lacks reviewed orientation protection; upgrade the Worker release before rig generation")
         uploaded = self._upload(input_glb, ".glb") if input_glb else None
         return self._client.predict(
             identity, uploaded, run_auto_audit,
@@ -166,25 +205,129 @@ class MonsterClient:
     def shutdown(self, reason="local_scheduler_explicit_shutdown"):
         return self._client.predict(reason, api_name="/shutdown")
 
-    def submit_job(self, job_type, identity, payload=None):
+    def submit_job(self, job_type, identity, payload=None, *, idempotency_key=None):
         identity = monster_id(identity)
         if not isinstance(job_type, str) or not job_type.strip():
             raise ValueError("job_type must be a non-empty string")
-        payload_json = payload if isinstance(payload, str) else json.dumps(payload or {}, ensure_ascii=False)
-        raw = self._client.predict(job_type.strip(), identity, payload_json, api_name="/submit_job")
-        return json.loads(raw) if isinstance(raw, str) else raw
+        if isinstance(payload, str):
+            payload_obj = json.loads(payload) if payload.strip() else {}
+            if not isinstance(payload_obj, dict):
+                raise ValueError("payload must decode to a JSON object")
+        else:
+            payload_obj = dict(payload or {})
+        if idempotency_key and not payload_obj.get("idempotency_key"):
+            payload_obj["idempotency_key"] = str(idempotency_key).strip()
+        payload_json = json.dumps(payload_obj, ensure_ascii=False)
+        try:
+            raw = self._client.predict(job_type.strip(), identity, payload_json, api_name="/submit_job")
+        except Exception as exc:
+            if _is_missing_endpoint_error(exc, "/submit_job"):
+                raise RuntimeError(
+                    "远端 Worker 版本过旧，不支持异步作业端点 /submit_job；请在空闲时重新运行 Colab Cell 1 + Cell 4 升级 Worker。"
+                ) from exc
+            raise
+        result = json.loads(raw) if isinstance(raw, str) else raw
+        warnings: list[str] = []
+        if not self.has_capability("persistent_jobs"):
+            warnings.append("旧版 Worker 未启用作业持久化，断线或重启后将无法通过 poll_job 找回记录；请勿盲目重提。")
+        if payload_obj.get("idempotency_key") and not self.has_capability("idempotent_submit"):
+            warnings.append("旧版 Worker 不支持 idempotency_key 服务端幂等去重，请勿重复提交同一任务。")
+        return _attach_warnings(result, warnings)
 
     def poll_job(self, job_id):
         if not isinstance(job_id, str) or not job_id.strip():
             raise ValueError("job_id must be a non-empty string")
-        raw = self._client.predict(job_id.strip(), api_name="/poll_job")
-        return json.loads(raw) if isinstance(raw, str) else raw
+        try:
+            raw = self._client.predict(job_id.strip(), api_name="/poll_job")
+        except Exception as exc:
+            if _is_missing_endpoint_error(exc, "/poll_job"):
+                raise RuntimeError(
+                    "远端 Worker 版本过旧，不支持异步作业查询端点 /poll_job；请在空闲时重新运行 Colab Cell 1 + Cell 4 升级 Worker。"
+                ) from exc
+            raise
+        result = json.loads(raw) if isinstance(raw, str) else raw
+        warnings: list[str] = []
+        if isinstance(result, dict) and result.get("error") == "job_not_found" and not self.has_capability("persistent_jobs"):
+            warnings.append(
+                "旧版 Worker 仅在内存中保存作业状态，Worker 重启或重载后记录会丢失；请先检查 Google Drive 产物，切勿在未核实前重提任务。"
+            )
+        return _attach_warnings(result, warnings)
 
     def cancel_job(self, job_id):
         if not isinstance(job_id, str) or not job_id.strip():
             raise ValueError("job_id must be a non-empty string")
-        raw = self._client.predict(job_id.strip(), api_name="/cancel_job")
-        return json.loads(raw) if isinstance(raw, str) else raw
+        try:
+            raw = self._client.predict(job_id.strip(), api_name="/cancel_job")
+        except Exception as exc:
+            if _is_missing_endpoint_error(exc, "/cancel_job"):
+                raise RuntimeError(
+                    "远端 Worker 版本过旧，不支持异步作业取消端点 /cancel_job；请在空闲时重新运行 Colab Cell 1 + Cell 4 升级 Worker。"
+                ) from exc
+            raise
+        result = json.loads(raw) if isinstance(raw, str) else raw
+        warnings: list[str] = []
+        if not self.has_capability("cooperative_cancel"):
+            warnings.append(
+                "旧版 Worker 不支持执行端确认取消与子进程终止：即使返回 cancelled/cancel_requested，运行中任务仍可能继续执行到底，请核查实际状态并升级 Worker。"
+            )
+        return _attach_warnings(result, warnings)
+
+    def get_progress(self, identity=None, *, job_id=None, drive_root=None):
+        norm_mid = monster_id(identity) if identity else ""
+        norm_jid = str(job_id or "").strip()
+        if self.has_capability("job_progress_query"):
+            raw = self._client.predict(norm_mid, norm_jid, api_name="/get_progress")
+            return json.loads(raw) if isinstance(raw, str) else raw
+
+        # Try endpoint once in case a newer worker omitted capability metadata, then safely fall back.
+        try:
+            raw = self._client.predict(norm_mid, norm_jid, api_name="/get_progress")
+            return json.loads(raw) if isinstance(raw, str) else raw
+        except Exception as exc:
+            if not _is_missing_endpoint_error(exc, "/get_progress"):
+                raise
+
+        hb = self.heartbeat()
+        warnings = [
+            "远端 Worker 为旧版本，缺少 /get_progress 分角色/分任务进度查询端点；已安全降级为 heartbeat 遥测回退模式，建议空闲时重跑 Cell 1 + Cell 4 升级 Worker。"
+        ]
+        if not self.has_capability("reexam_progress"):
+            warnings.append("旧版 Worker 缺少复考（reexam_only）实时进度上报与终态保留能力。")
+
+        local_snapshot = None
+        if drive_root:
+            drv = Path(drive_root).expanduser().resolve()
+            candidates: list[Path] = []
+            if norm_jid:
+                candidates.append(drv / "runtime" / "jobs" / f"{Path(norm_jid).name}.json")
+            elif norm_mid:
+                candidates.append(drv / "monsters" / norm_mid / "task_progress.json")
+            else:
+                candidates.append(drv / "runtime" / "current_task_progress.json")
+            for p in candidates:
+                if p.is_file():
+                    try:
+                        parsed = json.loads(p.read_text(encoding="utf-8"))
+                        if isinstance(parsed, dict):
+                            if norm_mid and parsed.get("monster_id") and parsed.get("monster_id") != norm_mid:
+                                continue
+                            local_snapshot = parsed
+                            break
+                    except Exception:
+                        pass
+
+        return {
+            "legacy_worker_fallback": True,
+            "monster_id": norm_mid,
+            "job_id": norm_jid,
+            "worker_status": hb.get("status"),
+            "current_job": hb.get("current_job"),
+            "idle_timeout_sec": hb.get("idle_timeout_sec"),
+            "telemetry": hb.get("telemetry"),
+            "local_drive_progress": local_snapshot,
+            "heartbeat": hb,
+            "capability_warnings": warnings,
+        }
 
 
 def main():
@@ -195,6 +338,10 @@ def main():
     connect = sub.add_parser("connect", help="Save and verify Colab Worker connection JSON or file")
     connect.add_argument("payload", help="Pairing JSON string or path to endpoint_registry.json")
     sub.add_parser("status")
+    progress_p = sub.add_parser("progress", help="Query validated task progress by monster_id and/or job_id")
+    progress_p.add_argument("--monster-id", default=None, help="Filter progress to a specific monster_id")
+    progress_p.add_argument("--job-id", default=None, help="Filter progress to a specific job_id")
+    progress_p.add_argument("--drive-root", default=None, help="Optional mounted Drive root for legacy Worker fallback")
     rig = sub.add_parser("rig")
     rig.add_argument("monster_id")
     rig.add_argument("input_glb", nargs="?", default=None, help="Optional local GLB (omit to use U1 Drive-synced GLB)")
@@ -214,6 +361,7 @@ def main():
     submit.add_argument("job_type")
     submit.add_argument("monster_id")
     submit.add_argument("--payload", default="{}", help="JSON payload string for the job")
+    submit.add_argument("--idempotency-key", default=None, help="Optional idempotency key to prevent duplicate execution")
     poll = sub.add_parser("poll", help="Poll status/result of an async job")
     poll.add_argument("job_id")
     cancel = sub.add_parser("cancel", help="Cancel a queued or running async job")
@@ -230,6 +378,12 @@ def main():
     client = MonsterClient.from_registry(args.registry, args.output)
     if args.operation == "status":
         result = client.heartbeat()
+    elif args.operation == "progress":
+        result = client.get_progress(
+            args.monster_id,
+            job_id=args.job_id,
+            drive_root=args.drive_root,
+        )
     elif args.operation == "rig":
         result = client.rig_candidates(args.monster_id, args.input_glb)
     elif args.operation == "train":
@@ -241,7 +395,12 @@ def main():
             args.monster_id, args.actions, bake_glb_on_cloud=not args.no_cloud_bake
         )
     elif args.operation == "submit":
-        result = client.submit_job(args.job_type, args.monster_id, args.payload)
+        result = client.submit_job(
+            args.job_type,
+            args.monster_id,
+            args.payload,
+            idempotency_key=args.idempotency_key,
+        )
     elif args.operation == "poll":
         result = client.poll_job(args.job_id)
     elif args.operation == "cancel":

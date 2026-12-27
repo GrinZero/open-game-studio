@@ -53,13 +53,25 @@ Monster 是 Open Game Studio monorepo 中的角色绑定、姿态训练与动作
 
 ```sh
 npm run monster:call -- status
+npm run monster:call -- progress --monster-id creature_01
 npm run monster:call -- rig creature_01 /absolute/path/input.glb
 npm run monster:call -- train creature_01 --samples 5000 --epochs 15
+npm run monster:call -- reexam creature_01
 npm run monster:call -- animate creature_01 'idle:loop walk:loop'
+npm run monster:call -- submit reexam_only creature_01 --idempotency-key reexam_v1 --payload '{"rerender_exam":false}'
+npm run monster:call -- poll <job_id>
+npm run monster:call -- cancel <job_id>
 npm run monster:call -- shutdown
 ```
 
 如需指定其他登记文件或输出目录，仍可显式传入 `--registry /absolute/path/endpoint_registry.json --output /absolute/path/results`。
+
+### 监控面板、作业持久化与执行端确认取消
+
+- **Notebook Cell 5 实时只读监控**：支持 `monster_runtime.show_progress()`（全局最新）、`show_progress(monster_id="creature_01")`（严格按角色隔离，不串读其他角色）和 `show_progress(job_id="mjob_...")`（严格按任务 ID 追踪）。训练进度文件 `training_progress.json` 仅在当前阶段确为训练且角色、`job_id`（或启动时间戳）一致时才会合并，避免新考试、复考、绑定或动作阶段被旧训练 100% 覆盖。
+- **终态保留与失败/中断可查**：任务完成（`completed`）、失败（`failed`）或取消（`cancelled`）后不会在 `finally` 中被重置为 `idle`；Worker 繁忙状态（`worker_state=READY/BUSY`）与任务终态分离展示。作业记录原子持久化至 `Work` 与 `Drive` 的 `runtime/jobs/<job_id>.json` 与 `runtime/jobs_index.json`；若 Worker 在任务运行期间重启或断连，重连/重启对账会将旧启动批次的未终结任务标记为 `failed`（`interrupted=true, failure_code="worker_restarted"`），绝不误判为成功。
+- **幂等防重与执行端确认取消**：异步提交支持 `--idempotency-key`（或 payload 内 `idempotency_key`），同角色同类型同键重试（含重启后）会直接返回原作业（`deduplicated=true`）而不重复执行。对运行中任务调用 `cancel` 会先进入 `cancelling` 并向执行端发送终止信号终止子进程，仅在执行端确认中止后才转为 `cancelled`（`cancel_confirmed=true`）；若任务在取消前已实际执行完毕，则如实保留 `completed`（`cancel_confirmed=false`）。
+- **刷新异常显性化与旧 Worker 安全兼容**：Cell 5 刷新循环遇到读取/解析/渲染异常时会在面板明确展示连续失败次数与错误详情，恢复后自动清除。连接旧版 Worker（缺少 `worker_capabilities` 或 `/get_progress`）时，`monster_client` 会安全降级并在返回体中输出 `capability_warnings` 提示升级，不静默误报。
 
 ## DINOv2 主干微调
 
@@ -84,13 +96,13 @@ npm run monster:package
 
 认证沿用原 Worker 的 Gradio 用户名/密码（登记文件里的 `token` 是密码，不是 Bearer 头）。客户端先读取真实心跳检查 `protocol_version`，再按 [协议](contracts/protocol.json) 调用；文件输入通过 Gradio 上传，ZIP 输出由客户端下载到指定目录。登记文件和密码不提交到仓库，CLI 结果不打印密码。
 
-客户端不自动重发结果未知的任务。连接与 `status` 会触发一次心跳并重置 600 秒空闲计时，不提供持续保活轮询。客户端的动作生成默认不自动释放 GPU，便于先下载结果，完成后可显式调用 `shutdown`；原 Worker API 的自动释放参数和看门狗行为保留。Python 调用方也可导入 `integration/monster_client.py` 中的 `MonsterClient`。
+客户端不自动重发结果未知的任务。默认 `MONSTER_IDLE_TIMEOUT=0`（`ColabLifecycleGuard` 默认禁用空闲自动释放，避免视频审阅/反馈迭代期间误关机，由 `sop_colab_guard.py` 或显式 `shutdown` / Cell 6 受控释放；仅当显式配置 `idle_timeout > 0` 时，连接与 `status` 心跳才会重置该空闲计时，且不提供持续保活轮询）。客户端的训练、复考与动作生成默认 `auto_shutdown_after=False`，便于先核实与下载结果；原 Worker API 的自动释放参数和跨会话租约策略保留。Python 调用方也可导入 `integration/monster_client.py` 中的 `MonsterClient`。
 
 ## 当前接入范围
 
 本轮完成代码归属、版本化部署、实际 Worker API 客户端和安装/热更新目录支持。工作台现有 `generation_start` 仍通过本机 Codex 执行；尚未增加 Monster 连接面板、任务调度或自动资源入库。CLI 下载后的产物可通过工作台现有导入功能登记。后续接入应复用已有项目、任务和资源版本，不能新建第二套项目数据库。
 
-协议版本独立于算法 `FEATURE_VERSION` 和工作台 `studioBuild`；本轮协议版本为 1，包版本为 0.2.0。单纯本地构建不会把云端 Worker 更新到同一版本。
+协议版本独立于算法 `FEATURE_VERSION` 和工作台 `studioBuild`；当前协议版本为 1，包版本见 [package.json](package.json)（`0.4.0`）。单纯本地构建不会把云端 Worker 更新到同一版本。
 
 ## 来源与验证边界
 
@@ -98,7 +110,7 @@ npm run monster:package
 
 六个 Python 算法脚本和 SkinTokens bootstrap 按原源码提取，给 Worker 心跳和登记文件加上包/协议/发布标识。ComfyUI 安装单元格拆成脚本，改用模块路径、环境参数与独立依赖清单。SkinTokens、FlashAttention、ComfyUI、VideoHelperSuite 和 H3 的原固定提交保留。依赖及模型仍适用各自许可，见 [第三方声明](THIRD_PARTY.md)。
 
-CPU 检查覆盖可解析性、Notebook 入口、实际 API 与契约一致、归档打包、路径越界拦截、版本安装、忙碌重载阻止及客户端调用。它不证明 GPU 安装成功、候选绑定/训练/视频生成质量或 GLB/Blend 的真实工具验收；这些需要在实际 G4 上另行运行。原流程中定义但未注册的 `reexam_only` 不列为可调用 API；原动作 API 的 `bake_glb_on_cloud` 参数尚未控制流水线分支，客户端固定使用现有云端烘焙行为。
+CPU 检查覆盖可解析性、Notebook 入口、实际 API 与契约一致、归档打包、路径越界拦截、版本安装、忙碌重载阻止、监控进度隔离/持久化/重启对账/执行端确认取消及客户端调用。它不证明真实 G4 GPU 安装成功、候选绑定/训练/视频生成质量或 GLB/Blend 的真实云端工具验收；这些需要在实际 G4 上另行运行。`reexam_only`、`submit_job`、`poll_job`、`cancel_job` 与 `get_progress` 均已在 `contracts/protocol.json` 正式注册；原动作 API 的 `bake_glb_on_cloud` 参数控制云端打包行为，默认保持现有云端烘焙。
 
 ## 开源许可
 

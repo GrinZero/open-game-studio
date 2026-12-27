@@ -66,18 +66,20 @@ SkinTokens 的 `uv` 活动缓存使用 VM 本地目录；`scripts/uv_cache_sessi
 
 ## 实际 API 与边界
 
-先检查所部署版本的 `contracts/protocol.json`、Worker 源码与实际 endpoint。当前协议版本为 1，提供 `heartbeat`、`rig_candidates`、`train_monster_probe`、`reexam_only`、`generate_actions_batch`、`shutdown` 共 6 个原有同步端点，以及 `submit_job`、`poll_job`、`cancel_job` 共 3 个非阻塞异步作业端点（共计 9 个注册端点）。
+先检查所部署版本的 `contracts/protocol.json`、Worker 源码与实际 endpoint。当前协议版本为 1，提供 `heartbeat`、`rig_candidates`、`train_monster_probe`、`reexam_only`、`generate_actions_batch`、`shutdown` 共 6 个同步端点，以及 `submit_job`、`poll_job`、`cancel_job`、`get_progress` 共 4 个持久化异步与监控查询端点（共计 10 个注册端点）。Worker 在 `heartbeat` 与 `endpoint_registry.json` 中显式声明 `worker_capabilities` 与 `worker_boot_id`；连接旧版 Worker 时，客户端会安全降级并输出 `capability_warnings` 提示升级。
 `bootstrap-skintokens.sh` 已解除 RTX 6000 Blackwell `(12, 0)` 硬锁，启动时自动检测当前 CUDA GPU 算力（SM80+）动态编译/适配缓存键。
 
-`integration/monster_client.py` 提供 Python 客户端和 `npm run monster:call`（首次调用自动准备 `packages/monster/.venv`，默认自动发现本机 Google Drive 挂载的 `endpoint_registry.json` 或 `var/monster/endpoint_registry.json`）。认证是 Gradio 用户名/密码；登记文件的 `token` 作为密码使用。登记文件是私密运行数据，不加入 Git 或审阅材料。客户端在真实心跳上核对协议版本，支持 `submit` / `poll` / `cancel` 异步作业命令。
+`integration/monster_client.py` 提供 Python 客户端和 `npm run monster:call`（首次调用自动准备 `packages/monster/.venv`，默认自动发现本机 Google Drive 挂载的 `endpoint_registry.json` 或 `var/monster/endpoint_registry.json`）。认证是 Gradio 用户名/密码；登记文件的 `token` 作为密码使用。登记文件是私密运行数据，不加入 Git 或审阅材料。客户端在真实心跳上核对协议版本，支持 `progress` / `submit`（支持 `--idempotency-key` 幂等防重） / `poll`（断线重启后持久化可查） / `cancel`（执行端确认取消）命令；Notebook Cell 5 的 `monster_runtime.show_progress(monster_id=..., job_id=...)` 与 `/get_progress` 共享同一套按角色、`job_id` 与阶段严格校验规则，并保留终态与刷新异常提示。
 
-本机可执行状态查询、异步作业管理、vNext 10 项门禁评测或零重训快速复考：
+本机可执行状态查询、按角色/任务查询进度、异步作业管理、vNext 10 项门禁评测或零重训快速复考：
 
 ```sh
 npm run monster:call -- status
-npm run monster:call -- submit noop <monster_id> --payload '{"ping":true}'
+npm run monster:call -- progress --monster-id <monster_id>
+npm run monster:call -- submit noop <monster_id> --idempotency-key ping_01 --payload '{"ping":true}'
 npm run monster:call -- poll <job_id>
-npm run monster:call -- reexam --monster_id <id>
+npm run monster:call -- cancel <job_id>
+npm run monster:call -- reexam <monster_id>
 npm run monster:eval -- vnext-audit --glb <path/to/action.glb>
 ```
 

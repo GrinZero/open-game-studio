@@ -62,7 +62,11 @@ from bone_taxonomy import (
 )
 from pathlib import Path
 from typing import Any
-from task_progress import format_eta as _format_eta, write_progress_files as _write_progress_files
+from task_progress import (
+    PROGRESS_SCHEMA_VERSION,
+    format_eta as _format_eta,
+    write_progress_files as _write_progress_files,
+)
 
 import numpy as np
 
@@ -714,6 +718,8 @@ def train_monster_dinov2_probe(
     *,
     backbone_name: str | None = None,
     reader_role: str = "base",
+    monster_id: str | None = None,
+    job_id: str | None = None,
 ) -> None:
     require_torch()
     from pose_features import backbone_mode
@@ -938,6 +944,13 @@ def train_monster_dinov2_probe(
     if work_root:
         targets.append(Path(work_root) / "runtime" / "current_task_progress.json")
 
+    resolved_monster_id = (
+        str(monster_id or os.environ.get("MONSTER_ACTIVE_MONSTER_ID") or Path(out_ckpt).parent.name or "").strip()
+    )
+    resolved_job_id = str(job_id or os.environ.get("MONSTER_ACTIVE_JOB_ID") or "").strip()
+    resolved_job_type = str(os.environ.get("MONSTER_ACTIVE_JOB_TYPE") or "train_monster_probe").strip()
+    resolved_boot_id = str(os.environ.get("MONSTER_WORKER_BOOT_ID") or "").strip()
+
     total_start_time = time.time()
     for ep in range(1, epochs+1):
         epoch_start_time = time.time()
@@ -981,6 +994,13 @@ def train_monster_dinov2_probe(
                 stamp = datetime.now(ZoneInfo("Asia/Taipei")).strftime("%Y-%m-%d %H:%M:%S")
                 telemetry = _query_telemetry()
                 progress_payload = {
+                    "schema_version": PROGRESS_SCHEMA_VERSION,
+                    "monster_id": resolved_monster_id,
+                    "job_id": resolved_job_id,
+                    "job_type": resolved_job_type,
+                    "worker_boot_id": resolved_boot_id,
+                    "worker_state": "BUSY",
+                    "worker_busy": True,
                     "stage": "training",
                     "stage_display": "微调 DINOv2 主干与姿态头" if adapting else "训练 DINOv2 姿态头",
                     "training_config": training_record,
@@ -993,6 +1013,8 @@ def train_monster_dinov2_probe(
                     "overall_pct": round(pct, 1),
                     "epoch_elapsed_s": round(epoch_elapsed, 1),
                     "total_elapsed_s": round(now - total_start_time, 1),
+                    "started_unix": total_start_time,
+                    "stage_started_unix": total_start_time,
                     "eta_seconds": round(eta_s, 1),
                     "eta_str": _format_eta(eta_s),
                     "losses": loss_snapshot,
@@ -1031,6 +1053,13 @@ def train_monster_dinov2_probe(
         eta_s = rem_batches * avg_batch_s
         pct = min(100.0, max(0.0, 100.0 * ep / max(1, epochs)))
         progress_payload = {
+            "schema_version": PROGRESS_SCHEMA_VERSION,
+            "monster_id": resolved_monster_id,
+            "job_id": resolved_job_id,
+            "job_type": resolved_job_type,
+            "worker_boot_id": resolved_boot_id,
+            "worker_state": "BUSY",
+            "worker_busy": True,
             "stage": "training",
             "stage_display": "微调 DINOv2 主干与姿态头" if adapting else "训练 DINOv2 姿态头",
             "training_config": training_record,
@@ -1044,6 +1073,8 @@ def train_monster_dinov2_probe(
             "overall_pct": round(pct, 1),
             "epoch_elapsed_s": round(now - epoch_start_time, 1),
             "total_elapsed_s": round(now - total_start_time, 1),
+            "started_unix": total_start_time,
+            "stage_started_unix": total_start_time,
             "eta_seconds": round(eta_s, 1),
             "eta_str": _format_eta(eta_s) if ep < epochs else "训练完成",
             "losses": {k: round(v / max(1, total_batches), 6) for k, v in totals.items()},
@@ -1063,7 +1094,16 @@ def train_monster_dinov2_probe(
     report = {"training_config": training_record, "history": history,
               "best_validation_loss": best_validation, "checkpoint": str(target)}
     target.with_suffix(".training.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
-    progress_payload.update(status="completed", training_completed=True, eta_str="训练完成")
+    progress_payload.update(
+        stage="stage3_dinov2_done",
+        stage_display="DINOv2 姿态头训练完成",
+        status="completed",
+        training_completed=True,
+        overall_pct=100.0,
+        eta_str="训练完成",
+        updated_unix=time.time(),
+        updated_at=datetime.now(ZoneInfo("Asia/Taipei")).strftime("%Y-%m-%d %H:%M:%S"),
+    )
     _write_progress_files(targets, progress_payload)
     print(f"[Stage 3 Saved] {target} | depth_visibility={enhanced} | dense_surface={dense_enabled}")
 
@@ -1912,12 +1952,15 @@ def main() -> None:
     parser.add_argument("--init_checkpoint", help="Optional compatible head or fine-tuned checkpoint to initialize from")
     parser.add_argument("--batch_size", type=int, help="Micro-batch size; default 2")
     parser.add_argument("--progress_file", help="Path to write training progress JSON")
+    parser.add_argument("--monster_id", help="Optional character/monster ID for scoped progress tracking")
+    parser.add_argument("--job_id", help="Optional active job ID for scoped progress tracking")
     args = parser.parse_args()
 
     if args.mode == "train":
         train_monster_dinov2_probe(args.synth_dir, args.meta_path, args.ckpt_path, epochs=args.epochs, progress_file=args.progress_file,
                                     batch_size=args.batch_size, init_checkpoint=args.init_checkpoint,
-                                    training_config=json.loads(args.training_config) if args.training_config else None)
+                                    training_config=json.loads(args.training_config) if args.training_config else None,
+                                    monster_id=args.monster_id, job_id=args.job_id)
     elif args.mode == "exam":
         evaluate_stage4_studio_exam(args.ckpt_path, args.exam_dir, args.out_json)
     elif args.mode in ("infer", "triangulate_video"):
