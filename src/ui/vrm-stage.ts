@@ -13,6 +13,7 @@ import {
   type VRMAnimation,
 } from "@pixiv/three-vrm-animation";
 import { sampleTestPose, TEST_DURATION } from "./vrm-test-motion";
+import { createVrmRenderController } from "./vrm-render-controller";
 
 export type StageSettings = {
   motion: string;
@@ -26,6 +27,9 @@ export type StageStatus = {
   springJoints: number;
   duration: number;
 };
+
+const CAMERA_EPSILON_SQ = 1e-8;
+
 export function createVrmStage(
   host: HTMLDivElement,
   src: string,
@@ -48,6 +52,7 @@ export function createVrmStage(
   scene.add(light);
   const grid = new THREE.GridHelper(10, 40, 0x657080, 0x394250);
   scene.add(grid);
+
   let disposed = false;
   let vrm: VRM | undefined;
   let skeleton: THREE.SkeletonHelper | undefined;
@@ -56,7 +61,6 @@ export function createVrmStage(
   let customClip: THREE.AnimationClip | undefined;
   let duration = TEST_DURATION;
   let time = 0;
-  let playing = true;
   let settings: StageSettings = {
     motion: "walk_cycle_90f.vrma",
     physics: true,
@@ -68,7 +72,97 @@ export function createVrmStage(
   let rootY = 0;
   let rootRotation = 0;
   let loadId = 0;
+  let lastReport = 0;
+  let hasLastCamera = false;
+  const lastCameraPos = new THREE.Vector3();
+  const lastCameraQuat = new THREE.Quaternion();
+  const lastTarget = new THREE.Vector3();
   const wireMaterials: (THREE.Material & { wireframe: boolean })[] = [];
+
+  const applyPose = () => {
+    if (!vrm) return;
+    if (mixer && action) mixer.setTime(time);
+    else {
+      vrm.humanoid.resetNormalizedPose();
+      const pose = sampleTestPose(settings.motion, time);
+      for (const [bone, rotation] of Object.entries(pose.rotations)) {
+        vrm.humanoid
+          .getNormalizedBoneNode(bone as VRMHumanBoneName)
+          ?.rotation.set(...rotation);
+      }
+      vrm.scene.position.y = rootY + pose.lift * height;
+      vrm.scene.rotation.y = rootRotation + pose.turn;
+    }
+  };
+
+  const controller = createVrmRenderController({
+    setLoopActive(active) {
+      host.dataset.renderLoop = active ? "active" : "idle";
+      renderer.setAnimationLoop(active ? renderTick : null);
+    },
+    onRenderFrame({ now, delta, playing, poseDirty }) {
+      if (vrm) {
+        if (playing) {
+          time = (time + delta) % duration;
+          applyPose();
+          // Keep playback in wall-clock time while giving the spring solver bounded steps.
+          const steps = Math.max(1, Math.ceil(delta * 60));
+          for (let step = 0; step < steps; step++) vrm.update(delta / steps);
+        } else if (poseDirty) {
+          applyPose();
+          vrm.update(0);
+        }
+        if ((playing && now - lastReport > 100) || poseDirty) {
+          onTime(time);
+          host.dataset.time = time.toFixed(3);
+          lastReport = now;
+        }
+      }
+      controls.update();
+      const cameraMoving =
+        !hasLastCamera ||
+        camera.position.distanceToSquared(lastCameraPos) > CAMERA_EPSILON_SQ ||
+        controls.target.distanceToSquared(lastTarget) > CAMERA_EPSILON_SQ ||
+        1 - Math.abs(camera.quaternion.dot(lastCameraQuat)) > CAMERA_EPSILON_SQ;
+      lastCameraPos.copy(camera.position);
+      lastCameraQuat.copy(camera.quaternion);
+      lastTarget.copy(controls.target);
+      hasLastCamera = true;
+      renderer.render(scene, camera);
+      host.dataset.renderedFrames = String(controller.renderedFrames + 1);
+      return { cameraMoving };
+    },
+  });
+
+  function renderTick(now: number) {
+    if (disposed) return;
+    controller.tick(now);
+  }
+
+  const onControlStart = () => controller.setCameraInteracting(true);
+  const onControlEnd = () => controller.setCameraInteracting(false);
+  const onControlChange = () => controller.requestRender({ settleFrames: 2 });
+  controls.addEventListener("start", onControlStart);
+  controls.addEventListener("end", onControlEnd);
+  controls.addEventListener("change", onControlChange);
+
+  const onVisibilityChange = () => {
+    controller.setPageVisible(document.visibilityState !== "hidden");
+  };
+  if (typeof document !== "undefined") {
+    controller.setPageVisible(document.visibilityState !== "hidden");
+    document.addEventListener("visibilitychange", onVisibilityChange);
+  }
+
+  let intersectionObserver: IntersectionObserver | undefined;
+  if (typeof IntersectionObserver !== "undefined") {
+    intersectionObserver = new IntersectionObserver((entries) => {
+      const entry = entries[entries.length - 1];
+      if (entry) controller.setInViewport(entry.isIntersecting);
+    });
+    intersectionObserver.observe(host);
+  }
+
   const resetView = () => {
     controls.target.copy(center);
     camera.position.set(
@@ -82,6 +176,8 @@ export function createVrmStage(
     camera.far = height * 100;
     camera.updateProjectionMatrix();
     controls.update();
+    hasLastCamera = false;
+    controller.requestRender({ settleFrames: 2 });
   };
   const status = (phase: StageStatus["phase"], message = "") => {
     if (disposed) return;
@@ -99,9 +195,12 @@ export function createVrmStage(
     renderer.setSize(width, height, false);
     camera.aspect = width / height;
     camera.updateProjectionMatrix();
+    controller.requestRender({ settleFrames: 1 });
   });
   resize.observe(host);
   status("loading");
+  controller.start();
+
   const loader = new GLTFLoader();
   loader.register((parser) => new VRMLoaderPlugin(parser));
   loader
@@ -155,6 +254,7 @@ export function createVrmStage(
       }
       resetView();
       status("ready");
+      controller.requestRender({ poseDirty: true, settleFrames: 2 });
     })
     .catch((error) =>
       status(
@@ -163,49 +263,17 @@ export function createVrmStage(
       ),
     );
 
-  let previous = performance.now();
-  let lastReport = 0;
-  function render(now: number) {
-    if (disposed) return;
-    const delta = Math.min((now - previous) / 1000, 0.1);
-    previous = now;
-    if (vrm) {
-      if (playing) time = (time + delta) % duration;
-      if (mixer && action) mixer.setTime(time);
-      else {
-        vrm.humanoid.resetNormalizedPose();
-        const pose = sampleTestPose(settings.motion, time);
-        for (const [bone, rotation] of Object.entries(pose.rotations)) {
-          vrm.humanoid
-            .getNormalizedBoneNode(bone as VRMHumanBoneName)
-            ?.rotation.set(...rotation);
-        }
-        vrm.scene.position.y = rootY + pose.lift * height;
-        vrm.scene.rotation.y = rootRotation + pose.turn;
-      }
-      // Keep playback in wall-clock time while giving the spring solver bounded steps.
-      if (playing) {
-        const steps = Math.max(1, Math.ceil(delta * 60));
-        for (let step = 0; step < steps; step++) vrm.update(delta / steps);
-      } else vrm.update(0);
-      if (now - lastReport > 100) {
-        onTime(time);
-        host.dataset.time = time.toFixed(3);
-        lastReport = now;
-      }
-    }
-    controls.update();
-    renderer.render(scene, camera);
-  }
-  renderer.setAnimationLoop(render);
-
   return {
     setSettings(next: StageSettings) {
-      if (settings.physics !== next.physics) vrm?.springBoneManager?.reset();
-      if (
+      const physicsChanged = settings.physics !== next.physics;
+      const bonesChanged = settings.bones !== next.bones;
+      const wireframeChanged = settings.wireframe !== next.wireframe;
+      const motionChanged =
         next.motion !== "__custom" &&
-        (settings.motion !== next.motion || customClip)
-      ) {
+        (settings.motion !== next.motion || Boolean(customClip));
+
+      if (physicsChanged) vrm?.springBoneManager?.reset();
+      if (motionChanged) {
         ++loadId;
         mixer?.stopAllAction();
         if (vrm && customClip) mixer?.uncacheClip(customClip);
@@ -225,14 +293,22 @@ export function createVrmStage(
       settings = next;
       if (skeleton) skeleton.visible = next.bones;
       for (const material of wireMaterials) material.wireframe = next.wireframe;
+      if (physicsChanged || bonesChanged || wireframeChanged || motionChanged) {
+        controller.requestRender({
+          poseDirty: physicsChanged || motionChanged,
+          settleFrames: 1,
+        });
+      }
     },
     setPlaying(value: boolean) {
-      playing = value;
+      controller.setPlaying(value);
     },
     seek(value: number) {
       time = Math.max(0, Math.min(duration - 0.001, value));
       onTime(time);
+      host.dataset.time = time.toFixed(3);
       vrm?.springBoneManager?.reset();
+      controller.requestRender({ poseDirty: true, settleFrames: 1 });
     },
     resetView,
     async loadVrma(file: File) {
@@ -265,12 +341,20 @@ export function createVrmStage(
       time = 0;
       vrm.springBoneManager?.reset();
       status("ready");
+      controller.requestRender({ poseDirty: true, settleFrames: 1 });
       return true;
     },
     dispose() {
       disposed = true;
       ++loadId;
-      renderer.setAnimationLoop(null);
+      controller.dispose();
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
+      intersectionObserver?.disconnect();
+      controls.removeEventListener("start", onControlStart);
+      controls.removeEventListener("end", onControlEnd);
+      controls.removeEventListener("change", onControlChange);
       resize.disconnect();
       controls.dispose();
       mixer?.stopAllAction();

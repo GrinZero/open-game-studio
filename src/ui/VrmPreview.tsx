@@ -55,13 +55,13 @@ export function VrmPreview({
     playing,
   });
   useEffect(() => {
-    current.current = {
-      settings: { motion, physics, bones, wireframe },
-      playing,
-    };
+    current.current.settings = { motion, physics, bones, wireframe };
     stageRef.current?.setSettings(current.current.settings);
+  }, [motion, physics, bones, wireframe]);
+  useEffect(() => {
+    current.current.playing = playing;
     stageRef.current?.setPlaying(playing);
-  }, [motion, physics, bones, wireframe, playing]);
+  }, [playing]);
   useEffect(() => {
     let active = true;
     let stage: VrmStage | undefined;

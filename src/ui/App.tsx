@@ -32,10 +32,18 @@ import { ProjectLiveSync } from "./ProjectLiveSync";
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
 } from "react";
+import {
+  applyCanvasNodeChanges,
+  buildAssetLookupIndex,
+  buildLatestRunByInstanceMap,
+  buildTaskMap,
+  reconcileEnrichedNodes,
+} from "./canvas-nodes";
 import {
   ReactFlow,
   Background,
@@ -45,7 +53,6 @@ import {
   Handle,
   NodeResizer,
   Position,
-  applyNodeChanges,
   applyEdgeChanges,
   type NodeProps,
   type Node,
@@ -3507,49 +3514,47 @@ function CanvasBoard({
     [c, patch],
   );
 
-  const enrich = useCallback(
-    () =>
-      c.nodes.map((n) => {
-        const a = s.assets.find((a) => a.id === n.data.assetId);
-        return {
-          ...n,
-          selected: selected.includes(n.id),
-          style:
-            n.width && n.height
-              ? { width: n.width, height: n.height }
-              : undefined,
-          data: {
-            ...n.data,
-            saving,
-            customSize: n.width !== undefined,
-            onResizeStart: beginLayout,
-            onResizeEnd: finishResize,
-            asset: a,
-            revision: a?.revisions.find((r) => r.id === n.data.revisionId),
-            projectId: s.project.id,
-            onRead: () => onNote(n.position, n, true),
-            task: s.tasks?.find((t) => t.id === n.data.taskId),
-            run: s.runs
-              .filter((r) => r.instanceId === n.data.instanceId)
-              .at(-1),
-          },
-        } as Node;
-      }),
-    [
-      c,
-      s.assets,
-      s.runs,
-      s.tasks,
-      s.project.id,
-      selected,
+  const assetIndex = useMemo(() => buildAssetLookupIndex(s.assets), [s.assets]);
+  const taskById = useMemo(() => buildTaskMap(s.tasks), [s.tasks]);
+  const latestRunByInstanceId = useMemo(
+    () => buildLatestRunByInstanceMap(s.runs),
+    [s.runs],
+  );
+  const selectedSet = useMemo(() => new Set(selected), [selected]);
+  const nodeById = useMemo(() => {
+    const map = new Map<string, StudioNode>();
+    for (const n of c.nodes) map.set(n.id, n);
+    return map;
+  }, [c.nodes]);
+
+  const enrichContext = useMemo(
+    () => ({
+      assetIndex,
+      taskById,
+      latestRunByInstanceId,
+      selectedSet,
+      projectId: s.project.id,
+      saving,
+      onResizeStart: beginLayout,
+      onResizeEnd: finishResize,
       onNote,
+    }),
+    [
+      assetIndex,
+      taskById,
+      latestRunByInstanceId,
+      selectedSet,
+      s.project.id,
       saving,
       beginLayout,
       finishResize,
+      onNote,
     ],
   );
 
-  const [nodes, setNodes] = useState<Node[]>(enrich);
+  const [nodes, setNodes] = useState<Node[]>(() =>
+    reconcileEnrichedNodes([], c.nodes, enrichContext),
+  );
   const [edges, setEdges] = useState<Edge[]>(
     c.edges.map((e) => ({
       ...e,
@@ -3566,17 +3571,12 @@ function CanvasBoard({
     })),
   );
   useEffect(() => {
-    if (!dragging.current)
+    if (!dragging.current) {
       setNodes((current) =>
-        enrich().map((node) => ({
-          ...node,
-          // Selection and asset updates must retain React Flow's measurements.
-          // Dropping them hides unchanged nodes until ResizeObserver fires again.
-          measured: current.find((previous) => previous.id === node.id)
-            ?.measured,
-        })),
+        reconcileEnrichedNodes(current, c.nodes, enrichContext),
       );
-  }, [enrich]);
+    }
+  }, [c.nodes, enrichContext]);
 
   const nodeCount = useRef(c.nodes.length);
   useEffect(() => {
@@ -4061,18 +4061,7 @@ function CanvasBoard({
           flow.current = instance;
         }}
         onNodesChange={(changes) =>
-          setNodes((n) =>
-            applyNodeChanges(changes, n).map((node) =>
-              changes.some(
-                (change) =>
-                  change.type === "dimensions" &&
-                  change.id === node.id &&
-                  change.setAttributes,
-              )
-                ? { ...node, data: { ...node.data, customSize: true } }
-                : node,
-            ),
-          )
+          setNodes((n) => applyCanvasNodeChanges(changes, n))
         }
         onEdgesChange={(changes) =>
           setEdges((e) => applyEdgeChanges(changes, e))
@@ -4080,20 +4069,20 @@ function CanvasBoard({
         onNodeClick={(e, n) =>
           onSelect(
             e.shiftKey
-              ? selected.includes(n.id)
+              ? selectedSet.has(n.id)
                 ? selected.filter((id) => id !== n.id)
                 : [...selected, n.id]
               : [n.id],
           )
         }
         onNodeDoubleClick={(_e, n) => {
-          const node = c.nodes.find((x) => x.id === n.id);
+          const node = nodeById.get(n.id);
           if (node?.type === "generation" && node.data.taskId)
             onTask(node.data.taskId);
           else if (
             node?.type === "asset" &&
-            s.assets.find((a) => a.id === node.data.assetId)?.kind ===
-              "document"
+            node.data.assetId &&
+            assetIndex.assetById.get(node.data.assetId)?.kind === "document"
           )
             onResource("document", node.position, node);
           else if (node?.type === "note") onNote(node.position, node, true);
@@ -4135,7 +4124,9 @@ function CanvasBoard({
             setHistory((h) => [...h.slice(-29), before.current]);
             setRedo([]);
           } catch {
-            setNodes(enrich());
+            setNodes((current) =>
+              reconcileEnrichedNodes(current, c.nodes, enrichContext),
+            );
           } finally {
             dragging.current = false;
           }
