@@ -313,6 +313,23 @@ def validate_job_record(
         if not pct_ok:
             errors.append(f"invalid_field:overall_pct:{pct_raw!r}")
 
+    warns_raw = rec.get("warnings")
+    if warns_raw is not None and not isinstance(warns_raw, list):
+        errors.append(f"invalid_field:warnings:expected_list_got_{type(warns_raw).__name__}")
+
+    persist_raw = rec.get("persistence")
+    if persist_raw is not None and not isinstance(persist_raw, dict):
+        errors.append(f"invalid_field:persistence:expected_dict_got_{type(persist_raw).__name__}")
+
+    payload_raw = rec.get("payload")
+    if payload_raw is not None and not isinstance(payload_raw, dict):
+        errors.append(f"invalid_field:payload:expected_dict_got_{type(payload_raw).__name__}")
+
+    for str_field in ("stage", "stage_display", "detail", "eta_str", "worker_boot_id"):
+        sv = rec.get(str_field)
+        if sv is not None and not isinstance(sv, str):
+            errors.append(f"invalid_field:{str_field}:expected_str_got_{type(sv).__name__}")
+
     if errors:
         return None, errors
 
@@ -323,6 +340,8 @@ def validate_job_record(
     normalized["status"] = str(status).strip()
     normalized["attempt"] = att_val
     normalized["seq"] = seq_val
+    if isinstance(warns_raw, list):
+        normalized["warnings"] = [str(w) for w in warns_raw]
     if rec.get("updated_unix") is not None:
         normalized["updated_unix"] = upd_val
     if not isinstance(normalized.get("created_at"), str) or not normalized.get("created_at"):

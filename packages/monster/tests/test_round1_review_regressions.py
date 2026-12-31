@@ -511,8 +511,13 @@ class Round1BlindReviewRegressionTests(unittest.TestCase):
                     mode = cmd[cmd.index("--mode") + 1]
                     if mode == "render_exam":
                         out_dir = Path(cmd[cmd.index("--out_dir") + 1])
-                        out_dir.mkdir(parents=True, exist_ok=True)
-                        (out_dir / "exam_gt.json").write_text(json.dumps({"frames": 96}), encoding="utf-8")
+                        frames_dir = out_dir / "exam_frames"
+                        frames_dir.mkdir(parents=True, exist_ok=True)
+                        (frames_dir / "exam_0000.jpg").write_bytes(b"JPG_RT_0")
+                        (out_dir / "exam_gt.json").write_text(
+                            json.dumps({"frames": [{"frame": 0, "image": "exam_0000.jpg", "bones": {}}]}),
+                            encoding="utf-8",
+                        )
                     elif mode == "exam":
                         out_json = Path(cmd[cmd.index("--out_json") + 1])
                         ex_dir = Path(cmd[cmd.index("--exam_dir") + 1])
@@ -1241,13 +1246,12 @@ class Round1BlindReviewRegressionTests(unittest.TestCase):
             reg_sp.mkdir(parents=True, exist_ok=True)
             fake_sys_path = [str(root / "stdlib")]
             with patch.object(sys, "path", fake_sys_path), \
-                 patch.dict(os.environ, {"MONSTER_PACKAGE_ROOT": str(explicit_pkg)}), \
                  patch.object(
                      self.env_mod,
                      "resolve_venv_site_packages",
                      return_value=[explicit_sp, reg_sp],
                  ):
-                self.env_mod.ensure_resolved_site_packages()
+                self.env_mod.ensure_resolved_site_packages(env={"MONSTER_PACKAGE_ROOT": str(explicit_pkg)})
                 self.assertEqual(fake_sys_path[0], str(explicit_sp))
                 self.assertIn(str(reg_sp), fake_sys_path)
                 self.assertLess(fake_sys_path.index(str(explicit_sp)), fake_sys_path.index(str(reg_sp)))
@@ -1272,10 +1276,12 @@ class Round1BlindReviewRegressionTests(unittest.TestCase):
                 mode = cmd[cmd.index("--mode") + 1]
                 if mode == "render_exam":
                     out_dir = Path(cmd[cmd.index("--out_dir") + 1])
-                    out_dir.mkdir(parents=True, exist_ok=True)
-                    (out_dir / "frame_000.png").write_bytes(b"PNG_GOOD_V1")
+                    frames_dir = out_dir / "exam_frames"
+                    frames_dir.mkdir(parents=True, exist_ok=True)
+                    (frames_dir / "exam_0000.jpg").write_bytes(b"PNG_GOOD_V1")
                     (out_dir / "exam_gt.json").write_text(
-                        json.dumps({"frames": [{"image": "frame_000.png"}]}), encoding="utf-8"
+                        json.dumps({"frames": [{"frame": 0, "image": "exam_0000.jpg", "bones": {}}]}),
+                        encoding="utf-8",
                     )
                 elif mode == "exam":
                     out_json = Path(cmd[cmd.index("--out_json") + 1])
@@ -1301,20 +1307,21 @@ class Round1BlindReviewRegressionTests(unittest.TestCase):
                 rep1 = pr.reexam_existing_monster("wolf_atomic", rerender_exam=True, run_cmd_fn=attempt1_cmd)
                 self.assertTrue(rep1["verification_complete"])
                 self.assertEqual((m_drive / "stage4_reexam_fixed.glb").read_bytes(), b"GLB_V1_GOOD")
-                self.assertEqual((m_work / "studio_exam" / "frame_000.png").read_bytes(), b"PNG_GOOD_V1")
+                self.assertEqual((m_work / "studio_exam" / "exam_frames" / "exam_0000.jpg").read_bytes(), b"PNG_GOOD_V1")
 
                 # Attempt 2: render_exam crashes mid-render -> previous verified frames & exam_gt.json MUST stay intact!
                 def interrupted_render(cmd):
                     mode = cmd[cmd.index("--mode") + 1]
                     if mode == "render_exam":
                         out_dir = Path(cmd[cmd.index("--out_dir") + 1])
-                        out_dir.mkdir(parents=True, exist_ok=True)
-                        (out_dir / "frame_000.png").write_bytes(b"PARTIAL_CORRUPT")
+                        frames_dir = out_dir / "exam_frames"
+                        frames_dir.mkdir(parents=True, exist_ok=True)
+                        (frames_dir / "exam_0000.jpg").write_bytes(b"PARTIAL_CORRUPT")
                         raise RuntimeError("GPU OOM mid-render")
 
                 with self.assertRaises(RuntimeError):
                     pr.reexam_existing_monster("wolf_atomic", rerender_exam=True, run_cmd_fn=interrupted_render)
-                self.assertEqual((m_work / "studio_exam" / "frame_000.png").read_bytes(), b"PNG_GOOD_V1")
+                self.assertEqual((m_work / "studio_exam" / "exam_frames" / "exam_0000.jpg").read_bytes(), b"PNG_GOOD_V1")
 
                 # Attempt 3: bake_ik produces new GLB, but verify_exam_glb produces invalid empty report ->
                 # Drive fixed entry points MUST keep V1's consistent verified bundle!

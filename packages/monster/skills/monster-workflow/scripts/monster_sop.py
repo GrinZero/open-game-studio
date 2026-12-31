@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import importlib
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -71,6 +72,31 @@ def print_usage() -> None:
     )
 
 
+def _enforce_shared_python_selection(args: list[str]) -> int | None:
+    """Enforces the exact same MONSTER_PYTHON resolution rules as run-python.mjs for direct SOP execution (D1 P1 #4)."""
+    from monster_env import resolve_python_environment
+
+    sel = resolve_python_environment(package_root=SCRIPT_DIR.parents[2])
+    if not sel.get("valid"):
+        print(
+            f"[Monster] 显式配置的 MONSTER_PYTHON={sel.get('requested')}（展开路径 {sel.get('executable')}）不存在或不可执行。\n"
+            "请修正或取消设置 MONSTER_PYTHON，或运行只读诊断：monster_sop.py doctor",
+            file=sys.stderr,
+        )
+        return 1
+
+    # If user explicitly configured a valid MONSTER_PYTHON that differs from current interpreter, re-exec under it.
+    if sel.get("source") == "explicit_env" and not os.environ.get("MONSTER_SOP_REEXEC"):
+        target_exe = os.path.abspath(str(sel["executable"]))
+        current_exe = os.path.abspath(sys.executable)
+        if target_exe != current_exe:
+            reexec_env = os.environ.copy()
+            reexec_env["MONSTER_SOP_REEXEC"] = "1"
+            res = subprocess.run([target_exe, str(Path(__file__).resolve()), *args], env=reexec_env)
+            return int(res.returncode)
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if not args or args[0] in ("-h", "--help"):
@@ -82,6 +108,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Unknown SOP command: {cmd!r}\n", file=sys.stderr)
         print_usage()
         return 1
+    if cmd != "doctor":
+        enforced_rc = _enforce_shared_python_selection(args)
+        if enforced_rc is not None:
+            return enforced_rc
     mod = importlib.import_module(DISPATCH_MODULES[cmd])
     return int(mod.main(rest))
 

@@ -231,8 +231,18 @@ class MonsterClient:
         force=False,
         check_safety=True,
     ):
-        """Unified CLI safe shutdown entry (Q3): checks live worker/queue/leases before requesting unassign."""
+        """Unified CLI safe shutdown entry (Q3): checks SOP stage/archive evidence, live worker, queue & leases (fail-closed)."""
+        valid_sop_reasons = ("stage1_candidates_fetched", "final_batch_approved")
         if check_safety and not force:
+            blockers: list[str] = []
+            if str(reason or "").strip() not in valid_sop_reasons:
+                blockers.append(
+                    f"直接关机原因 {reason!r} 不在允许的 SOP 释放节点 {valid_sop_reasons} 内，拒绝关机。"
+                )
+            if stage_gate_verified is not True:
+                blockers.append("缺少已核实的阶段门禁证据（stage_gate_verified!=True），拒绝直接关机。")
+            if archive_verified is not True:
+                blockers.append("缺少已核实的 Drive 产物归档证据（archive_verified!=True），拒绝直接关机。")
             try:
                 hb = self.heartbeat()
             except Exception as exc:
@@ -242,9 +252,11 @@ class MonsterClient:
                     "status": "UNVERIFIED_RETAINED",
                     "termination_state": "unverified",
                     "verified_terminated": False,
-                    "blockers": [f"远端 Worker 失联或心跳失败 ({type(exc).__name__}: {exc})，拒绝关机并保留租约。"],
+                    "blockers": [
+                        *blockers,
+                        f"远端 Worker 失联或心跳失败 ({type(exc).__name__}: {exc})，拒绝关机并保留租约。",
+                    ],
                 }
-            blockers: list[str] = []
             if hb.get("status") == "BUSY":
                 blockers.append(f"远端 Worker 正在执行任务 ({hb.get('current_job')})，禁止直接关机。")
             if hb.get("active_job") or int(hb.get("active_job_count") or 0) > 0:
@@ -254,27 +266,37 @@ class MonsterClient:
             live_boot = str(hb.get("worker_boot_id") or "").strip()
             if expected_boot_id and live_boot and str(expected_boot_id).strip() != live_boot:
                 blockers.append(f"Worker boot_id 不匹配（期望 {expected_boot_id}，实际 {live_boot}），拒绝关机。")
-            # Check local/Drive active session leases for cross-session safety
+            # Check local/Drive active session leases for cross-session safety (fail CLOSED on EIO/corrupt!)
             lease_paths = [REPO_ROOT / "var" / "monster" / "active_sessions.json"]
             if drive_root:
                 lease_paths.append(Path(drive_root).expanduser().resolve() / "runtime" / "active_sessions.json")
             now = time.time()
             ttl_default = float(os.environ.get("MONSTER_LEASE_TTL_SEC", "14400"))
             for lp in lease_paths:
-                if lp.is_file():
-                    try:
-                        ldata = json.loads(lp.read_text(encoding="utf-8"))
-                        for sid_k, sinfo in (ldata.get("sessions") or {}).items():
-                            if not isinstance(sinfo, dict) or sid_k == session_id:
-                                continue
-                            ttl = float(sinfo.get("ttl_sec", ttl_default) or ttl_default)
-                            upd = float(sinfo.get("updated_unix", 0.0) or 0.0)
-                            if ttl > 0 and upd > 0 and (now - upd) > ttl:
-                                continue
-                            if str(sinfo.get("status") or "").upper() in ("ACTIVE", "QUEUED", "SHUTDOWN_UNVERIFIED"):
-                                blockers.append(f"发现其他活跃会话租约 {sid_k} (monster={sinfo.get('monster_id')})，禁止直接关机。")
-                    except Exception:
-                        pass
+                try:
+                    raw_lease = lp.read_text(encoding="utf-8")
+                except FileNotFoundError:
+                    continue
+                except Exception as exc:
+                    blockers.append(f"读取会话租约文件失败 ({lp}): {type(exc).__name__}: {exc}，无法确认无其他会话，拒绝关机。")
+                    continue
+                try:
+                    ldata = json.loads(raw_lease)
+                    if not isinstance(ldata, dict) or not isinstance(ldata.get("sessions"), dict):
+                        blockers.append(f"会话租约文件结构损坏 ({lp})，拒绝关机。")
+                        continue
+                except Exception as exc:
+                    blockers.append(f"解析会话租约 JSON 失败 ({lp}): {type(exc).__name__}: {exc}，拒绝关机。")
+                    continue
+                for sid_k, sinfo in ldata["sessions"].items():
+                    if not isinstance(sinfo, dict) or sid_k == session_id:
+                        continue
+                    ttl = float(sinfo.get("ttl_sec", ttl_default) or ttl_default)
+                    upd = float(sinfo.get("updated_unix", 0.0) or 0.0)
+                    if ttl > 0 and upd > 0 and (now - upd) > ttl:
+                        continue
+                    if str(sinfo.get("status") or "").upper() in ("ACTIVE", "QUEUED", "SHUTDOWN_UNVERIFIED"):
+                        blockers.append(f"发现其他活跃会话租约 {sid_k} (monster={sinfo.get('monster_id')})，禁止直接关机。")
             if blockers:
                 return {
                     "allowed": False,
@@ -618,30 +640,45 @@ def _evaluate_direct_shutdown_dry_run(
     drive_root: str | None = None,
     force: bool = False,
 ) -> dict[str, Any]:
-    """Strictly read-only dry-run check for direct CLI `shutdown --dry-run` (P0 #1: zero RPCs, zero dirs, zero ledger writes)."""
+    """Strictly read-only dry-run check for direct CLI `shutdown --dry-run` (P0 #1 & P0 #5: zero RPCs, fail-closed on lease EIO)."""
+    valid_sop_reasons = ("stage1_candidates_fetched", "final_batch_approved")
     blockers: list[str] = []
+    if str(reason or "").strip() not in valid_sop_reasons:
+        blockers.append(
+            f"直接关机原因 {reason!r} 不在允许的 SOP 释放节点 {valid_sop_reasons} 内，缺少阶段与归档证据。"
+        )
     lease_paths = [REPO_ROOT / "var" / "monster" / "active_sessions.json"]
     if drive_root:
         lease_paths.append(Path(drive_root).expanduser().resolve() / "runtime" / "active_sessions.json")
     now = time.time()
     ttl_default = float(os.environ.get("MONSTER_LEASE_TTL_SEC", "14400"))
     for lp in lease_paths:
-        if lp.is_file():
-            try:
-                ldata = json.loads(lp.read_text(encoding="utf-8"))
-                for sid_k, sinfo in (ldata.get("sessions") or {}).items():
-                    if not isinstance(sinfo, dict) or sid_k == session_id:
-                        continue
-                    ttl = float(sinfo.get("ttl_sec", ttl_default) or ttl_default)
-                    upd = float(sinfo.get("updated_unix", 0.0) or 0.0)
-                    if ttl > 0 and upd > 0 and (now - upd) > ttl:
-                        continue
-                    if str(sinfo.get("status") or "").upper() in ("ACTIVE", "QUEUED", "SHUTDOWN_UNVERIFIED"):
-                        blockers.append(
-                            f"发现其他活跃或未确认会话租约 {sid_k} (monster={sinfo.get('monster_id')})，干跑评估拦截关机。"
-                        )
-            except Exception:
-                pass
+        try:
+            raw_lease = lp.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            continue
+        except Exception as exc:
+            blockers.append(f"读取会话租约文件失败 ({lp}): {type(exc).__name__}: {exc}，干跑评估拦截关机。")
+            continue
+        try:
+            ldata = json.loads(raw_lease)
+            if not isinstance(ldata, dict) or not isinstance(ldata.get("sessions"), dict):
+                blockers.append(f"会话租约文件结构损坏 ({lp})，干跑评估拦截关机。")
+                continue
+        except Exception as exc:
+            blockers.append(f"解析会话租约 JSON 失败 ({lp}): {type(exc).__name__}: {exc}，干跑评估拦截关机。")
+            continue
+        for sid_k, sinfo in ldata["sessions"].items():
+            if not isinstance(sinfo, dict) or sid_k == session_id:
+                continue
+            ttl = float(sinfo.get("ttl_sec", ttl_default) or ttl_default)
+            upd = float(sinfo.get("updated_unix", 0.0) or 0.0)
+            if ttl > 0 and upd > 0 and (now - upd) > ttl:
+                continue
+            if str(sinfo.get("status") or "").upper() in ("ACTIVE", "QUEUED", "SHUTDOWN_UNVERIFIED"):
+                blockers.append(
+                    f"发现其他活跃或未确认会话租约 {sid_k} (monster={sinfo.get('monster_id')})，干跑评估拦截关机。"
+                )
     return {
         "allowed": (len(blockers) == 0) or bool(force),
         "executed": False,

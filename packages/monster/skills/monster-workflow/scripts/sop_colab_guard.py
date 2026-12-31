@@ -77,26 +77,46 @@ def _is_lease_expired(sinfo: dict[str, Any], now_unix: float | None = None) -> b
     return updated > 0.0 and (now - updated) > ttl
 
 
+def load_active_sessions_with_diagnostics(
+    drive_root: Path | str | None = None,
+    *,
+    prune_expired: bool = True,
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    merged: dict[str, dict[str, Any]] = {}
+    errors: list[str] = []
+    now = time.time()
+    for p in _session_registry_paths(drive_root):
+        try:
+            raw = p.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            continue
+        except Exception as exc:
+            errors.append(f"读取会话租约文件失败 ({p}): {type(exc).__name__}: {exc}")
+            continue
+        try:
+            data = json.loads(raw)
+        except Exception as exc:
+            errors.append(f"解析会话租约 JSON 失败 ({p}): {type(exc).__name__}: {exc}")
+            continue
+        if not isinstance(data, dict) or not isinstance(data.get("sessions"), dict):
+            errors.append(f"会话租约文件结构无效 ({p})")
+            continue
+        for sid, sinfo in data["sessions"].items():
+            if isinstance(sinfo, dict):
+                if prune_expired and _is_lease_expired(sinfo, now):
+                    continue
+                if sid not in merged or float(sinfo.get("updated_unix", 0)) > float(merged[sid].get("updated_unix", 0)):
+                    merged[sid] = sinfo
+    return merged, errors
+
+
 def load_active_sessions(
     drive_root: Path | str | None = None,
     *,
     prune_expired: bool = True,
 ) -> dict[str, dict[str, Any]]:
-    merged: dict[str, dict[str, Any]] = {}
-    now = time.time()
-    for p in _session_registry_paths(drive_root):
-        if p.is_file():
-            try:
-                data = json.loads(p.read_text(encoding="utf-8"))
-                for sid, sinfo in data.get("sessions", {}).items():
-                    if isinstance(sinfo, dict):
-                        if prune_expired and _is_lease_expired(sinfo, now):
-                            continue
-                        if sid not in merged or float(sinfo.get("updated_unix", 0)) > float(merged[sid].get("updated_unix", 0)):
-                            merged[sid] = sinfo
-            except Exception:
-                continue
-    return merged
+    sessions, _ = load_active_sessions_with_diagnostics(drive_root, prune_expired=prune_expired)
+    return sessions
 
 
 def save_active_sessions(sessions: dict[str, dict[str, Any]], drive_root: Path | str | None = None) -> list[str]:
@@ -248,8 +268,12 @@ def evaluate_safe_shutdown(
         if worker_status.get("registry_stale"):
             blockers.append("远端 Worker 登记信息已过期，拒绝关机并保留租约")
 
-    # 2. Check cross-session active leases & queued jobs
-    sessions = load_active_sessions(drv)
+    # 2. Check cross-session active leases & queued jobs (fail CLOSED on lease file read/parse EIO!)
+    sessions, lease_errors = load_active_sessions_with_diagnostics(drv)
+    if lease_errors:
+        blockers.append(
+            f"跨会话租约文件读取失败（无法确认无其他活跃会话，拒绝关机）：{'; '.join(lease_errors)}"
+        )
     other_sessions = [
         s for k, s in sessions.items()
         if k != sid and str(s.get("status") or "").upper() in ("ACTIVE", "QUEUED", "SHUTDOWN_UNVERIFIED")

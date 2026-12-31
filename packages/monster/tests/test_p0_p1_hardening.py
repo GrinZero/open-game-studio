@@ -568,8 +568,13 @@ class P0P1MonsterHardeningTests(unittest.TestCase):
                 modes_run.append(mode)
                 if mode == "render_exam":
                     out_dir = Path(cmd[cmd.index("--out_dir") + 1])
-                    out_dir.mkdir(parents=True, exist_ok=True)
-                    (out_dir / "exam_gt.json").write_text(json.dumps({"frames": 96, "rig": "v1"}), encoding="utf-8")
+                    frames_dir = out_dir / "exam_frames"
+                    frames_dir.mkdir(parents=True, exist_ok=True)
+                    (frames_dir / "exam_0000.jpg").write_bytes(b"JPG_FRAME_0")
+                    (out_dir / "exam_gt.json").write_text(
+                        json.dumps({"frames": [{"frame": 0, "image": "exam_0000.jpg", "bones": {}}], "rig": "v1"}),
+                        encoding="utf-8",
+                    )
                 elif mode == "exam":
                     out_json = Path(cmd[cmd.index("--out_json") + 1])
                     exam_dir_arg = Path(cmd[cmd.index("--exam_dir") + 1])
@@ -772,6 +777,7 @@ class P0P1MonsterHardeningTests(unittest.TestCase):
             reg_py = reg / rel_py
             reg_py.parent.mkdir(parents=True, exist_ok=True)
             reg_py.write_text("#!/bin/sh\n", encoding="utf-8")
+            reg_py.chmod(0o755)
 
             # 1. Verified registered runtime picked when current package has no .venv
             env_reg = {"MONSTER_REGISTERED_RUNTIME_ROOT": str(reg)}
@@ -800,6 +806,7 @@ class P0P1MonsterHardeningTests(unittest.TestCase):
             pkg_py = pkg / rel_py
             pkg_py.parent.mkdir(parents=True, exist_ok=True)
             pkg_py.write_text("#!/bin/sh\n", encoding="utf-8")
+            pkg_py.chmod(0o755)
             py_sel2 = self.env_mod.resolve_python_environment(package_root=pkg, env=env_reg, home=root)
             self.assertEqual(py_sel2["source"], "package_venv")
             self.assertEqual(Path(py_sel2["executable"]).resolve(), pkg_py.resolve())

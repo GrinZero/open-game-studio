@@ -223,16 +223,30 @@ class ColabMonitorRegressionTests(unittest.TestCase):
                 if "--mode" in cmd:
                     mode = cmd[cmd.index("--mode") + 1]
                     if mode == "render_exam":
-                        (m_work / "studio_exam" / "exam_gt.json").write_text("{}", encoding="utf-8")
+                        out_dir = Path(cmd[cmd.index("--out_dir") + 1])
+                        frames_dir = out_dir / "exam_frames"
+                        frames_dir.mkdir(parents=True, exist_ok=True)
+                        (frames_dir / "exam_0000.jpg").write_bytes(b"JPG_FRAME_0")
+                        (out_dir / "exam_gt.json").write_text(
+                            json.dumps({"frames": [{"frame": 0, "image": "exam_0000.jpg", "bones": {}}]}),
+                            encoding="utf-8",
+                        )
                     elif mode == "exam":
-                        (m_drive / "exam_report.json").write_text(
+                        out_json = Path(cmd[cmd.index("--out_json") + 1])
+                        ex_dir = Path(cmd[cmd.index("--exam_dir") + 1])
+                        out_json.parent.mkdir(parents=True, exist_ok=True)
+                        out_json.write_text(
                             json.dumps({"exam_passed": True, "mpjre_deg": 2.1}), encoding="utf-8"
                         )
-                        (m_work / "studio_exam" / "exam_pred_traj.json").write_text("{}", encoding="utf-8")
+                        (ex_dir / "exam_pred_traj.json").write_text("{}", encoding="utf-8")
                     elif mode == "bake_ik":
-                        (m_drive / "stage4_reexam_fixed.glb").write_bytes(b"glb")
+                        out_glb = Path(cmd[cmd.index("--out_glb") + 1])
+                        out_glb.parent.mkdir(parents=True, exist_ok=True)
+                        out_glb.write_bytes(b"glb")
                     elif mode == "verify_exam_glb":
-                        (m_drive / "exam_glb_roundtrip_report.json").write_text(
+                        out_rep = Path(cmd[cmd.index("--out_report") + 1])
+                        out_rep.parent.mkdir(parents=True, exist_ok=True)
+                        out_rep.write_text(
                             json.dumps(
                                 {
                                     "glb_roundtrip_verified": True,

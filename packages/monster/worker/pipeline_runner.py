@@ -441,12 +441,64 @@ def _resolve_step_artifact(
 def _atomic_copy_file(src: Path, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(f".{dst.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
-    shutil.copy2(src, tmp)
-    tmp.replace(dst)
+    try:
+        shutil.copy2(src, tmp)
+        with open(tmp, "rb") as fh:
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        tmp.replace(dst)
+    except BaseException:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_write_json_file(dst: Path, data: dict[str, Any]) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
+    try:
+        payload = json.dumps(data, indent=2, ensure_ascii=False)
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        tmp.replace(dst)
+    except BaseException:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _resolve_exam_frame_relpath(raw_val: str) -> str | None:
+    """Normalizes an exam_gt frame image reference to production `exam_frames/<image>` relative path (New P0)."""
+    cleaned = raw_val.strip().replace("\\", "/")
+    if not cleaned:
+        return None
+    p = Path(cleaned)
+    if p.is_absolute() or ".." in p.parts:
+        return None
+    if cleaned.startswith("exam_frames/"):
+        norm = cleaned
+    else:
+        norm = f"exam_frames/{cleaned.lstrip('./')}"
+    if ".." in Path(norm).parts:
+        return None
+    return norm
 
 
 def _collect_exam_frame_hashes(frames_root: Path, exam_gt_path: Path) -> tuple[bool, dict[str, str], list[str]]:
-    """Validates exam_gt.json and computes SHA-256 hashes for all referenced/rendered exam frame files (P1 #5)."""
+    """Validates exam_gt.json and computes SHA-256 hashes for ALL production `exam_frames/<image>` files (New P0 / P1 #5)."""
     issues: list[str] = []
     if not exam_gt_path.is_file() or exam_gt_path.stat().st_size <= 0:
         return False, {}, ["exam_gt_missing"]
@@ -457,34 +509,132 @@ def _collect_exam_frame_hashes(frames_root: Path, exam_gt_path: Path) -> tuple[b
     if not isinstance(gt_obj, dict):
         return False, {}, ["exam_gt_not_object"]
 
-    referenced_files: list[str] = []
     frames_list = gt_obj.get("frames")
-    if isinstance(frames_list, list):
-        for entry in frames_list:
-            if not isinstance(entry, dict):
-                continue
-            for key in ("image", "image_path", "frame_image", "filename", "file"):
-                val = entry.get(key)
-                if isinstance(val, str) and val.strip():
-                    referenced_files.append(val.strip())
+    if not isinstance(frames_list, list) or len(frames_list) == 0:
+        return False, {}, ["exam_gt_frames_missing_or_empty"]
+
+    referenced_rels: list[str] = []
+    for idx, entry in enumerate(frames_list):
+        if not isinstance(entry, dict):
+            issues.append(f"invalid_frame_entry:{idx}")
+            continue
+        raw_img = None
+        for key in ("image", "image_path", "frame_image", "filename", "file"):
+            val = entry.get(key)
+            if isinstance(val, str) and val.strip():
+                raw_img = val.strip()
+                break
+        if not raw_img:
+            issues.append(f"missing_frame_image_field:{idx}")
+            continue
+        rel = _resolve_exam_frame_relpath(raw_img)
+        if not rel:
+            issues.append(f"invalid_frame_image_path:{raw_img}")
+            continue
+        referenced_rels.append(rel)
+
+    if not referenced_rels:
+        return False, {}, issues or ["exam_gt_no_frame_images"]
 
     hashes: dict[str, str] = {}
-    if referenced_files:
-        for rel in sorted(set(referenced_files)):
-            fp = (frames_root / rel) if not Path(rel).is_absolute() else Path(rel)
-            if not fp.is_file() or fp.stat().st_size <= 0:
-                issues.append(f"missing_exam_frame:{rel}")
-            else:
-                sha = _file_sha256(fp)
-                if sha:
-                    hashes[rel] = sha
-    else:
-        for img in sorted(p for p in frames_root.iterdir() if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png")):
-            sha = _file_sha256(img)
-            if sha:
-                hashes[img.name] = sha
+    root_resolved = frames_root.resolve()
+    for rel in sorted(set(referenced_rels)):
+        fp = (frames_root / rel).resolve()
+        try:
+            fp.relative_to(root_resolved)
+        except ValueError:
+            issues.append(f"frame_path_escape:{rel}")
+            continue
+        if not fp.is_file() or fp.stat().st_size <= 0:
+            issues.append(f"missing_exam_frame:{rel}")
+            continue
+        sha = _file_sha256(fp)
+        if not sha:
+            issues.append(f"unreadable_exam_frame:{rel}")
+            continue
+        hashes[rel] = sha
 
-    return len(issues) == 0, hashes, issues
+    if len(hashes) == 0:
+        issues.append("exam_frames_hashes_empty")
+    return (len(issues) == 0 and len(hashes) == len(set(referenced_rels)) and len(hashes) > 0), hashes, issues
+
+
+def load_latest_verified_reexam_bundle(monster_drive: Path) -> dict[str, Any]:
+    """Reads the single atomic verified re-exam version pointer and validates full bundle consistency (P1 #5)."""
+    pointer_path = monster_drive / "latest_verified_reexam.json"
+    if not pointer_path.is_file():
+        return {
+            "ok": False,
+            "error": "latest_verified_reexam_pointer_missing",
+            "pointer_path": str(pointer_path),
+            "attempt_id": None,
+            "legacy_fixed_mirror_consistent": False,
+        }
+    try:
+        ptr = json.loads(pointer_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return {
+            "ok": False,
+            "error": f"latest_verified_reexam_pointer_corrupt:{type(exc).__name__}",
+            "pointer_path": str(pointer_path),
+            "attempt_id": None,
+            "legacy_fixed_mirror_consistent": False,
+        }
+    if not isinstance(ptr, dict) or ptr.get("schema") != "monster-verified-reexam-pointer-v1":
+        return {
+            "ok": False,
+            "error": "latest_verified_reexam_pointer_invalid_schema",
+            "pointer_path": str(pointer_path),
+            "attempt_id": None,
+            "legacy_fixed_mirror_consistent": False,
+        }
+    artifacts = ptr.get("artifacts")
+    if not isinstance(artifacts, dict):
+        return {
+            "ok": False,
+            "error": "latest_verified_reexam_pointer_missing_artifacts",
+            "pointer_path": str(pointer_path),
+            "attempt_id": ptr.get("attempt_id"),
+            "legacy_fixed_mirror_consistent": False,
+        }
+
+    verified_paths: dict[str, str] = {}
+    mismatches: list[str] = []
+    for key in ("exam_report", "reexam_glb", "roundtrip_report", "attempt_manifest"):
+        meta = artifacts.get(key)
+        if not isinstance(meta, dict) or not meta.get("path") or not meta.get("sha256"):
+            mismatches.append(f"pointer_missing:{key}")
+            continue
+        p = Path(str(meta["path"]))
+        if not p.is_file() or _file_sha256(p) != str(meta["sha256"]):
+            mismatches.append(f"artifact_hash_mismatch:{key}")
+            continue
+        verified_paths[key] = str(p)
+
+    # Check whether the 3 legacy fixed entry files match the atomic pointer (detect mid-mirror partial writes!).
+    fixed_map = {
+        "exam_report": monster_drive / "exam_report.json",
+        "reexam_glb": monster_drive / "stage4_reexam_fixed.glb",
+        "roundtrip_report": monster_drive / "exam_glb_roundtrip_report.json",
+    }
+    legacy_consistent = True
+    for key, fp in fixed_map.items():
+        expected_sha = (artifacts.get(key) or {}).get("sha256")
+        if not fp.is_file() or not expected_sha or _file_sha256(fp) != str(expected_sha):
+            legacy_consistent = False
+            break
+
+    return {
+        "ok": len(mismatches) == 0,
+        "error": None if not mismatches else ";".join(mismatches),
+        "pointer_path": str(pointer_path),
+        "attempt_id": ptr.get("attempt_id"),
+        "attempt_dir": ptr.get("attempt_dir"),
+        "published_unix": ptr.get("published_unix"),
+        "artifacts": verified_paths,
+        "legacy_fixed_mirror_consistent": legacy_consistent,
+        "pointer": ptr,
+    }
 
 
 def _validate_roundtrip_report_strict(
@@ -679,12 +829,13 @@ def reexam_existing_monster(
                 saved_frame_hashes = saved_manifest.get("frame_files_sha256") or {}
                 saved_frames_dir = Path(saved_manifest["exam_frames_dir"]) if saved_manifest.get("exam_frames_dir") else exam_dir
                 candidate_gt = saved_frames_dir / "exam_gt.json"
-                if saved_key == expected_input_key and saved_gt_sha and candidate_gt.is_file():
+                if saved_key == expected_input_key and saved_gt_sha and isinstance(saved_frame_hashes, dict) and len(saved_frame_hashes) > 0 and candidate_gt.is_file():
                     cur_gt_sha = _file_sha256(candidate_gt)
                     frames_ok, cur_frame_hashes, _ = _collect_exam_frame_hashes(saved_frames_dir, candidate_gt)
                     if (
                         cur_gt_sha == saved_gt_sha
                         and frames_ok
+                        and set(cur_frame_hashes.keys()) == set(saved_frame_hashes.keys())
                         and all(cur_frame_hashes.get(k) == v for k, v in saved_frame_hashes.items())
                     ):
                         can_reuse_exam_frames = True
@@ -774,6 +925,69 @@ def reexam_existing_monster(
         else:
             exam_gt_verified = False
             reuse_reason = "render_exam_no_output"
+
+    # New P0: Fail fast immediately if exam frames/GT validation failed — NEVER fall back to stale studio_exam!
+    if not exam_gt_verified:
+        missing_fail = ["exam_gt", "exam_frames", "exam_report", "exam_pred_traj", "reexam_glb", "roundtrip_report"]
+        fail_artifacts = {
+            "exam_gt": {
+                "path": str(active_exam_gt_path),
+                "sha256": None,
+                "verified_this_attempt": False,
+                "reused": False,
+                "source": reuse_reason,
+            },
+            "exam_report": {"path": str(exam_report_path), "attempt_path": str(attempt_exam_report), "sha256": None, "verified_this_attempt": False, "source": "skipped_exam_frames_unverified"},
+            "exam_pred_traj": {"path": str(pred_traj_legacy_path), "attempt_path": str(attempt_pred_traj), "sha256": None, "verified_this_attempt": False, "source": "skipped_exam_frames_unverified"},
+            "reexam_glb": {"path": str(reexam_glb_path), "attempt_path": str(attempt_reexam_glb), "sha256": None, "verified_this_attempt": False, "source": "skipped_exam_frames_unverified"},
+            "roundtrip_report": {"path": str(roundtrip_report_path), "attempt_path": str(attempt_roundtrip_report), "sha256": None, "verified_this_attempt": False, "roundtrip_passed": None, "source": "skipped_exam_frames_unverified"},
+        }
+        fail_manifest = {
+            "schema": "monster-reexam-attempt-manifest-v2",
+            "attempt_id": attempt_id,
+            "monster_id": monster_id,
+            "attempt_dir": str(attempt_dir),
+            "created_unix": time.time(),
+            "reused_exam_frames": False,
+            "reuse_reason": reuse_reason,
+            "published_to_drive": False,
+            "fingerprints": fingerprints,
+            "artifacts": fail_artifacts,
+            "execution_status": "failed",
+            "verification_complete": False,
+            "missing_or_unverified": missing_fail,
+            "roundtrip_passed": None,
+            "quality_gate_passed": False,
+            "review_status": "pending",
+            "user_decision": "pending",
+        }
+        manifest_file = attempt_dir / "attempt_manifest.json"
+        _atomic_write_json_file(manifest_file, fail_manifest)
+        _atomic_write_json_file(exam_dir / "latest_reexam_manifest.json", fail_manifest)
+        drive_attempt_manifest = monster_drive / "reexam_attempts" / attempt_id / "attempt_manifest.json"
+        try:
+            _atomic_write_json_file(drive_attempt_manifest, fail_manifest)
+        except OSError:
+            pass
+        return {
+            "exam_passed": False,
+            "attempt_id": attempt_id,
+            "attempt_dir": str(attempt_dir),
+            "attempt_manifest_path": str(manifest_file),
+            "drive_attempt_manifest_path": str(drive_attempt_manifest),
+            "reused_exam_frames": False,
+            "reuse_reason": reuse_reason,
+            "published_to_drive": False,
+            "fingerprints": fingerprints,
+            "artifacts": fail_artifacts,
+            "execution_status": "failed",
+            "verification_complete": False,
+            "missing_or_unverified": missing_fail,
+            "roundtrip_passed": None,
+            "quality_gate_passed": False,
+            "review_status": "pending",
+            "user_decision": "pending",
+        }
 
     _emit("reexam_inference", "快速复考推理", f"正在对 {monster_id} 执行 96 帧双视图姿态推理与骨骼误差评估...", 45.0, "推理中")
     before_exam_report = _snapshot_file_state(exam_report_path)
@@ -927,16 +1141,13 @@ def reexam_existing_monster(
     else:
         quality_gate_passed = True
 
-    # P1 #5: Atomically publish fixed Drive entry points ONLY when ALL artifacts of this attempt are verified!
+    # P1 #5: Stage the complete verified bundle inside Drive per-attempt dir FIRST, then publish atomically
+    # via a SINGLE version pointer (`latest_verified_reexam.json`) + rollback-protected legacy compat mirrors!
     published_to_drive = False
-    if verification_complete:
-        if attempt_exam_report.is_file():
-            _atomic_copy_file(attempt_exam_report, exam_report_path)
-        if attempt_reexam_glb.is_file():
-            _atomic_copy_file(attempt_reexam_glb, reexam_glb_path)
-        if attempt_roundtrip_report.is_file():
-            _atomic_copy_file(attempt_roundtrip_report, roundtrip_report_path)
-        published_to_drive = True
+    publish_error: str | None = None
+    drive_attempt_dir = monster_drive / "reexam_attempts" / attempt_id
+    drive_attempt_manifest = drive_attempt_dir / "attempt_manifest.json"
+    pointer_path = monster_drive / "latest_verified_reexam.json"
 
     artifacts_manifest = {
         "exam_gt": {
@@ -982,10 +1193,11 @@ def reexam_existing_monster(
         "attempt_id": attempt_id,
         "monster_id": monster_id,
         "attempt_dir": str(attempt_dir),
+        "drive_attempt_dir": str(drive_attempt_dir),
         "created_unix": time.time(),
         "reused_exam_frames": can_reuse_exam_frames,
         "reuse_reason": reuse_reason,
-        "published_to_drive": published_to_drive,
+        "published_to_drive": False,
         "fingerprints": fingerprints,
         "artifacts": artifacts_manifest,
         "execution_status": execution_status,
@@ -996,27 +1208,105 @@ def reexam_existing_monster(
         "review_status": "pending",
         "user_decision": "pending",
     }
-    manifest_json = json.dumps(attempt_manifest, indent=2, ensure_ascii=False)
     manifest_file = attempt_dir / "attempt_manifest.json"
-    manifest_file.write_text(manifest_json, encoding="utf-8")
-    (exam_dir / "latest_reexam_manifest.json").write_text(manifest_json, encoding="utf-8")
-    # Also persist attempt manifest on Drive under per-attempt archive (without clobbering fixed entry points on failure!)
-    drive_attempt_manifest = monster_drive / "reexam_attempts" / attempt_id / "attempt_manifest.json"
-    try:
-        drive_attempt_manifest.parent.mkdir(parents=True, exist_ok=True)
-        drive_attempt_manifest.write_text(manifest_json, encoding="utf-8")
-    except OSError:
-        pass
+    _atomic_write_json_file(manifest_file, attempt_manifest)
+    _atomic_write_json_file(exam_dir / "latest_reexam_manifest.json", attempt_manifest)
+
+    if verification_complete:
+        prev_bundle = load_latest_verified_reexam_bundle(monster_drive)
+        drive_attempt_report = drive_attempt_dir / "exam_report.json"
+        drive_attempt_glb = drive_attempt_dir / "stage4_reexam_fixed.glb"
+        drive_attempt_rt = drive_attempt_dir / "exam_glb_roundtrip_report.json"
+        mirrored_keys: list[str] = []
+        try:
+            # Step 1: Populate complete immutable per-attempt bundle on Drive and verify hashes.
+            _atomic_copy_file(attempt_exam_report, drive_attempt_report)
+            _atomic_copy_file(attempt_reexam_glb, drive_attempt_glb)
+            _atomic_copy_file(attempt_roundtrip_report, drive_attempt_rt)
+            _atomic_write_json_file(drive_attempt_manifest, {**attempt_manifest, "published_to_drive": True})
+            drive_manifest_sha = _file_sha256(drive_attempt_manifest)
+            if (
+                _file_sha256(drive_attempt_report) != exam_report_sha
+                or _file_sha256(drive_attempt_glb) != reexam_glb_sha
+                or _file_sha256(drive_attempt_rt) != roundtrip_sha
+                or not drive_manifest_sha
+            ):
+                raise OSError("Drive attempt bundle hash verification mismatch after copy")
+
+            # Step 2: Update legacy fixed compat files with transactional rollback from previous verified bundle!
+            compat_pairs = [
+                ("exam_report", drive_attempt_report, exam_report_path),
+                ("reexam_glb", drive_attempt_glb, reexam_glb_path),
+                ("roundtrip_report", drive_attempt_rt, roundtrip_report_path),
+            ]
+            for ckey, src_p, dst_p in compat_pairs:
+                _atomic_copy_file(src_p, dst_p)
+                mirrored_keys.append(ckey)
+
+            # Step 3: Atomically switch the SINGLE Drive version pointer (`latest_verified_reexam.json`).
+            pointer_payload = {
+                "schema": "monster-verified-reexam-pointer-v1",
+                "monster_id": monster_id,
+                "attempt_id": attempt_id,
+                "attempt_dir": str(drive_attempt_dir),
+                "published_unix": time.time(),
+                "artifacts": {
+                    "exam_report": {"path": str(drive_attempt_report), "sha256": exam_report_sha},
+                    "reexam_glb": {"path": str(drive_attempt_glb), "sha256": reexam_glb_sha},
+                    "roundtrip_report": {"path": str(drive_attempt_rt), "sha256": roundtrip_sha},
+                    "attempt_manifest": {"path": str(drive_attempt_manifest), "sha256": drive_manifest_sha},
+                },
+            }
+            _atomic_write_json_file(pointer_path, pointer_payload)
+            published_to_drive = True
+        except OSError as exc:
+            publish_error = f"{type(exc).__name__}: {exc}"
+            published_to_drive = False
+            # Roll back any already-mirrored legacy fixed files from previous verified bundle so fixed files NEVER mix!
+            prev_artifacts = prev_bundle.get("artifacts") if prev_bundle.get("ok") else {}
+            fixed_dsts = {
+                "exam_report": exam_report_path,
+                "reexam_glb": reexam_glb_path,
+                "roundtrip_report": roundtrip_report_path,
+            }
+            for mkey in mirrored_keys:
+                prev_src = prev_artifacts.get(mkey)
+                if prev_src and Path(prev_src).is_file():
+                    try:
+                        _atomic_copy_file(Path(prev_src), fixed_dsts[mkey])
+                    except OSError:
+                        pass
+            try:
+                _atomic_write_json_file(
+                    drive_attempt_manifest,
+                    {**attempt_manifest, "published_to_drive": False, "publish_error": publish_error},
+                )
+            except OSError:
+                pass
+    else:
+        try:
+            _atomic_write_json_file(drive_attempt_manifest, attempt_manifest)
+        except OSError:
+            pass
+
+    attempt_manifest["published_to_drive"] = published_to_drive
+    if publish_error:
+        attempt_manifest["publish_error"] = publish_error
+    _atomic_write_json_file(manifest_file, attempt_manifest)
+    _atomic_write_json_file(exam_dir / "latest_reexam_manifest.json", attempt_manifest)
 
     return {
         **base_report,
         "attempt_id": attempt_id,
         "attempt_dir": str(attempt_dir),
+        "drive_attempt_dir": str(drive_attempt_dir),
         "attempt_manifest_path": str(manifest_file),
         "drive_attempt_manifest_path": str(drive_attempt_manifest),
+        "latest_verified_reexam_path": str(pointer_path),
         "reused_exam_frames": can_reuse_exam_frames,
         "reuse_reason": reuse_reason,
         "published_to_drive": published_to_drive,
+        "publish_error": publish_error,
         "fingerprints": fingerprints,
         "artifacts": artifacts_manifest,
         "execution_status": execution_status,
@@ -1391,28 +1681,98 @@ def submit_minimax_h3_comfy_job(
         filename_prefix=f"monster_h3/{job_tag}",
     )
 
+    def _mutate_comfy_registry(updater) -> None:
+        comfy_reg_path = os.environ.get("MONSTER_COMFY_PROMPT_REGISTRY")
+        if not comfy_reg_path:
+            return
+        reg_p = Path(comfy_reg_path)
+        reg_p.parent.mkdir(parents=True, exist_ok=True)
+        existing_reg = json.loads(reg_p.read_text(encoding="utf-8")) if reg_p.is_file() else {"prompts": []}
+        if not isinstance(existing_reg, dict):
+            existing_reg = {"prompts": []}
+        prompts_list = list(existing_reg.get("prompts") or [])
+        updater(prompts_list)
+        _atomic_write_json_file(
+            reg_p,
+            {
+                "job_id": os.environ.get("MONSTER_ACTIVE_JOB_ID", ""),
+                "prompts": prompts_list,
+                "updated_unix": time.time(),
+            },
+        )
+
     client_id = f"monster-h3-{job_tag}"
-    resp = requests.post(
-        f"{COMFY_URL}/prompt",
-        json={"prompt": graph, "client_id": client_id},
-        timeout=30,
-    )
+    # P0 #7: Reliably register client_id + status="submitting" BEFORE POST /prompt (NEVER swallow write failures!).
+    try:
+        _mutate_comfy_registry(
+            lambda plist: plist.append(
+                {
+                    "prompt_id": None,
+                    "client_id": client_id,
+                    "comfy_url": COMFY_URL,
+                    "job_id": os.environ.get("MONSTER_ACTIVE_JOB_ID", ""),
+                    "monster_id": os.environ.get("MONSTER_ACTIVE_MONSTER_ID", ""),
+                    "status": "submitting",
+                    "submitted_unix": time.time(),
+                }
+            )
+        )
+    except Exception as exc:
+        raise RuntimeError(f"Failed to register ComfyUI prompt ownership before POST /prompt: {exc}") from exc
+
+    try:
+        resp = requests.post(
+            f"{COMFY_URL}/prompt",
+            json={"prompt": graph, "client_id": client_id},
+            timeout=30,
+        )
+    except Exception:
+        try:
+            def _mark_uncertain(plist):
+                for item in reversed(plist):
+                    if isinstance(item, dict) and item.get("client_id") == client_id:
+                        item["status"] = "submit_uncertain"
+                        break
+            _mutate_comfy_registry(_mark_uncertain)
+        except Exception:
+            pass
+        raise
+
     if not resp.ok:
+        try:
+            def _mark_http_err(plist):
+                for item in reversed(plist):
+                    if isinstance(item, dict) and item.get("client_id") == client_id:
+                        item["status"] = "failed"
+                        break
+            _mutate_comfy_registry(_mark_http_err)
+        except Exception:
+            pass
         raise RuntimeError(f"ComfyUI /prompt HTTP {resp.status_code}: {resp.text[:2000]}")
     resp_json = resp.json()
     if resp_json.get("node_errors") or "prompt_id" not in resp_json:
+        try:
+            def _mark_graph_err(plist):
+                for item in reversed(plist):
+                    if isinstance(item, dict) and item.get("client_id") == client_id:
+                        item["status"] = "failed"
+                        break
+            _mutate_comfy_registry(_mark_graph_err)
+        except Exception:
+            pass
         raise RuntimeError(f"ComfyUI graph error: {json.dumps(resp_json, ensure_ascii=False)}")
 
     prompt_id = resp_json["prompt_id"]
-    # P0 #7: Register independent ComfyUI prompt ownership for verifiable cancellation!
-    comfy_reg_path = os.environ.get("MONSTER_COMFY_PROMPT_REGISTRY")
-    if comfy_reg_path:
-        try:
-            reg_p = Path(comfy_reg_path)
-            reg_p.parent.mkdir(parents=True, exist_ok=True)
-            existing_reg = json.loads(reg_p.read_text(encoding="utf-8")) if reg_p.is_file() else {"prompts": []}
-            prompts_list = list(existing_reg.get("prompts") or [])
-            prompts_list.append({
+    # Atomically bind prompt_id to the pre-registered client_id entry (never swallow write failures!).
+    def _bind_prompt_id(plist):
+        for item in reversed(plist):
+            if isinstance(item, dict) and item.get("client_id") == client_id:
+                item["prompt_id"] = prompt_id
+                item["status"] = "running"
+                item["prompt_bound_unix"] = time.time()
+                return
+        plist.append(
+            {
                 "prompt_id": prompt_id,
                 "client_id": client_id,
                 "comfy_url": COMFY_URL,
@@ -1420,10 +1780,10 @@ def submit_minimax_h3_comfy_job(
                 "monster_id": os.environ.get("MONSTER_ACTIVE_MONSTER_ID", ""),
                 "status": "running",
                 "submitted_unix": time.time(),
-            })
-            reg_p.write_text(json.dumps({"prompts": prompts_list}, indent=2, ensure_ascii=False), encoding="utf-8")
-        except Exception:
-            pass
+            }
+        )
+
+    _mutate_comfy_registry(_bind_prompt_id)
     print(
         f"[Stage 5 MiniMax H3] Submitted prompt_id={prompt_id} "
         f"({width}x{height}, 124 frames, 8-step Turbo, profile={active_profile}, loop_lock={loop_lock}, seed={seed})"

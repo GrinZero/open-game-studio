@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { accessSync, constants as fsConstants, existsSync, readFileSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,15 +17,30 @@ function expandHomePath(raw, homeDir = os.homedir()) {
   return raw;
 }
 
+function isExecutableFile(targetPath) {
+  if (!targetPath) return false;
+  try {
+    const st = statSync(targetPath);
+    if (!st.isFile()) return false;
+    if (process.platform !== "win32") {
+      accessSync(targetPath, fsConstants.X_OK);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function findOnPath(cmd, env = process.env) {
   if (!cmd) return null;
   if (cmd.includes("/") || cmd.includes("\\") || path.isAbsolute(cmd)) {
-    return existsSync(cmd) ? path.resolve(cmd) : null;
+    const absPath = path.resolve(cmd);
+    return isExecutableFile(absPath) ? absPath : null;
   }
   const pathDirs = (env.PATH || "").split(path.delimiter).filter(Boolean);
   for (const dir of pathDirs) {
     const cand = path.join(dir, cmd);
-    if (existsSync(cand)) return cand;
+    if (isExecutableFile(cand)) return cand;
   }
   return null;
 }
@@ -64,7 +79,7 @@ export function resolvePythonSelection(env = process.env, packageRoot = root, ho
   if (explicitPkgRoot) {
     const resolvedExplicitRoot = path.resolve(expandHomePath(explicitPkgRoot, homeDir));
     const explicitVenvPy = path.join(resolvedExplicitRoot, relVenvBin);
-    if (isVerifiedMonsterPackage(resolvedExplicitRoot) && existsSync(explicitVenvPy)) {
+    if (isVerifiedMonsterPackage(resolvedExplicitRoot) && isExecutableFile(explicitVenvPy)) {
       return {
         executable: explicitVenvPy,
         requested: null,
@@ -77,7 +92,7 @@ export function resolvePythonSelection(env = process.env, packageRoot = root, ho
 
   // 2. Current package environment (<packageRoot>/.venv)
   const localVenvPy = path.join(packageRoot, relVenvBin);
-  if (existsSync(localVenvPy)) {
+  if (isExecutableFile(localVenvPy)) {
     return { executable: localVenvPy, requested: null, source: "package_venv", valid: true, packageRoot };
   }
 
@@ -86,7 +101,7 @@ export function resolvePythonSelection(env = process.env, packageRoot = root, ho
     ? path.resolve(expandHomePath(env.MONSTER_REGISTERED_RUNTIME_ROOT.trim(), homeDir))
     : path.join(homeDir, ".local", "share", "codex-integrations", "game-studio-local", "runtime", "packages", "monster");
   const regVenvPy = path.join(regRoot, relVenvBin);
-  if (isVerifiedMonsterPackage(regRoot) && existsSync(regVenvPy)) {
+  if (isVerifiedMonsterPackage(regRoot) && isExecutableFile(regVenvPy)) {
     return { executable: regVenvPy, requested: null, source: "registered_runtime_venv", valid: true, packageRoot };
   }
 

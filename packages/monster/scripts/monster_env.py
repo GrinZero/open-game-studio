@@ -47,8 +47,25 @@ def _venv_python_rel() -> str:
 def _expand_path(raw: str, home: Path | None = None) -> Path:
     if raw.startswith("~") and home is not None:
         tail = raw[1:].lstrip("/\\")
-        return (Path(home) / tail).resolve() if tail else Path(home).resolve()
-    return Path(raw).expanduser()
+        return Path(os.path.abspath(str(Path(home) / tail))) if tail else Path(os.path.abspath(str(home)))
+    return Path(os.path.abspath(os.path.expanduser(raw)))
+
+
+def _is_executable_file(path: Path) -> bool:
+    """Checks that path exists, is a regular file (NOT a directory), and is executable (D1 P1 #4)."""
+    try:
+        if not path.is_file():
+            return False
+        if os.name != "nt" and not os.access(path, os.X_OK):
+            return False
+        return True
+    except OSError:
+        return False
+
+
+def _preserve_venv_entry_path(path: Path) -> str:
+    """Normalizes path without dereferencing venv python symlinks to system binary (D1 P1 #4)."""
+    return os.path.abspath(str(path))
 
 
 def _is_verified_monster_package(root: Path) -> bool:
@@ -86,18 +103,23 @@ def resolve_python_environment(
     candidates_checked: list[dict[str, Any]] = []
     warnings: list[str] = []
 
-    # 1. Explicit MONSTER_PYTHON (strict: missing explicit path is surfaced, never silently ignored!)
+    # 1. Explicit MONSTER_PYTHON (strict: missing, directory, or non-executable path fails closed!)
     explicit_py = str(environ.get("MONSTER_PYTHON") or "").strip()
     if explicit_py:
+        has_path_sep = os.sep in explicit_py or explicit_py.startswith("~") or "/" in explicit_py or "\\" in explicit_py
         exp_path = _expand_path(explicit_py, home_path)
-        which_hit = None if (os.sep in explicit_py or explicit_py.startswith("~") or "/" in explicit_py) else shutil.which(explicit_py)
-        exists = exp_path.is_file() or which_hit is not None
-        resolved_exe = str(exp_path.resolve()) if exp_path.is_file() else (str(which_hit) if which_hit else str(exp_path))
+        which_hit = None if has_path_sep else shutil.which(explicit_py)
+        exp_ok = _is_executable_file(exp_path)
+        which_ok = bool(which_hit and _is_executable_file(Path(which_hit)))
+        exists = exp_ok or which_ok
+        # Preserve symlink path (e.g. .venv/bin/python) instead of .resolve() to system python!
+        resolved_exe = _preserve_venv_entry_path(exp_path) if exp_ok else (str(which_hit) if which_ok else _preserve_venv_entry_path(exp_path))
         candidates_checked.append({
             "source": "explicit_env",
             "requested": explicit_py,
             "path": resolved_exe,
             "exists": exists,
+            "is_dir": exp_path.is_dir(),
             "selected": True,
         })
         if exists:
@@ -111,8 +133,9 @@ def resolve_python_environment(
                 "candidates_checked": candidates_checked,
                 "warnings": warnings,
             }
+        reason_detail = "是目录而非可执行文件" if exp_path.is_dir() else "不存在或不可执行"
         warnings.append(
-            f"显式配置的 MONSTER_PYTHON={explicit_py!r}（展开路径 {resolved_exe}）不存在或不可执行；"
+            f"显式配置的 MONSTER_PYTHON={explicit_py!r}（展开路径 {resolved_exe}）{reason_detail}；"
             "已拒绝静默回退至其他环境，请修正或取消设置 MONSTER_PYTHON。"
         )
         return {
@@ -132,17 +155,18 @@ def resolve_python_environment(
         ep_root = _expand_path(explicit_pkg_root, home_path).resolve()
         ep_py = ep_root / rel_py
         pkg_ok = _is_verified_monster_package(ep_root)
-        verified = pkg_ok and ep_py.is_file()
+        ep_exec = _is_executable_file(ep_py)
+        verified = pkg_ok and ep_exec
         candidates_checked.append({
             "source": "explicit_package_venv",
-            "path": str(ep_py),
+            "path": _preserve_venv_entry_path(ep_py),
             "package_verified": pkg_ok,
-            "exists": ep_py.is_file(),
+            "exists": ep_exec,
             "selected": verified,
         })
         if verified:
             return {
-                "executable": str(ep_py.resolve()),
+                "executable": _preserve_venv_entry_path(ep_py),
                 "requested": None,
                 "source": "explicit_package_venv",
                 "valid": True,
@@ -154,16 +178,16 @@ def resolve_python_environment(
 
     # 2. Current package environment (<package_root>/.venv)
     pkg_venv_py = pkg_root / rel_py
-    pkg_exists = pkg_venv_py.is_file()
+    pkg_exists = _is_executable_file(pkg_venv_py)
     candidates_checked.append({
         "source": "package_venv",
-        "path": str(pkg_venv_py),
+        "path": _preserve_venv_entry_path(pkg_venv_py),
         "exists": pkg_exists,
         "selected": pkg_exists,
     })
     if pkg_exists:
         return {
-            "executable": str(pkg_venv_py.resolve()),
+            "executable": _preserve_venv_entry_path(pkg_venv_py),
             "requested": None,
             "source": "package_venv",
             "valid": True,
@@ -182,17 +206,18 @@ def resolve_python_environment(
     )
     reg_py = reg_root / rel_py
     reg_pkg_ok = _is_verified_monster_package(reg_root)
-    reg_ok = reg_pkg_ok and reg_py.is_file()
+    reg_exec = _is_executable_file(reg_py)
+    reg_ok = reg_pkg_ok and reg_exec
     candidates_checked.append({
         "source": "registered_runtime_venv",
-        "path": str(reg_py),
+        "path": _preserve_venv_entry_path(reg_py),
         "package_verified": reg_pkg_ok,
-        "exists": reg_py.is_file(),
+        "exists": reg_exec,
         "selected": reg_ok,
     })
     if reg_ok:
         return {
-            "executable": str(reg_py.resolve()),
+            "executable": _preserve_venv_entry_path(reg_py),
             "requested": None,
             "source": "registered_runtime_venv",
             "valid": True,
@@ -273,12 +298,15 @@ def ensure_resolved_site_packages(
     home: Path | str | None = None,
 ) -> list[str]:
     """Prepends verified site-packages in exact priority order (highest priority stays at sys.path[0])."""
+    environ = os.environ if env is None else env
+    # If MONSTER_PYTHON is explicitly configured, do NOT silently mask it with other venv site-packages.
+    if str(environ.get("MONSTER_PYTHON") or "").strip():
+        return []
     ordered = resolve_venv_site_packages(package_root=package_root, env=env, home=home)
     if not ordered:
         return []
     # Respect explicit MONSTER_PACKAGE_ROOT precedence even if system numpy exists;
     # otherwise only inject if core deps are missing or current interpreter isn't already inside target venv.
-    environ = os.environ if env is None else env
     has_explicit_root = bool(str(environ.get("MONSTER_PACKAGE_ROOT") or "").strip())
     if not has_explicit_root:
         try:
