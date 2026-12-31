@@ -170,45 +170,17 @@ def _read_newest_json(
     return best
 
 
-def _query_live_gpu_telemetry() -> dict[str, Any]:
-    name = "unknown"
-    used = 0.0
-    total = 0.0
-    util = 0.0
-    try:
-        import torch
-        if torch.cuda.is_available():
-            name = torch.cuda.get_device_name(0)
-            used = round(torch.cuda.memory_allocated(0) / (1024 ** 2), 1)
-            total = round(torch.cuda.get_device_properties(0).total_memory / (1024 ** 2), 1)
-    except Exception:
-        pass
-    try:
-        raw = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total", "--format=csv,noheader,nounits"],
-            text=True,
-            timeout=1,
-        ).strip()
-        parts = [p.strip() for p in raw.split(",")]
-        if len(parts) >= 4:
-            name = parts[0]
-            util = float(parts[1])
-            used = float(parts[2])
-            total = float(parts[3])
-    except Exception:
-        pass
-    display = (
-        f"{name} · 显存: {used:.0f} / {total:.0f} MiB · 利用率: {util:.0f}%"
-        if total > 0
-        else (f"{name} (CPU)" if name != "unknown" else "CPU 模式")
-    )
-    return {
-        "name": name,
-        "vram_used_mib": used,
-        "vram_total_mib": total,
-        "gpu_util_pct": util,
-        "display": display,
-    }
+def _query_live_gpu_telemetry(*, allow_subprocess: bool = True) -> dict[str, Any]:
+    live_server = sys.modules.get("colab_g4_worker_server")
+    if live_server is not None and hasattr(live_server, "query_gpu_telemetry"):
+        try:
+            sample = live_server.query_gpu_telemetry(allow_subprocess=allow_subprocess)
+            if isinstance(sample, dict):
+                return sample
+        except Exception:
+            pass
+    tp = _load_task_progress_module()
+    return tp.sample_gpu_telemetry(allow_subprocess=allow_subprocess)
 
 
 def _inspect_worker_runtime(drive_root: Path) -> dict[str, Any]:
@@ -219,15 +191,21 @@ def _inspect_worker_runtime(drive_root: Path) -> dict[str, Any]:
         "worker_capabilities": {},
         "idle_timeout_sec": int(os.environ.get("MONSTER_IDLE_TIMEOUT", "0") or 0),
         "registry_found": False,
+        "online": None,
     }
     live_server = sys.modules.get("colab_g4_worker_server")
     if live_server is not None and hasattr(live_server, "GUARD"):
         guard = live_server.GUARD
         info["worker_busy"] = bool(getattr(guard, "busy", False))
-        info["worker_state"] = "BUSY" if info["worker_busy"] else "READY"
+        info["worker_state"] = (
+            "BUSY"
+            if info["worker_busy"]
+            else ("TERMINATING" if getattr(guard, "shutdown_state", "") == "TERMINATING" else "READY")
+        )
         info["worker_boot_id"] = str(getattr(live_server, "WORKER_BOOT_ID", "") or "")
         info["worker_capabilities"] = dict(getattr(live_server, "WORKER_CAPABILITIES", {}) or {})
         info["idle_timeout_sec"] = int(getattr(guard, "idle_timeout_sec", info["idle_timeout_sec"]))
+        info["online"] = not bool(getattr(guard, "stopped", False))
         return info
 
     reg_path = drive_root / "runtime" / "endpoint_registry.json"
@@ -245,10 +223,18 @@ def _inspect_worker_runtime(drive_root: Path) -> dict[str, Any]:
         if reg_status == "TERMINATED":
             info["worker_state"] = "TERMINATED"
             info["worker_busy"] = False
+            info["online"] = False
+        elif reg_status == "TERMINATING":
+            info["worker_state"] = "TERMINATING"
+            info["worker_busy"] = False
+            info["online"] = False
+        elif reg_status == "ONLINE":
+            info["online"] = True
     return info
 
 
 def get_progress_data(monster_id: str | None = None, job_id: str | None = None) -> dict[str, Any]:
+    """Reads and resolves progress using the exact shared pure function in task_progress.py (Q5)."""
     tp = _load_task_progress_module()
     drive_root = Path(os.environ.get("MONSTER_DRIVE_ROOT", "/content/drive/MyDrive/MonsterStudio"))
     work_root = Path(os.environ.get("MONSTER_WORK_ROOT", "/content/monster-studio"))
@@ -256,346 +242,110 @@ def get_progress_data(monster_id: str | None = None, job_id: str | None = None) 
     requested_mid = str(monster_id or "").strip() or None
     requested_jid = str(job_id or "").strip() or None
     diagnostics: list[str] = []
-    warnings: list[str] = []
-    legacy_source = False
 
     worker_info = _inspect_worker_runtime(drive_root)
-    if worker_info.get("registry_found") and not worker_info.get("worker_capabilities"):
-        legacy_source = True
-        warnings.append(
-            "检测到旧版 Worker 登记信息（缺少能力声明）：不支持作业持久化与执行端确认取消，建议空闲时重跑 Cell 1 + Cell 4 升级。"
-        )
 
-    task_data: dict[str, Any] = {}
-    train_data: dict[str, Any] = {}
-    active_id: str | None = requested_mid
+    def _read_list(paths: list[Path]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for p in tp.dedupe_paths_preserve_order(paths):
+            data, err = tp.read_json_with_diagnostics(p)
+            if err:
+                diagnostics.append(err)
+            elif data:
+                out.append(data)
+        return out
 
+    job_candidates: list[dict[str, Any]] = []
     if requested_jid:
         safe_jid = Path(requested_jid).name
-        job_data = _read_newest_json(
-            [
+        job_candidates.extend(
+            _read_list([
                 work_root / "runtime" / "jobs" / f"{safe_jid}.json",
                 drive_root / "runtime" / "jobs" / f"{safe_jid}.json",
-            ],
-            diagnostics,
-            predicate=lambda d: str(d.get("job_id") or "").strip() == requested_jid,
+            ])
         )
-        if not job_data:
-            gpu_telemetry = _query_live_gpu_telemetry()
-            return {
-                "schema_version": tp.PROGRESS_SCHEMA_VERSION,
-                "monster_id": requested_mid or "",
-                "job_id": requested_jid,
-                "job_type": "",
-                "stage": "unknown",
-                "stage_display": "未找到对应任务",
-                "status": "not_found",
-                "worker_state": worker_info.get("worker_state") or "READY",
-                "worker_busy": bool(worker_info.get("worker_busy") or False),
-                "idle_timeout_sec": worker_info["idle_timeout_sec"],
-                "epoch": 0,
-                "epochs": 0,
-                "completed_batches": 0,
-                "batches_per_epoch": 0,
-                "overall_pct": 0.0,
-                "eta_str": "—",
-                "losses": {},
-                "history": [],
-                "detail": f"未在本地或 Drive 找到 job_id={requested_jid} 的持久化记录（已阻止串读其他任务）。",
-                "error": None,
-                "failure_code": "job_not_found",
-                "interrupted": False,
-                "cancel_requested": False,
-                "cancel_confirmed": False,
-                "cancel_note": None,
-                "started_at": None,
-                "finished_at": None,
-                "gpu": gpu_telemetry,
-                "updated_unix": time.time(),
-                "updated_at": tp.now_taipei_str(),
-                "drive_path": str(drive_root / "monsters" / requested_mid) if requested_mid else str(drive_root),
-                "legacy_source": legacy_source,
-                "warnings": [*warnings, f"未找到 job_id={requested_jid}；若远端为旧版 Worker，重启后内存作业记录不会持久化。"],
-                "diagnostics": diagnostics,
-            }
-        task_data = dict(job_data)
-        active_id = str(job_data.get("monster_id") or requested_mid or "").strip() or None
-        if requested_mid and active_id and active_id != requested_mid:
-            warnings.append(f"注意：job_id={requested_jid} 归属角色为 {active_id}，与传入的 {requested_mid} 不同。")
-        # Merge fresher task_progress.json ONLY when the authoritative job is NOT already terminal.
-        if task_data.get("status") not in tp.TERMINAL_STATUSES:
-            scoped_paths = [
-                work_root / "runtime" / "current_task_progress.json",
-                drive_root / "runtime" / "current_task_progress.json",
-            ]
-            if active_id:
-                scoped_paths.extend([
-                    work_root / "work" / active_id / "task_progress.json",
-                    drive_root / "monsters" / active_id / "task_progress.json",
+
+    probe_mid = requested_mid
+    if not probe_mid and job_candidates:
+        sel = tp.select_authoritative_job_record(job_candidates, job_id=requested_jid)
+        if sel["record"]:
+            probe_mid = str(sel["record"].get("monster_id") or "").strip() or None
+
+    global_progress_candidates = _read_list([
+        work_root / "runtime" / "current_task_progress.json",
+        drive_root / "runtime" / "current_task_progress.json",
+    ])
+
+    scoped_progress_candidates: list[dict[str, Any]] = []
+    if probe_mid:
+        scoped_progress_candidates = _read_list([
+            work_root / "work" / probe_mid / "task_progress.json",
+            drive_root / "monsters" / probe_mid / "task_progress.json",
+        ])
+    elif not requested_jid and not global_progress_candidates:
+        # Fallback only when no global progress file exists at all: scan per-monster task/training files.
+        fallback_task_paths: list[Path] = []
+        for parent in (work_root / "work", drive_root / "monsters"):
+            if parent.is_dir():
+                for sub in parent.iterdir():
+                    if sub.is_dir():
+                        tp_file = sub / "task_progress.json"
+                        if tp_file.is_file():
+                            fallback_task_paths.append(tp_file)
+        scoped_progress_candidates = _read_list(fallback_task_paths)
+        if scoped_progress_candidates:
+            newest = max(scoped_progress_candidates, key=lambda d: float(d.get("updated_unix") or 0.0))
+            probe_mid = str(newest.get("monster_id") or "").strip() or None
+
+    if not probe_mid and global_progress_candidates:
+        newest_g = max(global_progress_candidates, key=lambda d: float(d.get("updated_unix") or 0.0))
+        probe_mid = str(newest_g.get("monster_id") or "").strip() or None
+
+    # Pull referenced job records when queried by monster_id only so job_record owns terminal status.
+    if not requested_jid:
+        ref_jids = {
+            str(c.get("job_id") or "").strip()
+            for c in (*scoped_progress_candidates, *global_progress_candidates)
+            if c.get("job_id") and (not probe_mid or str(c.get("monster_id") or "").strip() == probe_mid)
+        }
+        for rjid in ref_jids:
+            safe_rjid = Path(rjid).name
+            job_candidates.extend(
+                _read_list([
+                    work_root / "runtime" / "jobs" / f"{safe_rjid}.json",
+                    drive_root / "runtime" / "jobs" / f"{safe_rjid}.json",
                 ])
-            scoped_prog = _read_newest_json(
-                scoped_paths,
-                diagnostics,
-                predicate=lambda d: str(d.get("job_id") or "").strip() == requested_jid,
             )
-            if scoped_prog and float(scoped_prog.get("updated_unix") or 0.0) >= float(task_data.get("updated_unix") or 0.0):
-                task_data = {**task_data, **scoped_prog}
-    elif requested_mid:
-        # Strict character scoping: NEVER read another character's global current_task_progress.json!
-        per_monster_task = _read_newest_json(
-            [
-                work_root / "work" / requested_mid / "task_progress.json",
-                drive_root / "monsters" / requested_mid / "task_progress.json",
-            ],
-            diagnostics,
-            predicate=lambda d: not d.get("monster_id") or str(d.get("monster_id")).strip() == requested_mid,
-        )
-        matching_global = _read_newest_json(
-            [
-                work_root / "runtime" / "current_task_progress.json",
-                drive_root / "runtime" / "current_task_progress.json",
-            ],
-            diagnostics,
-            predicate=lambda d: str(d.get("monster_id") or "").strip() == requested_mid,
-        )
-        if per_monster_task and matching_global:
-            task_data = (
-                matching_global
-                if float(matching_global.get("updated_unix") or 0.0) >= float(per_monster_task.get("updated_unix") or 0.0)
-                else per_monster_task
-            )
-        else:
-            task_data = matching_global or per_monster_task
-    else:
-        task_data = _read_newest_json(
-            [
-                work_root / "runtime" / "current_task_progress.json",
-                drive_root / "runtime" / "current_task_progress.json",
-            ],
-            diagnostics,
-        )
-        active_id = str(task_data.get("monster_id") or "").strip() or None
-        if not task_data:
-            # Fallback only when no global progress file exists at all: pick newest progress file by content timestamp.
-            candidate_files: list[Path] = []
-            for parent in (work_root / "work", drive_root / "monsters"):
-                if parent.is_dir():
-                    for sub in parent.iterdir():
-                        if not sub.is_dir():
-                            continue
-                        for fname in ("task_progress.json", "training_progress.json"):
-                            fp = sub / fname
-                            if fp.is_file():
-                                candidate_files.append(fp)
-            best_file_ts = -1.0
-            best_mid: str | None = None
-            best_task: dict[str, Any] = {}
-            for fp in candidate_files:
-                cand, err = tp.read_json_with_diagnostics(fp)
-                if err:
-                    diagnostics.append(err)
-                    continue
-                if not cand:
-                    continue
-                ts = float(cand.get("updated_unix") or fp.stat().st_mtime)
-                if ts >= best_file_ts:
-                    best_file_ts = ts
-                    best_mid = str(cand.get("monster_id") or fp.parent.name).strip()
-                    if fp.name == "task_progress.json":
-                        best_task = cand
-                    else:
-                        best_task = {}
-            if best_mid:
-                active_id = best_mid
-                task_data = best_task
 
-    # If a live/registered worker has a newer boot ID than an active task record, mark interrupted.
-    live_boot_id = worker_info.get("worker_boot_id") or ""
-    if task_data and task_data.get("status") in tp.ACTIVE_STATUSES:
-        rec_boot_id = str(task_data.get("worker_boot_id") or "").strip()
-        if live_boot_id and rec_boot_id and rec_boot_id != live_boot_id:
-            task_data = {
-                **task_data,
-                "status": "failed",
-                "interrupted": True,
-                "failure_code": "worker_restarted",
-                "error": "Worker 在任务执行期间重启或断连，任务未确认完成；请勿视作成功，请核实产物后决定是否重新提交。",
-                "eta_str": "运行中断",
-                "worker_busy": False,
-                "worker_state": "READY",
-            }
-            diagnostics.append("reconciled_stale_boot_active_progress")
+    train_progress_candidates: list[dict[str, Any]] = []
+    if probe_mid:
+        train_progress_candidates = _read_list([
+            work_root / "work" / probe_mid / "training_progress.json",
+            drive_root / "monsters" / probe_mid / "training_progress.json",
+        ])
+    elif not requested_jid and not global_progress_candidates and not scoped_progress_candidates:
+        fallback_train_paths: list[Path] = []
+        for parent in (work_root / "work", drive_root / "monsters"):
+            if parent.is_dir():
+                for sub in parent.iterdir():
+                    if sub.is_dir():
+                        tr_file = sub / "training_progress.json"
+                        if tr_file.is_file():
+                            fallback_train_paths.append(tr_file)
+        train_progress_candidates = _read_list(fallback_train_paths)
 
-    if active_id:
-        train_data = _read_newest_json(
-            [
-                work_root / "work" / active_id / "training_progress.json",
-                drive_root / "monsters" / active_id / "training_progress.json",
-            ],
-            diagnostics,
-            predicate=lambda d: not d.get("monster_id") or str(d.get("monster_id")).strip() == active_id,
-        )
-
-    use_train, match_reason = tp.training_progress_matches_task(task_data or None, train_data or None, active_id)
-    if match_reason and not use_train:
-        diagnostics.append(match_reason)
-    if match_reason in ("legacy_training_only", "legacy_training_without_job_id"):
-        legacy_source = True
-        warnings.append("检测到旧版训练进度文件（缺少 job_id/schema_version），已按兼容模式安全校验。")
-
-    if task_data and int(task_data.get("schema_version") or 1) < tp.PROGRESS_SCHEMA_VERSION and task_data.get("stage") != "idle":
-        legacy_source = True
-        warnings.append("检测到旧版任务进度格式（缺少 schema_version v2/job_id），建议在空闲时重跑 Cell 1 + Cell 4 升级 Worker。")
-
-    # Build normalized view strictly from validated sources (never letting stale train_data hijack non-training stages).
-    if task_data:
-        stage = str(task_data.get("stage") or "idle")
-        status = str(task_data.get("status") or (
-            "running" if stage in ("training", "synthesizing", "exam_rendering", "exam_inference", "reexam_rendering", "reexam_inference", "reexam_baking", "reexam_verifying", "rigging", "rigging_audit", "animating", "animating_packaging") else "idle"
-        ))
-        stage_display = str(task_data.get("stage_display") or tp.stage_display_for(stage))
-        detail = str(task_data.get("detail") or "")
-        overall_pct = float(task_data.get("overall_pct") or 0.0)
-        eta_str = str(task_data.get("eta_str") or "")
-        epoch = int(task_data.get("epoch") or 0)
-        epochs = int(task_data.get("epochs") or 0)
-        completed_batches = int(task_data.get("completed_batches") or 0)
-        batches_per_epoch = int(task_data.get("batches_per_epoch") or 0)
-        losses = dict(task_data.get("losses") or task_data.get("batch_loss") or {})
-        history = list(task_data.get("history") or [])
-        updated_unix = float(task_data.get("updated_unix") or time.time())
-        updated_at = str(task_data.get("updated_at") or tp.now_taipei_str())
-
-        if use_train and train_data:
-            epoch = int(train_data.get("epoch") or epoch)
-            epochs = int(train_data.get("epochs") or epochs or 15)
-            completed_batches = int(train_data.get("completed_batches") or completed_batches)
-            batches_per_epoch = int(train_data.get("batches_per_epoch") or batches_per_epoch)
-            losses = dict(train_data.get("losses") or train_data.get("batch_loss") or losses)
-            history = list(train_data.get("history") or history)
-            tr_updated = float(train_data.get("updated_unix") or 0.0)
-            if tr_updated >= updated_unix or float(train_data.get("overall_pct") or 0.0) > overall_pct:
-                if train_data.get("overall_pct") is not None:
-                    overall_pct = float(train_data.get("overall_pct"))
-                if train_data.get("stage_display"):
-                    stage_display = str(train_data["stage_display"])
-                if train_data.get("eta_str"):
-                    eta_str = str(train_data["eta_str"])
-                if tr_updated > updated_unix:
-                    updated_unix = tr_updated
-                    updated_at = str(train_data.get("updated_at") or updated_at)
-    elif use_train and train_data:
-        stage = str(train_data.get("stage") or "training")
-        status = str(train_data.get("status") or ("completed" if train_data.get("training_completed") else "running"))
-        stage_display = str(train_data.get("stage_display") or tp.stage_display_for(stage))
-        detail = str(train_data.get("detail") or "")
-        overall_pct = float(train_data.get("overall_pct") or 0.0)
-        eta_str = str(train_data.get("eta_str") or "")
-        epoch = int(train_data.get("epoch") or 0)
-        epochs = int(train_data.get("epochs") or 15)
-        completed_batches = int(train_data.get("completed_batches") or 0)
-        batches_per_epoch = int(train_data.get("batches_per_epoch") or 0)
-        losses = dict(train_data.get("losses") or train_data.get("batch_loss") or {})
-        history = list(train_data.get("history") or [])
-        updated_unix = float(train_data.get("updated_unix") or time.time())
-        updated_at = str(train_data.get("updated_at") or tp.now_taipei_str())
-    else:
-        stage = "idle"
-        status = "idle"
-        stage_display = tp.stage_display_for("idle")
-        detail = (
-            f"角色 {requested_mid} 暂无任务记录（已隔离其他角色进度）。"
-            if requested_mid
-            else "Worker 就绪，等待提交任务。"
-        )
-        overall_pct = 0.0
-        eta_str = "等待任务"
-        epoch = 0
-        epochs = 0
-        completed_batches = 0
-        batches_per_epoch = 0
-        losses = {}
-        history = []
-        updated_unix = time.time()
-        updated_at = tp.now_taipei_str()
-
-    if stage == "training" and not overall_pct and epochs > 0 and epoch > 0:
-        overall_pct = min(100.0, 100.0 * (max(0, epoch - 1) + completed_batches / max(1, batches_per_epoch or 1)) / epochs)
-    if status == "completed" and overall_pct <= 0.0:
-        overall_pct = 100.0
-
-    if not eta_str:
-        if stage == "training" and completed_batches > 0:
-            elapsed = float(train_data.get("epoch_elapsed_s") or 0)
-            if elapsed > 0:
-                avg = elapsed / completed_batches
-                rem = (max(1, batches_per_epoch) - completed_batches) + max(0, epochs - epoch) * max(1, batches_per_epoch)
-                eta_str = tp.format_eta(rem * avg)
-            else:
-                eta_str = "计算中"
-        elif status == "completed":
-            eta_str = "已完成"
-        elif status == "failed":
-            eta_str = "运行中断" if task_data.get("interrupted") else "运行失败"
-        elif status == "cancelled":
-            eta_str = "已取消"
-        elif status == "cancelling":
-            eta_str = "取消中"
-        elif status == "queued":
-            eta_str = "排队中"
-        else:
-            eta_str = "等待任务"
-
-    if not detail and stage == "training" and epochs > 0:
-        detail = f"第 {epoch} / {epochs} 轮 · 本轮 {completed_batches} / {max(1, batches_per_epoch)} 批次 · 预计剩余：{eta_str}"
-
-    worker_busy = (
-        worker_info["worker_busy"]
-        if worker_info["worker_busy"] is not None
-        else bool(task_data.get("worker_busy", status in tp.ACTIVE_STATUSES))
+    return tp.resolve_progress_snapshot(
+        monster_id=requested_mid,
+        job_id=requested_jid,
+        job_candidates=job_candidates,
+        scoped_progress_candidates=scoped_progress_candidates,
+        global_progress_candidates=global_progress_candidates,
+        train_progress_candidates=train_progress_candidates,
+        worker_info=worker_info,
+        gpu_telemetry=_query_live_gpu_telemetry(allow_subprocess=True),
+        drive_root=drive_root,
+        diagnostics=diagnostics,
     )
-    worker_state = (
-        worker_info["worker_state"]
-        or str(task_data.get("worker_state") or ("BUSY" if worker_busy else "READY"))
-    )
-
-    gpu_telemetry = _query_live_gpu_telemetry()
-    return {
-        "schema_version": int(task_data.get("schema_version") or (1 if legacy_source else tp.PROGRESS_SCHEMA_VERSION)),
-        "monster_id": active_id or "",
-        "job_id": str(task_data.get("job_id") or requested_jid or ""),
-        "job_type": str(task_data.get("job_type") or ""),
-        "stage": stage,
-        "stage_display": stage_display,
-        "status": status,
-        "worker_state": worker_state,
-        "worker_busy": bool(worker_busy),
-        "idle_timeout_sec": worker_info["idle_timeout_sec"],
-        "epoch": epoch,
-        "epochs": epochs,
-        "completed_batches": completed_batches,
-        "batches_per_epoch": batches_per_epoch,
-        "overall_pct": round(overall_pct, 1),
-        "eta_str": eta_str,
-        "losses": losses,
-        "history": history,
-        "detail": detail,
-        "error": task_data.get("error"),
-        "failure_code": task_data.get("failure_code"),
-        "interrupted": bool(task_data.get("interrupted", False)),
-        "cancel_requested": bool(task_data.get("cancel_requested", False)),
-        "cancel_confirmed": bool(task_data.get("cancel_confirmed", False)),
-        "cancel_note": task_data.get("cancel_note"),
-        "started_at": task_data.get("started_at"),
-        "finished_at": task_data.get("finished_at"),
-        "gpu": gpu_telemetry,
-        "updated_unix": updated_unix,
-        "updated_at": updated_at,
-        "drive_path": str(drive_root / "monsters" / active_id) if active_id else str(drive_root),
-        "legacy_source": legacy_source,
-        "warnings": warnings,
-        "diagnostics": diagnostics,
-    }
 
 
 def render_progress_html(
@@ -649,6 +399,8 @@ def render_progress_html(
         "cancelled": "background:#475569;color:#e2e8f0",
         "failed": "background:#991b1b;color:#fca5a5",
         "not_found": "background:#7c2d12;color:#fdba74",
+        "scope_mismatch": "background:#7c2d12;color:#fdba74",
+        "conflict_quarantined": "background:#7c2d12;color:#fde68a",
         "idle": "background:#374151;color:#d1d5db",
     }
     badge_style = badge_colors.get(status, badge_colors["idle"])
@@ -660,6 +412,8 @@ def render_progress_html(
         "cancelled": "已取消（执行端已确认）",
         "failed": "中断未完成（Worker重启）" if interrupted else "运行失败",
         "not_found": "未找到任务",
+        "scope_mismatch": "作用域错配",
+        "conflict_quarantined": "终态冲突（待核查）",
         "idle": "空闲就绪",
     }
     status_text = status_text_map.get(status, status)

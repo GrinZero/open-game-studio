@@ -64,7 +64,9 @@ from pathlib import Path
 from typing import Any
 from task_progress import (
     PROGRESS_SCHEMA_VERSION,
+    dedupe_paths_preserve_order as _dedupe_paths_preserve_order,
     format_eta as _format_eta,
+    sample_gpu_telemetry as _sample_gpu_telemetry,
     write_progress_files as _write_progress_files,
 )
 
@@ -665,44 +667,42 @@ def enhanced_pose_losses(pred_uv, logits, aux, gt_uv, labels):
     return out
 
 
-def _query_telemetry() -> dict[str, Any]:
-    gpu_name = "unknown"
-    vram_used = 0.0
-    vram_total = 0.0
-    util = 0.0
-    try:
-        if torch.cuda.is_available():
-            gpu_name = torch.cuda.get_device_name(0)
-            vram_used = round(torch.cuda.memory_allocated(0) / (1024 ** 2), 1)
-            vram_total = round(torch.cuda.get_device_properties(0).total_memory / (1024 ** 2), 1)
-    except Exception:
-        pass
-    try:
-        raw = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total", "--format=csv,noheader,nounits"],
-            text=True,
-            timeout=1,
-        ).strip()
-        parts = [p.strip() for p in raw.split(",")]
-        if len(parts) >= 4:
-            gpu_name = parts[0]
-            util = float(parts[1])
-            vram_used = float(parts[2])
-            vram_total = float(parts[3])
-    except Exception:
-        pass
-    display_str = (
-        f"{gpu_name} · 显存: {vram_used:.0f} / {vram_total:.0f} MiB · 利用率: {util:.0f}%"
-        if vram_total > 0
-        else (f"{gpu_name}" if gpu_name != "unknown" else "CPU 模式")
-    )
-    return {
-        "name": gpu_name,
-        "vram_used_mib": vram_used,
-        "vram_total_mib": vram_total,
-        "gpu_util_pct": util,
-        "display": display_str,
-    }
+def _query_telemetry(*, allow_subprocess: bool = False) -> dict[str, Any]:
+    """Queries single-instance timestamped GPU telemetry without blocking the training loop (Q10)."""
+    return _sample_gpu_telemetry(allow_subprocess=allow_subprocess)
+
+
+def _build_trainer_progress_targets(
+    progress_file: str | None,
+    out_ckpt: str,
+    synth_dir: str,
+    *,
+    include_drive_or_global: bool = False,
+) -> list[Path]:
+    """Builds canonically deduplicated stage-telemetry targets for the trainer (Q5 & Q10).
+
+    By default, the trainer writes ONLY local stage telemetry (`training_progress.json`) and
+    NEVER touches `task_progress.json` or global `current_task_progress.json` so outer executors
+    exclusively own job terminal status and Drive write throttling.
+    """
+    raw_targets: list[Path] = []
+    if progress_file:
+        raw_targets.append(Path(progress_file))
+    synth_parent = Path(synth_dir).parent
+    raw_targets.append(synth_parent / "training_progress.json")
+    if include_drive_or_global:
+        ckpt_dir = Path(out_ckpt).parent
+        raw_targets.append(ckpt_dir / "training_progress.json")
+        raw_targets.append(ckpt_dir / "task_progress.json")
+        if synth_parent != ckpt_dir:
+            raw_targets.append(synth_parent / "task_progress.json")
+        drive_root = os.environ.get("MONSTER_DRIVE_ROOT")
+        if drive_root:
+            raw_targets.append(Path(drive_root) / "runtime" / "current_task_progress.json")
+        work_root = os.environ.get("MONSTER_WORK_ROOT")
+        if work_root:
+            raw_targets.append(Path(work_root) / "runtime" / "current_task_progress.json")
+    return _dedupe_paths_preserve_order(raw_targets)
 
 
 def train_monster_dinov2_probe(
@@ -927,22 +927,7 @@ def train_monster_dinov2_probe(
                     + ((torch.sigmoid(logits) - gt_hm).square() * hm_w).mean()}
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
     history = []
-    targets: list[Path] = []
-    if progress_file:
-        targets.append(Path(progress_file))
-    ckpt_dir = Path(out_ckpt).parent
-    targets.append(ckpt_dir / "training_progress.json")
-    targets.append(ckpt_dir / "task_progress.json")
-    synth_parent = Path(synth_dir).parent
-    if synth_parent != ckpt_dir:
-        targets.append(synth_parent / "training_progress.json")
-        targets.append(synth_parent / "task_progress.json")
-    drive_root = os.environ.get("MONSTER_DRIVE_ROOT")
-    if drive_root:
-        targets.append(Path(drive_root) / "runtime" / "current_task_progress.json")
-    work_root = os.environ.get("MONSTER_WORK_ROOT")
-    if work_root:
-        targets.append(Path(work_root) / "runtime" / "current_task_progress.json")
+    targets = _build_trainer_progress_targets(progress_file, out_ckpt, synth_dir, include_drive_or_global=False)
 
     resolved_monster_id = (
         str(monster_id or os.environ.get("MONSTER_ACTIVE_MONSTER_ID") or Path(out_ckpt).parent.name or "").strip()
@@ -1096,11 +1081,14 @@ def train_monster_dinov2_probe(
     target.with_suffix(".training.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     progress_payload.update(
         stage="stage3_dinov2_done",
-        stage_display="DINOv2 姿态头训练完成",
-        status="completed",
+        stage_display="DINOv2 姿态头训练完成（待进入考试）",
+        stage_status="completed",
+        # Q5: Trainer only emits stage telemetry; outer executor exclusively owns job terminal status!
+        status="running" if resolved_job_id else "stage_completed",
         training_completed=True,
+        stage_pct=100.0,
         overall_pct=100.0,
-        eta_str="训练完成",
+        eta_str="训练阶段完成，等待进入考试",
         updated_unix=time.time(),
         updated_at=datetime.now(ZoneInfo("Asia/Taipei")).strftime("%Y-%m-%d %H:%M:%S"),
     )

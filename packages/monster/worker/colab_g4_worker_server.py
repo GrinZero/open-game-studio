@@ -55,9 +55,13 @@ from task_progress import (
     PROGRESS_SCHEMA_VERSION,
     TERMINAL_STATUSES,
     atomic_write_json,
+    dedupe_paths_preserve_order,
+    get_gpu_telemetry_sampler,
     now_taipei_iso,
     now_taipei_str,
     read_json_with_diagnostics,
+    resolve_progress_snapshot,
+    select_authoritative_job_record,
     stage_display_for,
     training_progress_matches_task,
 )
@@ -75,10 +79,15 @@ WORKER_CAPABILITIES: dict[str, Any] = {
     "async_jobs": True,
     "persistent_jobs": True,
     "cooperative_cancel": True,
+    "ordered_cancel": True,
     "reexam_progress": True,
+    "reexam_manifest_v2": True,
     "progress_schema_version": PROGRESS_SCHEMA_VERSION,
     "job_progress_query": True,
+    "strict_scope_intersection": True,
     "idempotent_submit": True,
+    "verified_shutdown": True,
+    "throttled_progress_sync": True,
 }
 
 
@@ -87,27 +96,39 @@ class JobCancelledError(RuntimeError):
 
 
 class JobCancelContext:
-    """Tracks cooperative cancel state and active child subprocesses for one job."""
+    """Tracks cooperative cancel state, commit point, and active child subprocesses for one job."""
 
     def __init__(self, job_id: str):
         self.job_id = job_id
         self._event = threading.Event()
+        self._committed = threading.Event()
         self._lock = threading.Lock()
         self._procs: set[subprocess.Popen[Any]] = set()
         self.reason: str = ""
+        self.cancelled_mono: float | None = None
+        self.committed_mono: float | None = None
 
     def is_cancelled(self) -> bool:
         return self._event.is_set()
 
+    def is_committed(self) -> bool:
+        return self._committed.is_set()
+
+    def mark_committed(self) -> None:
+        with self._lock:
+            if not self._committed.is_set():
+                self.committed_mono = time.monotonic()
+                self._committed.set()
+
     def check_cancelled(self) -> None:
-        if self._event.is_set():
+        if self._event.is_set() and not self._committed.is_set():
             raise JobCancelledError(self.reason or "执行端已确认取消任务")
 
     def register_proc(self, proc: subprocess.Popen[Any]) -> None:
         should_terminate = False
         with self._lock:
             self._procs.add(proc)
-            should_terminate = self._event.is_set()
+            should_terminate = self._event.is_set() and not self._committed.is_set()
         if should_terminate:
             self._terminate_proc(proc)
 
@@ -153,8 +174,10 @@ class JobCancelContext:
     def request_cancel(self, reason: str = "执行端已确认取消任务") -> None:
         with self._lock:
             self.reason = reason
+            if self.cancelled_mono is None:
+                self.cancelled_mono = time.monotonic()
             self._event.set()
-            procs = list(self._procs)
+            procs = [] if self._committed.is_set() else list(self._procs)
         for proc in procs:
             self._terminate_proc(proc)
 
@@ -234,11 +257,13 @@ def _run_managed_subprocess(
     if cancel_ctx is not None:
         cancel_ctx.register_proc(proc)
     try:
+        exit_mono: float | None = None
         while True:
             rc = proc.poll()
             if rc is not None:
+                exit_mono = time.monotonic()
                 break
-            if cancel_ctx is not None and cancel_ctx.is_cancelled():
+            if cancel_ctx is not None and cancel_ctx.is_cancelled() and not cancel_ctx.is_committed():
                 cancel_ctx._terminate_proc(proc)
                 try:
                     proc.wait(timeout=3.0)
@@ -253,7 +278,18 @@ def _run_managed_subprocess(
             time.sleep(0.05)
         reader.join(timeout=2.0)
         if cancel_ctx is not None and cancel_ctx.is_cancelled():
-            raise JobCancelledError(cancel_ctx.reason or "任务在子进程退出时已确认取消")
+            # Q4 commit-point arbitration: if the process exited cleanly with rc == 0 BEFORE
+            # cancellation was requested (or executor already committed), honor the commit point.
+            cancelled_at = getattr(cancel_ctx, "cancelled_mono", None)
+            arrived_after_clean_exit = (
+                rc == 0
+                and (
+                    cancel_ctx.is_committed()
+                    or (exit_mono is not None and cancelled_at is not None and cancelled_at > exit_mono)
+                )
+            )
+            if not arrived_after_clean_exit:
+                raise JobCancelledError(cancel_ctx.reason or "任务在子进程退出时已确认取消")
         if rc != 0:
             tail_text = "\n".join(stderr_tail).strip()
             msg = f"Command failed with exit code {rc}: {' '.join(str(x) for x in cmd[:6])}"
@@ -266,16 +302,47 @@ def _run_managed_subprocess(
             cancel_ctx.unregister_proc(proc)
 
 
+DEFAULT_LEASE_TTL_SEC = float(os.environ.get("MONSTER_LEASE_TTL_SEC", "14400"))
+DEFAULT_DRIVE_PROGRESS_THROTTLE_SEC = float(os.environ.get("MONSTER_DRIVE_PROGRESS_THROTTLE_SEC", "3.0"))
+
+
+def _load_active_session_leases_for_shutdown() -> dict[str, dict[str, Any]]:
+    """Reads active session leases from local and Drive registries, pruning expired TTL entries."""
+    now = time.time()
+    merged: dict[str, dict[str, Any]] = {}
+    for p in dedupe_paths_preserve_order([
+        WORK_ROOT / "runtime" / "active_sessions.json",
+        DRIVE_ROOT / "runtime" / "active_sessions.json",
+    ]):
+        data, _ = read_json_with_diagnostics(p)
+        if not data or not isinstance(data.get("sessions"), dict):
+            continue
+        for sid, sinfo in data["sessions"].items():
+            if not isinstance(sinfo, dict):
+                continue
+            ttl = float(sinfo.get("ttl_sec", DEFAULT_LEASE_TTL_SEC) or DEFAULT_LEASE_TTL_SEC)
+            updated = float(sinfo.get("updated_unix", 0.0) or 0.0)
+            if ttl > 0 and updated > 0.0 and (now - updated) > ttl:
+                continue
+            if sid not in merged or updated > float(merged[sid].get("updated_unix", 0.0) or 0.0):
+                merged[sid] = dict(sinfo)
+    return merged
+
+
 class ColabLifecycleGuard:
-    """Thread-safe GPU mutex + activity tracker + optional idle VM self-termination (disabled by default per SOP §7.1)."""
+    """Thread-safe GPU mutex + activity tracker + verified shutdown gate (idle_timeout=0 default per SOP §7.1)."""
 
     def __init__(self, idle_timeout_sec: int = 0):
         self.idle_timeout_sec = idle_timeout_sec
         self.lock = threading.Lock()
+        self._state_lock = threading.Lock()
         self.busy = False
         self.current_job = "IDLE"
         self.last_activity_ts = time.time()
         self.stopped = False
+        self.accepting_jobs = True
+        self.shutdown_state = "ONLINE"
+        self.last_shutdown_report: dict[str, Any] | None = None
         self._watchdog = threading.Thread(target=self._loop, daemon=True)
         self._watchdog.start()
 
@@ -297,35 +364,201 @@ class ColabLifecycleGuard:
             if self.idle_timeout_sec > 0 and not self.busy and idle_s >= self.idle_timeout_sec:
                 print(
                     f"\n[IdleWatchdog] Worker idle for {idle_s:.0f}s (>= {self.idle_timeout_sec}s). "
-                    "Triggering automatic Colab G4 runtime.unassign() to prevent CU bleed!"
+                    "Triggering controlled Colab G4 runtime.unassign() check!"
                 )
-                self.hard_unassign_colab(reason=f"auto_idle_timeout_{self.idle_timeout_sec}s")
+                self.request_safe_shutdown(reason=f"auto_idle_timeout_{self.idle_timeout_sec}s")
                 break
 
-    def hard_unassign_colab(self, reason: str = "client_requested_shutdown") -> dict[str, Any]:
-        """Flushes status to Google Drive and releases the Colab GPU VM immediately."""
-        self.stopped = True
+    def request_safe_shutdown(
+        self,
+        reason: str = "client_requested_shutdown",
+        *,
+        expected_boot_id: str | None = None,
+        session_id: str | None = None,
+        exclude_job_id: str | None = None,
+        check_leases: bool = True,
+        stage_gate_verified: bool | None = None,
+        archive_verified: bool | None = None,
+        force: bool = False,
+        external_unassign_fn: Any | None = None,
+        external_verifier_fn: Any | None = None,
+    ) -> dict[str, Any]:
+        """Atomically stops accepting new jobs, re-verifies preconditions, and requests runtime unassign.
+
+        Strictly distinguishes requested / terminating / unverified / verified states and never
+        writes TERMINATED/verified without external confirmation.
+        """
+        now = time.time()
+        blockers: list[str] = []
+
+        # Atomically pause new job admissions while verifying active/queued jobs & leases.
+        with self._state_lock:
+            prev_accepting = self.accepting_jobs
+            self.accepting_jobs = False
+
         try:
-            if REGISTRY_PATH.exists():
-                reg = json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))
-                reg["status"] = "TERMINATED"
-                reg["terminated_reason"] = reason
-                reg["terminated_at"] = time.time()
-                REGISTRY_PATH.write_text(json.dumps(reg, indent=2, ensure_ascii=False), encoding="utf-8")
+            if expected_boot_id and str(expected_boot_id).strip() != WORKER_BOOT_ID:
+                blockers.append(
+                    f"Worker boot 不匹配：期望 {expected_boot_id}，实际 {WORKER_BOOT_ID}，拒绝关机。"
+                )
+
+            active_ids: list[str] = []
+            queued_ids: list[str] = []
+            with ASYNC_JOB_LOCK:
+                for jid, rec in ASYNC_JOBS.items():
+                    if exclude_job_id and jid == exclude_job_id:
+                        continue
+                    st = str(rec.get("status") or "")
+                    if st == "queued":
+                        queued_ids.append(jid)
+                    elif st in ACTIVE_STATUSES:
+                        active_ids.append(jid)
+            if active_ids:
+                blockers.append(f"服务端仍有活动作业未结束：{active_ids}，禁止关机。")
+            if queued_ids:
+                blockers.append(f"服务端仍有排队作业待执行：{queued_ids}，禁止关机。")
+            if self.busy and not exclude_job_id:
+                blockers.append(f"服务端 GPU 正在执行任务 ({self.current_job})，禁止关机。")
+
+            if check_leases:
+                leases = _load_active_session_leases_for_shutdown()
+                other_leases = [
+                    s for sid, s in leases.items()
+                    if sid != session_id and str(s.get("status") or "").upper() in ("ACTIVE", "QUEUED")
+                ]
+                if other_leases:
+                    desc = ", ".join(str(s.get("session_id") or k) for k, s in enumerate(other_leases))
+                    blockers.append(f"服务端复核发现其他活跃会话租约：{desc}，拒绝关机。")
+
+            if stage_gate_verified is False:
+                blockers.append("阶段门禁未通过（stage_gate_verified=False），拒绝关机。")
+            if archive_verified is False:
+                blockers.append("产物归档未核实（archive_verified=False），拒绝关机。")
+
+            if blockers and not force:
+                with self._state_lock:
+                    self.accepting_jobs = prev_accepting
+                report = {
+                    "allowed": False,
+                    "status": "RETAINED",
+                    "termination_state": "retained",
+                    "verified_terminated": False,
+                    "accepting_jobs": self.accepting_jobs,
+                    "active_job_count": len(active_ids),
+                    "queued_job_count": len(queued_ids),
+                    "worker_boot_id": WORKER_BOOT_ID,
+                    "reason": reason,
+                    "blockers": blockers,
+                    "timestamp": now,
+                }
+                self.last_shutdown_report = report
+                return report
         except Exception:
-            pass
+            with self._state_lock:
+                self.accepting_jobs = prev_accepting
+            raise
 
-        def _delayed_kill() -> None:
-            time.sleep(2.0)
+        # Preconditions passed (or explicitly forced): transition to requested -> terminating.
+        self.stopped = True
+        with self._state_lock:
+            self.shutdown_state = "TERMINATING"
+
+        def _update_registry_termination(state_label: str, term_state: str, extra: dict[str, Any] | None = None) -> None:
             try:
-                from google.colab import runtime  # type: ignore
+                if REGISTRY_PATH.exists():
+                    reg = json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))
+                    reg["status"] = state_label
+                    reg["termination_state"] = term_state
+                    reg["terminated_reason"] = reason
+                    reg["termination_requested_at"] = now
+                    reg["worker_boot_id"] = WORKER_BOOT_ID
+                    if extra:
+                        reg.update(extra)
+                    atomic_write_json(REGISTRY_PATH, reg)
+            except Exception:
+                pass
 
-                runtime.unassign()
+        # NEVER claim TERMINATED before external runtime confirmation.
+        _update_registry_termination("TERMINATING", "terminating")
+
+        termination_state = "terminating"
+        verified_terminated = False
+        unassign_error: str | None = None
+
+        if external_unassign_fn is not None:
+            try:
+                external_unassign_fn()
+                if external_verifier_fn is not None:
+                    v_ok = bool(external_verifier_fn())
+                    if v_ok:
+                        termination_state = "verified"
+                        verified_terminated = True
+                        with self._state_lock:
+                            self.shutdown_state = "VERIFIED"
+                        _update_registry_termination("TERMINATED", "verified", {"verified_terminated_at": time.time()})
+                    else:
+                        termination_state = "unverified"
+                        with self._state_lock:
+                            self.shutdown_state = "UNVERIFIED"
+                        _update_registry_termination("TERMINATING", "unverified")
+                else:
+                    termination_state = "unverified"
+                    with self._state_lock:
+                        self.shutdown_state = "UNVERIFIED"
+                    _update_registry_termination("TERMINATING", "unverified")
             except Exception as exc:
-                print(f"[ColabLifecycleGuard] google.colab.runtime.unassign() fallback: {exc}")
+                unassign_error = f"{type(exc).__name__}: {exc}"
+                termination_state = "unverified"
+                with self._state_lock:
+                    self.shutdown_state = "UNVERIFIED"
+                _update_registry_termination("TERMINATING", "unverified", {"unassign_error": unassign_error})
+        else:
+            def _delayed_kill() -> None:
+                time.sleep(2.0)
+                try:
+                    from google.colab import runtime  # type: ignore
 
-        threading.Thread(target=_delayed_kill, daemon=True).start()
-        return {"status": "TERMINATING", "reason": reason, "timestamp": time.time()}
+                    runtime.unassign()
+                    # Even after calling unassign, without an external verifier API, mark unverified rather than falsely verified.
+                    if external_verifier_fn is not None and bool(external_verifier_fn()):
+                        with self._state_lock:
+                            self.shutdown_state = "VERIFIED"
+                        _update_registry_termination("TERMINATED", "verified", {"verified_terminated_at": time.time()})
+                    else:
+                        with self._state_lock:
+                            self.shutdown_state = "UNVERIFIED"
+                        _update_registry_termination("TERMINATING", "unverified", {"unassign_invoked_at": time.time()})
+                except Exception as exc:
+                    err_txt = f"{type(exc).__name__}: {exc}"
+                    print(f"[ColabLifecycleGuard] google.colab.runtime.unassign() failed/unavailable: {err_txt}")
+                    with self._state_lock:
+                        self.shutdown_state = "UNVERIFIED"
+                    _update_registry_termination("TERMINATING", "unverified", {"unassign_error": err_txt})
+
+            threading.Thread(target=_delayed_kill, daemon=True).start()
+
+        report = {
+            "allowed": True,
+            "status": "TERMINATED" if verified_terminated else "TERMINATING",
+            "termination_state": termination_state,
+            "verified_terminated": verified_terminated,
+            "accepting_jobs": False,
+            "worker_boot_id": WORKER_BOOT_ID,
+            "reason": reason,
+            "unassign_error": unassign_error,
+            "timestamp": now,
+            "manual_verify_hint": (
+                "已获外部确认实例释放。"
+                if verified_terminated
+                else "已发出释放请求但尚未获得外部运行状态确认，请勿假定 CU 计费已停止，请在 Colab Runtime -> Manage sessions 核实。"
+            ),
+        }
+        self.last_shutdown_report = report
+        return report
+
+    def hard_unassign_colab(self, reason: str = "client_requested_shutdown", **kwargs: Any) -> dict[str, Any]:
+        """Delegates to the unified verified shutdown flow."""
+        return self.request_safe_shutdown(reason=reason, **kwargs)
 
 
 def free_comfyui_vram() -> None:
@@ -349,30 +582,59 @@ def free_comfyui_vram() -> None:
         pass
 
 
-def query_gpu_telemetry() -> dict[str, Any]:
-    """Queries nvidia-smi for live GPU name, VRAM usage, and utilization."""
-    try:
-        out = subprocess.check_output(
-            [
-                "nvidia-smi",
-                "--query-gpu=name,memory.used,memory.total,utilization.gpu",
-                "--format=csv,noheader,nounits",
-            ],
-            text=True,
-            timeout=5,
-        ).strip()
-        name, used, total, util = [x.strip() for x in out.splitlines()[0].split(",")]
-        return {
-            "gpu": name,
-            "vram_used_mib": float(used),
-            "vram_total_mib": float(total),
-            "gpu_util_pct": float(util),
-        }
-    except Exception:
-        return {"gpu": "unknown", "vram_used_mib": 0.0, "vram_total_mib": 0.0, "gpu_util_pct": 0.0}
+def query_gpu_telemetry(*, allow_subprocess: bool = True, force: bool = False) -> dict[str, Any]:
+    """Queries the single-instance timestamped GPU telemetry sampler (Q10)."""
+    return get_gpu_telemetry_sampler().snapshot(allow_subprocess=allow_subprocess, force=force)
 
 
 GUARD = ColabLifecycleGuard(idle_timeout_sec=int(os.environ.get("MONSTER_IDLE_TIMEOUT", "0")))
+
+_DRIVE_PROGRESS_SYNC_LOCK = threading.Lock()
+_DRIVE_PROGRESS_LAST_STATE: dict[str, tuple[float, str, str, str]] = {}
+
+
+def _drive_progress_throttle_sec() -> float:
+    try:
+        return max(0.0, float(os.environ.get("MONSTER_DRIVE_PROGRESS_THROTTLE_SEC", str(DEFAULT_DRIVE_PROGRESS_THROTTLE_SEC))))
+    except Exception:
+        return DEFAULT_DRIVE_PROGRESS_THROTTLE_SEC
+
+
+def _reset_progress_throttle_cache() -> None:
+    with _DRIVE_PROGRESS_SYNC_LOCK:
+        _DRIVE_PROGRESS_LAST_STATE.clear()
+
+
+def _progress_content_fingerprint(payload: dict[str, Any]) -> str:
+    """Stable content signature ignoring timestamps and live telemetry jitter."""
+    stable = {
+        k: payload.get(k)
+        for k in (
+            "monster_id",
+            "job_id",
+            "job_type",
+            "stage",
+            "stage_display",
+            "status",
+            "detail",
+            "overall_pct",
+            "stage_pct",
+            "eta_str",
+            "error",
+            "failure_code",
+            "interrupted",
+            "cancel_requested",
+            "cancel_confirmed",
+            "cancel_note",
+            "epoch",
+            "epochs",
+            "completed_batches",
+            "batches_per_epoch",
+            "review_status",
+            "seq",
+        )
+    }
+    return json.dumps(stable, sort_keys=True, ensure_ascii=False, default=str)
 
 
 def save_stage_state(monster_id: str, stage: str, meta: dict[str, Any]) -> None:
@@ -414,34 +676,50 @@ def write_task_progress(
     finished_at: str | None = None,
     finished_unix: float | None = None,
     update_global: bool = True,
+    force_drive_sync: bool | None = None,
+    allow_telemetry_subprocess: bool = False,
+    review_status: str | None = None,
+    seq: int | None = None,
 ) -> dict[str, Any]:
     now = time.time()
     stamp = now_taipei_str()
-    telemetry = query_gpu_telemetry()
+    # Non-blocking cached telemetry on routine/control progress writes (Q4 & Q10).
+    telemetry = query_gpu_telemetry(allow_subprocess=allow_telemetry_subprocess)
     busy_flag = GUARD.busy if worker_busy is None else bool(worker_busy)
     worker_state = "BUSY" if busy_flag else "READY"
+    mid = str(monster_id or "").strip()
+    jid = str(job_id or "").strip()
+    jtype = str(job_type or "").strip()
     payload: dict[str, Any] = {
         "schema_version": PROGRESS_SCHEMA_VERSION,
-        "monster_id": str(monster_id or "").strip(),
-        "job_id": str(job_id or "").strip(),
-        "job_type": str(job_type or "").strip(),
+        "monster_id": mid,
+        "job_id": jid,
+        "job_type": jtype,
         "worker_boot_id": WORKER_BOOT_ID,
         "worker_state": worker_state,
         "worker_busy": busy_flag,
         "stage": stage,
         "stage_display": stage_display or stage_display_for(stage),
         "status": status,
+        "job_status": status,
         "detail": detail,
         "epochs": int(epochs or 0),
         "gpu": telemetry,
+        "telemetry_age_sec": telemetry.get("telemetry_age_sec"),
         "updated_unix": now,
         "updated_at": stamp,
         "interrupted": bool(interrupted),
         "cancel_requested": bool(cancel_requested),
         "cancel_confirmed": bool(cancel_confirmed),
     }
+    if seq is not None:
+        payload["seq"] = int(seq)
+    if review_status is not None:
+        payload["review_status"] = review_status
     if overall_pct is not None:
-        payload["overall_pct"] = round(float(overall_pct), 1)
+        rounded = round(float(overall_pct), 1)
+        payload["overall_pct"] = rounded
+        payload["stage_pct"] = rounded
     if eta_str is not None:
         payload["eta_str"] = eta_str
     if error:
@@ -462,25 +740,134 @@ def write_task_progress(
     if extra:
         payload.update(extra)
 
-    targets: list[Path] = []
+    local_targets: list[Path] = []
+    drive_targets: list[Path] = []
     if update_global:
-        targets.extend([
-            DRIVE_ROOT / "runtime" / "current_task_progress.json",
-            WORK_ROOT / "runtime" / "current_task_progress.json",
-        ])
-    if payload["monster_id"]:
-        targets.extend([
-            DRIVE_ROOT / "monsters" / payload["monster_id"] / "task_progress.json",
-            WORK_ROOT / "work" / payload["monster_id"] / "task_progress.json",
-        ])
-    for target in targets:
-        atomic_write_json(target, payload)
+        local_targets.append(WORK_ROOT / "runtime" / "current_task_progress.json")
+        drive_targets.append(DRIVE_ROOT / "runtime" / "current_task_progress.json")
+    if mid:
+        local_targets.append(WORK_ROOT / "work" / mid / "task_progress.json")
+        drive_targets.append(DRIVE_ROOT / "monsters" / mid / "task_progress.json")
+
+    local_targets = dedupe_paths_preserve_order(local_targets)
+    drive_targets = dedupe_paths_preserve_order(drive_targets)
+
+    # Decide whether Drive sync should flush now (Q10: immediate on stage/status/error/cancel/terminal,
+    # throttled by 2-5s for routine unchanged/same-stage running updates).
+    cache_key = f"{DRIVE_ROOT}::{mid}::{jid}"
+    fp = _progress_content_fingerprint(payload)
+    immediate_event = bool(
+        force_drive_sync is True
+        or status in TERMINAL_STATUSES
+        or status in ("cancelling", "idle")
+        or bool(error)
+        or bool(interrupted)
+        or bool(cancel_requested)
+        or bool(cancel_confirmed)
+    )
+    should_sync_drive = immediate_event
+    throttle_sec = _drive_progress_throttle_sec()
+    if not should_sync_drive and force_drive_sync is not False:
+        with _DRIVE_PROGRESS_SYNC_LOCK:
+            prev = _DRIVE_PROGRESS_LAST_STATE.get(cache_key)
+        if prev is None:
+            should_sync_drive = True
+        else:
+            prev_ts, prev_stage, prev_status, prev_fp = prev
+            if stage != prev_stage or status != prev_status:
+                should_sync_drive = True
+            elif fp != prev_fp and (now - prev_ts) >= throttle_sec:
+                should_sync_drive = True
+            else:
+                should_sync_drive = False
+
+    if should_sync_drive:
+        payload["drive_synced_unix"] = now
+    else:
+        with _DRIVE_PROGRESS_SYNC_LOCK:
+            prev = _DRIVE_PROGRESS_LAST_STATE.get(cache_key)
+        if prev is not None:
+            payload["drive_synced_unix"] = prev[0]
+
+    local_ok_count = 0
+    for target in local_targets:
+        if atomic_write_json(target, payload):
+            local_ok_count += 1
+
+    drive_ok_count = 0
+    if should_sync_drive:
+        for target in drive_targets:
+            if atomic_write_json(target, payload):
+                drive_ok_count += 1
+        if drive_ok_count > 0 or not drive_targets:
+            with _DRIVE_PROGRESS_SYNC_LOCK:
+                _DRIVE_PROGRESS_LAST_STATE[cache_key] = (now, stage, status, fp)
+
+    payload["_write_meta"] = {
+        "local_targets": len(local_targets),
+        "local_ok": local_ok_count,
+        "drive_synced": should_sync_drive,
+        "drive_targets": len(drive_targets),
+        "drive_ok": drive_ok_count,
+    }
     return payload
 
 
 ASYNC_JOB_LOCK = threading.Lock()
 ASYNC_JOBS: dict[str, dict[str, Any]] = {}
 ASYNC_CANCEL_CTXS: dict[str, JobCancelContext] = {}
+
+_ORDERED_PERSIST_LOCK = threading.Lock()
+_PERSIST_HIGH_WATER: dict[str, tuple[int, int, bool]] = {}
+_PENDING_DRIVE_SYNC_JOBS: set[str] = set()
+_ORDERED_QUEUE_LOCK = threading.Lock()
+_ORDERED_QUEUE_COND = threading.Condition(_ORDERED_QUEUE_LOCK)
+_ORDERED_QUEUE: deque[Any] = deque()
+_ORDERED_WRITER_STARTED = False
+
+
+def _ordered_writer_loop() -> None:
+    while True:
+        with _ORDERED_QUEUE_COND:
+            while not _ORDERED_QUEUE:
+                _ORDERED_QUEUE_COND.wait(timeout=1.0)
+            task_fn = _ORDERED_QUEUE.popleft()
+        try:
+            task_fn()
+        except Exception:
+            pass
+        finally:
+            with _ORDERED_QUEUE_COND:
+                _ORDERED_QUEUE_COND.notify_all()
+
+
+def _ensure_ordered_writer_started() -> None:
+    global _ORDERED_WRITER_STARTED
+    with _ORDERED_QUEUE_LOCK:
+        if not _ORDERED_WRITER_STARTED:
+            _ORDERED_WRITER_STARTED = True
+            threading.Thread(target=_ordered_writer_loop, daemon=True, name="monster-ordered-persist").start()
+
+
+def _enqueue_ordered_task(task_fn: Any) -> None:
+    _ensure_ordered_writer_started()
+    with _ORDERED_QUEUE_COND:
+        _ORDERED_QUEUE.append(task_fn)
+        _ORDERED_QUEUE_COND.notify()
+
+
+def _flush_ordered_writer(timeout: float = 5.0) -> bool:
+    deadline = time.time() + max(0.05, float(timeout))
+    done_ev = threading.Event()
+    _enqueue_ordered_task(done_ev.set)
+    return done_ev.wait(timeout=max(0.05, deadline - time.time()))
+
+
+def _bump_job_seq(rec: dict[str, Any]) -> int:
+    rec["attempt"] = max(1, int(rec.get("attempt") or 1))
+    seq = int(rec.get("seq") or 0) + 1
+    rec["seq"] = seq
+    return seq
 
 
 def _job_file_paths(job_id: str) -> list[Path]:
@@ -503,20 +890,32 @@ def _idempotency_composite_key(job_type: str, monster_id: str, idempotency_key: 
 
 
 def _snapshot_async_job(rec: dict[str, Any], *, deduplicated: bool = False) -> dict[str, Any]:
+    stage = rec.get("stage") or ("queued" if rec["status"] == "queued" else rec["job_type"])
+    pct = round(float(rec.get("overall_pct") or 0.0), 1)
     snap: dict[str, Any] = {
         "schema_version": PROGRESS_SCHEMA_VERSION,
         "job_id": rec["job_id"],
         "job_type": rec["job_type"],
         "monster_id": rec["monster_id"],
+        "attempt": max(1, int(rec.get("attempt") or 1)),
+        "seq": int(rec.get("seq") or 0),
         "status": rec["status"],
-        "stage": rec.get("stage") or ("queued" if rec["status"] == "queued" else rec["job_type"]),
-        "stage_display": rec.get("stage_display") or stage_display_for(rec.get("stage") or rec["job_type"]),
-        "overall_pct": round(float(rec.get("overall_pct") or 0.0), 1),
+        "job_status": rec["status"],
+        "stage": stage,
+        "stage_display": rec.get("stage_display") or stage_display_for(stage),
+        "stage_pct": pct,
+        "overall_pct": pct,
+        "review_status": rec.get("review_status") or (
+            "pending"
+            if stage in ("stage1_completed", "awaiting_exam_review", "awaiting_reexam_review", "reexam_verification_incomplete")
+            else "not_required"
+        ),
         "detail": rec.get("detail") or "",
         "eta_str": rec.get("eta_str") or "",
         "cancel_requested": bool(rec.get("cancel_requested", False)),
         "cancel_confirmed": bool(rec.get("cancel_confirmed", False)),
         "cancel_ack": rec.get("cancel_ack"),
+        "cancel_phase": rec.get("cancel_phase"),
         "cancel_note": rec.get("cancel_note"),
         "interrupted": bool(rec.get("interrupted", False)),
         "failure_code": rec.get("failure_code"),
@@ -534,9 +933,38 @@ def _snapshot_async_job(rec: dict[str, Any], *, deduplicated: bool = False) -> d
         "result": rec.get("result"),
         "error": rec.get("error"),
     }
+    if rec.get("persistence") is not None:
+        snap["persistence"] = rec["persistence"]
+    if rec.get("warnings"):
+        snap["warnings"] = list(rec["warnings"])
     if deduplicated:
         snap["deduplicated"] = True
     return snap
+
+
+def _job_summary_from_snap(snap: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "job_id": snap["job_id"],
+        "job_type": snap["job_type"],
+        "monster_id": snap["monster_id"],
+        "attempt": snap.get("attempt", 1),
+        "seq": snap.get("seq", 0),
+        "status": snap["status"],
+        "stage": snap["stage"],
+        "stage_display": snap["stage_display"],
+        "overall_pct": snap["overall_pct"],
+        "interrupted": snap["interrupted"],
+        "cancel_requested": snap["cancel_requested"],
+        "cancel_confirmed": snap["cancel_confirmed"],
+        "idempotency_key": snap["idempotency_key"],
+        "worker_boot_id": snap["worker_boot_id"],
+        "created_at": snap["created_at"],
+        "started_at": snap["started_at"],
+        "finished_at": snap["finished_at"],
+        "updated_at": snap["updated_at"],
+        "updated_unix": snap["updated_unix"],
+        "error": snap["error"],
+    }
 
 
 def _load_jobs_index() -> dict[str, Any]:
@@ -556,48 +984,141 @@ def _load_jobs_index() -> dict[str, Any]:
     return best
 
 
-def _persist_job_record(rec: dict[str, Any]) -> None:
+def _persist_job_record(
+    rec: dict[str, Any],
+    *,
+    work_root: Path | None = None,
+    drive_root: Path | None = None,
+    writer_fn: Any | None = None,
+    allow_stale_overwrite: bool = False,
+) -> dict[str, Any]:
+    """Persists job snapshot and index to local WORK & Drive, returning explicit durability status (Q2/Q4)."""
     snap = _snapshot_async_job(rec)
-    for path in _job_file_paths(rec["job_id"]):
-        atomic_write_json(path, snap)
+    jid = str(snap["job_id"])
+    attempt = int(snap.get("attempt") or 1)
+    seq = int(snap.get("seq") or 0)
+    is_term = snap["status"] in TERMINAL_STATUSES
+    w_root = work_root if work_root is not None else WORK_ROOT
+    d_root = drive_root if drive_root is not None else DRIVE_ROOT
+    write_fn = writer_fn if writer_fn is not None else atomic_write_json
 
-    idx = _load_jobs_index()
-    idx["jobs"][rec["job_id"]] = {
-        "job_id": snap["job_id"],
-        "job_type": snap["job_type"],
-        "monster_id": snap["monster_id"],
-        "status": snap["status"],
-        "stage": snap["stage"],
-        "stage_display": snap["stage_display"],
-        "overall_pct": snap["overall_pct"],
-        "interrupted": snap["interrupted"],
-        "cancel_requested": snap["cancel_requested"],
-        "cancel_confirmed": snap["cancel_confirmed"],
-        "idempotency_key": snap["idempotency_key"],
-        "worker_boot_id": snap["worker_boot_id"],
-        "created_at": snap["created_at"],
-        "started_at": snap["started_at"],
-        "finished_at": snap["finished_at"],
-        "updated_at": snap["updated_at"],
-        "updated_unix": snap["updated_unix"],
-        "error": snap["error"],
+    local_job_path = w_root / "runtime" / "jobs" / f"{Path(jid).name}.json"
+    drive_job_path = d_root / "runtime" / "jobs" / f"{Path(jid).name}.json"
+    local_idx_path = w_root / "runtime" / "jobs_index.json"
+    drive_idx_path = d_root / "runtime" / "jobs_index.json"
+
+    with _ORDERED_PERSIST_LOCK:
+        hw = _PERSIST_HIGH_WATER.get(jid)
+        if not allow_stale_overwrite and hw is not None:
+            hw_att, hw_seq, hw_term = hw
+            # Prevent delayed non-terminal/older-seq write from overwriting newer or terminal state.
+            if (attempt < hw_att) or (attempt == hw_att and hw_term and not is_term) or (
+                attempt == hw_att and seq > 0 and hw_seq > 0 and seq < hw_seq
+            ):
+                return {
+                    "ok": True,
+                    "skipped_stale": True,
+                    "durability": "skipped_stale",
+                    "local_ok": True,
+                    "drive_ok": True,
+                    "job_local_ok": True,
+                    "job_drive_ok": True,
+                    "index_local_ok": True,
+                    "index_drive_ok": True,
+                    "pending_sync": [],
+                    "warnings": [],
+                }
+
+        job_local_ok = bool(write_fn(local_job_path, snap))
+        job_drive_ok = bool(write_fn(drive_job_path, snap))
+
+        idx = _load_jobs_index()
+        idx["jobs"][jid] = _job_summary_from_snap(snap)
+        if snap.get("idempotency_key"):
+            comp = _idempotency_composite_key(snap["job_type"], snap["monster_id"], str(snap["idempotency_key"]))
+            idx["idempotency"][comp] = jid
+        idx["updated_unix"] = time.time()
+        idx["updated_at"] = now_taipei_str()
+
+        index_local_ok = bool(write_fn(local_idx_path, idx))
+        index_drive_ok = bool(write_fn(drive_idx_path, idx))
+
+        local_ok = job_local_ok
+        drive_ok = job_drive_ok
+        ok = local_ok or drive_ok
+        if ok:
+            prev_att, prev_seq, prev_term = _PERSIST_HIGH_WATER.get(jid, (0, 0, False))
+            if attempt > prev_att or seq >= prev_seq or is_term:
+                _PERSIST_HIGH_WATER[jid] = (max(attempt, prev_att), max(seq, prev_seq), prev_term or is_term)
+
+    pending_sync: list[str] = []
+    warnings: list[str] = []
+    if not job_local_ok:
+        pending_sync.append("local_job")
+    if not job_drive_ok:
+        pending_sync.append("drive_job")
+    if not index_local_ok:
+        pending_sync.append("local_index")
+    if not index_drive_ok:
+        pending_sync.append("drive_index")
+
+    if local_ok and drive_ok:
+        durability = "both"
+        _PENDING_DRIVE_SYNC_JOBS.discard(jid)
+    elif local_ok and not drive_ok:
+        durability = "local_only"
+        _PENDING_DRIVE_SYNC_JOBS.add(jid)
+        warnings.append(f"Drive 持久化失败（已落盘本地 WORK，待补传：{pending_sync}）。")
+    elif drive_ok and not local_ok:
+        durability = "drive_only"
+        warnings.append(f"本地 WORK 持久化失败（已落盘 Drive，待补传：{pending_sync}）。")
+    else:
+        durability = "failed"
+        _PENDING_DRIVE_SYNC_JOBS.add(jid)
+        warnings.append("警告：本地 WORK 与 Google Drive 作业持久化均失败，存在重启丢失或状态漂移风险！")
+
+    return {
+        "ok": ok,
+        "skipped_stale": False,
+        "durability": durability,
+        "local_ok": local_ok,
+        "drive_ok": drive_ok,
+        "job_local_ok": job_local_ok,
+        "job_drive_ok": job_drive_ok,
+        "index_local_ok": index_local_ok,
+        "index_drive_ok": index_drive_ok,
+        "pending_sync": pending_sync,
+        "warnings": warnings,
     }
-    if snap.get("idempotency_key"):
-        comp = _idempotency_composite_key(snap["job_type"], snap["monster_id"], str(snap["idempotency_key"]))
-        idx["idempotency"][comp] = snap["job_id"]
-    idx["updated_unix"] = time.time()
-    idx["updated_at"] = now_taipei_str()
-    for path in _jobs_index_paths():
-        atomic_write_json(path, idx)
 
 
-def _reconcile_job_if_stale_boot(rec: dict[str, Any]) -> bool:
-    """Marks active jobs from an older Worker boot as interrupted failures (never false success)."""
+def _check_boot_exclusivity(exclusive_boot: bool | None = None) -> tuple[bool, str | None]:
+    """Verifies whether the current WORKER_BOOT_ID has exclusive ownership over persisted state (Q2)."""
+    if exclusive_boot is not None:
+        return bool(exclusive_boot), (None if exclusive_boot else "caller_marked_non_exclusive")
+    reg_path = DRIVE_ROOT / "runtime" / "endpoint_registry.json"
+    reg, _ = read_json_with_diagnostics(reg_path)
+    if reg:
+        reg_status = str(reg.get("status") or "").upper()
+        reg_boot = str(reg.get("worker_boot_id") or "").strip()
+        if reg_status == "ONLINE" and reg_boot and reg_boot != WORKER_BOOT_ID:
+            hb_ts = float(reg.get("last_heartbeat_unix") or reg.get("started_at") or 0.0)
+            age = time.time() - hb_ts if hb_ts > 0 else 0.0
+            if hb_ts > 0 and age < 300.0:
+                return False, f"active_other_worker_boot:{reg_boot}:age={age:.1f}s"
+    return True, None
+
+
+def _reconcile_job_if_stale_boot(rec: dict[str, Any], *, exclusive: bool = True) -> bool:
+    """Marks active jobs from an older Worker boot as interrupted failures (only when exclusive)."""
     if rec.get("status") not in ACTIVE_STATUSES:
         return False
     if rec.get("worker_boot_id") == WORKER_BOOT_ID:
         return False
+    if not exclusive:
+        return False
     now = time.time()
+    _bump_job_seq(rec)
     rec["status"] = "failed"
     rec["interrupted"] = True
     rec["failure_code"] = "worker_restarted"
@@ -612,33 +1133,97 @@ def _reconcile_job_if_stale_boot(rec: dict[str, Any]) -> bool:
     rec["finished_unix"] = now
     rec["updated_at"] = now_taipei_str()
     rec["updated_unix"] = now
-    _persist_job_record(rec)
+    persist_res = _persist_job_record(rec)
+    rec["persistence"] = persist_res
     return True
 
 
-def _load_persisted_job(job_id: str) -> dict[str, Any] | None:
-    best: dict[str, Any] | None = None
-    best_ts = -1.0
-    for path in _job_file_paths(job_id):
-        data, _ = read_json_with_diagnostics(path)
-        if data and data.get("job_id") == job_id:
-            ts = float(data.get("updated_unix") or 0.0)
-            if ts >= best_ts:
-                best = data
-                best_ts = ts
-    if best is not None:
-        _reconcile_job_if_stale_boot(best)
+def _read_job_copies(job_id: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None, list[str]]:
+    """Reads BOTH local WORK and Drive job files without any side effects."""
+    diagnostics: list[str] = []
+    local_p, drive_p = _job_file_paths(job_id)
+    local_rec, local_err = read_json_with_diagnostics(local_p)
+    if local_err:
+        diagnostics.append(f"local:{local_err}")
+    drive_rec, drive_err = read_json_with_diagnostics(drive_p)
+    if drive_err:
+        diagnostics.append(f"drive:{drive_err}")
+    return local_rec, drive_rec, diagnostics
+
+
+def _load_persisted_job(job_id: str, *, reconcile_stale: bool = True) -> dict[str, Any] | None:
+    local_rec, drive_rec, _ = _read_job_copies(job_id)
+    sel = select_authoritative_job_record([local_rec, drive_rec], job_id=job_id)
+    best = sel["record"]
+    if best is None:
+        return None
+    if sel["conflict"]:
+        best["warnings"] = list(sel["warnings"])
+        return best
+    if reconcile_stale:
+        exclusive, _ = _check_boot_exclusivity()
+        _reconcile_job_if_stale_boot(best, exclusive=exclusive)
     return best
 
 
+def rebuild_jobs_index() -> dict[str, Any]:
+    """Rebuilds jobs_index.json purely from authoritative individual job files across WORK and Drive (Q2)."""
+    job_ids: set[str] = set()
+    for jobs_dir in (WORK_ROOT / "runtime" / "jobs", DRIVE_ROOT / "runtime" / "jobs"):
+        if not jobs_dir.is_dir():
+            continue
+        for jf in jobs_dir.glob("*.json"):
+            data, _ = read_json_with_diagnostics(jf)
+            if data and data.get("job_id"):
+                job_ids.add(str(data["job_id"]).strip())
+
+    rebuilt_jobs: dict[str, Any] = {}
+    rebuilt_idem: dict[str, str] = {}
+    quarantined: list[str] = []
+    for jid in sorted(job_ids):
+        local_rec, drive_rec, _ = _read_job_copies(jid)
+        sel = select_authoritative_job_record([local_rec, drive_rec], job_id=jid)
+        rec = sel["record"]
+        if rec is None:
+            continue
+        if sel["conflict"]:
+            quarantined.append(jid)
+        snap = _snapshot_async_job(rec)
+        rebuilt_jobs[jid] = _job_summary_from_snap(snap)
+        if snap.get("idempotency_key"):
+            comp = _idempotency_composite_key(snap["job_type"], snap["monster_id"], str(snap["idempotency_key"]))
+            rebuilt_idem[comp] = jid
+
+    idx = {
+        "schema_version": PROGRESS_SCHEMA_VERSION,
+        "jobs": rebuilt_jobs,
+        "idempotency": rebuilt_idem,
+        "updated_unix": time.time(),
+        "updated_at": now_taipei_str(),
+        "rebuilt_from_job_files": True,
+    }
+    local_idx_path, drive_idx_path = _jobs_index_paths()
+    local_ok = bool(atomic_write_json(local_idx_path, idx))
+    drive_ok = bool(atomic_write_json(drive_idx_path, idx))
+    return {
+        "ok": local_ok or drive_ok,
+        "local_ok": local_ok,
+        "drive_ok": drive_ok,
+        "job_count": len(rebuilt_jobs),
+        "quarantined_jobs": quarantined,
+        "index": idx,
+    }
+
+
 def _find_job_by_idempotency_unlocked(job_type: str, monster_id: str, idempotency_key: str) -> dict[str, Any] | None:
+    exclusive, _ = _check_boot_exclusivity()
     for rec in ASYNC_JOBS.values():
         if (
             rec.get("job_type") == job_type
             and rec.get("monster_id") == monster_id
             and rec.get("idempotency_key") == idempotency_key
         ):
-            _reconcile_job_if_stale_boot(rec)
+            _reconcile_job_if_stale_boot(rec, exclusive=exclusive)
             return rec
 
     idx = _load_jobs_index()
@@ -650,6 +1235,7 @@ def _find_job_by_idempotency_unlocked(job_type: str, monster_id: str, idempotenc
             ASYNC_JOBS[str(jid)] = loaded
             return loaded
 
+    candidate_jids: set[str] = set()
     for jobs_dir in (WORK_ROOT / "runtime" / "jobs", DRIVE_ROOT / "runtime" / "jobs"):
         if not jobs_dir.is_dir():
             continue
@@ -657,13 +1243,17 @@ def _find_job_by_idempotency_unlocked(job_type: str, monster_id: str, idempotenc
             data, _ = read_json_with_diagnostics(jf)
             if (
                 data
+                and data.get("job_id")
                 and data.get("job_type") == job_type
                 and data.get("monster_id") == monster_id
                 and data.get("idempotency_key") == idempotency_key
             ):
-                _reconcile_job_if_stale_boot(data)
-                ASYNC_JOBS[str(data["job_id"])] = data
-                return data
+                candidate_jids.add(str(data["job_id"]).strip())
+    for cid in sorted(candidate_jids):
+        loaded = _load_persisted_job(cid)
+        if loaded is not None:
+            ASYNC_JOBS[cid] = loaded
+            return loaded
     return None
 
 
@@ -676,26 +1266,7 @@ def _list_recent_jobs(monster_id: str | None = None, limit: int = 10) -> list[di
     with ASYNC_JOB_LOCK:
         for jid, rec in ASYNC_JOBS.items():
             snap = _snapshot_async_job(rec)
-            by_id[jid] = {
-                "job_id": snap["job_id"],
-                "job_type": snap["job_type"],
-                "monster_id": snap["monster_id"],
-                "status": snap["status"],
-                "stage": snap["stage"],
-                "stage_display": snap["stage_display"],
-                "overall_pct": snap["overall_pct"],
-                "interrupted": snap["interrupted"],
-                "cancel_requested": snap["cancel_requested"],
-                "cancel_confirmed": snap["cancel_confirmed"],
-                "idempotency_key": snap["idempotency_key"],
-                "worker_boot_id": snap["worker_boot_id"],
-                "created_at": snap["created_at"],
-                "started_at": snap["started_at"],
-                "finished_at": snap["finished_at"],
-                "updated_at": snap["updated_at"],
-                "updated_unix": snap["updated_unix"],
-                "error": snap["error"],
-            }
+            by_id[jid] = _job_summary_from_snap(snap)
     reconciled: list[dict[str, Any]] = []
     for jid, item in by_id.items():
         if item.get("status") in ACTIVE_STATUSES and item.get("worker_boot_id") != WORKER_BOOT_ID:
@@ -717,27 +1288,83 @@ def _list_recent_jobs(monster_id: str | None = None, limit: int = 10) -> list[di
     return reconciled[:limit]
 
 
-def reconcile_persisted_state_on_startup() -> dict[str, Any]:
-    """Reconciles stale active jobs & progress snapshots left over from a prior Worker process."""
-    interrupted_jobs: list[str] = []
-    seen_ids: set[str] = set()
+def reconcile_persisted_state_on_startup(*, exclusive_boot: bool | None = None) -> dict[str, Any]:
+    """Reconciles persisted job & progress copies on startup without losing Drive/local terminal records (Q2).
+
+    Phase 1: Read-only scan across WORK & Drive to collect unique job_ids (ZERO writes during scan!).
+    Phase 2: Read BOTH copies for every job_id and run pure authoritative selector.
+    Phase 3: Only after confirming new-boot exclusivity, sync authoritative terminal copies and mark
+             old-boot non-terminal jobs as interrupted; conflicting terminal copies are quarantined.
+    """
+    exclusive, excl_reason = _check_boot_exclusivity(exclusive_boot)
+    warnings: list[str] = []
+    if not exclusive:
+        warnings.append(
+            f"未确认新实例独占权 ({excl_reason})，启动对账进入只读模式：禁止将旧 boot 活动作业改写为 interrupted，请人工核实是否双实例同时在线。"
+        )
+
+    # Phase 1: Pure read-only discovery of all job_ids across both roots (no writes!).
+    discovered_ids: set[str] = set()
     for jobs_dir in (WORK_ROOT / "runtime" / "jobs", DRIVE_ROOT / "runtime" / "jobs"):
         if not jobs_dir.is_dir():
             continue
         for jf in jobs_dir.glob("*.json"):
             data, _ = read_json_with_diagnostics(jf)
-            if not data or not data.get("job_id"):
-                continue
-            jid = str(data["job_id"])
-            if jid in seen_ids:
-                continue
-            seen_ids.add(jid)
-            if _reconcile_job_if_stale_boot(data):
-                interrupted_jobs.append(jid)
-                with ASYNC_JOB_LOCK:
-                    ASYNC_JOBS[jid] = data
+            if data and data.get("job_id"):
+                discovered_ids.add(str(data["job_id"]).strip())
 
-    # Reconcile global current_task_progress.json without wiping terminal results.
+    interrupted_jobs: list[str] = []
+    preserved_terminal_jobs: list[str] = []
+    quarantined_jobs: list[str] = []
+    unreconciled_active_jobs: list[str] = []
+
+    # Phase 2 & 3: Read BOTH copies completely before any decision or write.
+    for jid in sorted(discovered_ids):
+        local_rec, drive_rec, _ = _read_job_copies(jid)
+        sel = select_authoritative_job_record([local_rec, drive_rec], job_id=jid)
+        auth_rec = sel["record"]
+        if auth_rec is None:
+            continue
+        warnings.extend(sel["warnings"])
+
+        if sel["conflict"]:
+            quarantined_jobs.append(jid)
+            with ASYNC_JOB_LOCK:
+                ASYNC_JOBS[jid] = dict(auth_rec)
+            continue
+
+        if auth_rec.get("status") in TERMINAL_STATUSES:
+            preserved_terminal_jobs.append(jid)
+            with ASYNC_JOB_LOCK:
+                ASYNC_JOBS[jid] = dict(auth_rec)
+            # Converge stale or missing mirror copy back to the authoritative terminal record.
+            if exclusive:
+                local_status = (local_rec or {}).get("status")
+                drive_status = (drive_rec or {}).get("status")
+                if local_status != auth_rec.get("status") or drive_status != auth_rec.get("status"):
+                    _persist_job_record(auth_rec, allow_stale_overwrite=True)
+            continue
+
+        if auth_rec.get("status") in ACTIVE_STATUSES and auth_rec.get("worker_boot_id") != WORKER_BOOT_ID:
+            if exclusive:
+                if _reconcile_job_if_stale_boot(auth_rec, exclusive=True):
+                    interrupted_jobs.append(jid)
+                    with ASYNC_JOB_LOCK:
+                        ASYNC_JOBS[jid] = auth_rec
+            else:
+                unreconciled_active_jobs.append(jid)
+                with ASYNC_JOB_LOCK:
+                    ASYNC_JOBS[jid] = dict(auth_rec)
+        else:
+            with ASYNC_JOB_LOCK:
+                ASYNC_JOBS[jid] = dict(auth_rec)
+
+    # Rebuild jobs_index.json from authoritative job files when exclusive.
+    index_rebuild_result: dict[str, Any] | None = None
+    if exclusive and discovered_ids:
+        index_rebuild_result = rebuild_jobs_index()
+
+    # Reconcile global current_task_progress.json without wiping terminal results or writing in read-only mode.
     latest_global: dict[str, Any] | None = None
     latest_ts = -1.0
     for p in (WORK_ROOT / "runtime" / "current_task_progress.json", DRIVE_ROOT / "runtime" / "current_task_progress.json"):
@@ -748,77 +1375,92 @@ def reconcile_persisted_state_on_startup() -> dict[str, Any]:
                 latest_global = data
                 latest_ts = ts
 
-    if latest_global is None:
-        write_task_progress(
-            stage="idle",
-            stage_display="就绪（等待任务）",
-            status="idle",
-            detail="Worker 正在运行并监听请求，随时可提交新任务。",
-            overall_pct=0.0,
-            eta_str="等待任务",
-            worker_busy=False,
-        )
-    elif latest_global.get("status") in ACTIVE_STATUSES and latest_global.get("worker_boot_id") != WORKER_BOOT_ID:
-        mid = str(latest_global.get("monster_id") or "").strip() or None
-        jid = str(latest_global.get("job_id") or "").strip() or None
-        authoritative_job = _load_persisted_job(jid) if jid else None
-        if authoritative_job is not None and authoritative_job.get("status") in TERMINAL_STATUSES:
+    if exclusive:
+        if latest_global is None:
             write_task_progress(
-                monster_id=authoritative_job.get("monster_id") or mid,
-                job_id=jid,
-                job_type=str(authoritative_job.get("job_type") or ""),
-                stage=str(authoritative_job.get("stage") or "idle"),
-                stage_display=str(authoritative_job.get("stage_display") or stage_display_for(str(authoritative_job.get("stage") or "idle"))),
-                status=str(authoritative_job["status"]),
-                detail=str(authoritative_job.get("detail") or ""),
-                overall_pct=float(authoritative_job.get("overall_pct") or 0.0),
-                eta_str=str(authoritative_job.get("eta_str") or ""),
-                error=authoritative_job.get("error"),
-                failure_code=authoritative_job.get("failure_code"),
-                interrupted=bool(authoritative_job.get("interrupted", False)),
-                cancel_requested=bool(authoritative_job.get("cancel_requested", False)),
-                cancel_confirmed=bool(authoritative_job.get("cancel_confirmed", False)),
-                cancel_note=authoritative_job.get("cancel_note"),
+                stage="idle",
+                stage_display="就绪（等待任务）",
+                status="idle",
+                detail="Worker 正在运行并监听请求，随时可提交新任务。",
+                overall_pct=0.0,
+                eta_str="等待任务",
                 worker_busy=False,
-                started_at=authoritative_job.get("started_at"),
-                started_unix=authoritative_job.get("started_unix"),
-                finished_at=authoritative_job.get("finished_at"),
-                finished_unix=authoritative_job.get("finished_unix"),
+                force_drive_sync=True,
             )
+        elif latest_global.get("status") in ACTIVE_STATUSES and latest_global.get("worker_boot_id") != WORKER_BOOT_ID:
+            mid = str(latest_global.get("monster_id") or "").strip() or None
+            jid = str(latest_global.get("job_id") or "").strip() or None
+            authoritative_job = _load_persisted_job(jid, reconcile_stale=False) if jid else None
+            if authoritative_job is not None and authoritative_job.get("status") == "conflict_quarantined":
+                pass  # Keep quarantined untouched
+            elif authoritative_job is not None and authoritative_job.get("status") in TERMINAL_STATUSES:
+                write_task_progress(
+                    monster_id=authoritative_job.get("monster_id") or mid,
+                    job_id=jid,
+                    job_type=str(authoritative_job.get("job_type") or ""),
+                    stage=str(authoritative_job.get("stage") or "idle"),
+                    stage_display=str(authoritative_job.get("stage_display") or stage_display_for(str(authoritative_job.get("stage") or "idle"))),
+                    status=str(authoritative_job["status"]),
+                    detail=str(authoritative_job.get("detail") or ""),
+                    overall_pct=float(authoritative_job.get("overall_pct") or 0.0),
+                    eta_str=str(authoritative_job.get("eta_str") or ""),
+                    error=authoritative_job.get("error"),
+                    failure_code=authoritative_job.get("failure_code"),
+                    interrupted=bool(authoritative_job.get("interrupted", False)),
+                    cancel_requested=bool(authoritative_job.get("cancel_requested", False)),
+                    cancel_confirmed=bool(authoritative_job.get("cancel_confirmed", False)),
+                    cancel_note=authoritative_job.get("cancel_note"),
+                    worker_busy=False,
+                    started_at=authoritative_job.get("started_at"),
+                    started_unix=authoritative_job.get("started_unix"),
+                    finished_at=authoritative_job.get("finished_at"),
+                    finished_unix=authoritative_job.get("finished_unix"),
+                    force_drive_sync=True,
+                )
+            else:
+                write_task_progress(
+                    monster_id=mid,
+                    job_id=jid,
+                    job_type=str(latest_global.get("job_type") or ""),
+                    stage=str(latest_global.get("stage") or "idle"),
+                    stage_display=str(latest_global.get("stage_display") or stage_display_for(str(latest_global.get("stage") or "idle"))),
+                    status="failed",
+                    detail="任务因 Worker 重启而中断（未确认完成），请核实产物后决定是否重提。",
+                    overall_pct=float(latest_global.get("overall_pct") or 0.0),
+                    eta_str="运行中断",
+                    error="Worker 在任务执行期间重启或断连，任务未确认完成；请勿视作成功。",
+                    failure_code="worker_restarted",
+                    interrupted=True,
+                    worker_busy=False,
+                    started_at=latest_global.get("started_at"),
+                    started_unix=latest_global.get("started_unix"),
+                    finished_at=now_taipei_iso(),
+                    finished_unix=time.time(),
+                    force_drive_sync=True,
+                )
         else:
-            write_task_progress(
-                monster_id=mid,
-                job_id=jid,
-                job_type=str(latest_global.get("job_type") or ""),
-                stage=str(latest_global.get("stage") or "idle"),
-                stage_display=str(latest_global.get("stage_display") or stage_display_for(str(latest_global.get("stage") or "idle"))),
-                status="failed",
-                detail="任务因 Worker 重启而中断（未确认完成），请核实产物后决定是否重提。",
-                overall_pct=float(latest_global.get("overall_pct") or 0.0),
-                eta_str="运行中断",
-                error="Worker 在任务执行期间重启或断连，任务未确认完成；请勿视作成功。",
-                failure_code="worker_restarted",
-                interrupted=True,
-                worker_busy=False,
-                started_at=latest_global.get("started_at"),
-                started_unix=latest_global.get("started_unix"),
-                finished_at=now_taipei_iso(),
-                finished_unix=time.time(),
-            )
-    else:
-        # Preserve terminal snapshot (completed/failed/cancelled/idle) and refresh worker_state=READY.
-        preserved = dict(latest_global)
-        preserved["schema_version"] = PROGRESS_SCHEMA_VERSION
-        preserved["worker_boot_id"] = WORKER_BOOT_ID
-        preserved["worker_state"] = "BUSY" if GUARD.busy else "READY"
-        preserved["worker_busy"] = bool(GUARD.busy)
-        for target in (
-            DRIVE_ROOT / "runtime" / "current_task_progress.json",
-            WORK_ROOT / "runtime" / "current_task_progress.json",
-        ):
-            atomic_write_json(target, preserved)
+            preserved = dict(latest_global)
+            preserved["schema_version"] = PROGRESS_SCHEMA_VERSION
+            preserved["worker_boot_id"] = WORKER_BOOT_ID
+            preserved["worker_state"] = "BUSY" if GUARD.busy else "READY"
+            preserved["worker_busy"] = bool(GUARD.busy)
+            for target in dedupe_paths_preserve_order([
+                WORK_ROOT / "runtime" / "current_task_progress.json",
+                DRIVE_ROOT / "runtime" / "current_task_progress.json",
+            ]):
+                atomic_write_json(target, preserved)
 
-    return {"worker_boot_id": WORKER_BOOT_ID, "interrupted_jobs": interrupted_jobs}
+    return {
+        "worker_boot_id": WORKER_BOOT_ID,
+        "exclusive_boot": exclusive,
+        "read_only": not exclusive,
+        "interrupted_jobs": interrupted_jobs,
+        "preserved_terminal_jobs": preserved_terminal_jobs,
+        "quarantined_jobs": quarantined_jobs,
+        "unreconciled_active_jobs": unreconciled_active_jobs,
+        "index_rebuilt": index_rebuild_result,
+        "warnings": warnings,
+    }
 
 
 def _update_job_progress_record(
@@ -834,15 +1476,17 @@ def _update_job_progress_record(
     failure_code: str | None = None,
     cancel_confirmed: bool | None = None,
     cancel_note: str | None = None,
-) -> None:
+    review_status: str | None = None,
+) -> dict[str, Any] | None:
     if not job_id:
-        return
+        return None
     with ASYNC_JOB_LOCK:
         rec = ASYNC_JOBS.get(job_id)
         if rec is None:
-            return
+            return None
         if rec.get("status") in TERMINAL_STATUSES:
-            return
+            return None
+        _bump_job_seq(rec)
         rec["stage"] = stage
         rec["stage_display"] = stage_display
         if status == "running" and rec.get("cancel_requested"):
@@ -862,9 +1506,16 @@ def _update_job_progress_record(
             rec["cancel_confirmed"] = bool(cancel_confirmed)
         if cancel_note is not None:
             rec["cancel_note"] = cancel_note
+        if review_status is not None:
+            rec["review_status"] = review_status
         rec["updated_at"] = now_taipei_str()
         rec["updated_unix"] = time.time()
-        _persist_job_record(rec)
+        snap_copy = dict(rec)
+    persist_res = _persist_job_record(snap_copy)
+    with ASYNC_JOB_LOCK:
+        if job_id in ASYNC_JOBS:
+            ASYNC_JOBS[job_id]["persistence"] = persist_res
+    return persist_res
 
 
 def _create_sync_job_record(job_type: str, monster_id: str) -> str:
@@ -874,6 +1525,8 @@ def _create_sync_job_record(job_type: str, monster_id: str) -> str:
         "job_id": job_id,
         "job_type": job_type,
         "monster_id": str(monster_id).strip(),
+        "attempt": 1,
+        "seq": 1,
         "payload": {},
         "status": "running",
         "stage": job_type,
@@ -884,6 +1537,7 @@ def _create_sync_job_record(job_type: str, monster_id: str) -> str:
         "cancel_requested": False,
         "cancel_confirmed": False,
         "cancel_ack": None,
+        "cancel_phase": None,
         "cancel_note": None,
         "interrupted": False,
         "failure_code": None,
@@ -901,9 +1555,15 @@ def _create_sync_job_record(job_type: str, monster_id: str) -> str:
         "result": None,
         "error": None,
     }
+    cancel_ctx = JobCancelContext(job_id)
     with ASYNC_JOB_LOCK:
         ASYNC_JOBS[job_id] = rec
-        _persist_job_record(rec)
+        ASYNC_CANCEL_CTXS[job_id] = cancel_ctx
+        snap_copy = dict(rec)
+    persist_res = _persist_job_record(snap_copy)
+    with ASYNC_JOB_LOCK:
+        if job_id in ASYNC_JOBS:
+            ASYNC_JOBS[job_id]["persistence"] = persist_res
     return job_id
 
 
@@ -920,12 +1580,15 @@ def _finalize_sync_job_record(
     error: str | None = None,
     failure_code: str | None = None,
     cancel_confirmed: bool = False,
-) -> None:
+    review_status: str | None = None,
+) -> dict[str, Any] | None:
     now = time.time()
     with ASYNC_JOB_LOCK:
         rec = ASYNC_JOBS.get(job_id)
         if rec is None:
-            return
+            ASYNC_CANCEL_CTXS.pop(job_id, None)
+            return None
+        _bump_job_seq(rec)
         rec["status"] = status
         rec["stage"] = stage
         rec["stage_display"] = stage_display
@@ -936,231 +1599,156 @@ def _finalize_sync_job_record(
         rec["error"] = error
         rec["failure_code"] = failure_code
         rec["cancel_confirmed"] = bool(cancel_confirmed)
+        if status == "cancelled" and cancel_confirmed:
+            rec["cancel_phase"] = "execution_confirmed"
+        elif status == "completed" and rec.get("cancel_requested"):
+            rec["cancel_phase"] = "completed_before_cancel"
+            rec["cancel_ack"] = "completed_before_cancel"
+        if review_status is not None:
+            rec["review_status"] = review_status
         rec["finished_at"] = now_taipei_iso()
         rec["finished_unix"] = now
         rec["updated_at"] = now_taipei_str()
         rec["updated_unix"] = now
-        _persist_job_record(rec)
+        snap_copy = dict(rec)
+        ASYNC_CANCEL_CTXS.pop(job_id, None)
+    persist_res = _persist_job_record(snap_copy)
+    with ASYNC_JOB_LOCK:
+        if job_id in ASYNC_JOBS:
+            ASYNC_JOBS[job_id]["persistence"] = persist_res
+            if not persist_res["ok"]:
+                warns = list(ASYNC_JOBS[job_id].get("warnings") or [])
+                warns.append("终态持久化双端失败，结果与幂等键保留在内存中，请核实磁盘与 Drive。")
+                ASYNC_JOBS[job_id]["warnings"] = warns
+    return persist_res
 
 
 def _read_best_progress_snapshot(monster_id: str = "", job_id: str = "") -> dict[str, Any]:
-    """Reads validated progress snapshot using the same strict scoping as colab_runtime."""
+    """Reads validated progress snapshot using the shared pure resolver in task_progress.py (Q5)."""
     mid = str(monster_id or "").strip()
     jid = str(job_id or "").strip()
     diagnostics: list[str] = []
-    warnings: list[str] = []
 
-    task_data: dict[str, Any] = {}
+    job_candidates: list[dict[str, Any]] = []
     if jid:
-        loaded = _load_persisted_job(jid)
-        if loaded is None:
-            return {
-                "schema_version": PROGRESS_SCHEMA_VERSION,
-                "monster_id": mid,
-                "job_id": jid,
-                "status": "not_found",
-                "stage": "unknown",
-                "stage_display": "未找到对应任务",
-                "detail": f"未找到 job_id={jid} 的持久化记录。",
-                "overall_pct": 0.0,
-                "eta_str": "—",
-                "worker_state": "BUSY" if GUARD.busy else "READY",
-                "worker_busy": bool(GUARD.busy),
-                "worker_boot_id": WORKER_BOOT_ID,
-                "worker_capabilities": dict(WORKER_CAPABILITIES),
-                "gpu": query_gpu_telemetry(),
-                "updated_unix": time.time(),
-                "updated_at": now_taipei_str(),
-                "warnings": [f"未找到 job_id={jid}，请确认是否在其他实例运行。"],
-                "diagnostics": diagnostics,
-            }
-        task_data = dict(loaded)
-        mid = str(loaded.get("monster_id") or mid).strip()
-        # Merge fresher task_progress.json only when the authoritative job is NOT already terminal.
-        if task_data.get("status") not in TERMINAL_STATUSES:
-            for p in (
-                WORK_ROOT / "runtime" / "current_task_progress.json",
-                DRIVE_ROOT / "runtime" / "current_task_progress.json",
-                *(
-                    [
-                        WORK_ROOT / "work" / mid / "task_progress.json",
-                        DRIVE_ROOT / "monsters" / mid / "task_progress.json",
-                    ]
-                    if mid
-                    else []
-                ),
-            ):
-                cand, err = read_json_with_diagnostics(p)
-                if err:
-                    diagnostics.append(err)
-                if cand and str(cand.get("job_id") or "").strip() == jid:
-                    if float(cand.get("updated_unix") or 0.0) >= float(task_data.get("updated_unix") or 0.0):
-                        task_data = {**task_data, **cand}
-    elif mid:
-        best_ts = -1.0
-        for p in (
-            WORK_ROOT / "work" / mid / "task_progress.json",
-            DRIVE_ROOT / "monsters" / mid / "task_progress.json",
-        ):
-            cand, err = read_json_with_diagnostics(p)
-            if err:
-                diagnostics.append(err)
-            if cand and str(cand.get("monster_id") or mid).strip() == mid:
-                ts = float(cand.get("updated_unix") or 0.0)
-                if ts >= best_ts:
-                    task_data = cand
-                    best_ts = ts
-        for p in (
-            WORK_ROOT / "runtime" / "current_task_progress.json",
-            DRIVE_ROOT / "runtime" / "current_task_progress.json",
-        ):
-            cand, err = read_json_with_diagnostics(p)
-            if err:
-                diagnostics.append(err)
-            if cand and str(cand.get("monster_id") or "").strip() == mid:
-                ts = float(cand.get("updated_unix") or 0.0)
-                if ts >= best_ts:
-                    task_data = cand
-                    best_ts = ts
-    else:
-        best_ts = -1.0
-        for p in (
-            WORK_ROOT / "runtime" / "current_task_progress.json",
-            DRIVE_ROOT / "runtime" / "current_task_progress.json",
-        ):
+        with ASYNC_JOB_LOCK:
+            mem_rec = ASYNC_JOBS.get(jid)
+            if mem_rec is not None:
+                job_candidates.append(_snapshot_async_job(mem_rec))
+        local_rec, drive_rec, read_diags = _read_job_copies(jid)
+        diagnostics.extend(read_diags)
+        if local_rec is not None:
+            job_candidates.append(local_rec)
+        if drive_rec is not None:
+            job_candidates.append(drive_rec)
+
+    # Determine target monster for reading scoped task/training files without leaking across characters.
+    probe_mid = mid
+    if not probe_mid and job_candidates:
+        sel_probe = select_authoritative_job_record(job_candidates, job_id=jid)
+        if sel_probe["record"]:
+            probe_mid = str(sel_probe["record"].get("monster_id") or "").strip()
+
+    scoped_progress_candidates: list[dict[str, Any]] = []
+    if probe_mid:
+        for p in dedupe_paths_preserve_order([
+            WORK_ROOT / "work" / probe_mid / "task_progress.json",
+            DRIVE_ROOT / "monsters" / probe_mid / "task_progress.json",
+        ]):
             cand, err = read_json_with_diagnostics(p)
             if err:
                 diagnostics.append(err)
             if cand:
-                ts = float(cand.get("updated_unix") or 0.0)
-                if ts >= best_ts:
-                    task_data = cand
-                    best_ts = ts
-        mid = str(task_data.get("monster_id") or "").strip()
+                scoped_progress_candidates.append(cand)
 
-    # Reconcile stale active progress if from an older Worker boot.
-    if task_data and task_data.get("status") in ACTIVE_STATUSES:
-        t_boot = str(task_data.get("worker_boot_id") or "").strip()
-        if t_boot and t_boot != WORKER_BOOT_ID:
-            task_data = {
-                **task_data,
-                "status": "failed",
-                "interrupted": True,
-                "failure_code": "worker_restarted",
-                "error": "Worker 已重启，原运行中任务未确认完成，请勿视作成功。",
-                "eta_str": "运行中断",
-            }
+    global_progress_candidates: list[dict[str, Any]] = []
+    for p in dedupe_paths_preserve_order([
+        WORK_ROOT / "runtime" / "current_task_progress.json",
+        DRIVE_ROOT / "runtime" / "current_task_progress.json",
+    ]):
+        cand, err = read_json_with_diagnostics(p)
+        if err:
+            diagnostics.append(err)
+        if cand:
+            global_progress_candidates.append(cand)
 
-    train_data: dict[str, Any] = {}
-    if mid:
-        best_tr_ts = -1.0
-        for p in (
-            WORK_ROOT / "work" / mid / "training_progress.json",
-            DRIVE_ROOT / "monsters" / mid / "training_progress.json",
-        ):
+    if not probe_mid and global_progress_candidates:
+        newest_g = max(global_progress_candidates, key=lambda d: float(d.get("updated_unix") or 0.0))
+        probe_mid = str(newest_g.get("monster_id") or "").strip()
+
+    # If scoped by monster_id only, also pull job_candidates for any referenced job_id so job owns terminal status.
+    if not jid:
+        ref_jids = {
+            str(c.get("job_id") or "").strip()
+            for c in (*scoped_progress_candidates, *global_progress_candidates)
+            if c.get("job_id") and (not probe_mid or str(c.get("monster_id") or "").strip() == probe_mid)
+        }
+        for rjid in ref_jids:
+            with ASYNC_JOB_LOCK:
+                m_rec = ASYNC_JOBS.get(rjid)
+                if m_rec is not None:
+                    job_candidates.append(_snapshot_async_job(m_rec))
+            l_rec, d_rec, r_diags = _read_job_copies(rjid)
+            diagnostics.extend(r_diags)
+            if l_rec is not None:
+                job_candidates.append(l_rec)
+            if d_rec is not None:
+                job_candidates.append(d_rec)
+
+    train_progress_candidates: list[dict[str, Any]] = []
+    if probe_mid:
+        for p in dedupe_paths_preserve_order([
+            WORK_ROOT / "work" / probe_mid / "training_progress.json",
+            DRIVE_ROOT / "monsters" / probe_mid / "training_progress.json",
+        ]):
             cand, err = read_json_with_diagnostics(p)
             if err:
                 diagnostics.append(err)
             if cand:
-                ts = float(cand.get("updated_unix") or 0.0)
-                if ts >= best_tr_ts:
-                    train_data = cand
-                    best_tr_ts = ts
+                train_progress_candidates.append(cand)
 
-    use_train, reason = training_progress_matches_task(task_data or None, train_data or None, mid or None)
-    if reason and not use_train:
-        diagnostics.append(reason)
-    if reason in ("legacy_training_only", "legacy_training_without_job_id"):
-        warnings.append("检测到旧版训练进度文件（缺少 job_id/schema_version），已按兼容模式校验。")
-
-    merged: dict[str, Any] = dict(task_data)
-    if use_train and train_data:
-        for k in (
-            "epoch",
-            "epochs",
-            "completed_batches",
-            "batches_per_epoch",
-            "overall_pct",
-            "eta_str",
-            "eta_seconds",
-            "epoch_elapsed_s",
-            "total_elapsed_s",
-            "losses",
-            "batch_loss",
-            "history",
-            "training_config",
-            "backbone_adapting",
-            "best_validation_loss",
-        ):
-            if k in train_data:
-                merged[k] = train_data[k]
-        if not task_data:
-            merged["stage"] = train_data.get("stage") or "training"
-            merged["stage_display"] = train_data.get("stage_display") or stage_display_for(merged["stage"])
-            merged["status"] = train_data.get("status") or "running"
-        elif float(train_data.get("updated_unix") or 0.0) >= float(task_data.get("updated_unix") or 0.0):
-            if train_data.get("stage_display"):
-                merged["stage_display"] = train_data["stage_display"]
-            merged["updated_unix"] = train_data.get("updated_unix")
-            merged["updated_at"] = train_data.get("updated_at")
-
-    stage = str(merged.get("stage") or "idle")
-    status = str(merged.get("status") or "idle")
-    stage_display = str(merged.get("stage_display") or stage_display_for(stage))
-    overall_pct = float(merged.get("overall_pct") or 0.0)
-    if status == "completed" and overall_pct <= 0.0:
-        overall_pct = 100.0
-
-    return {
-        "schema_version": int(merged.get("schema_version") or PROGRESS_SCHEMA_VERSION),
-        "monster_id": mid,
-        "job_id": str(merged.get("job_id") or jid or ""),
-        "job_type": str(merged.get("job_type") or ""),
-        "stage": stage,
-        "stage_display": stage_display,
-        "status": status,
-        "worker_state": "BUSY" if GUARD.busy else "READY",
+    worker_info = {
+        "worker_state": "BUSY" if GUARD.busy else ("TERMINATING" if GUARD.shutdown_state == "TERMINATING" else "READY"),
         "worker_busy": bool(GUARD.busy),
         "worker_boot_id": WORKER_BOOT_ID,
         "worker_capabilities": dict(WORKER_CAPABILITIES),
         "idle_timeout_sec": GUARD.idle_timeout_sec,
-        "epoch": int(merged.get("epoch") or 0),
-        "epochs": int(merged.get("epochs") or 0),
-        "completed_batches": int(merged.get("completed_batches") or 0),
-        "batches_per_epoch": int(merged.get("batches_per_epoch") or 0),
-        "overall_pct": round(overall_pct, 1),
-        "eta_str": str(merged.get("eta_str") or ("已完成" if status == "completed" else "等待任务")),
-        "losses": merged.get("losses") or merged.get("batch_loss") or {},
-        "history": merged.get("history") or [],
-        "detail": str(merged.get("detail") or ""),
-        "error": merged.get("error"),
-        "failure_code": merged.get("failure_code"),
-        "interrupted": bool(merged.get("interrupted", False)),
-        "cancel_requested": bool(merged.get("cancel_requested", False)),
-        "cancel_confirmed": bool(merged.get("cancel_confirmed", False)),
-        "cancel_note": merged.get("cancel_note"),
-        "started_at": merged.get("started_at"),
-        "finished_at": merged.get("finished_at"),
-        "updated_unix": float(merged.get("updated_unix") or time.time()),
-        "updated_at": str(merged.get("updated_at") or now_taipei_str()),
-        "gpu": query_gpu_telemetry(),
-        "recent_jobs": _list_recent_jobs(monster_id=mid or None, limit=8),
-        "warnings": warnings,
-        "diagnostics": diagnostics,
+        "online": not GUARD.stopped,
     }
+    return resolve_progress_snapshot(
+        monster_id=mid or None,
+        job_id=jid or None,
+        job_candidates=job_candidates,
+        scoped_progress_candidates=scoped_progress_candidates,
+        global_progress_candidates=global_progress_candidates,
+        train_progress_candidates=train_progress_candidates,
+        worker_info=worker_info,
+        gpu_telemetry=query_gpu_telemetry(allow_subprocess=True),
+        drive_root=DRIVE_ROOT,
+        recent_jobs=_list_recent_jobs(monster_id=mid or None, limit=8),
+        diagnostics=diagnostics,
+    )
 
 
 def api_heartbeat() -> str:
-    """Endpoint 0: Refreshes the anti-idle timer and returns worker status + GPU telemetry + capabilities."""
-    GUARD.touch()
+    """Endpoint 0: Returns worker status + GPU telemetry + queue counts + capabilities (no passive keepalive reset)."""
     _, _, comp_w, comp_h = studio_resolution()
+    with ASYNC_JOB_LOCK:
+        active_jobs = [_snapshot_async_job(r) for r in ASYNC_JOBS.values() if r.get("status") in ACTIVE_STATUSES]
+        queued_count = sum(1 for r in active_jobs if r.get("status") == "queued")
+        running_count = sum(1 for r in active_jobs if r.get("status") in ("running", "cancelling"))
     recent = _list_recent_jobs(limit=5)
-    active_job = next((j for j in recent if j.get("status") in ACTIVE_STATUSES), None)
+    active_job = active_jobs[0] if active_jobs else next((j for j in recent if j.get("status") in ACTIVE_STATUSES), None)
     last_job = recent[0] if recent else None
     payload = {
         **runtime_metadata(),
-        "status": "BUSY" if GUARD.busy else "READY",
+        "status": "BUSY" if (GUARD.busy or running_count > 0) else ("TERMINATING" if GUARD.shutdown_state == "TERMINATING" else "READY"),
         "current_job": GUARD.current_job,
+        "accepting_jobs": bool(GUARD.accepting_jobs),
+        "shutdown_state": GUARD.shutdown_state,
+        "active_job_count": len(active_jobs),
+        "queued_job_count": queued_count,
+        "running_job_count": running_count,
         "worker_boot_id": WORKER_BOOT_ID,
         "worker_capabilities": dict(WORKER_CAPABILITIES),
         "active_job": active_job,
@@ -1175,14 +1763,13 @@ def api_heartbeat() -> str:
         "h3_profile": os.environ.get("H3_PROFILE", "full"),
         "idle_seconds": round(GUARD.idle_seconds(), 1),
         "idle_timeout_sec": GUARD.idle_timeout_sec,
-        "telemetry": query_gpu_telemetry(),
+        "telemetry": query_gpu_telemetry(allow_subprocess=True),
     }
     return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
 def api_get_progress(monster_id: str = "", job_id: str = "") -> str:
-    """Endpoint 5d: Returns validated progress snapshot & recent jobs scoped by monster_id / job_id."""
-    GUARD.touch()
+    """Endpoint 5d: Read-only validated progress snapshot & recent jobs scoped by monster_id / job_id."""
     snap = _read_best_progress_snapshot(monster_id=monster_id, job_id=job_id)
     return json.dumps(snap, ensure_ascii=False, indent=2)
 
@@ -1199,6 +1786,9 @@ def _run_rig_candidates(
 
     own_sync_job = job_id is None
     active_job_id = _create_sync_job_record("rig_candidates", monster_id) if own_sync_job else str(job_id)
+    if cancel_ctx is None:
+        with ASYNC_JOB_LOCK:
+            cancel_ctx = ASYNC_CANCEL_CTXS.get(active_job_id)
     started_at = now_taipei_iso()
     started_unix = time.time()
     last_stage = "rigging"
@@ -1479,6 +2069,9 @@ def _run_train_monster_probe(
 ) -> str:
     own_sync_job = job_id is None
     active_job_id = _create_sync_job_record("train_monster_probe", monster_id) if own_sync_job else str(job_id)
+    if cancel_ctx is None:
+        with ASYNC_JOB_LOCK:
+            cancel_ctx = ASYNC_CANCEL_CTXS.get(active_job_id)
     started_at = now_taipei_iso()
     started_unix = time.time()
     last_stage = "synthesizing"
@@ -1867,7 +2460,11 @@ def _run_train_monster_probe(
             GUARD.busy = False
             GUARD.touch("IDLE")
             if auto_shutdown_after:
-                GUARD.hard_unassign_colab(reason="auto_shutdown_after_train_monster_probe")
+                GUARD.request_safe_shutdown(
+                    reason="auto_shutdown_after_train_monster_probe",
+                    exclude_job_id=active_job_id,
+                    archive_verified=True,
+                )
 
 
 def api_train_monster_probe(
@@ -1901,6 +2498,9 @@ def _run_reexam_only(
 
     own_sync_job = job_id is None
     active_job_id = _create_sync_job_record("reexam_only", monster_id) if own_sync_job else str(job_id)
+    if cancel_ctx is None:
+        with ASYNC_JOB_LOCK:
+            cancel_ctx = ASYNC_CANCEL_CTXS.get(active_job_id)
     started_at = now_taipei_iso()
     started_unix = time.time()
     last_stage = "reexam_rendering" if rerender_exam else "reexam_inference"
@@ -1985,11 +2585,69 @@ def _run_reexam_only(
                 pipeline_runner.DRIVE_ROOT = old_drv
                 pipeline_runner.WORK_ROOT = old_wrk
             report["user_decision"] = "pending"
+            report["review_status"] = "pending"
             report["job_id"] = active_job_id
             save_stage_state(monster_id, "stage4_reexam_v2_2", report)
             report_str = json.dumps(report, indent=2, ensure_ascii=False)
             finished_at = now_taipei_iso()
             finished_unix = time.time()
+            verification_complete = bool(report.get("verification_complete", True))
+            exec_status = str(report.get("execution_status") or ("completed" if verification_complete else "partial"))
+            if not verification_complete or exec_status in ("partial", "failed"):
+                missing_items = list(report.get("missing_or_unverified") or [])
+                detail_msg = (
+                    f"{monster_id} 复考产物未完整验证（execution_status={exec_status}，"
+                    f"缺失/未验证项：{missing_items}），禁止视作回读校验完成。"
+                )
+                write_task_progress(
+                    monster_id=monster_id,
+                    job_id=active_job_id,
+                    job_type="reexam_only",
+                    stage="reexam_verification_incomplete",
+                    stage_display=stage_display_for("reexam_verification_incomplete"),
+                    status="failed",
+                    detail=detail_msg,
+                    overall_pct=last_pct,
+                    eta_str="校验未完成",
+                    error=detail_msg,
+                    failure_code="reexam_verification_incomplete",
+                    review_status="pending",
+                    worker_busy=False,
+                    started_at=started_at,
+                    started_unix=started_unix,
+                    finished_at=finished_at,
+                    finished_unix=finished_unix,
+                    force_drive_sync=True,
+                )
+                if own_sync_job:
+                    _finalize_sync_job_record(
+                        active_job_id,
+                        status="failed",
+                        stage="reexam_verification_incomplete",
+                        stage_display=stage_display_for("reexam_verification_incomplete"),
+                        detail=detail_msg,
+                        overall_pct=last_pct,
+                        eta_str="校验未完成",
+                        result=report_str,
+                        error=detail_msg,
+                        failure_code="reexam_verification_incomplete",
+                        review_status="pending",
+                    )
+                else:
+                    _update_job_progress_record(
+                        active_job_id,
+                        stage="reexam_verification_incomplete",
+                        stage_display=stage_display_for("reexam_verification_incomplete"),
+                        status="running",
+                        detail=detail_msg,
+                        overall_pct=last_pct,
+                        eta_str="校验未完成",
+                        error=detail_msg,
+                        failure_code="reexam_verification_incomplete",
+                        review_status="pending",
+                    )
+                return report_str
+
             write_task_progress(
                 monster_id=monster_id,
                 job_id=active_job_id,
@@ -2000,11 +2658,13 @@ def _run_reexam_only(
                 detail=f"{monster_id} 快速复考与 GLB 回读校验已完成，等待用户 G3 审阅。",
                 overall_pct=100.0,
                 eta_str="等待 G3 审阅",
+                review_status="pending",
                 worker_busy=False,
                 started_at=started_at,
                 started_unix=started_unix,
                 finished_at=finished_at,
                 finished_unix=finished_unix,
+                force_drive_sync=True,
             )
             if own_sync_job:
                 _finalize_sync_job_record(
@@ -2016,6 +2676,7 @@ def _run_reexam_only(
                     overall_pct=100.0,
                     eta_str="等待 G3 审阅",
                     result=report_str,
+                    review_status="pending",
                 )
             else:
                 _update_job_progress_record(
@@ -2026,6 +2687,7 @@ def _run_reexam_only(
                     detail=f"{monster_id} 快速复考与 GLB 回读校验已完成，等待用户 G3 审阅。",
                     overall_pct=100.0,
                     eta_str="等待 G3 审阅",
+                    review_status="pending",
                 )
             return report_str
         except JobCancelledError as exc:
@@ -2098,7 +2760,11 @@ def _run_reexam_only(
             GUARD.busy = False
             GUARD.touch("IDLE")
             if auto_shutdown_after:
-                GUARD.hard_unassign_colab(reason="auto_shutdown_after_reexam_only")
+                GUARD.request_safe_shutdown(
+                    reason="auto_shutdown_after_reexam_only",
+                    exclude_job_id=active_job_id,
+                    archive_verified=True,
+                )
 
 
 def api_reexam_only(monster_id: str, rerender_exam: bool = False, auto_shutdown_after: bool = False) -> str:
@@ -2121,6 +2787,9 @@ def _run_generate_actions_batch(
 ) -> tuple[str, str]:
     own_sync_job = job_id is None
     active_job_id = _create_sync_job_record("generate_actions_batch", monster_id) if own_sync_job else str(job_id)
+    if cancel_ctx is None:
+        with ASYNC_JOB_LOCK:
+            cancel_ctx = ASYNC_CANCEL_CTXS.get(active_job_id)
     started_at = now_taipei_iso()
     started_unix = time.time()
     last_stage = "animating"
@@ -2348,7 +3017,11 @@ def _run_generate_actions_batch(
             GUARD.busy = False
             GUARD.touch("IDLE")
             if auto_shutdown_after:
-                GUARD.hard_unassign_colab(reason="auto_shutdown_after_animate_batch")
+                GUARD.request_safe_shutdown(
+                    reason="auto_shutdown_after_animate_batch",
+                    exclude_job_id=active_job_id,
+                    archive_verified=True,
+                )
 
 
 def api_generate_actions_batch(
@@ -2367,8 +3040,43 @@ def api_generate_actions_batch(
 
 
 def api_shutdown(reason: str = "local_scheduler_explicit_shutdown") -> str:
-    """Endpoint 4: Immediately releases the Colab G4 VM (`runtime.unassign()`)."""
-    return json.dumps(GUARD.hard_unassign_colab(reason=reason), ensure_ascii=False, indent=2)
+    """Endpoint 4: Runs unified server-side safe shutdown verification before requesting unassign (Q3)."""
+    parsed_reason = str(reason or "local_scheduler_explicit_shutdown")
+    kwargs: dict[str, Any] = {}
+    if parsed_reason.strip().startswith("{"):
+        try:
+            obj = json.loads(parsed_reason)
+            if isinstance(obj, dict):
+                parsed_reason = str(obj.get("reason") or "local_scheduler_explicit_shutdown")
+                for key in ("expected_boot_id", "session_id", "exclude_job_id", "stage_gate_verified", "archive_verified"):
+                    if key in obj:
+                        kwargs[key] = obj[key]
+                if "check_leases" in obj:
+                    kwargs["check_leases"] = bool(obj["check_leases"])
+                if "force" in obj:
+                    kwargs["force"] = bool(obj["force"])
+        except Exception:
+            pass
+    return json.dumps(GUARD.request_safe_shutdown(reason=parsed_reason, **kwargs), ensure_ascii=False, indent=2)
+
+
+def _record_local_cancel_intent(job_id: str, monster_id: str, seq: int, work_root: Path) -> None:
+    """Appends a tiny local-only cancel intent entry for crash-reconcile visibility without touching Drive."""
+    try:
+        intent_path = work_root / "runtime" / "cancel_intents.jsonl"
+        intent_path.parent.mkdir(parents=True, exist_ok=True)
+        entry = {
+            "job_id": job_id,
+            "monster_id": monster_id,
+            "seq": seq,
+            "worker_boot_id": WORKER_BOOT_ID,
+            "requested_unix": time.time(),
+            "requested_at": now_taipei_iso(),
+        }
+        with open(intent_path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
 
 
 def _execute_async_job(job_id: str) -> None:
@@ -2378,28 +3086,43 @@ def _execute_async_job(job_id: str) -> None:
             return
         if rec.get("cancel_requested"):
             now = time.time()
+            _bump_job_seq(rec)
             rec["status"] = "cancelled"
             rec["cancel_confirmed"] = True
             rec["cancel_ack"] = "cancelled_before_start"
+            rec["cancel_phase"] = "queued_revoked"
             rec["cancel_note"] = "任务在开始执行前已确认取消。"
             rec["finished_at"] = now_taipei_iso()
             rec["finished_unix"] = now
             rec["updated_at"] = now_taipei_str()
             rec["updated_unix"] = now
-            _persist_job_record(rec)
-            return
-        now = time.time()
-        rec["status"] = "running"
-        rec["started_at"] = now_taipei_iso()
-        rec["started_unix"] = now
-        rec["updated_at"] = now_taipei_str()
-        rec["updated_unix"] = now
-        job_type = rec["job_type"]
-        monster_id = rec["monster_id"]
-        payload = dict(rec.get("payload") or {})
-        cancel_ctx = JobCancelContext(job_id)
-        ASYNC_CANCEL_CTXS[job_id] = cancel_ctx
-        _persist_job_record(rec)
+            snap_copy = dict(rec)
+        else:
+            now = time.time()
+            _bump_job_seq(rec)
+            rec["status"] = "running"
+            rec["started_at"] = now_taipei_iso()
+            rec["started_unix"] = now
+            rec["updated_at"] = now_taipei_str()
+            rec["updated_unix"] = now
+            job_type = rec["job_type"]
+            monster_id = rec["monster_id"]
+            payload = dict(rec.get("payload") or {})
+            cancel_ctx = JobCancelContext(job_id)
+            ASYNC_CANCEL_CTXS[job_id] = cancel_ctx
+            snap_copy = dict(rec)
+
+    if snap_copy["status"] == "cancelled":
+        persist_res = _persist_job_record(snap_copy)
+        with ASYNC_JOB_LOCK:
+            if job_id in ASYNC_JOBS:
+                ASYNC_JOBS[job_id]["persistence"] = persist_res
+        return
+
+    start_persist = _persist_job_record(snap_copy)
+    with ASYNC_JOB_LOCK:
+        if job_id in ASYNC_JOBS:
+            ASYNC_JOBS[job_id]["persistence"] = start_persist
 
     try:
         if job_type == "noop":
@@ -2422,6 +3145,7 @@ def _execute_async_job(job_id: str) -> None:
                     cancel_ctx.check_cancelled()
                     time.sleep(min(0.05, max(0.0, deadline - time.time())))
             res: Any = {"ok": True, "echo": payload}
+            cancel_ctx.mark_committed()
             write_task_progress(
                 monster_id=monster_id,
                 job_id=job_id,
@@ -2435,6 +3159,7 @@ def _execute_async_job(job_id: str) -> None:
                 worker_busy=False,
                 finished_at=now_taipei_iso(),
                 finished_unix=time.time(),
+                force_drive_sync=True,
             )
         elif job_type == "rig_candidates":
             res = _run_rig_candidates(
@@ -2444,6 +3169,7 @@ def _execute_async_job(job_id: str) -> None:
                 job_id=job_id,
                 cancel_ctx=cancel_ctx,
             )
+            cancel_ctx.mark_committed()
         elif job_type == "train_monster_probe":
             res = _run_train_monster_probe(
                 monster_id,
@@ -2455,6 +3181,7 @@ def _execute_async_job(job_id: str) -> None:
                 job_id=job_id,
                 cancel_ctx=cancel_ctx,
             )
+            cancel_ctx.mark_committed()
         elif job_type == "reexam_only":
             res = _run_reexam_only(
                 monster_id,
@@ -2463,6 +3190,7 @@ def _execute_async_job(job_id: str) -> None:
                 job_id=job_id,
                 cancel_ctx=cancel_ctx,
             )
+            cancel_ctx.mark_committed()
         elif job_type == "generate_actions_batch":
             res = _run_generate_actions_batch(
                 monster_id,
@@ -2472,33 +3200,63 @@ def _execute_async_job(job_id: str) -> None:
                 job_id=job_id,
                 cancel_ctx=cancel_ctx,
             )
+            cancel_ctx.mark_committed()
         else:
             raise ValueError(f"Unsupported async job_type: {job_type!r}")
 
-        # Execution completed normally: NEVER falsely report cancelled even if cancel arrived late.
+        # Check Q6 partial/unverified reexam status before marking async job completed.
+        reexam_incomplete = False
+        reexam_err: str | None = None
+        if job_type == "reexam_only" and isinstance(res, str):
+            try:
+                parsed_res = json.loads(res)
+                if isinstance(parsed_res, dict) and (
+                    parsed_res.get("verification_complete") is False
+                    or parsed_res.get("execution_status") in ("partial", "failed")
+                ):
+                    reexam_incomplete = True
+                    reexam_err = (
+                        f"复考产物未完整验证（execution_status={parsed_res.get('execution_status')}，"
+                        f"missing_or_unverified={parsed_res.get('missing_or_unverified')}）"
+                    )
+            except Exception:
+                pass
+
+        # Execution completed normally: persist terminal state BEFORE publishing terminal status to memory (Q2).
         now = time.time()
+        finished_at = now_taipei_iso()
+        updated_at = now_taipei_str()
         late_cancel_note: str | None = None
-        final_stage = "idle"
-        final_stage_display = "已完成"
-        final_detail = ""
         with ASYNC_JOB_LOCK:
             rec = ASYNC_JOBS[job_id]
-            rec["result"] = res
-            rec["status"] = "completed"
-            rec["overall_pct"] = 100.0
-            rec["cancel_confirmed"] = False
-            if rec.get("cancel_requested"):
-                rec["cancel_ack"] = "completed_before_cancel"
-                rec["cancel_note"] = "取消请求到达时执行端已完成，以实际完成结果为准（未中止）。"
-                late_cancel_note = rec["cancel_note"]
-            rec["finished_at"] = now_taipei_iso()
-            rec["finished_unix"] = now
-            rec["updated_at"] = now_taipei_str()
-            rec["updated_unix"] = now
-            final_stage = str(rec.get("stage") or job_type)
-            final_stage_display = str(rec.get("stage_display") or stage_display_for(final_stage))
-            final_detail = str(rec.get("detail") or "任务已由执行端正常完成。")
-            _persist_job_record(rec)
+            final_seq = _bump_job_seq(rec)
+            snap_copy = dict(rec)
+            snap_copy["result"] = res
+            if reexam_incomplete:
+                snap_copy["status"] = "failed"
+                snap_copy["stage"] = "reexam_verification_incomplete"
+                snap_copy["stage_display"] = stage_display_for("reexam_verification_incomplete")
+                snap_copy["failure_code"] = "reexam_verification_incomplete"
+                snap_copy["error"] = reexam_err
+                snap_copy["review_status"] = "pending"
+            else:
+                snap_copy["status"] = "completed"
+                snap_copy["overall_pct"] = 100.0
+            snap_copy["cancel_confirmed"] = False
+            if snap_copy.get("cancel_requested") and not reexam_incomplete:
+                snap_copy["cancel_ack"] = "completed_before_cancel"
+                snap_copy["cancel_phase"] = "completed_before_cancel"
+                snap_copy["cancel_note"] = "取消请求到达时执行端已完成，以实际完成结果为准（未中止）。"
+                late_cancel_note = snap_copy["cancel_note"]
+            snap_copy["finished_at"] = finished_at
+            snap_copy["finished_unix"] = now
+            snap_copy["updated_at"] = updated_at
+            snap_copy["updated_unix"] = now
+            final_stage = str(snap_copy.get("stage") or job_type)
+            final_stage_display = str(snap_copy.get("stage_display") or stage_display_for(final_stage))
+            final_detail = str(snap_copy.get("detail") or "任务已由执行端正常完成。")
+
+        persist_res = _persist_job_record(snap_copy)
         if late_cancel_note is not None:
             write_task_progress(
                 monster_id=monster_id,
@@ -2514,33 +3272,54 @@ def _execute_async_job(job_id: str) -> None:
                 cancel_confirmed=False,
                 cancel_note=late_cancel_note,
                 worker_busy=False,
-                finished_at=now_taipei_iso(),
+                finished_at=finished_at,
                 finished_unix=now,
+                seq=final_seq,
+                force_drive_sync=True,
             )
+
+        with ASYNC_JOB_LOCK:
+            if job_id in ASYNC_JOBS:
+                rec = ASYNC_JOBS[job_id]
+                rec.update(snap_copy)
+                rec["persistence"] = persist_res
+                if not persist_res["ok"]:
+                    warns = list(rec.get("warnings") or [])
+                    warns.append(
+                        "警告：终态持久化在本地 WORK 与 Drive 均失败，结果与幂等键仅保留在内存中；"
+                        "存在重启丢失风险，请立即核实产物并切勿盲目重训。"
+                    )
+                    rec["warnings"] = warns
     except JobCancelledError as exc:
         reason = str(exc) or "执行端已确认取消任务"
         now = time.time()
+        finished_at = now_taipei_iso()
+        updated_at = now_taipei_str()
         with ASYNC_JOB_LOCK:
             rec = ASYNC_JOBS[job_id]
-            rec["status"] = "cancelled"
-            rec["cancel_requested"] = True
-            rec["cancel_confirmed"] = True
-            rec["cancel_ack"] = "cancelled_confirmed"
-            rec["cancel_note"] = reason
-            rec["error"] = None
-            rec["result"] = None
-            rec["eta_str"] = "已取消"
-            rec["detail"] = f"任务已在执行端确认取消：{reason}"
-            rec["finished_at"] = now_taipei_iso()
-            rec["finished_unix"] = now
-            rec["updated_at"] = now_taipei_str()
-            rec["updated_unix"] = now
-            cancel_stage = str(rec.get("stage") or job_type)
-            cancel_stage_display = str(rec.get("stage_display") or stage_display_for(cancel_stage))
-            cancel_pct = float(rec.get("overall_pct") or 0.0)
-            cancel_started_at = rec.get("started_at")
-            cancel_started_unix = rec.get("started_unix")
-            _persist_job_record(rec)
+            cancel_seq = _bump_job_seq(rec)
+            snap_copy = dict(rec)
+            snap_copy["status"] = "cancelled"
+            snap_copy["cancel_requested"] = True
+            snap_copy["cancel_confirmed"] = True
+            snap_copy["cancel_ack"] = "cancelled_confirmed"
+            snap_copy["cancel_phase"] = "execution_confirmed"
+            snap_copy["cancel_note"] = reason
+            snap_copy["error"] = None
+            snap_copy["result"] = None
+            snap_copy["eta_str"] = "已取消"
+            snap_copy["detail"] = f"任务已在执行端确认取消：{reason}"
+            snap_copy["finished_at"] = finished_at
+            snap_copy["finished_unix"] = now
+            snap_copy["updated_at"] = updated_at
+            snap_copy["updated_unix"] = now
+            cancel_stage = str(snap_copy.get("stage") or job_type)
+            cancel_stage_display = str(snap_copy.get("stage_display") or stage_display_for(cancel_stage))
+            cancel_pct = float(snap_copy.get("overall_pct") or 0.0)
+            cancel_started_at = snap_copy.get("started_at")
+            cancel_started_unix = snap_copy.get("started_unix")
+
+        persist_res = _persist_job_record(snap_copy)
         write_task_progress(
             monster_id=monster_id,
             job_id=job_id,
@@ -2557,25 +3336,41 @@ def _execute_async_job(job_id: str) -> None:
             worker_busy=False,
             started_at=cancel_started_at,
             started_unix=cancel_started_unix,
-            finished_at=now_taipei_iso(),
+            finished_at=finished_at,
             finished_unix=now,
+            seq=cancel_seq,
+            force_drive_sync=True,
         )
+        with ASYNC_JOB_LOCK:
+            if job_id in ASYNC_JOBS:
+                rec = ASYNC_JOBS[job_id]
+                rec.update(snap_copy)
+                rec["persistence"] = persist_res
+                if not persist_res["ok"]:
+                    warns = list(rec.get("warnings") or [])
+                    warns.append("警告：取消终态持久化双端失败，已保留内存状态与幂等键。")
+                    rec["warnings"] = warns
     except Exception as exc:  # noqa: BLE001
         err_text = _format_exception_reason(exc)
         now = time.time()
+        finished_at = now_taipei_iso()
+        updated_at = now_taipei_str()
         with ASYNC_JOB_LOCK:
             rec = ASYNC_JOBS[job_id]
-            rec["error"] = err_text
-            rec["failure_code"] = type(exc).__name__
-            rec["status"] = "failed"
-            rec["cancel_confirmed"] = False
-            rec["eta_str"] = "运行失败"
-            rec["detail"] = f"任务执行失败：{err_text[:180]}"
-            rec["finished_at"] = now_taipei_iso()
-            rec["finished_unix"] = now
-            rec["updated_at"] = now_taipei_str()
-            rec["updated_unix"] = now
-            _persist_job_record(rec)
+            fail_seq = _bump_job_seq(rec)
+            snap_copy = dict(rec)
+            snap_copy["error"] = err_text
+            snap_copy["failure_code"] = type(exc).__name__
+            snap_copy["status"] = "failed"
+            snap_copy["cancel_confirmed"] = False
+            snap_copy["eta_str"] = "运行失败"
+            snap_copy["detail"] = f"任务执行失败：{err_text[:180]}"
+            snap_copy["finished_at"] = finished_at
+            snap_copy["finished_unix"] = now
+            snap_copy["updated_at"] = updated_at
+            snap_copy["updated_unix"] = now
+
+        persist_res = _persist_job_record(snap_copy)
         if job_type not in ("rig_candidates", "train_monster_probe", "reexam_only", "generate_actions_batch"):
             write_task_progress(
                 monster_id=monster_id,
@@ -2590,22 +3385,45 @@ def _execute_async_job(job_id: str) -> None:
                 error=err_text,
                 failure_code=type(exc).__name__,
                 worker_busy=False,
-                finished_at=now_taipei_iso(),
+                finished_at=finished_at,
                 finished_unix=now,
+                seq=fail_seq,
+                force_drive_sync=True,
             )
+        with ASYNC_JOB_LOCK:
+            if job_id in ASYNC_JOBS:
+                rec = ASYNC_JOBS[job_id]
+                rec.update(snap_copy)
+                rec["persistence"] = persist_res
+                if not persist_res["ok"]:
+                    warns = list(rec.get("warnings") or [])
+                    warns.append("警告：失败终态持久化双端失败，错误信息与幂等键保留在内存中。")
+                    rec["warnings"] = warns
     finally:
         with ASYNC_JOB_LOCK:
             ASYNC_CANCEL_CTXS.pop(job_id, None)
 
 
 def api_submit_job(job_type: str, monster_id: str, payload_json: str = "{}") -> str:
-    """Endpoint 5a: Submit a non-blocking persistent background job (with optional idempotency_key)."""
+    """Endpoint 5a: Submit a non-blocking persistent background job with verifiable durability (Q2/Q3)."""
     try:
         payload = json.loads(payload_json) if payload_json and payload_json.strip() else {}
     except json.JSONDecodeError as exc:
         raise ValueError(f"Invalid payload_json: {exc}") from exc
     if not isinstance(payload, dict):
         raise ValueError("payload_json must decode to a JSON object")
+
+    if not GUARD.accepting_jobs:
+        return json.dumps(
+            {
+                "error": "worker_shutting_down",
+                "status": "rejected",
+                "detail": "Worker 已停止接单（正在关机），请勿提交新任务。",
+                "worker_boot_id": WORKER_BOOT_ID,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
 
     norm_type = str(job_type).strip()
     norm_mid = str(monster_id).strip()
@@ -2623,6 +3441,8 @@ def api_submit_job(job_type: str, monster_id: str, payload_json: str = "{}") -> 
             "job_id": job_id,
             "job_type": norm_type,
             "monster_id": norm_mid,
+            "attempt": 1,
+            "seq": 1,
             "payload": payload,
             "status": "queued",
             "stage": "queued",
@@ -2633,6 +3453,7 @@ def api_submit_job(job_type: str, monster_id: str, payload_json: str = "{}") -> 
             "cancel_requested": False,
             "cancel_confirmed": False,
             "cancel_ack": None,
+            "cancel_phase": None,
             "cancel_note": None,
             "interrupted": False,
             "failure_code": None,
@@ -2651,8 +3472,34 @@ def api_submit_job(job_type: str, monster_id: str, payload_json: str = "{}") -> 
             "error": None,
         }
         ASYNC_JOBS[job_id] = rec
-        _persist_job_record(rec)
-        snap = _snapshot_async_job(rec)
+        snap_copy = dict(rec)
+
+    persist_res = _persist_job_record(snap_copy)
+    if not persist_res["ok"]:
+        with ASYNC_JOB_LOCK:
+            ASYNC_JOBS.pop(job_id, None)
+        return json.dumps(
+            {
+                "error": "persistence_failed",
+                "status": "rejected",
+                "job_id": job_id,
+                "job_type": norm_type,
+                "monster_id": norm_mid,
+                "idempotency_key": idem_key,
+                "persistence": persist_res,
+                "warnings": persist_res["warnings"],
+                "detail": "作业提交持久化在本地 WORK 与 Drive 均失败，已拒绝启动新任务以防止失联孤儿任务。",
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+
+    with ASYNC_JOB_LOCK:
+        rec_live = ASYNC_JOBS[job_id]
+        rec_live["persistence"] = persist_res
+        if persist_res["warnings"]:
+            rec_live["warnings"] = list(persist_res["warnings"])
+        snap = _snapshot_async_job(rec_live)
 
     worker = threading.Thread(target=_execute_async_job, args=(job_id,), daemon=True)
     worker.start()
@@ -2664,29 +3511,40 @@ def api_poll_job(job_id: str) -> str:
     norm_id = str(job_id).strip()
     with ASYNC_JOB_LOCK:
         rec = ASYNC_JOBS.get(norm_id)
-        if rec is None:
-            rec = _load_persisted_job(norm_id)
-            if rec is not None:
-                ASYNC_JOBS[norm_id] = rec
-        else:
-            _reconcile_job_if_stale_boot(rec)
-        if rec is None:
-            return json.dumps({"error": "job_not_found", "job_id": str(job_id)}, ensure_ascii=False, indent=2)
+    if rec is None:
+        loaded = _load_persisted_job(norm_id)
+        if loaded is not None:
+            with ASYNC_JOB_LOCK:
+                rec = ASYNC_JOBS.setdefault(norm_id, loaded)
+    else:
+        exclusive, _ = _check_boot_exclusivity()
+        _reconcile_job_if_stale_boot(rec, exclusive=exclusive)
+    if rec is None:
+        return json.dumps({"error": "job_not_found", "job_id": str(job_id)}, ensure_ascii=False, indent=2)
+    with ASYNC_JOB_LOCK:
         return json.dumps(_snapshot_async_job(rec), ensure_ascii=False, indent=2)
 
 
 def api_cancel_job(job_id: str) -> str:
-    """Endpoint 5c: Request cooperative cancellation; running jobs wait for execution-side confirmation."""
+    """Endpoint 5c: Fast-path cancellation: short lock -> immediate signal wakeup -> single ordered writer (Q4)."""
+    t0 = time.monotonic()
     norm_id = str(job_id).strip()
     cancel_ctx: JobCancelContext | None = None
+    queued_cancelled_copy: dict[str, Any] | None = None
+    cancelling_copy: dict[str, Any] | None = None
+    cancelling_seq: int = 0
+    snap: dict[str, Any] | None = None
+
     with ASYNC_JOB_LOCK:
         rec = ASYNC_JOBS.get(norm_id)
-        if rec is None:
-            rec = _load_persisted_job(norm_id)
-            if rec is not None:
-                ASYNC_JOBS[norm_id] = rec
-        else:
-            _reconcile_job_if_stale_boot(rec)
+    if rec is None:
+        loaded = _load_persisted_job(norm_id)
+        if loaded is not None:
+            with ASYNC_JOB_LOCK:
+                rec = ASYNC_JOBS.setdefault(norm_id, loaded)
+
+    with ASYNC_JOB_LOCK:
+        rec = ASYNC_JOBS.get(norm_id)
         if rec is None:
             return json.dumps({"error": "job_not_found", "job_id": str(job_id)}, ensure_ascii=False, indent=2)
 
@@ -2694,53 +3552,122 @@ def api_cancel_job(job_id: str) -> str:
             snap = _snapshot_async_job(rec)
             snap["cancel_ack"] = "already_terminal"
             snap["cancel_confirmed"] = rec["status"] == "cancelled"
+            snap["cancel_phase"] = "execution_confirmed" if rec["status"] == "cancelled" else "completed_before_cancel"
             snap["cancel_note"] = rec.get("cancel_note") or f"任务已处于终态 ({rec['status']})，状态不可变更。"
             return json.dumps(snap, ensure_ascii=False, indent=2)
 
         now = time.time()
-        rec["cancel_requested"] = True
-        rec["updated_at"] = now_taipei_str()
-        rec["updated_unix"] = now
         if rec["status"] == "queued":
+            _bump_job_seq(rec)
+            rec["cancel_requested"] = True
             rec["status"] = "cancelled"
             rec["cancel_confirmed"] = True
             rec["cancel_ack"] = "cancelled_before_start"
+            rec["cancel_phase"] = "queued_revoked"
             rec["cancel_note"] = "任务在排队开始前已确认取消。"
             rec["eta_str"] = "已取消"
             rec["detail"] = "任务在排队阶段已确认取消。"
             rec["finished_at"] = now_taipei_iso()
             rec["finished_unix"] = now
-            _persist_job_record(rec)
-            return json.dumps(_snapshot_async_job(rec), ensure_ascii=False, indent=2)
+            rec["updated_at"] = now_taipei_str()
+            rec["updated_unix"] = now
+            queued_cancelled_copy = dict(rec)
+            snap = _snapshot_async_job(rec)
+        else:
+            cancel_ctx = ASYNC_CANCEL_CTXS.get(norm_id)
+            if cancel_ctx is None:
+                # Transitional path with no active cancel context: report honestly rather than lying.
+                snap = _snapshot_async_job(rec)
+                snap["cancellable"] = False
+                snap["cancel_confirmed"] = False
+                snap["cancel_ack"] = "not_cancellable_no_context"
+                snap["cancel_note"] = "该运行中任务未绑定可中止执行上下文（不可安全中止），未标记取消。"
+                return json.dumps(snap, ensure_ascii=False, indent=2)
 
-        # Running / already cancelling: do NOT lie and mark cancelled before execution stops!
-        rec["status"] = "cancelling"
-        rec["cancel_confirmed"] = False
-        rec["cancel_ack"] = "cancel_requested_pending_confirmation"
-        rec["cancel_note"] = "已发送取消信号至执行端，等待子进程终止并确认。"
-        rec["eta_str"] = "取消中"
-        rec["detail"] = "已请求取消，等待执行端停止并确认..."
-        _persist_job_record(rec)
-        cancel_ctx = ASYNC_CANCEL_CTXS.get(norm_id)
-        snap = _snapshot_async_job(rec)
+            cancelling_seq = _bump_job_seq(rec)
+            rec["cancel_requested"] = True
+            rec["status"] = "cancelling"
+            rec["cancel_confirmed"] = False
+            rec["cancel_ack"] = "cancel_requested_pending_confirmation"
+            rec["cancel_phase"] = "signal_sent"
+            rec["cancel_note"] = "已发送取消信号至执行端，等待子进程终止并确认。"
+            rec["eta_str"] = "取消中"
+            rec["detail"] = "已请求取消，等待执行端停止并确认..."
+            rec["updated_at"] = now_taipei_str()
+            rec["updated_unix"] = now
+            cancelling_copy = dict(rec)
+            snap = _snapshot_async_job(rec)
 
-    write_task_progress(
-        monster_id=snap.get("monster_id"),
-        job_id=norm_id,
-        job_type=snap.get("job_type"),
-        stage=snap.get("stage") or "idle",
-        stage_display=snap.get("stage_display") or "取消中",
-        status="cancelling",
-        detail="已向执行端发送取消信号，等待子进程停止并确认...",
-        overall_pct=float(snap.get("overall_pct") or 0.0),
-        eta_str="取消中",
-        cancel_requested=True,
-        cancel_confirmed=False,
-        cancel_note=snap.get("cancel_note"),
-        worker_busy=GUARD.busy,
-    )
-    if cancel_ctx is not None:
-        cancel_ctx.request_cancel("执行端收到取消信号并已中止任务")
+    if queued_cancelled_copy is not None:
+        persist_res = _persist_job_record(queued_cancelled_copy)
+        with ASYNC_JOB_LOCK:
+            if norm_id in ASYNC_JOBS:
+                ASYNC_JOBS[norm_id]["persistence"] = persist_res
+        assert snap is not None
+        snap["persistence"] = persist_res
+        return json.dumps(snap, ensure_ascii=False, indent=2)
+
+    # CRITICAL Q4 FAST PATH: wake up executor cancel signal IMMEDIATELY before ANY disk/Drive/telemetry I/O!
+    assert cancel_ctx is not None and cancelling_copy is not None and snap is not None
+    cancel_ctx.request_cancel("执行端收到取消信号并已中止任务")
+    signal_latency_ms = round((time.monotonic() - t0) * 1000.0, 3)
+    snap["signal_latency_ms"] = signal_latency_ms
+
+    # Capture current roots/hooks for the single ordered writer so slow Drive I/O never stalls cancel signal.
+    cap_work_root = WORK_ROOT
+    cap_drive_root = DRIVE_ROOT
+    cap_writer_fn = atomic_write_json
+    cap_progress_fn = write_task_progress
+    cap_busy = bool(GUARD.busy)
+
+    _record_local_cancel_intent(norm_id, str(snap.get("monster_id") or ""), cancelling_seq, cap_work_root)
+
+    done_ev = threading.Event()
+
+    def _ordered_cancel_persist() -> None:
+        try:
+            # Guard against delayed cancelling write clobbering an already-completed/cancelled job!
+            with ASYNC_JOB_LOCK:
+                live = ASYNC_JOBS.get(norm_id)
+                if live is not None and (
+                    live.get("status") in TERMINAL_STATUSES or int(live.get("seq") or 0) > cancelling_seq
+                ):
+                    return
+            persist_res = _persist_job_record(
+                cancelling_copy,
+                work_root=cap_work_root,
+                drive_root=cap_drive_root,
+                writer_fn=cap_writer_fn,
+            )
+            with ASYNC_JOB_LOCK:
+                live = ASYNC_JOBS.get(norm_id)
+                if live is not None and live.get("status") not in TERMINAL_STATUSES and int(live.get("seq") or 0) <= cancelling_seq:
+                    live["persistence"] = persist_res
+                else:
+                    return
+            cap_progress_fn(
+                monster_id=snap.get("monster_id"),
+                job_id=norm_id,
+                job_type=snap.get("job_type"),
+                stage=snap.get("stage") or "idle",
+                stage_display=snap.get("stage_display") or "取消中",
+                status="cancelling",
+                detail="已向执行端发送取消信号，等待子进程停止并确认...",
+                overall_pct=float(snap.get("overall_pct") or 0.0),
+                eta_str="取消中",
+                cancel_requested=True,
+                cancel_confirmed=False,
+                cancel_note=snap.get("cancel_note"),
+                worker_busy=cap_busy,
+                seq=cancelling_seq,
+                force_drive_sync=True,
+            )
+        finally:
+            done_ev.set()
+
+    _enqueue_ordered_task(_ordered_cancel_persist)
+    # Wait briefly so normal fast local/Drive writes complete before returning, without stalling on slow Drive.
+    done_ev.wait(timeout=0.05)
     return json.dumps(snap, ensure_ascii=False, indent=2)
 
 

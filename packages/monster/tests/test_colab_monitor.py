@@ -628,6 +628,60 @@ class ColabMonitorRegressionTests(unittest.TestCase):
         self.assertNotIn("重置 600 秒空闲计时", readme_text)
         self.assertIn("MONSTER_IDLE_TIMEOUT=0", readme_text)
 
+    def test_q2_dual_copy_reconcile_quarantines_conflicting_terminals_and_rebuilds_index(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            drive = root / "drive"
+            work = root / "work"
+
+            # 1. Conflicting terminal records (completed vs failed on same attempt) must be quarantined.
+            base = {
+                "schema_version": 2,
+                "job_id": "mjob_conflict",
+                "job_type": "train_monster_probe",
+                "monster_id": "wolf_01",
+                "attempt": 1,
+                "seq": 5,
+                "worker_boot_id": "boot_old",
+                "created_at": "2026-12-31T00:00:00+08:00",
+                "updated_at": "2026-12-31 00:01:00",
+                "updated_unix": 100.0,
+            }
+            local_p = work / "runtime" / "jobs" / "mjob_conflict.json"
+            drive_p = drive / "runtime" / "jobs" / "mjob_conflict.json"
+            local_p.parent.mkdir(parents=True, exist_ok=True)
+            drive_p.parent.mkdir(parents=True, exist_ok=True)
+            local_p.write_text(json.dumps({**base, "status": "failed", "error": "oom"}), encoding="utf-8")
+            drive_p.write_text(json.dumps({**base, "status": "completed", "result": {"ok": True}}), encoding="utf-8")
+
+            # 2. Valid completed job whose jobs_index.json is missing must be recovered by index rebuild.
+            ok_job = {
+                **base,
+                "job_id": "mjob_rebuild_ok",
+                "idempotency_key": "idem_rebuild_1",
+                "status": "completed",
+                "stage": "awaiting_exam_review",
+                "result": {"exam_passed": True},
+            }
+            (drive / "runtime" / "jobs" / "mjob_rebuild_ok.json").write_text(json.dumps(ok_job), encoding="utf-8")
+
+            server = self._load_fresh_server("q2_conflict_rebuild")
+            with patch.object(server, "DRIVE_ROOT", drive), patch.object(server, "WORK_ROOT", work):
+                summary = server.reconcile_persisted_state_on_startup()
+                self.assertIn("mjob_conflict", summary["quarantined_jobs"])
+                self.assertIn("mjob_rebuild_ok", summary["preserved_terminal_jobs"])
+                # Neither conflicting copy is overwritten!
+                self.assertEqual(json.loads(local_p.read_text(encoding="utf-8"))["status"], "failed")
+                self.assertEqual(json.loads(drive_p.read_text(encoding="utf-8"))["status"], "completed")
+                # Index rebuilt cleanly from job files -> idempotency lookup works!
+                rebuilt_idx = json.loads((drive / "runtime" / "jobs_index.json").read_text(encoding="utf-8"))
+                self.assertIn("mjob_rebuild_ok", rebuilt_idx["jobs"])
+                dup = json.loads(
+                    server.api_submit_job("train_monster_probe", "wolf_01", json.dumps({"idempotency_key": "idem_rebuild_1"}))
+                )
+                self.assertEqual(dup["job_id"], "mjob_rebuild_ok")
+                self.assertTrue(dup.get("deduplicated"))
+
 
 if __name__ == "__main__":
     unittest.main()

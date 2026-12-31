@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import re
+import sys
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -13,6 +16,19 @@ ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = ROOT.parents[1]
 DEFAULT_REGISTRY = REPO_ROOT / "var/monster/endpoint_registry.json"
 PROTOCOL = json.loads((ROOT / "contracts/protocol.json").read_text())
+
+
+def _load_shared_task_progress() -> Any:
+    mod = sys.modules.get("task_progress")
+    if mod is not None and hasattr(mod, "resolve_progress_snapshot"):
+        return mod
+    tp_path = ROOT / "worker" / "task_progress.py"
+    spec = importlib.util.spec_from_file_location("monster_task_progress_client", tp_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load {tp_path}")
+    loaded = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(loaded)
+    return loaded
 
 
 def monster_id(value):
@@ -136,6 +152,7 @@ class MonsterClient:
         if status.get("protocol_version") != PROTOCOL["protocol_version"]:
             raise ValueError("Incompatible Monster Worker; deploy the migrated release and reconnect")
         self._last_heartbeat: dict[str, Any] = status
+        self._missing_endpoints_by_boot: dict[str, set[str]] = {}
 
     @property
     def capabilities(self) -> dict[str, Any]:
@@ -202,8 +219,92 @@ class MonsterClient:
         return self._client.predict(identity, actions, bool(bake_glb_on_cloud), bool(auto_shutdown_after),
                                     api_name="/generate_actions_batch")
 
-    def shutdown(self, reason="local_scheduler_explicit_shutdown"):
-        return self._client.predict(reason, api_name="/shutdown")
+    def shutdown(
+        self,
+        reason="local_scheduler_explicit_shutdown",
+        *,
+        expected_boot_id=None,
+        session_id=None,
+        drive_root=None,
+        stage_gate_verified=None,
+        archive_verified=None,
+        force=False,
+        check_safety=True,
+    ):
+        """Unified CLI safe shutdown entry (Q3): checks live worker/queue/leases before requesting unassign."""
+        if check_safety and not force:
+            try:
+                hb = self.heartbeat()
+            except Exception as exc:
+                return {
+                    "allowed": False,
+                    "executed": False,
+                    "status": "UNVERIFIED_RETAINED",
+                    "termination_state": "unverified",
+                    "verified_terminated": False,
+                    "blockers": [f"远端 Worker 失联或心跳失败 ({type(exc).__name__}: {exc})，拒绝关机并保留租约。"],
+                }
+            blockers: list[str] = []
+            if hb.get("status") == "BUSY":
+                blockers.append(f"远端 Worker 正在执行任务 ({hb.get('current_job')})，禁止直接关机。")
+            if hb.get("active_job") or int(hb.get("active_job_count") or 0) > 0:
+                blockers.append(f"远端 Worker 仍有活动作业 (active_job_count={hb.get('active_job_count')})，禁止直接关机。")
+            if int(hb.get("queued_job_count") or 0) > 0:
+                blockers.append(f"远端 Worker 仍有排队任务 (queued_job_count={hb.get('queued_job_count')})，禁止直接关机。")
+            live_boot = str(hb.get("worker_boot_id") or "").strip()
+            if expected_boot_id and live_boot and str(expected_boot_id).strip() != live_boot:
+                blockers.append(f"Worker boot_id 不匹配（期望 {expected_boot_id}，实际 {live_boot}），拒绝关机。")
+            # Check local/Drive active session leases for cross-session safety
+            lease_paths = [REPO_ROOT / "var" / "monster" / "active_sessions.json"]
+            if drive_root:
+                lease_paths.append(Path(drive_root).expanduser().resolve() / "runtime" / "active_sessions.json")
+            now = time.time()
+            ttl_default = float(os.environ.get("MONSTER_LEASE_TTL_SEC", "14400"))
+            for lp in lease_paths:
+                if lp.is_file():
+                    try:
+                        ldata = json.loads(lp.read_text(encoding="utf-8"))
+                        for sid_k, sinfo in (ldata.get("sessions") or {}).items():
+                            if not isinstance(sinfo, dict) or sid_k == session_id:
+                                continue
+                            ttl = float(sinfo.get("ttl_sec", ttl_default) or ttl_default)
+                            upd = float(sinfo.get("updated_unix", 0.0) or 0.0)
+                            if ttl > 0 and upd > 0 and (now - upd) > ttl:
+                                continue
+                            if str(sinfo.get("status") or "").upper() in ("ACTIVE", "QUEUED", "SHUTDOWN_UNVERIFIED"):
+                                blockers.append(f"发现其他活跃会话租约 {sid_k} (monster={sinfo.get('monster_id')})，禁止直接关机。")
+                    except Exception:
+                        pass
+            if blockers:
+                return {
+                    "allowed": False,
+                    "executed": False,
+                    "status": "RETAINED",
+                    "termination_state": "retained",
+                    "verified_terminated": False,
+                    "blockers": blockers,
+                }
+
+        wire_reason = reason
+        if self.has_capability("verified_shutdown") and not (isinstance(reason, str) and reason.strip().startswith("{")):
+            wire_reason = json.dumps(
+                {
+                    "reason": str(reason),
+                    "expected_boot_id": expected_boot_id or self._last_heartbeat.get("worker_boot_id"),
+                    "session_id": session_id,
+                    "stage_gate_verified": stage_gate_verified,
+                    "archive_verified": archive_verified,
+                    "force": bool(force),
+                },
+                ensure_ascii=False,
+            )
+        raw = self._client.predict(wire_reason, api_name="/shutdown")
+        parsed = json.loads(raw) if isinstance(raw, str) else raw
+        if isinstance(parsed, dict):
+            parsed.setdefault("termination_state", "terminating" if parsed.get("status") == "TERMINATING" else "unverified")
+            parsed.setdefault("verified_terminated", False)
+            return parsed
+        return raw
 
     def submit_job(self, job_type, identity, payload=None, *, idempotency_key=None):
         identity = monster_id(identity)
@@ -272,20 +373,25 @@ class MonsterClient:
             )
         return _attach_warnings(result, warnings)
 
-    def get_progress(self, identity=None, *, job_id=None, drive_root=None):
+    def get_progress(self, identity=None, *, job_id=None, drive_root=None, work_root=None):
         norm_mid = monster_id(identity) if identity else ""
         norm_jid = str(job_id or "").strip()
+        boot_key = str(self._last_heartbeat.get("worker_boot_id") or "legacy_no_boot")
+        known_missing = self._missing_endpoints_by_boot.get(boot_key, set())
+
         if self.has_capability("job_progress_query"):
             raw = self._client.predict(norm_mid, norm_jid, api_name="/get_progress")
             return json.loads(raw) if isinstance(raw, str) else raw
 
-        # Try endpoint once in case a newer worker omitted capability metadata, then safely fall back.
-        try:
-            raw = self._client.predict(norm_mid, norm_jid, api_name="/get_progress")
-            return json.loads(raw) if isinstance(raw, str) else raw
-        except Exception as exc:
-            if not _is_missing_endpoint_error(exc, "/get_progress"):
-                raise
+        if "/get_progress" not in known_missing:
+            # Try endpoint once per boot in case a newer worker omitted capability metadata, then cache & fall back.
+            try:
+                raw = self._client.predict(norm_mid, norm_jid, api_name="/get_progress")
+                return json.loads(raw) if isinstance(raw, str) else raw
+            except Exception as exc:
+                if not _is_missing_endpoint_error(exc, "/get_progress"):
+                    raise
+                self._missing_endpoints_by_boot.setdefault(boot_key, set()).add("/get_progress")
 
         hb = self.heartbeat()
         warnings = [
@@ -294,32 +400,78 @@ class MonsterClient:
         if not self.has_capability("reexam_progress"):
             warnings.append("旧版 Worker 缺少复考（reexam_only）实时进度上报与终态保留能力。")
 
+        tp = _load_shared_task_progress()
+        resolved_snapshot = None
         local_snapshot = None
-        if drive_root:
-            drv = Path(drive_root).expanduser().resolve()
-            candidates: list[Path] = []
-            if norm_jid:
-                candidates.append(drv / "runtime" / "jobs" / f"{Path(norm_jid).name}.json")
-            elif norm_mid:
-                candidates.append(drv / "monsters" / norm_mid / "task_progress.json")
-            else:
-                candidates.append(drv / "runtime" / "current_task_progress.json")
-            for p in candidates:
-                if p.is_file():
-                    try:
-                        parsed = json.loads(p.read_text(encoding="utf-8"))
-                        if isinstance(parsed, dict):
-                            if norm_mid and parsed.get("monster_id") and parsed.get("monster_id") != norm_mid:
-                                continue
-                            local_snapshot = parsed
-                            break
-                    except Exception:
-                        pass
+        if drive_root or work_root:
+            drv = Path(drive_root).expanduser().resolve() if drive_root else None
+            wrk = Path(work_root).expanduser().resolve() if work_root else None
 
+            def _read_existing(paths: list[Path]) -> list[dict[str, Any]]:
+                out: list[dict[str, Any]] = []
+                for p in tp.dedupe_paths_preserve_order(paths):
+                    data, _ = tp.read_json_with_diagnostics(p)
+                    if data:
+                        out.append(data)
+                return out
+
+            job_cands: list[dict[str, Any]] = []
+            if norm_jid:
+                safe_jid = Path(norm_jid).name
+                job_paths = [p / "runtime" / "jobs" / f"{safe_jid}.json" for p in (wrk, drv) if p is not None]
+                job_cands = _read_existing(job_paths)
+
+            probe_mid = norm_mid
+            if not probe_mid and job_cands:
+                sel = tp.select_authoritative_job_record(job_cands, job_id=norm_jid)
+                if sel["record"]:
+                    probe_mid = str(sel["record"].get("monster_id") or "").strip()
+
+            scoped_cands: list[dict[str, Any]] = []
+            train_cands: list[dict[str, Any]] = []
+            if probe_mid:
+                sp = []
+                tp_paths = []
+                if wrk is not None:
+                    sp.append(wrk / "work" / probe_mid / "task_progress.json")
+                    tp_paths.append(wrk / "work" / probe_mid / "training_progress.json")
+                if drv is not None:
+                    sp.append(drv / "monsters" / probe_mid / "task_progress.json")
+                    tp_paths.append(drv / "monsters" / probe_mid / "training_progress.json")
+                scoped_cands = _read_existing(sp)
+                train_cands = _read_existing(tp_paths)
+
+            global_cands = _read_existing(
+                [p / "runtime" / "current_task_progress.json" for p in (wrk, drv) if p is not None]
+            )
+            worker_info = {
+                "worker_state": hb.get("status") or "READY",
+                "worker_busy": hb.get("status") == "BUSY",
+                "worker_boot_id": str(hb.get("worker_boot_id") or ""),
+                "worker_capabilities": dict(hb.get("worker_capabilities") or {}),
+                "idle_timeout_sec": int(hb.get("idle_timeout_sec") or 0),
+                "online": True,
+            }
+            resolved_snapshot = tp.resolve_progress_snapshot(
+                monster_id=norm_mid or None,
+                job_id=norm_jid or None,
+                job_candidates=job_cands,
+                scoped_progress_candidates=scoped_cands,
+                global_progress_candidates=global_cands,
+                train_progress_candidates=train_cands,
+                worker_info=worker_info,
+                gpu_telemetry=hb.get("telemetry") if isinstance(hb.get("telemetry"), dict) else None,
+                drive_root=drv,
+                warnings=warnings,
+            )
+            local_snapshot = resolved_snapshot
+
+        base = dict(resolved_snapshot) if isinstance(resolved_snapshot, dict) else {}
         return {
+            **base,
             "legacy_worker_fallback": True,
-            "monster_id": norm_mid,
-            "job_id": norm_jid,
+            "monster_id": base.get("monster_id", norm_mid),
+            "job_id": base.get("job_id", norm_jid),
             "worker_status": hb.get("status"),
             "current_job": hb.get("current_job"),
             "idle_timeout_sec": hb.get("idle_timeout_sec"),
@@ -356,7 +508,14 @@ def main():
     animate.add_argument("monster_id")
     animate.add_argument("actions")
     animate.add_argument("--no-cloud-bake", action="store_true")
-    sub.add_parser("shutdown")
+    shut_p = sub.add_parser("shutdown", help="Safe verified shutdown of Colab Worker")
+    shut_p.add_argument("--monster-id", default=None, help="Optional monster_id to run full SOP stage-gated shutdown")
+    shut_p.add_argument("--reason", default="local_scheduler_explicit_shutdown", help="Shutdown reason or SOP release gate")
+    shut_p.add_argument("--session-id", default=None)
+    shut_p.add_argument("--drive-root", default=None)
+    shut_p.add_argument("--project-root", default=None)
+    shut_p.add_argument("--dry-run", action="store_true")
+    shut_p.add_argument("--force", action="store_true")
     submit = sub.add_parser("submit", help="Submit a non-blocking async job to Worker")
     submit.add_argument("job_type")
     submit.add_argument("monster_id")
@@ -406,7 +565,27 @@ def main():
     elif args.operation == "cancel":
         result = client.cancel_job(args.job_id)
     else:
-        result = client.shutdown()
+        if args.monster_id and args.reason in ("stage1_candidates_fetched", "final_batch_approved"):
+            sop_dir = str(ROOT / "skills/monster-workflow/scripts")
+            if sop_dir not in sys.path:
+                sys.path.insert(0, sop_dir)
+            import sop_colab_guard
+            result = sop_colab_guard.execute_safe_shutdown(
+                args.monster_id,
+                args.reason,
+                session_id=args.session_id,
+                project_root=args.project_root,
+                drive_root=args.drive_root,
+                registry_path=args.registry,
+                dry_run=args.dry_run,
+            )
+        else:
+            result = client.shutdown(
+                reason=args.reason,
+                session_id=args.session_id,
+                drive_root=args.drive_root,
+                force=args.force,
+            )
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 

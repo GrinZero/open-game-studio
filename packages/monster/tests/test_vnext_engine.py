@@ -722,24 +722,27 @@ class VNextAsyncWorkerTests(unittest.TestCase):
         server = _load_mod("monster_server_async", "worker/colab_g4_worker_server.py")
         client_mod = _load_mod("monster_client_async", "integration/monster_client.py")
 
-        sub = json.loads(server.api_submit_job("noop", "wolf_01", json.dumps({"hello": "vnext"})))
-        self.assertIn("job_id", sub)
-        jid = sub["job_id"]
+        with tempfile.TemporaryDirectory() as server_tmp:
+            s_root = Path(server_tmp)
+            with patch.object(server, "DRIVE_ROOT", s_root / "drive"), patch.object(server, "WORK_ROOT", s_root / "work"):
+                sub = json.loads(server.api_submit_job("noop", "wolf_01", json.dumps({"hello": "vnext"})))
+                self.assertIn("job_id", sub)
+                jid = sub["job_id"]
 
-        # Poll until completed (noop finishes in milliseconds)
-        deadline = time.time() + 3.0
-        snap = {}
-        while time.time() < deadline:
-            snap = json.loads(server.api_poll_job(jid))
-            if snap.get("status") in ("completed", "failed", "cancelled"):
-                break
-            time.sleep(0.02)
-        self.assertEqual(snap.get("status"), "completed")
-        self.assertEqual(snap.get("result"), {"ok": True, "echo": {"hello": "vnext"}})
+                # Poll until completed (noop finishes in milliseconds)
+                deadline = time.time() + 3.0
+                snap = {}
+                while time.time() < deadline:
+                    snap = json.loads(server.api_poll_job(jid))
+                    if snap.get("status") in ("completed", "failed", "cancelled"):
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(snap.get("status"), "completed")
+                self.assertEqual(snap.get("result"), {"ok": True, "echo": {"hello": "vnext"}})
 
-        # Cancel unknown job reports job_not_found cleanly
-        missing = json.loads(server.api_cancel_job("mjob_does_not_exist"))
-        self.assertEqual(missing.get("error"), "job_not_found")
+                # Cancel unknown job reports job_not_found cleanly
+                missing = json.loads(server.api_cancel_job("mjob_does_not_exist"))
+                self.assertEqual(missing.get("error"), "job_not_found")
 
         # Client async methods pass exact protocol payload
         class AsyncFakeTransport:

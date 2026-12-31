@@ -20,6 +20,7 @@ Key v2.1 Rigging Fixes (from `thorn_hunter_proxy_v5` diagnostic):
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pose_features import (
     features_enabled,
@@ -27,6 +28,7 @@ from pose_features import (
     resolution_2k_enabled,
     three_view_enabled,
     studio_resolution,
+    studio_view_order,
     idle_split_filename,
 )
 import os
@@ -376,6 +378,112 @@ def register_new_monster(
 
 
 
+def _file_sha256(path: Path) -> str | None:
+    if not path.is_file():
+        return None
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _snapshot_file_state(path: Path) -> tuple[int, int, int, str | None] | None:
+    if not path.is_file():
+        return None
+    st = path.stat()
+    return (st.st_mtime_ns, st.st_ino, st.st_size, _file_sha256(path))
+
+
+def _resolve_step_artifact(
+    attempt_path: Path,
+    legacy_path: Path,
+    before_legacy_state: tuple[int, int, int, str | None] | None,
+) -> tuple[bool, Path | None, str | None, str]:
+    """Verifies that an artifact was freshly produced by THIS attempt (never accepting stale leftovers)."""
+    if attempt_path.is_file() and attempt_path.stat().st_size > 0:
+        sha = _file_sha256(attempt_path)
+        if attempt_path.resolve() != legacy_path.resolve():
+            legacy_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(attempt_path, legacy_path)
+        return True, attempt_path, sha, "attempt_dir"
+
+    if legacy_path.is_file() and legacy_path.stat().st_size > 0:
+        after_state = _snapshot_file_state(legacy_path)
+        if before_legacy_state is None or after_state != before_legacy_state:
+            attempt_path.parent.mkdir(parents=True, exist_ok=True)
+            if attempt_path.resolve() != legacy_path.resolve():
+                shutil.copy2(legacy_path, attempt_path)
+            return True, attempt_path, after_state[3] if after_state else None, "legacy_updated_this_attempt"
+        return False, None, None, "stale_unmodified_leftover"
+
+    return False, None, None, "missing"
+
+
+def _compute_calibration_fingerprint(meta_path: Path) -> str:
+    payload: dict[str, Any] = {
+        "studio_resolution": list(studio_resolution()),
+        "studio_views": list(studio_view_order()),
+        "three_view_enabled": bool(three_view_enabled()),
+        "resolution_2k_enabled": bool(resolution_2k_enabled()),
+        "features_enabled": bool(features_enabled()),
+    }
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(meta, dict):
+                for key in ("calibration", "camera", "cameras", "bbox_min", "bbox_max", "ortho_scale", "layout"):
+                    if key in meta:
+                        payload[key] = meta[key]
+                if isinstance(meta.get("bones"), dict):
+                    payload["bone_names"] = sorted(meta["bones"].keys())
+        except Exception:
+            payload["meta_sha256_fallback"] = _file_sha256(meta_path)
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _compute_solver_fingerprint(worker_dir: Path) -> str:
+    h = hashlib.sha256()
+    for fname in ("reprojection_solver.py", "bone_taxonomy.py", "studio_bpy_worker.py", "dinov2_pose_trainer.py"):
+        fpath = worker_dir / fname
+        h.update(fname.encode("utf-8"))
+        if fpath.is_file():
+            h.update(_file_sha256(fpath).encode("utf-8"))  # type: ignore[union-attr]
+        else:
+            h.update(b"missing")
+    salt = os.environ.get("MONSTER_SOLVER_FINGERPRINT_SALT", "")
+    if salt:
+        h.update(f"::salt::{salt}".encode("utf-8"))
+    return h.hexdigest()
+
+
+def _build_reexam_fingerprints(
+    *,
+    blend_path: Path,
+    meta_path: Path,
+    limits_path: Path,
+    ckpt_path: Path,
+    worker_dir: Path,
+) -> dict[str, str | None]:
+    return {
+        "rig_blend_sha256": _file_sha256(blend_path),
+        "rig_meta_sha256": _file_sha256(meta_path),
+        "joint_limits_sha256": _file_sha256(limits_path) if limits_path.is_file() else None,
+        "calibration_sha256": _compute_calibration_fingerprint(meta_path),
+        "checkpoint_sha256": _file_sha256(ckpt_path),
+        "solver_fingerprint": _compute_solver_fingerprint(worker_dir),
+    }
+
+
+def _exam_input_key_from_fingerprints(fp: dict[str, str | None]) -> dict[str, str | None]:
+    return {
+        "rig_blend_sha256": fp["rig_blend_sha256"],
+        "rig_meta_sha256": fp["rig_meta_sha256"],
+        "joint_limits_sha256": fp["joint_limits_sha256"],
+        "calibration_sha256": fp["calibration_sha256"],
+    }
+
+
 def reexam_existing_monster(
     monster_id: str,
     rerender_exam: bool = False,
@@ -384,8 +492,15 @@ def reexam_existing_monster(
     run_cmd_fn: Callable[[list[str]], Any] | None = None,
 ) -> dict[str, Any]:
     """Fast Stage 4 Re-Exam & GLB Round-Trip Verification (0 synthetic renders, 0 DINOv2 retraining!).
-    Uses the upgraded v2.2 Squared-Confidence Side-Occlusion Triangulator + Two-Stage Swing &
-    Child-Plane Twist IK Solver to re-score `exam_gt.json` and bake `stage4_reexam_fixed.glb`.
+
+    Q6 guarantees:
+      - Establishes a per-attempt manifest binding rig, limits, calibration, checkpoint, and solver fingerprints.
+      - Tiered reuse: reuses compatible `exam_gt.json` frames ONLY when rig/limits/calibration match the
+        recorded `exam_input_manifest.json` (so solver/checkpoint changes achieve 0 re-render, 0 retrain,
+        0 synthetic data generation while writing outputs into a fresh attempt directory).
+      - Never accepts missing artifacts or unmodified stale leftover reports as verified completion; marks
+        `execution_status` (`completed`/`partial`/`failed`), `quality_gate_passed`, and `review_status="pending"`
+        independently.
     """
     exec_cmd = run_cmd_fn or run_cmd
 
@@ -393,6 +508,7 @@ def reexam_existing_monster(
         if progress_callback is not None:
             progress_callback(stage, stage_display, detail, overall_pct, eta_str)
 
+    worker_dir = Path(__file__).resolve().parent
     monster_drive = DRIVE_ROOT / "monsters" / monster_id
     monster_work = WORK_ROOT / "work" / monster_id
     blend_path = monster_drive / "rigged_pruned.blend"
@@ -400,16 +516,59 @@ def reexam_existing_monster(
     limits_path = monster_drive / "joint_limits.json"
     ckpt_path = monster_drive / "dinov2_head.pt"
     exam_dir = monster_work / "studio_exam"
+    exam_dir.mkdir(parents=True, exist_ok=True)
+    exam_gt_path = exam_dir / "exam_gt.json"
+    exam_input_manifest_path = exam_dir / "exam_input_manifest.json"
+    pred_traj_legacy_path = exam_dir / "exam_pred_traj.json"
     exam_report_path = monster_drive / "exam_report.json"
     reexam_glb_path = monster_drive / "stage4_reexam_fixed.glb"
     roundtrip_report_path = monster_drive / "exam_glb_roundtrip_report.json"
 
-    bpy_worker = Path(__file__).resolve().parent / "studio_bpy_worker.py"
-    dino_worker = Path(__file__).resolve().parent / "dinov2_pose_trainer.py"
+    attempt_id = f"reexam_{int(time.time())}_{uuid.uuid4().hex[:8]}"
+    attempt_dir = exam_dir / "attempts" / attempt_id
+    attempt_dir.mkdir(parents=True, exist_ok=True)
+    attempt_exam_report = attempt_dir / "exam_report.json"
+    attempt_pred_traj = attempt_dir / "exam_pred_traj.json"
+    attempt_reexam_glb = attempt_dir / "stage4_reexam_fixed.glb"
+    attempt_roundtrip_report = attempt_dir / "exam_glb_roundtrip_report.json"
+
+    fingerprints = _build_reexam_fingerprints(
+        blend_path=blend_path,
+        meta_path=meta_path,
+        limits_path=limits_path,
+        ckpt_path=ckpt_path,
+        worker_dir=worker_dir,
+    )
+    expected_input_key = _exam_input_key_from_fingerprints(fingerprints)
+
+    bpy_worker = worker_dir / "studio_bpy_worker.py"
+    dino_worker = worker_dir / "dinov2_pose_trainer.py"
     py_bpy = resolve_bpy_python()
 
-    if rerender_exam or not (exam_dir / "exam_gt.json").exists():
+    # Tiered reuse check: exam frames depend ONLY on rig, limits, and calibration.
+    can_reuse_exam_frames = False
+    reuse_reason = "explicit_rerender_requested" if rerender_exam else "exam_gt_missing"
+    if not rerender_exam and exam_gt_path.is_file() and exam_gt_path.stat().st_size > 0:
+        if exam_input_manifest_path.is_file():
+            try:
+                saved_manifest = json.loads(exam_input_manifest_path.read_text(encoding="utf-8"))
+                saved_key = saved_manifest.get("exam_input_key") if isinstance(saved_manifest, dict) else None
+                saved_gt_sha = saved_manifest.get("exam_gt_sha256") if isinstance(saved_manifest, dict) else None
+                cur_gt_sha = _file_sha256(exam_gt_path)
+                if saved_key == expected_input_key and saved_gt_sha and saved_gt_sha == cur_gt_sha:
+                    can_reuse_exam_frames = True
+                    reuse_reason = "compatible_exam_frames_reused"
+                else:
+                    reuse_reason = "exam_input_fingerprint_mismatch"
+            except Exception:
+                reuse_reason = "exam_input_manifest_corrupt"
+        else:
+            reuse_reason = "exam_input_manifest_missing"
+
+    exam_gt_verified = can_reuse_exam_frames
+    if not can_reuse_exam_frames:
         _emit("reexam_rendering", "复考视频重新渲染", f"正在为 {monster_id} 重新渲染 96 帧考试视频序列...", 15.0, "渲染中")
+        before_gt = _snapshot_file_state(exam_gt_path)
         render_exam_cmd = [
             py_bpy,
             str(bpy_worker),
@@ -427,8 +586,29 @@ def reexam_existing_monster(
         if limits_path.exists():
             render_exam_cmd.extend(["--limits_path", str(limits_path)])
         exec_cmd(render_exam_cmd)
+        after_gt = _snapshot_file_state(exam_gt_path)
+        if exam_gt_path.is_file() and exam_gt_path.stat().st_size > 0 and (before_gt is None or after_gt != before_gt):
+            exam_gt_verified = True
+            exam_input_manifest_path.write_text(
+                json.dumps(
+                    {
+                        "schema": "monster-exam-input-manifest-v1",
+                        "monster_id": monster_id,
+                        "exam_input_key": expected_input_key,
+                        "exam_gt_sha256": after_gt[3] if after_gt else None,
+                        "updated_unix": time.time(),
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+        else:
+            exam_gt_verified = False
 
     _emit("reexam_inference", "快速复考推理", f"正在对 {monster_id} 执行 96 帧双视图姿态推理与骨骼误差评估...", 45.0, "推理中")
+    before_exam_report = _snapshot_file_state(exam_report_path)
+    before_pred_traj = _snapshot_file_state(pred_traj_legacy_path)
     exec_cmd(
         [
             sys.executable,
@@ -440,13 +620,27 @@ def reexam_existing_monster(
             "--exam_dir",
             str(exam_dir),
             "--out_json",
-            str(exam_report_path),
+            str(attempt_exam_report),
         ]
     )
+    exam_report_ok, _, exam_report_sha, exam_report_src = _resolve_step_artifact(
+        attempt_exam_report, exam_report_path, before_exam_report
+    )
+    pred_traj_ok, _, pred_traj_sha, pred_traj_src = _resolve_step_artifact(
+        attempt_pred_traj, pred_traj_legacy_path, before_pred_traj
+    )
 
-    pred_traj_json = exam_dir / "exam_pred_traj.json"
-    if pred_traj_json.exists() and blend_path.exists():
+    reexam_glb_ok = False
+    reexam_glb_sha: str | None = None
+    reexam_glb_src = "skipped_missing_trajectory_or_blend"
+    roundtrip_ok = False
+    roundtrip_sha: str | None = None
+    roundtrip_src = "skipped_missing_trajectory_or_blend"
+    roundtrip_data: dict[str, Any] | None = None
+
+    if pred_traj_ok and blend_path.is_file():
         _emit("reexam_baking", "复考 IK 烘焙", f"正在为 {monster_id} 烘焙复考预测轨迹 GLB...", 75.0, "烘焙中")
+        before_glb = _snapshot_file_state(reexam_glb_path)
         bake_cmd = [
             py_bpy,
             str(bpy_worker),
@@ -457,29 +651,170 @@ def reexam_existing_monster(
             "--meta_path",
             str(meta_path),
             "--joints_json",
-            str(pred_traj_json),
+            str(attempt_pred_traj if attempt_pred_traj.is_file() else pred_traj_legacy_path),
             "--out_glb",
-            str(reexam_glb_path),
+            str(attempt_reexam_glb),
         ]
         if limits_path.exists():
             bake_cmd.extend(["--limits_path", str(limits_path)])
         exec_cmd(bake_cmd)
-        _emit("reexam_verifying", "复考 GLB 回读校验", f"正在回读验证 {monster_id} 的复考烘焙 GLB 误差...", 90.0, "校验中")
-        exec_cmd(
-            [
-                py_bpy,
-                str(bpy_worker),
-                "--mode",
-                "verify_exam_glb",
-                "--out_glb",
-                str(reexam_glb_path),
-                "--exam_gt_json",
-                str(exam_dir / "exam_gt.json"),
-                "--out_report",
-                str(roundtrip_report_path),
-            ]
+        reexam_glb_ok, _, reexam_glb_sha, reexam_glb_src = _resolve_step_artifact(
+            attempt_reexam_glb, reexam_glb_path, before_glb
         )
-    return json.loads(exam_report_path.read_text(encoding="utf-8"))
+
+        if reexam_glb_ok and exam_gt_verified:
+            _emit("reexam_verifying", "复考 GLB 回读校验", f"正在回读验证 {monster_id} 的复考烘焙 GLB 误差...", 90.0, "校验中")
+            before_rt = _snapshot_file_state(roundtrip_report_path)
+            exec_cmd(
+                [
+                    py_bpy,
+                    str(bpy_worker),
+                    "--mode",
+                    "verify_exam_glb",
+                    "--out_glb",
+                    str(attempt_reexam_glb if attempt_reexam_glb.is_file() else reexam_glb_path),
+                    "--exam_gt_json",
+                    str(exam_gt_path),
+                    "--out_report",
+                    str(attempt_roundtrip_report),
+                ]
+            )
+            roundtrip_ok, rt_resolved_path, roundtrip_sha, roundtrip_src = _resolve_step_artifact(
+                attempt_roundtrip_report, roundtrip_report_path, before_rt
+            )
+            if roundtrip_ok and rt_resolved_path is not None:
+                try:
+                    parsed_rt = json.loads(rt_resolved_path.read_text(encoding="utf-8"))
+                    if isinstance(parsed_rt, dict):
+                        roundtrip_data = parsed_rt
+                except Exception:
+                    roundtrip_ok = False
+                    roundtrip_src = "corrupt_roundtrip_json"
+        else:
+            roundtrip_src = "skipped_missing_glb_or_exam_gt"
+
+    missing_or_unverified: list[str] = []
+    if not exam_gt_verified:
+        missing_or_unverified.append("exam_gt")
+    if not exam_report_ok:
+        missing_or_unverified.append("exam_report")
+    if not pred_traj_ok:
+        missing_or_unverified.append("exam_pred_traj")
+    if not blend_path.is_file():
+        missing_or_unverified.append("rigged_pruned_blend")
+    if not reexam_glb_ok:
+        missing_or_unverified.append("reexam_glb")
+    if not roundtrip_ok:
+        missing_or_unverified.append("roundtrip_report")
+
+    verification_complete = len(missing_or_unverified) == 0
+    if verification_complete:
+        execution_status = "completed"
+    elif exam_report_ok:
+        execution_status = "partial"
+    else:
+        execution_status = "failed"
+
+    base_report: dict[str, Any] = {}
+    if exam_report_ok and attempt_exam_report.is_file():
+        try:
+            parsed_exam = json.loads(attempt_exam_report.read_text(encoding="utf-8"))
+            if isinstance(parsed_exam, dict):
+                base_report = parsed_exam
+        except Exception:
+            base_report = {}
+
+    exam_passed_val = base_report.get("exam_passed")
+    rt_passed_val = None
+    if isinstance(roundtrip_data, dict):
+        if "passed" in roundtrip_data:
+            rt_passed_val = bool(roundtrip_data["passed"])
+        elif "roundtrip_passed" in roundtrip_data:
+            rt_passed_val = bool(roundtrip_data["roundtrip_passed"])
+    if not verification_complete:
+        quality_gate_passed = False
+    elif exam_passed_val is None:
+        quality_gate_passed = False
+    else:
+        quality_gate_passed = bool(exam_passed_val) and (rt_passed_val is not False)
+
+    artifacts_manifest = {
+        "exam_gt": {
+            "path": str(exam_gt_path),
+            "sha256": _file_sha256(exam_gt_path) if exam_gt_verified else None,
+            "verified_this_attempt": exam_gt_verified,
+            "reused": can_reuse_exam_frames,
+            "source": reuse_reason,
+        },
+        "exam_report": {
+            "path": str(exam_report_path),
+            "attempt_path": str(attempt_exam_report),
+            "sha256": exam_report_sha,
+            "verified_this_attempt": exam_report_ok,
+            "source": exam_report_src,
+        },
+        "exam_pred_traj": {
+            "path": str(pred_traj_legacy_path),
+            "attempt_path": str(attempt_pred_traj),
+            "sha256": pred_traj_sha,
+            "verified_this_attempt": pred_traj_ok,
+            "source": pred_traj_src,
+        },
+        "reexam_glb": {
+            "path": str(reexam_glb_path),
+            "attempt_path": str(attempt_reexam_glb),
+            "sha256": reexam_glb_sha,
+            "verified_this_attempt": reexam_glb_ok,
+            "source": reexam_glb_src,
+        },
+        "roundtrip_report": {
+            "path": str(roundtrip_report_path),
+            "attempt_path": str(attempt_roundtrip_report),
+            "sha256": roundtrip_sha,
+            "verified_this_attempt": roundtrip_ok,
+            "source": roundtrip_src,
+        },
+    }
+
+    attempt_manifest = {
+        "schema": "monster-reexam-attempt-manifest-v1",
+        "attempt_id": attempt_id,
+        "monster_id": monster_id,
+        "attempt_dir": str(attempt_dir),
+        "created_unix": time.time(),
+        "reused_exam_frames": can_reuse_exam_frames,
+        "reuse_reason": reuse_reason,
+        "fingerprints": fingerprints,
+        "artifacts": artifacts_manifest,
+        "execution_status": execution_status,
+        "verification_complete": verification_complete,
+        "missing_or_unverified": missing_or_unverified,
+        "quality_gate_passed": quality_gate_passed,
+        "review_status": "pending",
+        "user_decision": "pending",
+    }
+    manifest_file = attempt_dir / "attempt_manifest.json"
+    manifest_file.write_text(json.dumps(attempt_manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+    (exam_dir / "latest_reexam_manifest.json").write_text(
+        json.dumps(attempt_manifest, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+
+    return {
+        **base_report,
+        "attempt_id": attempt_id,
+        "attempt_dir": str(attempt_dir),
+        "attempt_manifest_path": str(manifest_file),
+        "reused_exam_frames": can_reuse_exam_frames,
+        "reuse_reason": reuse_reason,
+        "fingerprints": fingerprints,
+        "artifacts": artifacts_manifest,
+        "execution_status": execution_status,
+        "verification_complete": verification_complete,
+        "missing_or_unverified": missing_or_unverified,
+        "quality_gate_passed": quality_gate_passed,
+        "review_status": "pending",
+        "user_decision": "pending",
+    }
 
 
 # ==============================================================================
