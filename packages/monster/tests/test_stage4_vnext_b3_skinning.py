@@ -591,12 +591,11 @@ class Stage4B3SparseSolverTests(unittest.TestCase):
             v_sym, t_sym, bn, bp, bh, bt, alpha=20.0, polish_alpha=6.0, isolate_lr_midline=False, bone_block_size=2
         )
         self.assertGreater(rep_a["solver_stats"]["near_tie_recomputed_rows"], 0)
-        self.assertEqual(rep_a["solver_stats"]["factorizations_total"], 2)
+        self.assertGreaterEqual(rep_a["solver_stats"]["colamd_fallback_stages"], 1)
         self.assertLess(float(np.abs(W_ref_a - W_new_a).max()), 1e-10)
         self.assertTrue(np.array_equal(W_ref_a > 1e-9, W_new_a > 1e-9))
 
-        # Case B: Many tied vertices (>16, forces row-batched forward recomputation path!)
-        # 36 vertices along the Z axis (x=0, y=0), all equidistant (0.5m) to 10 vertical radial bones!
+        # Case B: Many tied vertices (>16) -> verify exact baseline match + bounded-memory COLAMD forward path
         angles10 = np.linspace(0.0, 2.0 * math.pi, 10, endpoint=False)
         bh10 = np.column_stack([0.5 * np.cos(angles10), 0.5 * np.sin(angles10), np.zeros(10)])
         bt10 = np.column_stack([0.5 * np.cos(angles10), 0.5 * np.sin(angles10), np.ones(10)])
@@ -615,9 +614,145 @@ class Stage4B3SparseSolverTests(unittest.TestCase):
             v_many, t_many, bn10, bp10, bh10, bt10, alpha=14.0, polish_alpha=4.0, isolate_lr_midline=False, bone_block_size=3
         )
         self.assertGreaterEqual(rep_b["solver_stats"]["near_tie_recomputed_rows"], 20)
-        self.assertEqual(rep_b["solver_stats"]["factorizations_total"], 2)
+        self.assertGreaterEqual(rep_b["solver_stats"]["colamd_fallback_stages"], 1)
         self.assertLess(float(np.abs(W_ref_b - W_new_b).max()), 1e-10)
         self.assertTrue(np.array_equal(W_ref_b > 1e-9, W_new_b > 1e-9))
+
+        # Case C: Direct _solve_and_project_blocked_stage on a non-symmetric strictly diagonally dominant matrix
+        # verifies the retained adjoint trans='T' path (1..16 rows) and row-batched forward path (>16 rows) stay exact!
+        from scipy.sparse import csc_matrix
+        from scipy.sparse.linalg import splu as sp_splu
+
+        rng = np.random.default_rng(314)
+        M_ns, n_b_ns = 41, 40
+        off = rng.uniform(0.0, 0.02, size=(M_ns, M_ns))
+        np.fill_diagonal(off, 0.0)
+        A_ns = np.diag(1.0 + off.sum(axis=1)) - off
+        self.assertGreater(float(np.abs(A_ns - A_ns.T).max()), 1e-3)
+        lu_ns = sp_splu(csc_matrix(A_ns))
+        # Build RHS so exactly 5 rows (adjoint) or 20 rows (row-batched) land in flat_tie
+        for n_flat in (5, 20):
+            X_target = rng.exponential(0.3, size=(M_ns, n_b_ns))
+            X_target[:n_flat] = 1.0 / n_b_ns
+            B_ns = A_ns @ X_target
+            pts_ns = rng.uniform(-0.5, 0.5, size=(M_ns, 3))
+            bh_ns = rng.uniform(-0.5, 0.5, size=(n_b_ns, 3))
+            bt_ns = bh_ns + np.array([0.0, 0.0, 0.2])
+            d_ns = vs._compute_distance_rows(pts_ns, bh_ns, bt_ns)
+            W_ref_ns = vs.continuous_top_k_projection(lu_ns.solve(B_ns), k=4, tie_break_dists=d_ns)
+
+            bw_ns = 8
+            rhs_buf = np.empty((M_ns, bw_ns), dtype=np.float64)
+            tv = np.empty((M_ns, 5), dtype=np.float64)
+            ti = np.empty((M_ns, 5), dtype=np.int32)
+            mv = np.empty(M_ns, dtype=np.float64)
+            ms = np.empty(M_ns, dtype=np.int32)
+
+            def _fill_ns(buf, b0, b1):
+                buf[:, : b1 - b0] = B_ns[:, b0:b1]
+                return True
+
+            bidx_ns, bw_out_ns, nt_ns = vs._solve_and_project_blocked_stage(
+                M_ns, n_b_ns, 4, lu_ns, rhs_buf, tv, ti, mv, ms,
+                pts_ns, bh_ns, bt_ns, _fill_ns, block_w=bw_ns,
+            )
+            self.assertGreaterEqual(nt_ns, n_flat)
+            W_got_ns = vs.expand_compact_weights_dense(bidx_ns, bw_out_ns, np.arange(M_ns, dtype=np.int32), n_b_ns)
+            self.assertLess(float(np.abs(W_ref_ns - W_got_ns).max()), 1e-12)
+
+    @staticmethod
+    def _make_sheet(nx: int, ny: int) -> tuple[np.ndarray, np.ndarray]:
+        xs = np.linspace(-0.5, 0.5, nx, dtype=np.float64)
+        ys = np.linspace(-0.5, 0.5, ny, dtype=np.float64)
+        gx, gy = np.meshgrid(xs, ys, indexing="xy")
+        v = np.column_stack([gx.ravel(), gy.ravel(), np.zeros(gx.size, dtype=np.float64)])
+        i0 = (np.arange(ny - 1)[:, None] * nx + np.arange(nx - 1)[None, :]).ravel()
+        t = np.vstack([
+            np.column_stack([i0, i0 + 1, i0 + nx + 1]),
+            np.column_stack([i0, i0 + nx + 1, i0 + nx]),
+        ])
+        return v, t
+
+    @classmethod
+    def _make_tie64_fixture(cls, n: int = 5, scale: float = 0.01):
+        v, t = cls._make_sheet(n, n)
+        h = np.array([[-0.35 if j % 2 == 0 else 0.35, 0.0, -0.2 - j * 0.002] for j in range(64)], dtype=np.float64)
+        h[:, 2] = -0.25 - np.arange(64) / 256.0
+        h[:, 0] = np.sign(h[:, 0]) * 0.25
+        v[:, 1] *= scale
+        return v.astype(np.float32), t, [f"B{i}" for i in range(64)], [-1] + [0] * 63, h, h * np.array([1.0, 1.0, -1.0])
+
+    def test_r1_k1_boundary_crossing_zero_drift(self):
+        # Round 1 P1 counterexample (k1.py): 2 bones, 1 triangle, k=1 right on the rm - tau = 1e-6 discontinuity.
+        x = 0.49751315011181996
+        verts = np.array([[-0.5, 0.0, 0.0], [x, 0.0, 0.0], [-0.001, 0.5, 0.0]], dtype=np.float64)
+        tris = np.array([[0, 1, 2]], dtype=np.int64)
+        bn = ["left", "right"]
+        bp = [-1, 0]
+        bh = np.array([[-0.25, 0.0, -0.25], [0.25, 0.0, -0.25]], dtype=np.float64)
+        bt = np.array([[-0.25, 0.0, 0.25], [0.25, 0.0, 0.25]], dtype=np.float64)
+
+        for po in (0.0, 4.0, 14.0):
+            W_ref, rep_ref = _reference_baseline_solve_arrays(
+                verts, tris, bn, bp, bh, bt, alpha=14.0, polish_alpha=po, max_influences=1
+            )
+            W_new, rep_new = vs.solve_intrinsic_geodesic_weights_arrays(
+                verts, tris, bn, bp, bh, bt, alpha=14.0, polish_alpha=po, max_influences=1
+            )
+            self.assertLess(float(np.abs(W_ref - W_new).max()), 1e-12, f"k1 drift at polish_alpha={po}")
+            self.assertTrue(np.array_equal(W_ref > 1e-5, W_new > 1e-5))
+            self.assertEqual(rep_ref["components"], rep_new["components"])
+
+    def test_r1_tie_64bone_round5_boundary_and_isolate_forward_recompute(self):
+        # Round 1 P1 counterexamples (tie.py 5x5 & 15x15): 64 bones right on 0.015625 round(val, 5) midpoint.
+        for n, sc in ((5, 0.01), (15, 0.6)):
+            verts, tris, bn, bp, bh, bt = self._make_tie64_fixture(n, sc)
+            for po in (0.0, 4.0):
+                W_ref, rep_ref = _reference_baseline_solve_arrays(verts, tris, bn, bp, bh, bt, polish_alpha=po)
+                W_new, rep_new = vs.solve_intrinsic_geodesic_weights_arrays(verts, tris, bn, bp, bh, bt, polish_alpha=po)
+                self.assertLess(float(np.abs(W_ref - W_new).max()), 1e-12, f"tie n={n} po={po}")
+                self.assertTrue(np.array_equal(W_ref > 1e-5, W_new > 1e-5))
+                self.assertEqual(rep_ref["components"], rep_new["components"])
+
+        # Round 1 P1 counterexample (isolate.py): 3-vertex degenerate polyline, 64 bones, alpha=10, polish=0.
+        _, _, bn, bp, bh, bt = self._make_tie64_fixture(5, 0.01)
+        v_iso = np.array([[-0.5, 0.0, 0.0], [0.0, 0.0, 0.0], [0.5, 0.0, 0.0]], dtype=np.float64)
+        t_iso = np.array([[0, 1, 0], [1, 2, 1]], dtype=np.int64)
+        W_iso_ref, _ = _reference_baseline_solve_arrays(v_iso, t_iso, bn, bp, bh, bt, alpha=10.0, polish_alpha=0.0)
+        W_iso_new, _ = vs.solve_intrinsic_geodesic_weights_arrays(v_iso, t_iso, bn, bp, bh, bt, alpha=10.0, polish_alpha=0.0)
+        self.assertLess(float(np.abs(W_iso_ref - W_iso_new).max()), 1e-12)
+        self.assertEqual(np.flatnonzero(W_iso_new[1]).tolist(), np.flatnonzero(W_iso_ref[1]).tolist())
+
+    def test_r1_strict_polish_alpha_equality_and_small_distinct_alphas(self):
+        # Round 1 P2 counterexample (alpha.py): alpha=1e-13 vs polish_alpha=1e-12 MUST factorize twice!
+        v = np.array([[0.01999, 0.0, 0.0], [0.02011, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        t = np.array([[0, 1, 2]], dtype=np.int64)
+        h = np.array([[0.03, 0.0, 0.0], [-0.001, 0.0, 0.0]], dtype=np.float64)
+        bn = ["B.L", "B.R"]
+        bp = [-1, 0]
+        for al, po, exp_fact in (
+            (1e-13, 1e-12, 2),
+            (1e-13, 1e-13, 1),
+            (1e-13, 1.2e-12, 2),
+            (14.0, 14.0, 1),
+            (14.0, 4.0, 2),
+            (14.0, 0.0, 1),
+        ):
+            W_ref, _ = _reference_baseline_solve_arrays(v, t, bn, bp, h, h + [0.0, 0.0, 1.0], alpha=al, polish_alpha=po)
+            W_new, rep = vs.solve_intrinsic_geodesic_weights_arrays(v, t, bn, bp, h, h + [0.0, 0.0, 1.0], alpha=al, polish_alpha=po)
+            self.assertEqual(rep["solver_stats"]["factorizations_total"], exp_fact, f"alpha={al}, polish={po}")
+            self.assertLess(float(np.abs(W_ref - W_new).max()), 1e-12, f"alpha={al}, polish={po}")
+
+    def test_r1_symmetric_dominant_bones_order_matches_baseline(self):
+        # Round 1 P2 counterexample (simple.py): symmetric Arm.R / Arm.L dominant_bones order must match baseline.
+        for n in range(2, 10):
+            v, t = self._make_sheet(n, n)
+            for x0 in (0.2, 0.5):
+                h = np.array([[-x0, 0.0, -0.2], [x0, 0.0, -0.2]], dtype=np.float64)
+                W_ref, rep_ref = _reference_baseline_solve_arrays(v, t, ["Arm.R", "Arm.L"], [-1, 0], h, h + [0.0, 0.0, 0.4])
+                W_new, rep_new = vs.solve_intrinsic_geodesic_weights_arrays(v, t, ["Arm.R", "Arm.L"], [-1, 0], h, h + [0.0, 0.0, 0.4])
+                self.assertEqual(rep_new["components"], rep_ref["components"], f"simple drift n={n}, x={x0}")
+                self.assertLess(float(np.abs(W_ref - W_new).max()), 1e-13)
 
 
 # ---------------------------------------------------------------------------
@@ -1032,6 +1167,126 @@ class Stage4B3BlenderAndGate1Tests(unittest.TestCase):
         g1_ref = _run_gate1(arm_ref, body_ref, props_ref)
         self.assertEqual(g1_new, g1_ref)
         self.assertEqual(g1_new["max_prop_drift_mm"], 0.0)
+
+    def test_r1_real_blender_long_gate1_equivalence_if_available(self):
+        import shutil
+        import sysconfig
+
+        blender_cands = [
+            "/Applications/Blender 5.1.2.app/Contents/MacOS/Blender",
+            "/Applications/Blender.app/Contents/MacOS/Blender",
+            shutil.which("blender"),
+        ]
+        blender_bin = next((p for p in blender_cands if p and Path(p).is_file()), None)
+        if not blender_bin:
+            self.skipTest("Blender binary not available locally")
+
+        site_pkgs = sysconfig.get_paths().get("purelib", "")
+        probe = r"""
+import json, sys, types
+from pathlib import Path
+import numpy as np
+sys.dont_write_bytecode = True
+worker_dir, root_dir, site_pkgs = sys.argv[-3], sys.argv[-2], sys.argv[-1]
+sys.path[:0] = [worker_dir, root_dir]
+if site_pkgs and site_pkgs not in sys.path:
+    sys.path.append(site_pkgs)
+import bpy
+import vnext_skinning as cand
+from tests.test_stage4_vnext_b3_skinning import _reference_baseline_solve_arrays, Stage4B3SparseSolverTests
+
+def _no_dense(*a, **kw):
+    raise RuntimeError("dense expansion must not be called in Blender binding")
+cand.expand_compact_weights_dense = _no_dense
+
+def _make_obj(name, v, t):
+    m = bpy.data.meshes.new(name)
+    m.from_pydata(v.tolist(), [], np.asarray(t).tolist())
+    m.update()
+    o = bpy.data.objects.new(name, m)
+    bpy.context.collection.objects.link(o)
+    return o
+
+def _run(use_baseline: bool):
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    v, t, b, p, h, tails = Stage4B3SparseSolverTests._make_tie64_fixture(5, 0.01)
+    h = h.copy(); tails = tails.copy()
+    h[:, 2] *= 4.0; tails[:, 2] *= 4.0
+    arm = bpy.data.armatures.new("Rig")
+    a = bpy.data.objects.new("Rig", arm)
+    bpy.context.collection.objects.link(a)
+    bpy.context.view_layer.objects.active = a
+    bpy.ops.object.mode_set(mode="EDIT")
+    def _bone(name, head, tail, parent=None):
+        e = arm.edit_bones.new(name); e.head = head; e.tail = tail
+        if parent: e.parent = arm.edit_bones[parent]
+    _bone("Root", [0, 0, -0.8], [0, 0, -0.6])
+    for i, nm in enumerate(b):
+        _bone(nm, h[i], tails[i], "Root" if p[i] < 0 else b[p[i]])
+    for j, x in enumerate([0.45, -0.45]):
+        nm = ["Prop_Bow", "Prop_Quiver"][j]
+        _bone(nm + "Bone", [x, 0.19, 0.1], [x, 0.19, 0.3], b[-1 - j])
+    bpy.ops.object.mode_set(mode="OBJECT")
+    body = [_make_obj("Torso", v, t)]
+    pts = np.array([[0., 0., 0.], [.02, 0., 0.], [.01, .01, .01], [.01, .01, -.01]])
+    faces = [[0, 1, 2], [0, 3, 1], [0, 2, 3], [1, 3, 2]]
+    props = []
+    for j, x in enumerate([0.45, -0.45]):
+        nm = ["Prop_Bow", "Prop_Quiver"][j]
+        o = _make_obj(nm, pts + [x, 0.19, 0.11], faces)
+        if j == 0:
+            o.vertex_groups.new(name=nm + "Bone").add([0, 1, 2, 3], 1.0, "REPLACE")
+        props.append(o)
+    bpy.context.view_layer.update()
+    if use_baseline:
+        deform = [bn for bn in a.data.bones if bn.name != "Root" and not cand.is_prop_bone_name(bn.name)]
+        bnames = [bn.name for bn in deform]
+        bidx = {bn: i for i, bn in enumerate(bnames)}
+        bpar = [bidx[bn.parent.name] if (bn.parent and bn.parent.name in bidx) else -1 for bn in deform]
+        bh = np.array([list(a.matrix_world @ bn.head_local) for bn in deform], dtype=np.float64)
+        bt = np.array([list(a.matrix_world @ bn.tail_local) for bn in deform], dtype=np.float64)
+        body[0].data.calc_loop_triangles()
+        vc = np.array([list(body[0].matrix_world @ pt.co) for pt in body[0].data.vertices], dtype=np.float64)
+        tc = np.array([[int(k) for k in tri.vertices] for tri in body[0].data.loop_triangles], dtype=np.int64)
+        W, _ = _reference_baseline_solve_arrays(vc, tc, bnames, bpar, bh, bt)
+        body[0].vertex_groups.clear()
+        vgs = [body[0].vertex_groups.new(name=bn) for bn in bnames]
+        for bi in range(len(bnames)):
+            col = W[:, bi]
+            for vi in np.where(col > 1e-5)[0]:
+                vgs[bi].add([int(vi)], float(col[vi]), "REPLACE")
+        amod = body[0].modifiers.new(name="Armature", type="ARMATURE")
+        amod.object = a
+        for po in props:
+            cand._preserve_or_lock_prop_mesh_weights(po, a)
+    else:
+        cand.bind_geodesic_vnext_in_blender(body + props, a)
+    groups = [{body[0].vertex_groups[g.group].name: float(g.weight) for g in vert.groups} for vert in body[0].data.vertices]
+    gate = cand.audit_rig_deformation_gate(body[0], a, prop_meshes=props)
+    return {"groups": groups, "gate": gate}
+
+out = {"base": _run(True), "cand": _run(False)}
+print("BLENDER_LONG_JSON:" + json.dumps(out))
+"""
+        proc = subprocess.run(
+            [blender_bin, "--background", "--factory-startup", "-t", "2", "--python-exit-code", "1",
+             "--python-expr", probe, "--", str(WORKER_DIR), str(ROOT), site_pkgs],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            self.fail(f"Blender long Gate 1 probe failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+        payload_line = next((ln for ln in proc.stdout.splitlines() if ln.startswith("BLENDER_LONG_JSON:")), None)
+        self.assertIsNotNone(payload_line, proc.stdout)
+        res = json.loads(payload_line.split("BLENDER_LONG_JSON:", 1)[1])
+        base_g, cand_g = res["base"]["groups"], res["cand"]["groups"]
+        max_w_diff = 0.0
+        for g0, g1 in zip(base_g, cand_g):
+            for k in set(g0) | set(g1):
+                max_w_diff = max(max_w_diff, abs(g0.get(k, 0.0) - g1.get(k, 0.0)))
+        self.assertLess(max_w_diff, 1e-6)
+        self.assertEqual(res["cand"]["gate"], res["base"]["gate"])
+        self.assertTrue(res["cand"]["gate"]["passed"])
 
 
 # ---------------------------------------------------------------------------
