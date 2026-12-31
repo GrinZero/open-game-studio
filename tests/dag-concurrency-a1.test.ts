@@ -10,6 +10,7 @@ import {
   mkdtempSync,
   rmSync,
   statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -1252,6 +1253,316 @@ exit 1
     assert.equal(r3.blenderPython, envBpPrimary);
     assert.equal(r3.blenderPythonSource, "env:MONSTER_BPY_PYTHON");
     assert.equal(r3.blenderVersion, "4.5.1");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("A1 R2 P0-2：仅传 leaseGeneration 缺身份/attemptId 经真实 dispatch 全 409；无租约 fail_dag_node 不可破坏 awaiting_review 审核门", () => {
+  // 1. 仅传 leaseGeneration=1（缺失 agentId/attemptId）或缺失任一要素，经真实 dispatch 必须全部 409
+  const x = setupMonsterRun({ acceptGate1: true });
+  try {
+    const claimed = dispatch(x.coreA, "job_control", {
+      action: "claim_dag_node",
+      projectId: x.project.id,
+      runId: x.run.id,
+      nodeKey: "monster_track_retarget",
+      agentId: "worker-A",
+      agentName: "Worker A",
+      leaseSeconds: 120,
+    }) as {
+      revision: number;
+      dag: Array<{
+        key: string;
+        lease?: { attemptId?: string; leaseGeneration?: number; progress?: number };
+      }>;
+    };
+    const leaseA = claimed.dag.find((n) => n.key === "monster_track_retarget")!.lease!;
+    assert.equal(leaseA.leaseGeneration, 1);
+
+    // Worker A 合法写入进度 10
+    dispatch(x.coreA, "job_control", {
+      action: "progress_dag_node",
+      projectId: x.project.id,
+      runId: x.run.id,
+      nodeKey: "monster_track_retarget",
+      agentId: "worker-A",
+      attemptId: leaseA.attemptId,
+      leaseGeneration: leaseA.leaseGeneration,
+      progress: 10,
+    });
+
+    const revB = x.coreB.importFiles(x.project.id, [
+      { name: "hijack.json", bytes: Buffer.from('{"hijack":true}') },
+    ]);
+
+    // Worker B 仅传 leaseGeneration=1（缺失 agentId 与 attemptId）攻击 progress / fail / submit -> 全 409！
+    assert.throws(
+      () =>
+        dispatch(x.coreB, "job_control", {
+          action: "progress_dag_node",
+          projectId: x.project.id,
+          runId: x.run.id,
+          nodeKey: "monster_track_retarget",
+          leaseGeneration: 1,
+          progress: 88,
+        }),
+      (err: unknown) => err instanceof StudioError && err.status === 409,
+      "仅传 leaseGeneration 缺 agentId/attemptId 上报进度必须 409",
+    );
+    assert.throws(
+      () =>
+        dispatch(x.coreB, "job_control", {
+          action: "fail_dag_node",
+          projectId: x.project.id,
+          runId: x.run.id,
+          nodeKey: "monster_track_retarget",
+          leaseGeneration: 1,
+          error: "hijack fail",
+        }),
+      (err: unknown) => err instanceof StudioError && err.status === 409,
+      "仅传 leaseGeneration 缺 agentId/attemptId 标记失败必须 409",
+    );
+    assert.throws(
+      () =>
+        dispatch(x.coreB, "workflow_submit_artifact", {
+          projectId: x.project.id,
+          runId: x.run.id,
+          stepKey: "monster_track_retarget",
+          expectedRevision: claimed.revision,
+          leaseGeneration: 1,
+          revisionIds: [revB.id],
+        }),
+      (err: unknown) => err instanceof StudioError && err.status === 409,
+      "仅传 leaseGeneration 缺 agentId/attemptId 提交产物必须 409",
+    );
+    // 仅缺 attemptId 或仅缺 agentId 亦必须 409
+    assert.throws(
+      () =>
+        dispatch(x.coreB, "job_control", {
+          action: "progress_dag_node",
+          projectId: x.project.id,
+          runId: x.run.id,
+          nodeKey: "monster_track_retarget",
+          agentId: "worker-A",
+          leaseGeneration: 1,
+          progress: 77,
+        }),
+      (err: unknown) => err instanceof StudioError && err.status === 409,
+    );
+    assert.throws(
+      () =>
+        dispatch(x.coreB, "job_control", {
+          action: "progress_dag_node",
+          projectId: x.project.id,
+          runId: x.run.id,
+          nodeKey: "monster_track_retarget",
+          attemptId: leaseA.attemptId,
+          leaseGeneration: 1,
+          progress: 77,
+        }),
+      (err: unknown) => err instanceof StudioError && err.status === 409,
+    );
+
+    // 验证 Worker A 的租约与进度 10 完好无损
+    const nodeNow = x.coreA
+      .snapshot(x.project.id)
+      .runs.find((r) => r.id === x.run.id)!
+      .dag!.find((n) => n.key === "monster_track_retarget")!;
+    assert.equal(nodeNow.status, "running");
+    assert.equal(nodeNow.lease?.agentId, "worker-A");
+    assert.equal(nodeNow.lease?.progress, 10);
+  } finally {
+    x.clean();
+  }
+
+  // 2. 无租约直接 dispatch(job_control, fail_dag_node) 攻击 awaiting_review 审核门 -> 409 拒绝，随后显式 accept 成功
+  const y = setupMonsterRun({ acceptGate1: false });
+  try {
+    assert.equal(
+      y.run.dag!.find((n) => n.key === "monster_rig_gate")!.status,
+      "awaiting_review",
+    );
+    assert.throws(
+      () =>
+        dispatch(y.coreA, "job_control", {
+          action: "fail_dag_node",
+          projectId: y.project.id,
+          runId: y.run.id,
+          nodeKey: "monster_rig_gate",
+          error: "unauthorized fail on review gate",
+        }),
+      (err: unknown) => err instanceof StudioError && err.status === 409,
+      "无租约 fail_dag_node 绝不可将 awaiting_review 审核门标为 failed",
+    );
+    // 也验证未认领普通节点（pending）禁止无租约 fail_dag_node
+    const afterAttack = y.coreA
+      .snapshot(y.project.id)
+      .runs.find((r) => r.id === y.run.id)!;
+    assert.equal(
+      afterAttack.dag!.find((n) => n.key === "monster_rig_gate")!.status,
+      "awaiting_review",
+    );
+    const accepted = decideDagGate(y.coreA, {
+      projectId: y.project.id,
+      runId: y.run.id,
+      nodeKey: "monster_rig_gate",
+      decision: "accept",
+      expectedRevision: afterAttack.revision,
+      comment: "审核门未受破坏，正常通过",
+    });
+    assert.equal(
+      accepted.dag!.find((n) => n.key === "monster_rig_gate")!.status,
+      "succeeded",
+    );
+  } finally {
+    y.clean();
+  }
+});
+
+test("D1 R2 P1-3：共用同一基础解释器软链的好/坏 venv 双向探测不串缓存，冷启动超时不污染后续探测", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "studio-d1-r2-"));
+  try {
+    const repoRoot = path.join(dir, "repo");
+    const pkgSop = path.join(
+      repoRoot,
+      "packages/monster/skills/monster-workflow/scripts/sop_vnext.py",
+    );
+    mkdirSync(path.dirname(pkgSop), { recursive: true });
+    writeFileSync(pkgSop, "# sop\n");
+
+    // 构造一个共享基础可执行文件：依据调用路径 $0 所在 venv 目录是否安装 bpy.marker 决定是否导入成功
+    // （两个 venv 的 bin/python 均为指向此同一文件的软链，realpath/mtime/size 完全相同！）
+    const makeSharedBase = (name: string) => {
+      const baseBin = path.join(dir, "base", name);
+      mkdirSync(path.dirname(baseBin), { recursive: true });
+      writeFileSync(
+        baseBin,
+        `#!/bin/sh
+VENV_DIR=$(cd "$(dirname "$0")/.." && pwd)
+if [ "$1" = "-c" ] && echo "$2" | grep -q "bpy"; then
+  if [ -f "$VENV_DIR/lib/site-packages/bpy.marker" ]; then
+    echo '{"python":"3.13.12","bpy":"5.2.3 LTS"}'
+    exit 0
+  fi
+  echo "ModuleNotFoundError: No module named 'bpy'" >&2
+  exit 1
+fi
+exit 1
+`,
+      );
+      chmodSync(baseBin, 0o755);
+      return baseBin;
+    };
+
+    const makeSymlinkedVenv = (
+      venvRoot: string,
+      baseBin: string,
+      hasBpy: boolean,
+    ) => {
+      const pyPath = path.join(venvRoot, "bin", "python");
+      mkdirSync(path.dirname(pyPath), { recursive: true });
+      symlinkSync(baseBin, pyPath);
+      writeFileSync(
+        path.join(venvRoot, "pyvenv.cfg"),
+        `home = ${path.dirname(baseBin)}\ninclude-system-site-packages = false\n`,
+      );
+      if (hasBpy) {
+        mkdirSync(path.join(venvRoot, "lib", "site-packages"), {
+          recursive: true,
+        });
+        writeFileSync(
+          path.join(venvRoot, "lib", "site-packages", "bpy.marker"),
+          "5.2.3",
+        );
+      }
+      return pyPath;
+    };
+
+    // 顺序 1：先好后坏（共用 base-1）
+    const base1 = makeSharedBase("python3.13-a");
+    const good1 = makeSymlinkedVenv(path.join(dir, "venv-good-1"), base1, true);
+    const bad1 = makeSymlinkedVenv(path.join(dir, "venv-bad-1"), base1, false);
+
+    const resGood1 = inspectLocalMonsterRuntime({
+      repoRoot,
+      env: { MONSTER_BPY_PYTHON: good1 },
+      localRuntimeBaseDir: path.join(dir, "empty-reg-1"),
+    });
+    assert.equal(resGood1.blenderPython, good1);
+    assert.equal(resGood1.blenderVersion, "5.2.3 LTS");
+
+    assert.throws(
+      () =>
+        inspectLocalMonsterRuntime({
+          repoRoot,
+          env: { MONSTER_BPY_PYTHON: bad1 },
+          localRuntimeBaseDir: path.join(dir, "empty-reg-1"),
+        }),
+      (err: unknown) => err instanceof StudioError && err.status === 400,
+      "先好后坏：坏 venv 绝不可复用好 venv 的 bpy 探测缓存",
+    );
+
+    // 顺序 2：先坏后好（共用 base-2）
+    const base2 = makeSharedBase("python3.13-b");
+    const reg2 = path.join(dir, "reg-2");
+    makeSymlinkedVenv(path.join(reg2, "blender-python-bad"), base2, false);
+    const good2 = makeSymlinkedVenv(path.join(dir, "venv-good-2"), base2, true);
+
+    const resScanBad = inspectLocalMonsterRuntime({
+      repoRoot,
+      env: {},
+      localRuntimeBaseDir: reg2,
+    });
+    assert.equal(resScanBad.blenderPython, undefined);
+
+    const resGood2 = inspectLocalMonsterRuntime({
+      repoRoot,
+      env: { MONSTER_BPY_PYTHON: good2 },
+      localRuntimeBaseDir: reg2,
+    });
+    assert.equal(resGood2.blenderPython, good2);
+    assert.equal(resGood2.blenderVersion, "5.2.3 LTS");
+
+    // 顺序 3：首次冷启动超时绝不被永久缓存，二次探测立即恢复成功
+    const coldFlag = path.join(dir, "cold-started.flag");
+    const flakyPy = path.join(dir, "venv-cold", "bin", "python");
+    mkdirSync(path.dirname(flakyPy), { recursive: true });
+    writeFileSync(
+      flakyPy,
+      `#!/bin/sh
+if [ ! -f ${JSON.stringify(coldFlag)} ]; then
+  touch ${JSON.stringify(coldFlag)}
+  sleep 0.35
+fi
+echo '{"python":"3.13.12","bpy":"5.2.3 LTS"}'
+`,
+    );
+    chmodSync(flakyPy, 0o755);
+
+    assert.throws(
+      () =>
+        inspectLocalMonsterRuntime({
+          repoRoot,
+          env: { MONSTER_BPY_PYTHON: flakyPy },
+          localRuntimeBaseDir: path.join(dir, "empty-reg-3"),
+          probeTimeoutMs: 80,
+        }),
+      (err: unknown) => err instanceof StudioError && err.status === 400,
+      "首次冷启动超时应报 400",
+    );
+    const resRetry = inspectLocalMonsterRuntime({
+      repoRoot,
+      env: { MONSTER_BPY_PYTHON: flakyPy },
+      localRuntimeBaseDir: path.join(dir, "empty-reg-3"),
+      probeTimeoutMs: 2000,
+    });
+    assert.equal(resRetry.blenderPython, flakyPy);
+    assert.equal(
+      resRetry.blenderVersion,
+      "5.2.3 LTS",
+      "首次超时失败绝不能污染缓存阻断后续成功探测",
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

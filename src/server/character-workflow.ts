@@ -6,6 +6,7 @@ import {
   accessSync,
   constants as fsConstants,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -238,10 +239,16 @@ function validateNodeLeaseOrThrow(
 ) {
   const nowMs = Date.now();
   const lease = node.lease;
-  const hasExplicitAttempt =
+  const callerSuppliedTokens =
     opts.attemptId !== undefined || opts.leaseGeneration !== undefined;
+  const isTokenLease = Boolean(
+    lease &&
+      (lease.attemptId !== undefined || lease.leaseGeneration !== undefined),
+  );
 
-  const assertLeaseNotExpired = (activeLease: NonNullable<CharacterDagNode["lease"]>) => {
+  const assertLeaseNotExpired = (
+    activeLease: NonNullable<CharacterDagNode["lease"]>,
+  ) => {
     const expiresAtMs = Date.parse(activeLease.expiresAt);
     if (!Number.isFinite(expiresAtMs) || nowMs >= expiresAtMs) {
       throw new StudioError(
@@ -251,74 +258,78 @@ function validateNodeLeaseOrThrow(
     }
   };
 
-  if (hasExplicitAttempt) {
-    if (node.status !== "running" || !lease) {
+  // Case 1: Active token-bearing lease — ALL THREE (attemptId, leaseGeneration, agentId) are mandatory and must match!
+  if (isTokenLease && lease) {
+    if (node.status !== "running") {
       throw new StudioError(
         409,
         `节点 ${node.key} 已不在有效租约执行状态（当前 status=${node.status}），拒绝迟到 ${opts.action}`,
       );
     }
     assertLeaseNotExpired(lease);
-    if (
-      opts.attemptId !== undefined &&
-      lease.attemptId !== opts.attemptId
-    ) {
+    if (!opts.attemptId || lease.attemptId !== opts.attemptId) {
       throw new StudioError(
         409,
-        `租约尝试不匹配（node=${node.key}，当前 attempt=${lease.attemptId || "none"}，请求=${opts.attemptId}），拒绝迟到 ${opts.action}`,
+        `租约尝试令牌缺失或不匹配（node=${node.key}，当前 attempt=${lease.attemptId || "none"}，请求=${opts.attemptId || "missing"}），拒绝 ${opts.action}`,
       );
     }
     const currentGen = lease.leaseGeneration ?? node.leaseGeneration;
     if (
-      opts.leaseGeneration !== undefined &&
+      opts.leaseGeneration === undefined ||
       currentGen !== opts.leaseGeneration
     ) {
       throw new StudioError(
         409,
-        `租约代次已过期（node=${node.key}，当前代次=${currentGen ?? "none"}，请求=${opts.leaseGeneration}），拒绝迟到 ${opts.action}`,
+        `租约代次缺失或已过期（node=${node.key}，当前代次=${currentGen ?? "none"}，请求=${opts.leaseGeneration ?? "missing"}），拒绝 ${opts.action}`,
       );
     }
-    if (opts.agentId && lease.agentId !== opts.agentId) {
+    if (!opts.agentId || lease.agentId !== opts.agentId) {
       throw new StudioError(
         409,
-        `租约归属不匹配（node=${node.key}，持有者=${lease.agentId}，请求=${opts.agentId}）`,
+        `租约持有者身份缺失或不匹配（node=${node.key}，持有者=${lease.agentId}，请求=${opts.agentId || "missing"}），拒绝 ${opts.action}`,
       );
     }
     return;
   }
 
-  // Strict separation: a token-bearing lease MUST NEVER accept tokenless mutations.
-  if (lease && (lease.attemptId !== undefined || lease.leaseGeneration !== undefined)) {
+  // Case 2: Caller supplied attemptId/leaseGeneration, but node no longer holds a token-bearing running lease.
+  if (callerSuppliedTokens) {
     throw new StudioError(
       409,
-      `节点 ${node.key} 持有带令牌租约（attempt=${lease.attemptId || "unknown"}，代次=${lease.leaseGeneration ?? "unknown"}），拒绝无令牌 ${opts.action} 请求`,
+      `节点 ${node.key} 已不在有效租约执行状态（当前 status=${node.status}），拒绝迟到 ${opts.action}`,
     );
   }
 
-  // Legacy compatibility ONLY for genuinely tokenless legacy leases (pre-A1) or unclaimed direct submits.
+  // Case 3: Legacy genuinely tokenless lease (pre-A1) — must still be running, unexpired, and explicitly match agentId.
   if (lease) {
+    if (node.status !== "running") {
+      throw new StudioError(
+        409,
+        `节点 ${node.key} 已不在运行状态（status=${node.status}），拒绝 ${opts.action}`,
+      );
+    }
     assertLeaseNotExpired(lease);
-    if (opts.agentId && lease.agentId !== opts.agentId) {
+    if (!opts.agentId || lease.agentId !== opts.agentId) {
       throw new StudioError(
         409,
-        `租约归属不匹配（node=${node.key}，持有者=${lease.agentId}，请求=${opts.agentId}）`,
+        `历史租约持有者身份缺失或不匹配（node=${node.key}，持有者=${lease.agentId}，请求=${opts.agentId || "missing"}）`,
       );
     }
+    return;
   }
+
+  // Case 4: Unleased node — progress and fail MUST require an active lease; submit preserves unclaimed direct delivery.
   if (opts.action === "progress") {
-    if (node.status !== "running" || !lease) {
-      throw new StudioError(
-        409,
-        `节点 ${node.key} 未处于有效租约执行中（status=${node.status}），无法上报进度`,
-      );
-    }
-  } else if (opts.action === "fail") {
-    if (node.status === "succeeded") {
-      throw new StudioError(
-        409,
-        `节点 ${node.key} 已完成，拒绝迟到失败覆盖`,
-      );
-    }
+    throw new StudioError(
+      409,
+      `节点 ${node.key} 未处于有效租约执行中（status=${node.status}），无法上报进度`,
+    );
+  }
+  if (opts.action === "fail") {
+    throw new StudioError(
+      409,
+      `节点 ${node.key} 未处于有效租约执行中（status=${node.status}），无法标记失败`,
+    );
   }
 }
 
@@ -607,19 +618,35 @@ interface VerifiedBlenderProbe {
 }
 const blenderProbeCache = new Map<string, VerifiedBlenderProbe>();
 
-function verifyBlenderPythonExecutable(pythonBin: string): VerifiedBlenderProbe {
+function verifyBlenderPythonExecutable(
+  pythonBin: string,
+  timeoutMs = 15_000,
+): VerifiedBlenderProbe {
   if (!isExecutableFile(pythonBin)) {
     return { ok: false, reason: `文件不存在或不可执行：${pythonBin}` };
   }
+  // Isolate cache by UNRESOLVED venv interpreter path + pyvenv.cfg (never by realpath alone,
+  // because separate venvs commonly symlink the same base Python binary with different site-packages).
   let cacheKey: string;
   try {
-    const st = statSync(pythonBin);
-    cacheKey = `${realpathSync(pythonBin)}:${st.mtimeMs}:${st.size}`;
+    const absBin = path.resolve(pythonBin);
+    const lst = lstatSync(absBin);
+    const st = statSync(absBin);
+    const realBin = realpathSync(absBin);
+    const venvCfgPath = path.resolve(absBin, "..", "..", "pyvenv.cfg");
+    let venvCfgSig = "no-cfg";
+    if (existsSync(venvCfgPath)) {
+      const cfgRaw = readFileSync(venvCfgPath, "utf8");
+      const cfgSt = statSync(venvCfgPath);
+      const cfgSha = createHash("sha256").update(cfgRaw).digest("hex");
+      venvCfgSig = `${venvCfgPath}:${cfgSt.mtimeMs}:${cfgSt.size}:${cfgSha}`;
+    }
+    cacheKey = `${absBin}|l:${lst.mtimeMs}:${lst.size}|r:${realBin}:${st.mtimeMs}:${st.size}|cfg:${venvCfgSig}`;
   } catch {
     return { ok: false, reason: `无法读取文件信息：${pythonBin}` };
   }
   const cached = blenderProbeCache.get(cacheKey);
-  if (cached) return cached;
+  if (cached && cached.ok) return cached;
 
   try {
     const out = execFileSync(
@@ -630,7 +657,7 @@ function verifyBlenderPythonExecutable(pythonBin: string): VerifiedBlenderProbe 
       ],
       {
         encoding: "utf8",
-        timeout: 5000,
+        timeout: timeoutMs,
         stdio: ["ignore", "pipe", "pipe"],
         env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
       },
@@ -648,22 +675,19 @@ function verifyBlenderPythonExecutable(pythonBin: string): VerifiedBlenderProbe 
         pythonVersion: parsed.python,
         bpyVersion: parsed.bpy,
       };
+      // Only cache verified successes; NEVER cache failures or transient cold-start timeouts.
       blenderProbeCache.set(cacheKey, result);
       return result;
     }
-    const result: VerifiedBlenderProbe = {
+    return {
       ok: false,
       reason: `未检测到有效的 Python/bpy 版本输出：${pythonBin}`,
     };
-    blenderProbeCache.set(cacheKey, result);
-    return result;
   } catch (error) {
-    const result: VerifiedBlenderProbe = {
+    return {
       ok: false,
       reason: `无法在该解释器导入 bpy（${error instanceof Error ? error.message : String(error)}）`,
     };
-    blenderProbeCache.set(cacheKey, result);
-    return result;
   }
 }
 
@@ -671,8 +695,10 @@ export function inspectLocalMonsterRuntime(options?: {
   repoRoot?: string;
   env?: NodeJS.ProcessEnv;
   localRuntimeBaseDir?: string;
+  probeTimeoutMs?: number;
 }): LocalMonsterRuntimeInfo {
   const env = options?.env ?? process.env;
+  const probeTimeoutMs = options?.probeTimeoutMs ?? 15_000;
   const moduleDir = path.dirname(fileURLToPath(import.meta.url));
   const repoRoot = options?.repoRoot ?? path.resolve(moduleDir, "../..");
 
@@ -732,7 +758,7 @@ export function inspectLocalMonsterRuntime(options?: {
   const bpEntries: Array<{ path: string; source: string; explicit?: boolean }> = [];
   for (const [varName, value] of explicitBpVars) {
     if (value !== undefined && value !== "") {
-      const probe = verifyBlenderPythonExecutable(value);
+      const probe = verifyBlenderPythonExecutable(value, probeTimeoutMs);
       if (!probe.ok) {
         throw new StudioError(
           400,
@@ -751,7 +777,7 @@ export function inspectLocalMonsterRuntime(options?: {
     let verifiedPath: string | undefined;
     let lastReason = "未找到可用的 Blender Python";
     for (const candidate of rootCandidates) {
-      const probe = verifyBlenderPythonExecutable(candidate);
+      const probe = verifyBlenderPythonExecutable(candidate, probeTimeoutMs);
       if (probe.ok) {
         verifiedPath = candidate;
         break;
@@ -803,7 +829,7 @@ export function inspectLocalMonsterRuntime(options?: {
   let chosenBp: { path: string; source: string } | undefined;
   let chosenProbe: VerifiedBlenderProbe | undefined;
   for (const entry of bpEntries) {
-    const probe = verifyBlenderPythonExecutable(entry.path);
+    const probe = verifyBlenderPythonExecutable(entry.path, probeTimeoutMs);
     if (probe.ok) {
       chosenBp = entry;
       chosenProbe = probe;
@@ -1658,6 +1684,18 @@ export function reportDagNodeProgress(
     }
     const node = run.dag?.find((n) => n.key === a.nodeKey);
     if (!node) throw new StudioError(404, `DAG 节点不存在：${a.nodeKey}`);
+    if (node.mode === "review" || node.status === "awaiting_review") {
+      throw new StudioError(
+        409,
+        `人工审核门禁关卡 ${a.nodeKey} 禁止通过 fail_dag_node 标记失败，请使用审核决策接口`,
+      );
+    }
+    if (node.status !== "running" || !node.lease) {
+      throw new StudioError(
+        409,
+        `节点 ${a.nodeKey} 当前状态为 ${node.status} 且无有效执行租约，禁止标记失败`,
+      );
+    }
     validateNodeLeaseOrThrow(node, {
       attemptId: a.attemptId,
       leaseGeneration: a.leaseGeneration,
@@ -1732,6 +1770,18 @@ export function failDagNode(core: StudioCore, input: unknown): WorkflowRun {
     }
     const node = run.dag?.find((n) => n.key === a.nodeKey);
     if (!node) throw new StudioError(404, `DAG 节点不存在：${a.nodeKey}`);
+    if (node.mode === "review" || node.status === "awaiting_review") {
+      throw new StudioError(
+        409,
+        `人工审核门禁关卡 ${a.nodeKey} 禁止通过 fail_dag_node 标记失败，请使用审核决策接口`,
+      );
+    }
+    if (node.status !== "running" || !node.lease) {
+      throw new StudioError(
+        409,
+        `节点 ${a.nodeKey} 当前状态为 ${node.status} 且无有效执行租约，禁止标记失败`,
+      );
+    }
     validateNodeLeaseOrThrow(node, {
       attemptId: a.attemptId,
       leaseGeneration: a.leaseGeneration,
