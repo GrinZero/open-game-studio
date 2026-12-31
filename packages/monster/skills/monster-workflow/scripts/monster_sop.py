@@ -23,37 +23,23 @@ import sys
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
+MONSTER_SCRIPTS_DIR = SCRIPT_DIR.parents[2] / "scripts"
+for _p in (str(SCRIPT_DIR), str(MONSTER_SCRIPTS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 
 def _ensure_venv_site_packages() -> None:
-    """Adds `packages/monster/.venv` site-packages to `sys.path` when invoked via system `python3`."""
-    try:
-        import numpy  # noqa: F401
-        return
-    except ImportError:
-        pass
+    """Uses shared D1 resolver to attach verified package/registered venv site-packages (no cross-checkout fallback)."""
+    from monster_env import ensure_resolved_site_packages
 
-    candidate_roots = [
-        SCRIPT_DIR.parents[2],  # packages/monster
-        Path.home() / ".local/share/codex-integrations/game-studio-local/runtime/packages/monster",
-    ]
-    env_monster_root = os.environ.get("MONSTER_PACKAGE_ROOT")
-    if env_monster_root:
-        candidate_roots.insert(0, Path(env_monster_root))
-    py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
-    for root in candidate_roots:
-        venv_lib = root / ".venv" / "lib"
-        if venv_lib.is_dir():
-            for sp in sorted(venv_lib.glob(f"{py_ver}/site-packages")):
-                if sp.is_dir() and str(sp) not in sys.path:
-                    sys.path.insert(0, str(sp))
+    ensure_resolved_site_packages(package_root=SCRIPT_DIR.parents[2])
 
 
 _ensure_venv_site_packages()
 
 DISPATCH_MODULES = {
+    "doctor": "monster_env",
     "gate": "sop_gate",
     "preflight": "sop_preflight",
     "g1-pack": "sop_g1_pack",
@@ -71,6 +57,7 @@ def print_usage() -> None:
     print(
         "Usage: monster_sop.py <command> [args...]\n\n"
         "Available SOP commands:\n"
+        "  doctor        Read-only machine-readable environment diagnostics (Python / CPU deps / Blender / optional cloud client)\n"
         "  gate          Audit ledger, version fingerprints, graded invalidation & G1/G2/G3 hard gates\n"
         "  preflight     Stage 1 workspace redline guard, model/bone preflight & U1 Drive sync\n"
         "  g1-pack       Stage 2 4-candidate decoration restore, canonical bone naming, 16 views, motion videos & G1 HTML\n"
