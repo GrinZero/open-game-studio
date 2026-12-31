@@ -17,11 +17,19 @@ import {
   taskLabels,
 } from "./ResourceComposer";
 
+export interface ResourceActionGuard {
+  actionId: string;
+  projectId: string;
+  canvasId: string;
+  isActive: () => boolean;
+}
+
 export function DocumentEditor({
   snapshot: s,
   canvas,
   node,
   at,
+  guard,
   onClose,
   onSaved,
 }: {
@@ -29,6 +37,7 @@ export function DocumentEditor({
   canvas: Canvas;
   node?: StudioNode;
   at: { x: number; y: number };
+  guard?: ResourceActionGuard;
   onClose: () => void;
   onSaved: () => Promise<void>;
 }) {
@@ -60,12 +69,21 @@ export function DocumentEditor({
     return () => controller.abort();
   }, [url]);
   const save = async () => {
+    if (
+      guard &&
+      (!guard.isActive() ||
+        guard.projectId !== s.project.id ||
+        guard.canvasId !== canvas.id)
+    ) {
+      onClose();
+      return;
+    }
     setBusy(true);
     setError("");
     try {
       await call("document_save", {
-        projectId: s.project.id,
-        canvasId: canvas.id,
+        projectId: guard ? guard.projectId : s.project.id,
+        canvasId: guard ? guard.canvasId : canvas.id,
         expectedRevision: canvas.graphRevision,
         nodeId: node?.id || `n_${key.current}`,
         assetId: asset?.id,
@@ -160,11 +178,13 @@ export function DocumentEditor({
 export function ResourceLibrary({
   snapshot,
   documentsOnly,
+  guard,
   onChoose,
   onClose,
 }: {
   snapshot: ProjectSnapshot;
   documentsOnly: boolean;
+  guard?: ResourceActionGuard;
   onChoose: (asset: Asset, revision: AssetRevision) => Promise<void>;
   onClose: () => void;
 }) {
@@ -225,6 +245,14 @@ export function ResourceLibrary({
               asset={a}
               busy={busy}
               onChoose={async (r) => {
+                if (
+                  guard &&
+                  (!guard.isActive() ||
+                    guard.projectId !== snapshot.project.id)
+                ) {
+                  onClose();
+                  return;
+                }
                 setBusy(true);
                 setError("");
                 try {
@@ -310,6 +338,7 @@ export function GenerationComposer({
   kind,
   inputNodeIds,
   at,
+  guard,
   onClose,
   onSaved,
 }: {
@@ -318,6 +347,7 @@ export function GenerationComposer({
   kind: GenerationKind;
   inputNodeIds: string[];
   at: { x: number; y: number };
+  guard?: ResourceActionGuard;
   onClose: () => void;
   onSaved: () => Promise<void>;
 }) {
@@ -351,14 +381,25 @@ export function GenerationComposer({
       )?.kind === "model",
   );
   const create = async (start: boolean) => {
+    if (
+      guard &&
+      (!guard.isActive() ||
+        guard.projectId !== s.project.id ||
+        guard.canvasId !== canvas.id)
+    ) {
+      onClose();
+      return;
+    }
     setBusy(true);
     setError("");
     try {
+      const targetProjectId = guard ? guard.projectId : s.project.id;
+      const targetCanvasId = guard ? guard.canvasId : canvas.id;
       const t =
         createdTask.current ||
         (await call<GenerationTask>("generation_create", {
-          projectId: s.project.id,
-          canvasId: canvas.id,
+          projectId: targetProjectId,
+          canvasId: targetCanvasId,
           expectedRevision: canvas.graphRevision,
           name,
           kind,
@@ -378,7 +419,7 @@ export function GenerationComposer({
       createdTask.current = t;
       if (start)
         await call("generation_start", {
-          projectId: s.project.id,
+          projectId: targetProjectId,
           taskId: t.id,
           expectedRevision: t.revision,
         });

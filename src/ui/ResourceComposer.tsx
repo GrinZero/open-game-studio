@@ -2,8 +2,10 @@ import {
   Suspense,
   lazy,
   useEffect,
+  useMemo,
   useRef,
   useState,
+  type ComponentType,
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
@@ -30,9 +32,11 @@ import type {
   GenerationTask,
 } from "../shared/types";
 import { useAssetFileUrl } from "./api";
-import { loadMarkdownContent } from "./chunk-prefetch";
-
-const LazyMarkdownContent = lazy(loadMarkdownContent);
+import {
+  getLoadedMarkdownContent,
+  loadMarkdownContent,
+} from "./chunk-prefetch";
+import { MarkdownErrorBoundary } from "./LazyBoundary";
 
 export type AddResourceKind =
   | "document"
@@ -165,55 +169,65 @@ export function ResourceMenu({
 }) {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    const close = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
+    ref.current?.querySelector<HTMLButtonElement>("button")?.focus();
     const outside = (e: PointerEvent) => {
       if (!ref.current?.contains(e.target as Node)) onClose();
     };
-    window.addEventListener("keydown", close);
-    window.addEventListener("pointerdown", outside);
-    return () => {
-      window.removeEventListener("keydown", close);
-      window.removeEventListener("pointerdown", outside);
-    };
+    document.addEventListener("pointerdown", outside, true);
+    return () => document.removeEventListener("pointerdown", outside, true);
   }, [onClose]);
-  const sections = [...new Set(resourceChoices.map((c) => c.section))];
-  const left = Math.max(12, Math.min(position.x, window.innerWidth - 292));
-  const top = Math.max(12, Math.min(position.y, window.innerHeight - 440));
   return createPortal(
     <div
       ref={ref}
-      className="resource-menu"
+      className="resource-add-menu"
       role="menu"
       aria-label="添加资源"
-      style={{ left, top }}
+      style={{
+        left: Math.max(8, Math.min(position.x, window.innerWidth - 308)),
+        top: Math.max(8, Math.min(position.y, window.innerHeight - 610)),
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Escape" || e.key === "Tab") {
+          onClose();
+          return;
+        }
+        if (["ArrowUp", "ArrowDown", "Home", "End"].includes(e.key)) {
+          e.preventDefault();
+          const buttons = Array.from(
+            ref.current!.querySelectorAll<HTMLButtonElement>("button"),
+          );
+          const i = buttons.indexOf(
+            document.activeElement as HTMLButtonElement,
+          );
+          buttons[
+            e.key === "Home"
+              ? 0
+              : e.key === "End"
+                ? buttons.length - 1
+                : (i + (e.key === "ArrowDown" ? 1 : -1) + buttons.length) %
+                  buttons.length
+          ]?.focus();
+        }
+      }}
     >
-      {sections.map((section) => (
-        <div key={section} className="resource-menu-section">
-          <div className="resource-menu-heading">{section}</div>
-          {resourceChoices
-            .filter((c) => c.section === section)
-            .map((choice) => {
-              const Icon = choice.icon;
-              return (
-                <button
-                  key={choice.kind}
-                  role="menuitem"
-                  className="resource-menu-item"
-                  onClick={() => {
-                    onClose();
-                    onChoose(choice.kind);
-                  }}
-                >
-                  <Icon size={16} />
-                  <span>
-                    <strong>{choice.label}</strong>
-                    <small>{choice.detail}</small>
-                  </span>
-                </button>
-              );
-            })}
+      {resourceChoices.map((choice, i) => (
+        <div key={choice.kind}>
+          {(i === 0 || resourceChoices[i - 1].section !== choice.section) && (
+            <div className="resource-menu-section">{choice.section}</div>
+          )}
+          <button
+            role="menuitem"
+            onClick={() => {
+              onClose();
+              onChoose(choice.kind);
+            }}
+          >
+            <choice.icon size={19} />
+            <span>
+              <strong>{choice.label}</strong>
+              <small>{choice.detail}</small>
+            </span>
+          </button>
         </div>
       ))}
     </div>,
@@ -235,18 +249,18 @@ export function ResourceDialog({
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     ref.current?.showModal();
+    return () => ref.current?.close();
   }, []);
   return (
     <dialog
       ref={ref}
-      className={`resource-dialog ${wide ? "is-wide" : ""}`}
+      className={
+        wide ? "resource-dialog resource-dialog-wide" : "resource-dialog"
+      }
       aria-label={title}
       onCancel={(e) => {
         e.preventDefault();
         onClose();
-      }}
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
       }}
     >
       <div className="modal-head">
@@ -261,11 +275,30 @@ export function ResourceDialog({
 }
 
 export function Markdown({ text }: { text: string }) {
+  const [retryCount, setRetryCount] = useState(0);
+  const [syncMarkdown] = useState<ComponentType<{ text: string }> | null>(
+    () => getLoadedMarkdownContent()?.MarkdownContent ?? null,
+  );
+  const LazyMarkdown = useMemo(
+    () => (syncMarkdown ? null : lazy(loadMarkdownContent)),
+    [syncMarkdown, retryCount],
+  );
+  const SyncComponent = syncMarkdown;
   return (
     <div className="studio-markdown">
-      <Suspense fallback={<pre className="markdown-fallback">{text}</pre>}>
-        <LazyMarkdownContent text={text} />
-      </Suspense>
+      <MarkdownErrorBoundary
+        key={retryCount}
+        text={text}
+        onRetry={() => setRetryCount((n) => n + 1)}
+      >
+        {SyncComponent ? (
+          <SyncComponent text={text} />
+        ) : (
+          <Suspense fallback={<pre className="markdown-fallback">{text}</pre>}>
+            {LazyMarkdown ? <LazyMarkdown text={text} /> : null}
+          </Suspense>
+        )}
+      </MarkdownErrorBoundary>
     </div>
   );
 }

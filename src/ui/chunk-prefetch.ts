@@ -19,107 +19,109 @@ type ProjectCoverModule = typeof import("./ProjectCover");
 type MarkdownContentModule = typeof import("./MarkdownContent");
 type ResourceDialogsModule = typeof import("./ResourceDialogs");
 
-let workspacePromise: Promise<WorkspaceModule> | undefined;
-let workspaceModule: WorkspaceModule | undefined;
-let characterWorkflowPromise: Promise<CharacterWorkflowModule> | undefined;
-let characterWorkflowModule: CharacterWorkflowModule | undefined;
-let codexHandoffPromise: Promise<CodexHandoffModule> | undefined;
-let projectCoverModalPromise: Promise<ProjectCoverModule> | undefined;
-let markdownContentPromise: Promise<MarkdownContentModule> | undefined;
-let resourceDialogsPromise: Promise<ResourceDialogsModule> | undefined;
-let resourceDialogsModule: ResourceDialogsModule | undefined;
+type ChunkEntry<T> = {
+  mod?: T;
+  promise?: Promise<T>;
+  failedAssetUrl?: string;
+  retryNonce: number;
+};
 
-export function getLoadedWorkspace(): WorkspaceModule | undefined {
-  return workspaceModule;
-}
-
-export function getLoadedCharacterWorkflowPage():
-  | CharacterWorkflowModule
-  | undefined {
-  return characterWorkflowModule;
-}
-
-export function getLoadedResourceDialogs(): ResourceDialogsModule | undefined {
-  return resourceDialogsModule;
-}
-
-export function loadWorkspace() {
-  if (workspaceModule) return Promise.resolve(workspaceModule);
-  if (!workspacePromise) {
-    workspacePromise = import("./Workspace")
-      .then((mod) => {
-        workspaceModule = mod;
-        return mod;
-      })
-      .catch((error) => {
-        workspacePromise = undefined;
-        throw error;
-      });
+function extractSameOriginAssetUrl(error: unknown): string | undefined {
+  if (typeof location === "undefined") return undefined;
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  const match = message.match(/https?:\/\/[^\s'"]+\/assets\/[^\s'"?]+\.js/);
+  if (!match) return undefined;
+  try {
+    const parsed = new URL(match[0]);
+    if (parsed.origin === location.origin && parsed.pathname.includes("/assets/")) {
+      return `${parsed.origin}${parsed.pathname}`;
+    }
+  } catch {
+    return undefined;
   }
-  return workspacePromise;
+  return undefined;
 }
 
-export function loadCharacterWorkflowPage() {
-  if (characterWorkflowModule) return Promise.resolve(characterWorkflowModule);
-  if (!characterWorkflowPromise) {
-    characterWorkflowPromise = import("./CharacterWorkflowPage")
-      .then((mod) => {
-        characterWorkflowModule = mod;
-        return mod;
-      })
-      .catch((error) => {
-        characterWorkflowPromise = undefined;
-        throw error;
-      });
+function normalizeChunkModule<T>(raw: unknown): T {
+  if (raw && typeof raw === "object") {
+    for (const value of Object.values(raw as Record<string, unknown>)) {
+      if (
+        value &&
+        typeof value === "object" &&
+        (value as Record<symbol, unknown>)[Symbol.toStringTag] === "Module"
+      ) {
+        return value as T;
+      }
+    }
   }
-  return characterWorkflowPromise;
+  return raw as T;
 }
 
-export function loadCodexHandoff() {
-  if (!codexHandoffPromise) {
-    codexHandoffPromise = import("./CodexHandoff").catch((error) => {
-      codexHandoffPromise = undefined;
-      throw error;
-    });
-  }
-  return codexHandoffPromise;
+function createChunkLoader<T>(importer: () => Promise<T>) {
+  const entry: ChunkEntry<T> = { retryNonce: 0 };
+  const getLoaded = () => entry.mod;
+  const load = (): Promise<T> => {
+    if (entry.mod) return Promise.resolve(entry.mod);
+    if (!entry.promise) {
+      const attempt = entry.failedAssetUrl
+        ? (import(
+            /* @vite-ignore */ `${entry.failedAssetUrl}?retry=${++entry.retryNonce}`
+          ).then((raw) => normalizeChunkModule<T>(raw)) as Promise<T>)
+        : importer();
+      entry.promise = attempt
+        .then((mod) => {
+          entry.mod = mod;
+          entry.failedAssetUrl = undefined;
+          return mod;
+        })
+        .catch((error) => {
+          entry.promise = undefined;
+          const url = extractSameOriginAssetUrl(error);
+          if (url) entry.failedAssetUrl = url;
+          throw error;
+        });
+    }
+    return entry.promise;
+  };
+  return { getLoaded, load };
 }
 
-export function loadProjectCoverModal() {
-  if (!projectCoverModalPromise) {
-    projectCoverModalPromise = import("./ProjectCover").catch((error) => {
-      projectCoverModalPromise = undefined;
-      throw error;
-    });
-  }
-  return projectCoverModalPromise;
-}
+const workspaceChunk = createChunkLoader<WorkspaceModule>(
+  () => import("./Workspace"),
+);
+const characterWorkflowChunk = createChunkLoader<CharacterWorkflowModule>(
+  () => import("./CharacterWorkflowPage"),
+);
+const codexHandoffChunk = createChunkLoader<CodexHandoffModule>(
+  () => import("./CodexHandoff"),
+);
+const projectCoverModalChunk = createChunkLoader<ProjectCoverModule>(
+  () => import("./ProjectCover"),
+);
+const markdownContentChunk = createChunkLoader<MarkdownContentModule>(
+  () => import("./MarkdownContent"),
+);
+const resourceDialogsChunk = createChunkLoader<ResourceDialogsModule>(
+  () => import("./ResourceDialogs"),
+);
 
-export function loadMarkdownContent() {
-  if (!markdownContentPromise) {
-    markdownContentPromise = import("./MarkdownContent").catch((error) => {
-      markdownContentPromise = undefined;
-      throw error;
-    });
-  }
-  return markdownContentPromise;
-}
+export const getLoadedWorkspace = workspaceChunk.getLoaded;
+export const loadWorkspace = workspaceChunk.load;
 
-export function loadResourceDialogs() {
-  if (resourceDialogsModule) return Promise.resolve(resourceDialogsModule);
-  if (!resourceDialogsPromise) {
-    resourceDialogsPromise = import("./ResourceDialogs")
-      .then((mod) => {
-        resourceDialogsModule = mod;
-        return mod;
-      })
-      .catch((error) => {
-        resourceDialogsPromise = undefined;
-        throw error;
-      });
-  }
-  return resourceDialogsPromise;
-}
+export const getLoadedCharacterWorkflowPage = characterWorkflowChunk.getLoaded;
+export const loadCharacterWorkflowPage = characterWorkflowChunk.load;
+
+export const getLoadedCodexHandoff = codexHandoffChunk.getLoaded;
+export const loadCodexHandoff = codexHandoffChunk.load;
+
+export const getLoadedProjectCoverModal = projectCoverModalChunk.getLoaded;
+export const loadProjectCoverModal = projectCoverModalChunk.load;
+
+export const getLoadedMarkdownContent = markdownContentChunk.getLoaded;
+export const loadMarkdownContent = markdownContentChunk.load;
+
+export const getLoadedResourceDialogs = resourceDialogsChunk.getLoaded;
+export const loadResourceDialogs = resourceDialogsChunk.load;
 
 export function planDeepLinkPrefetch(
   target: WorkbenchTarget | undefined,

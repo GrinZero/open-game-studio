@@ -2,7 +2,11 @@ import { targetQuery } from "../shared/workbench-target";
 import { App as McpExtApp } from "@modelcontextprotocol/ext-apps";
 import { installAppTransport, request } from "./api";
 import { studioBuild } from "../shared/build";
-import { launchRequest, receiveLaunch } from "./workbench-launch";
+import {
+  launchRequest,
+  launchSequence,
+  receiveLaunch,
+} from "./workbench-launch";
 import { primeWorkbenchBootstrap } from "./workbench-bootstrap";
 import {
   prefetchForWorkbenchTarget,
@@ -53,14 +57,32 @@ const app = new McpExtApp(
   { availableDisplayModes: ["fullscreen", "inline"] },
   { autoResize: false },
 );
+
+let mounted = false;
+
 app.ontoolinput = ({ arguments: args }) => {
   receiveLaunch(args);
   prefetchForWorkbenchTarget(launchRequest());
 };
 app.ontoolresult = (result) => {
-  receiveLaunch(
-    (result.structuredContent as { result?: unknown } | undefined)?.result,
-  );
+  const payload = (result.structuredContent as { result?: unknown } | undefined)
+    ?.result;
+  receiveLaunch(payload);
+  // If a newer launch result arrived before React mounted, prime its matching
+  // project snapshot so App can render the latest target immediately without
+  // an extra round-trip.
+  if (!mounted && payload && typeof payload === "object") {
+    const data = payload as StudioOpenServiceResponse;
+    const latestProjectId = launchRequest().projectId;
+    if (data.project?.project?.id && data.project.project.id === latestProjectId) {
+      primeWorkbenchBootstrap({
+        projects: data.projects,
+        snapshot: data.project,
+      });
+    } else if (Array.isArray(data.projects)) {
+      primeWorkbenchBootstrap({ projects: data.projects });
+    }
+  }
   prefetchForWorkbenchTarget(launchRequest());
 };
 function syncDisplayMode() {
@@ -75,15 +97,25 @@ await app.connect();
 syncDisplayMode();
 installAppTransport(app);
 
+// Capture the navigation sequence right before sending studio_open so a late
+// handshake response can still check build compatibility without overwriting a
+// newer navigation intent delivered by the host while studio_open was in flight.
+const openSeq = launchSequence();
+const openBody = launchRequest();
+
 const [service, mountModule] = await Promise.all([
   request<StudioOpenServiceResponse>("/api/tools/studio_open", {
     method: "POST",
-    body: JSON.stringify(launchRequest()),
+    body: JSON.stringify(openBody),
   }).catch(() => undefined),
   mountModulePromise,
 ]);
 
-if (service) receiveLaunch(service);
+const handshakeStale = launchSequence() !== openSeq;
+
+if (service && !handshakeStale) {
+  receiveLaunch(service);
+}
 
 if (service && service.build !== studioBuild) {
   const fallbackUrl = `http://127.0.0.1:4310/?${targetQuery(launchRequest())}`;
@@ -108,11 +140,18 @@ if (service && service.build !== studioBuild) {
   root.replaceChildren(panel);
 } else {
   if (service) {
-    primeWorkbenchBootstrap({
-      projects: service.projects,
-      snapshot: service.project,
-    });
+    if (!handshakeStale) {
+      primeWorkbenchBootstrap({
+        projects: service.projects,
+        snapshot: service.project,
+      });
+    } else if (Array.isArray(service.projects)) {
+      // Preserve fresh project list, but never inject stale project A snapshot
+      // when the host has already navigated to a newer target B.
+      primeWorkbenchBootstrap({ projects: service.projects });
+    }
   }
   await preloadChunksForTarget(launchRequest()).catch(() => undefined);
+  mounted = true;
   mountModule.mountWorkbench(root);
 }

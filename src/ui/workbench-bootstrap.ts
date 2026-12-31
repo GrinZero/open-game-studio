@@ -70,6 +70,8 @@ export function peekBootstrapProjects(): Project[] | undefined {
 export function claimBootstrapProjects(): boolean {
   if (!state.projects || state.projectsConsumed) return false;
   state.projectsConsumed = true;
+  // Release retained reference immediately once consumed by mounted App state.
+  state.projects = undefined;
   return true;
 }
 
@@ -91,6 +93,8 @@ export function claimBootstrapSnapshot(projectId: string): boolean {
     return false;
   }
   state.consumedSnapshots.add(projectId);
+  // Release large initial snapshot from module memory immediately after claim.
+  state.snapshots.delete(projectId);
   return true;
 }
 

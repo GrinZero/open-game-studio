@@ -57,9 +57,11 @@ export async function reloadWorkbench() {
   if (
     !shell ||
     !("text" in shell) ||
-    !shell.text.includes('<div id="root"></div>')
+    !shell.text.includes('<div id="root"></div>') ||
+    !/<\/script>/i.test(shell.text) ||
+    !/<\/body>\s*<\/html>\s*$/i.test(shell.text)
   )
-    throw new Error("服务未返回工作台页面，请重试。");
+    throw new Error("服务未返回完整的工作台页面，请重试。");
   const url = URL.createObjectURL(
     new Blob(
       [

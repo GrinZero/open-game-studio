@@ -13,14 +13,7 @@ import {
   applySnapshotDelta,
   type SnapshotDeltaResponse,
 } from "../shared/snapshot-sync";
-import {
-  Suspense,
-  lazy,
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-} from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Plus,
   ArrowUpRight,
@@ -41,7 +34,7 @@ import {
   Moon,
 } from "lucide-react";
 import type { Project, ProjectSnapshot } from "../shared/types";
-import { call, request, isEmbeddedApp } from "./api";
+import { call, request, isEmbeddedApp, reloadWorkbench } from "./api";
 import { useTheme } from "./theme";
 import { projectPath } from "../shared/project-location";
 import { ProjectCoverImage } from "./ProjectCoverImage";
@@ -55,6 +48,7 @@ import {
   useResponsivePanel,
 } from "./ui-primitives";
 import {
+  getLoadedProjectCoverModal,
   getLoadedWorkspace,
   loadProjectCoverModal,
   loadWorkspace,
@@ -69,13 +63,12 @@ import {
   takePrefetchedProjectsPromise,
   takePrefetchedSnapshotPromise,
 } from "./workbench-bootstrap";
+import { ChunkErrorPanel, StableLazyView } from "./LazyBoundary";
 
-const LazyWorkspace = lazy(() =>
-  loadWorkspace().then((m) => ({ default: m.Workspace })),
-);
-const LazyProjectCoverModal = lazy(() =>
-  loadProjectCoverModal().then((m) => ({ default: m.ProjectCoverModal })),
-);
+const loadWorkspaceDefault = () =>
+  loadWorkspace().then((m) => ({ default: m.Workspace }));
+const loadProjectCoverModalDefault = () =>
+  loadProjectCoverModal().then((m) => ({ default: m.ProjectCoverModal }));
 
 function resolveInitialBootstrap(initialProjectId: string | undefined): {
   snapshot?: ProjectSnapshot;
@@ -108,27 +101,26 @@ function resolveInitialBootstrap(initialProjectId: string | undefined): {
 export function App() {
   const { resolvedTheme, toggleTheme } = useTheme();
   const [projectId, setProjectId] = useState<string | undefined>(launchProject);
-  const initialBootRef = useRef<
-    ReturnType<typeof resolveInitialBootstrap> | undefined
-  >(undefined);
-  if (!initialBootRef.current) {
-    initialBootRef.current = resolveInitialBootstrap(projectId);
-  }
-  const initialProjects = peekBootstrapProjects();
+  const initialBoot = (() => {
+    const initialProjects = peekBootstrapProjects();
+    const resolved = resolveInitialBootstrap(projectId);
+    return { initialProjects, resolved };
+  })();
   const [projects, setProjects] = useState<Project[]>(
-    () => initialProjects || [],
+    () => initialBoot.initialProjects || [],
   );
   const [snapshot, setSnapshot] = useState<ProjectSnapshot | undefined>(
-    () => initialBootRef.current?.snapshot,
+    () => initialBoot.resolved.snapshot,
   );
   const [launchEpoch, setLaunchEpoch] = useState(0);
+  const [workspaceAttempt, setWorkspaceAttempt] = useState(0);
   const [loadedLaunch, setLoadedLaunch] = useState<
     | {
         target: WorkbenchTarget;
         epoch: number;
       }
     | undefined
-  >(() => initialBootRef.current?.loadedLaunch);
+  >(() => initialBoot.resolved.loadedLaunch);
   const activeLaunch = useRef(0);
   const activeProject = useRef(projectId);
   activeProject.current = projectId;
@@ -140,15 +132,19 @@ export function App() {
   );
   const homeToggleRef = useRef<HTMLButtonElement>(null);
   const homeCloseRef = useRef<HTMLButtonElement>(null);
-  const [loading, setLoading] = useState(
+  const [projectsLoading, setProjectsLoading] = useState(
+    () => !initialBoot.initialProjects,
+  );
+  const [targetLoading, setTargetLoading] = useState(
     () =>
-      !(
-        (projectId &&
-          (initialBootRef.current?.snapshot || initialBootRef.current?.error)) ||
-        (!projectId && initialProjects)
+      Boolean(
+        projectId &&
+          !initialBoot.resolved.snapshot &&
+          !initialBoot.resolved.error,
       ),
   );
-  const [error, setError] = useState(() => initialBootRef.current?.error || "");
+  const [workspaceLoadError, setWorkspaceLoadError] = useState<unknown>();
+  const [error, setError] = useState(() => initialBoot.resolved.error || "");
   const [toast, setToast] = useState("");
   const [newProject, setNewProject] = useState<"create" | "link" | null>(null);
   const [coverProject, setCoverProject] = useState<Project>();
@@ -160,6 +156,7 @@ export function App() {
     () =>
       subscribeLaunch(() => {
         prefetchForWorkbenchTarget(launchRequest());
+        setWorkspaceLoadError(undefined);
         setProjectId(launchProject());
         activeLaunch.current += 1;
         setLaunchEpoch(activeLaunch.current);
@@ -262,7 +259,7 @@ export function App() {
 
   useEffect(() => {
     if (claimBootstrapProjects()) {
-      setLoading(false);
+      setProjectsLoading(false);
       return;
     }
     const prefetched = takePrefetchedProjectsPromise();
@@ -271,12 +268,15 @@ export function App() {
       : refreshProjects();
     load
       .catch((e) => setError(e.message))
-      .finally(() => setLoading(false));
+      .finally(() => setProjectsLoading(false));
   }, [refreshProjects]);
 
   useEffect(() => {
     if (!projectId) {
       setSnapshot(undefined);
+      setLoadedLaunch(undefined);
+      setWorkspaceLoadError(undefined);
+      setTargetLoading(false);
       return;
     }
     const intent = launchRequest();
@@ -284,47 +284,70 @@ export function App() {
       intent.projectId === projectId ? intent : { projectId };
     if (
       launchEpoch === 0 &&
+      workspaceAttempt === 0 &&
       getLoadedWorkspace() &&
       claimBootstrapSnapshot(projectId)
     ) {
       prefetchForWorkbenchTarget(effectiveIntent);
-      setLoading(false);
+      setTargetLoading(false);
       return;
     }
     let disposed = false;
     const reqId = ++syncRequestId.current;
-    setLoading(true);
+    setTargetLoading(true);
+    setWorkspaceLoadError(undefined);
     const pendingSnapshot =
-      (launchEpoch === 0
+      (launchEpoch === 0 && workspaceAttempt === 0
         ? takePrefetchedSnapshotPromise(projectId)
         : undefined) || request<ProjectSnapshot>(`/api/projects/${projectId}`);
-    const pendingChunks = preloadChunksForTarget(effectiveIntent).catch(
+    // Keep snapshot & chunk loading parallel; track chunk errors explicitly so
+    // a 404 on Workspace-*.js renders a recoverable error UI rather than
+    // crashing #root.
+    const pendingWorkspace = loadWorkspace().then(
+      () => ({ ok: true as const }),
+      (chunkErr: unknown) => ({ ok: false as const, error: chunkErr }),
+    );
+    const pendingExtraChunks = preloadChunksForTarget(effectiveIntent).catch(
       () => undefined,
     );
-    Promise.all([pendingSnapshot, pendingChunks])
-      .then(async ([s]) => {
+    Promise.all([pendingSnapshot, pendingWorkspace, pendingExtraChunks])
+      .then(async ([s, wsResult]) => {
         if (disposed || reqId < syncRequestId.current) return;
         const latestIntent = launchRequest();
         const target = resolveWorkbenchTarget(
           s,
           latestIntent.projectId === projectId ? latestIntent : { projectId },
         );
+        if (!wsResult.ok) {
+          setWorkspaceLoadError(wsResult.error);
+          setSnapshot(undefined);
+          setLoadedLaunch(undefined);
+          return;
+        }
+        // Best-effort preload of resolved sub-view chunks; if CharacterWorkflowPage
+        // fails to fetch, Workspace still mounts and its local ChunkErrorBoundary
+        // handles recovery cleanly without unmounting #root.
         await preloadChunksForTarget(target).catch(() => undefined);
         if (disposed || reqId < syncRequestId.current) return;
         setLoadedLaunch({ target, epoch: launchEpoch });
         setSnapshot(s);
+        setWorkspaceLoadError(undefined);
         setError("");
       })
       .catch((e) => {
-        if (!disposed) setError(e.message);
+        if (!disposed) {
+          setSnapshot(undefined);
+          setLoadedLaunch(undefined);
+          setError(e instanceof Error ? e.message : String(e));
+        }
       })
       .finally(() => {
-        if (!disposed) setLoading(false);
+        if (!disposed) setTargetLoading(false);
       });
     return () => {
       disposed = true;
     };
-  }, [projectId, launchEpoch]);
+  }, [projectId, launchEpoch, workspaceAttempt]);
 
   async function perform(task: () => Promise<unknown>) {
     try {
@@ -336,6 +359,12 @@ export function App() {
     }
   }
 
+  const returnToProjects = useCallback(() => {
+    setWorkspaceLoadError(undefined);
+    setProjectId(undefined);
+    void refreshProjects().catch(() => {});
+  }, [refreshProjects]);
+
   const groups = [
     ...new Set(projects.map((p) => p.collection).filter(Boolean)),
   ];
@@ -346,48 +375,74 @@ export function App() {
       p.name.toLowerCase().includes(query.toLowerCase()),
   );
 
+  const showingWorkspace = Boolean(
+    snapshot && projectId && snapshot.project.id === projectId && loadedLaunch,
+  );
+  const showingWorkspaceError = Boolean(projectId && workspaceLoadError);
+  const showingTargetLoading = Boolean(
+    projectId && targetLoading && !showingWorkspace && !showingWorkspaceError,
+  );
+
   return (
     <div
       className={`app-shell${homeNavigation ? "" : " home-navigation-collapsed"}`}
     >
       <CodexReferenceBar />
-      {snapshot &&
-      projectId &&
-      snapshot.project.id === projectId &&
-      loadedLaunch ? (
-        (() => {
-          const LoadedWorkspace = getLoadedWorkspace()?.Workspace;
-          const workspaceProps = {
+      {showingWorkspace && snapshot && projectId && loadedLaunch ? (
+        <StableLazyView
+          key={`${projectId}:${loadedLaunch.epoch}`}
+          getLoaded={() => getLoadedWorkspace()?.Workspace}
+          load={loadWorkspaceDefault}
+          fallback={<WorkbenchLoadingFallback label="正在打开项目工作台…" />}
+          errorTitle="无法加载项目工作台"
+          onBack={returnToProjects}
+          componentProps={{
             launch: loadedLaunch.target,
             snapshot,
             refresh,
-            onBack: () => {
-              setProjectId(undefined);
-              refreshProjects();
-            },
+            onBack: returnToProjects,
             perform,
             notify,
             resolvedTheme,
             toggleTheme,
-          };
-          return LoadedWorkspace ? (
-            <LoadedWorkspace
-              key={`${projectId}:${loadedLaunch.epoch}`}
-              {...workspaceProps}
-            />
-          ) : (
-            <Suspense
-              fallback={
-                <WorkbenchLoadingFallback label="正在打开项目工作台…" />
-              }
-            >
-              <LazyWorkspace
-                key={`${projectId}:${loadedLaunch.epoch}`}
-                {...workspaceProps}
-              />
-            </Suspense>
-          );
-        })()
+          }}
+        />
+      ) : showingWorkspaceError ? (
+        <main className="home-main">
+          <header className="home-top">
+            <div className="home-location">
+              <div className="breadcrumbs">
+                <span>工作台</span>
+                <ChevronRight size={13} />
+                <strong>加载中断</strong>
+              </div>
+              <VersionBadge />
+            </div>
+          </header>
+          <ChunkErrorPanel
+            title="无法加载项目工作台"
+            error={workspaceLoadError}
+            onRetry={() => setWorkspaceAttempt((n) => n + 1)}
+            onReload={() => {
+              void reloadWorkbench().catch(() => window.location.reload());
+            }}
+            onBack={returnToProjects}
+          />
+        </main>
+      ) : showingTargetLoading ? (
+        <main className="home-main">
+          <header className="home-top">
+            <div className="home-location">
+              <div className="breadcrumbs">
+                <span>工作台</span>
+                <ChevronRight size={13} />
+                <strong>正在打开项目…</strong>
+              </div>
+              <VersionBadge />
+            </div>
+          </header>
+          <WorkbenchLoadingFallback label="正在打开项目工作台…" />
+        </main>
       ) : (
         <>
           {homeNavigation && (
@@ -552,7 +607,7 @@ export function App() {
                   <span>({filtered.length})</span>
                 </h2>
               </div>
-              {loading ? (
+              {projectsLoading ? (
                 <div className="empty-state">
                   <Loader2 className="spin" size={20} />
                   <p>正在读取工作台…</p>
@@ -663,16 +718,30 @@ export function App() {
         />
       )}
       {coverProject && (
-        <Suspense fallback={null}>
-          <LazyProjectCoverModal
-            project={coverProject}
-            onClose={() => setCoverProject(undefined)}
-            onSaved={async () => {
+        <StableLazyView
+          key={coverProject.id}
+          getLoaded={() => getLoadedProjectCoverModal()?.ProjectCoverModal}
+          load={loadProjectCoverModalDefault}
+          fallback={
+            <Modal
+              title="正在加载封面设置…"
+              onClose={() => setCoverProject(undefined)}
+            >
+              <WorkbenchLoadingFallback label="正在加载封面设置…" />
+            </Modal>
+          }
+          errorTitle="无法加载项目封面窗口"
+          compactError
+          onClose={() => setCoverProject(undefined)}
+          componentProps={{
+            project: coverProject,
+            onClose: () => setCoverProject(undefined),
+            onSaved: async () => {
               await refreshProjects();
               notify("项目封面已保存");
-            }}
-          />
-        </Suspense>
+            },
+          }}
+        />
       )}
       {error && (
         <div className="error-toast" role="alert">

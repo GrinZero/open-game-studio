@@ -1,6 +1,4 @@
 import {
-  Suspense,
-  lazy,
   useCallback,
   useEffect,
   useMemo,
@@ -13,6 +11,7 @@ import type {
   WorkbenchView,
 } from "../shared/workbench-target";
 import {
+  ResourceDialog,
   ResourceMenu,
   GenerationNode,
   CanvasDocumentPreview,
@@ -154,36 +153,32 @@ import {
 } from "./ui-primitives";
 import {
   getLoadedCharacterWorkflowPage,
+  getLoadedCodexHandoff,
+  getLoadedProjectCoverModal,
   getLoadedResourceDialogs,
   loadCharacterWorkflowPage,
   loadCodexHandoff,
   loadProjectCoverModal,
   loadResourceDialogs,
 } from "./chunk-prefetch";
+import { StableLazyView } from "./LazyBoundary";
 
-const LazyCharacterWorkflowPage = lazy(() =>
+const loadCharacterWorkflowPageDefault = () =>
   loadCharacterWorkflowPage().then((m) => ({
     default: m.CharacterWorkflowPage,
-  })),
-);
-const LazyCodexHandoff = lazy(() =>
-  loadCodexHandoff().then((m) => ({ default: m.CodexHandoff })),
-);
-const LazyProjectCoverModal = lazy(() =>
-  loadProjectCoverModal().then((m) => ({ default: m.ProjectCoverModal })),
-);
-const LazyDocumentEditor = lazy(() =>
-  loadResourceDialogs().then((m) => ({ default: m.DocumentEditor })),
-);
-const LazyResourceLibrary = lazy(() =>
-  loadResourceDialogs().then((m) => ({ default: m.ResourceLibrary })),
-);
-const LazyGenerationComposer = lazy(() =>
-  loadResourceDialogs().then((m) => ({ default: m.GenerationComposer })),
-);
-const LazyGenerationDetails = lazy(() =>
-  loadResourceDialogs().then((m) => ({ default: m.GenerationDetails })),
-);
+  }));
+const loadCodexHandoffDefault = () =>
+  loadCodexHandoff().then((m) => ({ default: m.CodexHandoff }));
+const loadProjectCoverModalDefault = () =>
+  loadProjectCoverModal().then((m) => ({ default: m.ProjectCoverModal }));
+const loadDocumentEditorDefault = () =>
+  loadResourceDialogs().then((m) => ({ default: m.DocumentEditor }));
+const loadResourceLibraryDefault = () =>
+  loadResourceDialogs().then((m) => ({ default: m.ResourceLibrary }));
+const loadGenerationComposerDefault = () =>
+  loadResourceDialogs().then((m) => ({ default: m.GenerationComposer }));
+const loadGenerationDetailsDefault = () =>
+  loadResourceDialogs().then((m) => ({ default: m.GenerationDetails }));
 
 function freePosition(
   canvas: Canvas | undefined,
@@ -269,11 +264,37 @@ export function Workspace({
   );
   const [resourceMenu, setResourceMenu] = useState<{ x: number; y: number }>();
   const [resourceAction, setResourceAction] = useState<{
+    actionId: string;
+    projectId: string;
+    canvasId: string;
     kind: AddResourceKind;
     at: { x: number; y: number };
     node?: StudioNode;
     inputs: string[];
   }>();
+  const activeResourceTarget = useRef<{
+    projectId: string;
+    canvasId: string | undefined;
+  }>({ projectId: s.project.id, canvasId });
+  activeResourceTarget.current = {
+    projectId: s.project.id,
+    canvasId:
+      s.canvases.find((item) => item.id === canvasId)?.id ||
+      s.canvases.find((item) => !item.archived)?.id,
+  };
+  useEffect(() => {
+    setResourceAction((current) => {
+      if (!current) return current;
+      const activeCanvas = activeResourceTarget.current.canvasId;
+      if (
+        current.projectId !== s.project.id ||
+        current.canvasId !== activeCanvas
+      ) {
+        return undefined;
+      }
+      return current;
+    });
+  }, [s.project.id, canvasId, view]);
   const [taskDetailsId, setTaskDetailsId] = useState<string | undefined>(
     launch.taskId,
   );
@@ -466,12 +487,16 @@ export function Workspace({
       inputRef.current?.click();
       return;
     }
+    if (!c) return;
     setResourceAction({
+      actionId: uuid("act"),
+      projectId: s.project.id,
+      canvasId: c.id,
       kind,
       at,
       node,
       inputs: selected.filter((id) =>
-        c?.nodes.some(
+        c.nodes.some(
           (n) => n.id === id && (n.type === "asset" || n.type === "note"),
         ),
       ),
@@ -1146,11 +1171,17 @@ export function Workspace({
             </div>
           </>
         ) : null}
-        {view === "character" &&
-          (() => {
-            const LoadedCharacterWorkflowPage =
-              getLoadedCharacterWorkflowPage()?.CharacterWorkflowPage;
-            const charProps = {
+        {view === "character" && (
+          <StableLazyView
+            key={`character:${s.project.id}`}
+            getLoaded={() =>
+              getLoadedCharacterWorkflowPage()?.CharacterWorkflowPage
+            }
+            load={loadCharacterWorkflowPageDefault}
+            fallback={<WorkbenchLoadingFallback label="正在加载角色工作流…" />}
+            errorTitle="无法加载角色工作流"
+            onBack={() => navigate("canvas")}
+            componentProps={{
               s,
               launchNodeKey:
                 runId === launch.runId ? launch.nodeKey : undefined,
@@ -1158,19 +1189,9 @@ export function Workspace({
               onSelectRun: (id: string) => setRunId(id),
               refresh,
               notify,
-            };
-            return LoadedCharacterWorkflowPage ? (
-              <LoadedCharacterWorkflowPage {...charProps} />
-            ) : (
-              <Suspense
-                fallback={
-                  <WorkbenchLoadingFallback label="正在加载角色工作流…" />
-                }
-              >
-                <LazyCharacterWorkflowPage {...charProps} />
-              </Suspense>
-            );
-          })()}
+            }}
+          />
+        )}
         {view === "assets" && (
           <div className="content-page">
             <div className="page-title">
@@ -1857,15 +1878,31 @@ export function Workspace({
         </Modal>
       )}
       {handoff && (
-        <Suspense fallback={null}>
-          <LazyCodexHandoff
-            projectId={s.project.id}
-            canvasId={handoff.canvasId}
-            nodeIds={handoff.nodeIds}
-            notify={notify}
-            onClose={() => setHandoff(undefined)}
-          />
-        </Suspense>
+        <StableLazyView
+          key={`handoff:${handoff.canvasId}:${handoff.nodeIds.join(",")}`}
+          getLoaded={() => getLoadedCodexHandoff()?.CodexHandoff}
+          load={loadCodexHandoffDefault}
+          fallback={
+            <ResourceDialog
+              title="正在加载对话引用…"
+              onClose={() => setHandoff(undefined)}
+            >
+              <div className="modal-body">
+                <WorkbenchLoadingFallback label="正在加载对话引用面板…" />
+              </div>
+            </ResourceDialog>
+          }
+          errorTitle="无法加载对话引用面板"
+          compactError
+          onClose={() => setHandoff(undefined)}
+          componentProps={{
+            projectId: s.project.id,
+            canvasId: handoff.canvasId,
+            nodeIds: handoff.nodeIds,
+            notify,
+            onClose: () => setHandoff(undefined),
+          }}
+        />
       )}
       {modal === "canvas" && (
         <TextModal
@@ -2043,59 +2080,135 @@ export function Workspace({
           onChoose={(kind) => chooseResource(kind)}
         />
       )}
-      {resourceAction && c && (
-        <Suspense fallback={null}>
-          {resourceAction.kind === "document" ? (
-            <LazyDocumentEditor
-              snapshot={s}
-              canvas={c}
-              node={resourceAction.node}
-              at={resourceAction.at}
-              onClose={() => setResourceAction(undefined)}
-              onSaved={refresh}
-            />
-          ) : ["library", "existing-document"].includes(resourceAction.kind) ? (
-            <LazyResourceLibrary
-              snapshot={s}
-              documentsOnly={resourceAction.kind === "existing-document"}
-              onClose={() => setResourceAction(undefined)}
-              onChoose={(a, r) => addAsset(a, r, resourceAction.at)}
-            />
-          ) : (
-            <LazyGenerationComposer
-              snapshot={s}
-              canvas={c}
-              kind={
-                resourceAction.kind as import("../shared/types").GenerationKind
-              }
-              inputNodeIds={resourceAction.inputs}
-              at={resourceAction.at}
-              onClose={() => setResourceAction(undefined)}
-              onSaved={refresh}
-            />
-          )}
-        </Suspense>
-      )}
-      {taskDetailsId &&
-        s.tasks?.find((t) => t.id === taskDetailsId) &&
+      {resourceAction &&
+        c &&
+        resourceAction.projectId === s.project.id &&
+        resourceAction.canvasId === c.id &&
         (() => {
-          const LoadedGenerationDetails =
-            getLoadedResourceDialogs()?.GenerationDetails;
-          const detailsProps = {
-            task: s.tasks.find((t) => t.id === taskDetailsId)!,
-            projectId: s.project.id,
-            assets: s.assets,
-            onClose: () => setTaskDetailsId(undefined),
-            onRefresh: refresh,
+          const boundCanvas = s.canvases.find(
+            (item) => item.id === resourceAction.canvasId,
+          );
+          if (!boundCanvas) return null;
+          const actionGuard = {
+            actionId: resourceAction.actionId,
+            projectId: resourceAction.projectId,
+            canvasId: resourceAction.canvasId,
+            isActive: () =>
+              activeResourceTarget.current.projectId ===
+                resourceAction.projectId &&
+              activeResourceTarget.current.canvasId === resourceAction.canvasId,
           };
-          return LoadedGenerationDetails ? (
-            <LoadedGenerationDetails {...detailsProps} />
-          ) : (
-            <Suspense fallback={null}>
-              <LazyGenerationDetails {...detailsProps} />
-            </Suspense>
+          const cancelAction = () => setResourceAction(undefined);
+          const loadingModal = (
+            <ResourceDialog title="正在加载…" onClose={cancelAction}>
+              <div className="modal-body">
+                <WorkbenchLoadingFallback label="正在加载资源编辑器…" />
+              </div>
+              <div className="modal-footer">
+                <button className="button small" onClick={cancelAction}>
+                  取消
+                </button>
+              </div>
+            </ResourceDialog>
+          );
+          if (resourceAction.kind === "document") {
+            return (
+              <StableLazyView
+                key={resourceAction.actionId}
+                getLoaded={() => getLoadedResourceDialogs()?.DocumentEditor}
+                load={loadDocumentEditorDefault}
+                fallback={loadingModal}
+                errorTitle="无法加载文档编辑器"
+                compactError
+                onClose={cancelAction}
+                componentProps={{
+                  snapshot: s,
+                  canvas: boundCanvas,
+                  node: resourceAction.node,
+                  at: resourceAction.at,
+                  guard: actionGuard,
+                  onClose: cancelAction,
+                  onSaved: refresh,
+                }}
+              />
+            );
+          }
+          if (["library", "existing-document"].includes(resourceAction.kind)) {
+            return (
+              <StableLazyView
+                key={resourceAction.actionId}
+                getLoaded={() => getLoadedResourceDialogs()?.ResourceLibrary}
+                load={loadResourceLibraryDefault}
+                fallback={loadingModal}
+                errorTitle="无法加载资源库窗口"
+                compactError
+                onClose={cancelAction}
+                componentProps={{
+                  snapshot: s,
+                  documentsOnly: resourceAction.kind === "existing-document",
+                  guard: actionGuard,
+                  onClose: cancelAction,
+                  onChoose: async (a: Asset, r: AssetRevision) => {
+                    if (!actionGuard.isActive()) {
+                      cancelAction();
+                      return;
+                    }
+                    await addAsset(a, r, resourceAction.at);
+                  },
+                }}
+              />
+            );
+          }
+          return (
+            <StableLazyView
+              key={resourceAction.actionId}
+              getLoaded={() => getLoadedResourceDialogs()?.GenerationComposer}
+              load={loadGenerationComposerDefault}
+              fallback={loadingModal}
+              errorTitle="无法加载资源制作窗口"
+              compactError
+              onClose={cancelAction}
+              componentProps={{
+                snapshot: s,
+                canvas: boundCanvas,
+                kind: resourceAction.kind as import("../shared/types").GenerationKind,
+                inputNodeIds: resourceAction.inputs,
+                at: resourceAction.at,
+                guard: actionGuard,
+                onClose: cancelAction,
+                onSaved: refresh,
+              }}
+            />
           );
         })()}
+      {taskDetailsId &&
+        s.tasks?.find((t) => t.id === taskDetailsId) && (
+          <StableLazyView
+            key={`task-details:${taskDetailsId}`}
+            getLoaded={() => getLoadedResourceDialogs()?.GenerationDetails}
+            load={loadGenerationDetailsDefault}
+            fallback={
+              <ResourceDialog
+                title="正在加载任务详情…"
+                onClose={() => setTaskDetailsId(undefined)}
+              >
+                <div className="modal-body">
+                  <WorkbenchLoadingFallback label="正在加载任务详情…" />
+                </div>
+              </ResourceDialog>
+            }
+            errorTitle="无法加载任务详情"
+            compactError
+            onClose={() => setTaskDetailsId(undefined)}
+            componentProps={{
+              task: s.tasks.find((t) => t.id === taskDetailsId)!,
+              projectId: s.project.id,
+              assets: s.assets,
+              onClose: () => setTaskDetailsId(undefined),
+              onRefresh: refresh,
+            }}
+          />
+        )}
     </div>
   );
 }
@@ -5007,16 +5120,30 @@ function ProjectSettings({
         </button>
       </section>
       {editingCover && (
-        <Suspense fallback={null}>
-          <LazyProjectCoverModal
-            project={p}
-            onClose={() => setEditingCover(false)}
-            onSaved={async () => {
+        <StableLazyView
+          key={`settings-cover:${p.id}`}
+          getLoaded={() => getLoadedProjectCoverModal()?.ProjectCoverModal}
+          load={loadProjectCoverModalDefault}
+          fallback={
+            <Modal
+              title="正在加载封面设置…"
+              onClose={() => setEditingCover(false)}
+            >
+              <WorkbenchLoadingFallback label="正在加载封面设置…" />
+            </Modal>
+          }
+          errorTitle="无法加载项目封面窗口"
+          compactError
+          onClose={() => setEditingCover(false)}
+          componentProps={{
+            project: p,
+            onClose: () => setEditingCover(false),
+            onSaved: async () => {
               await refresh();
               notify("项目封面已保存");
-            }}
-          />
-        </Suspense>
+            },
+          }}
+        />
       )}
       <form
         onSubmit={(e) => {
