@@ -1011,5 +1011,1174 @@ class Stage3A6ClientIntentAndReadOnlyResumeTests(unittest.TestCase):
             self.assertEqual(cli_out["review_status"], "pending")
 
 
+class Stage3Round1ReviewRegressions(unittest.TestCase):
+    """Automated regressions closing all 3 P0 + 7 P1 + 2 polish findings from Round 1 blind review."""
+
+    def setUp(self):
+        self.client_mod = _load_module(f"stage3_r1_client_{time.time_ns()}", INTEGRATION_DIR / "monster_client.py")
+        self.tp = _load_module(f"stage3_r1_tp_{time.time_ns()}", WORKER_DIR / "task_progress.py")
+
+    # ------------------------------------------------------------------
+    # P0-1: Lost lease must fence queued async & real sync api_reexam_only across all 3 timings
+    # ------------------------------------------------------------------
+    def test_r1_p0_01_lease_loss_fences_queued_async_and_real_sync_reexam_across_all_3_timings(self):
+        import types
+        from http.server import BaseHTTPRequestHandler  # noqa: F401
+
+        # Timing A: Lease lost while 1 async + 1 real sync api_reexam_only are queued behind running job #1
+        server = _fresh_server("r1_p0_01_a")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            drive = root / "drive"
+            work = root / "work"
+            reg_p = drive / "runtime" / "endpoint_registry.json"
+            reg_p.parent.mkdir(parents=True, exist_ok=True)
+            reg_p.write_text(
+                json.dumps({
+                    "worker_boot_id": server.WORKER_BOOT_ID,
+                    "status": "ONLINE",
+                    "last_heartbeat_unix": time.time(),
+                    "lease_expires_unix": time.time() + 300.0,
+                }),
+                encoding="utf-8",
+            )
+            first_entered = threading.Event()
+            release_first = threading.Event()
+            pipeline_calls: list[str] = []
+
+            def fake_reexam_pipeline(monster_id, **kwargs):
+                pipeline_calls.append(monster_id)
+                if monster_id == "wolf_first":
+                    first_entered.set()
+                    release_first.wait(timeout=5.0)
+                return {
+                    "verification_complete": True,
+                    "execution_status": "completed",
+                    "exam_passed": True,
+                }
+
+            fake_pr = types.SimpleNamespace(
+                DRIVE_ROOT=drive,
+                WORK_ROOT=work,
+                reexam_existing_monster=fake_reexam_pipeline,
+            )
+            with patch.object(server, "DRIVE_ROOT", drive), \
+                 patch.object(server, "WORK_ROOT", work), \
+                 patch.object(server, "REGISTRY_PATH", reg_p), \
+                 patch.dict(sys.modules, {"pipeline_runner": fake_pr}):
+                sub1 = json.loads(server.api_submit_job("reexam_only", "wolf_first", "{}"))
+                self.assertTrue(first_entered.wait(timeout=3.0))
+
+                # Queue 1 async + 1 REAL sync api_reexam_only behind running job #1!
+                sub_async = json.loads(server.api_submit_job("reexam_only", "wolf_queued_async", "{}"))
+                self.assertEqual(sub_async["status"], "queued")
+
+                sync_exc: dict[str, BaseException] = {}
+                sync_started = threading.Event()
+
+                def _run_real_sync():
+                    sync_started.set()
+                    try:
+                        server.api_reexam_only("wolf_queued_sync", rerender_exam=False, auto_shutdown_after=False)
+                    except BaseException as exc:  # noqa: BLE001
+                        sync_exc["exc"] = exc
+
+                t_sync = threading.Thread(target=_run_real_sync, daemon=True)
+                t_sync.start()
+                self.assertTrue(sync_started.wait(timeout=2.0))
+                # Wait until sync job appears in queued state.
+                dl = time.time() + 2.0
+                while time.time() < dl:
+                    with server.ASYNC_JOB_LOCK:
+                        has_sync = any(r.get("monster_id") == "wolf_queued_sync" for r in server.ASYNC_JOBS.values())
+                    if has_sync:
+                        break
+                    time.sleep(0.01)
+
+                # Foreign unexpired boot takes over endpoint_registry.json!
+                reg_p.write_text(
+                    json.dumps({
+                        "worker_boot_id": "boot_foreign_winner",
+                        "status": "ONLINE",
+                        "last_heartbeat_unix": time.time(),
+                        "lease_expires_unix": time.time() + 600.0,
+                    }),
+                    encoding="utf-8",
+                )
+                hb = json.loads(server.api_heartbeat())
+                self.assertFalse(hb["exclusive_boot"])
+                self.assertFalse(hb["accepting_jobs"])
+
+                # Snapshot Drive mtimes after takeover to prove 0 Drive writes for queued jobs!
+                drive_snapshot_before = {
+                    str(p): p.read_bytes() for p in drive.rglob("*") if p.is_file()
+                }
+                release_first.set()
+                t_sync.join(timeout=3.0)
+                time.sleep(0.15)
+
+                self.assertEqual(pipeline_calls, ["wolf_first"], f"Queued jobs ran after lease loss: {pipeline_calls}")
+                self.assertIsInstance(sync_exc.get("exc"), server.BootOwnershipLostError)
+                self.assertEqual(json.loads(server.api_poll_job(sub_async["job_id"]))["failure_code"], "boot_ownership_lost")
+                # Zero new Drive files written for either queued job!
+                for p in drive.rglob("*"):
+                    if p.is_file():
+                        self.assertNotIn("wolf_queued_async", str(p))
+                        self.assertNotIn("wolf_queued_sync", str(p))
+                        if str(p) in drive_snapshot_before and "wolf_first" not in str(p) and sub1["job_id"] not in str(p):
+                            self.assertEqual(p.read_bytes(), drive_snapshot_before[str(p)])
+
+        # Timing B & C: Lease lost while holding ticket waiting on GUARD.lock AND mid-start_persist (drive_fenced)
+        server_bc = _fresh_server("r1_p0_01_bc")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            drive = root / "drive"
+            work = root / "work"
+            reg_p = drive / "runtime" / "endpoint_registry.json"
+            reg_p.parent.mkdir(parents=True, exist_ok=True)
+            reg_p.write_text(
+                json.dumps({
+                    "worker_boot_id": server_bc.WORKER_BOOT_ID,
+                    "status": "ONLINE",
+                    "last_heartbeat_unix": time.time(),
+                    "lease_expires_unix": time.time() + 300.0,
+                }),
+                encoding="utf-8",
+            )
+            calls_bc: list[str] = []
+            fake_pr_bc = types.SimpleNamespace(
+                DRIVE_ROOT=drive,
+                WORK_ROOT=work,
+                reexam_existing_monster=lambda mid, **kw: calls_bc.append(mid) or {"verification_complete": True},
+            )
+            with patch.object(server_bc, "DRIVE_ROOT", drive), \
+                 patch.object(server_bc, "WORK_ROOT", work), \
+                 patch.object(server_bc, "REGISTRY_PATH", reg_p), \
+                 patch.dict(sys.modules, {"pipeline_runner": fake_pr_bc}):
+                # Timing B: Hold GUARD.lock while async job gets dequeued & waits on GUARD.lock, then take over registry!
+                with server_bc.GUARD.lock:
+                    sub_b = json.loads(server_bc.api_submit_job("reexam_only", "wolf_timing_b", "{}"))
+                    time.sleep(0.08)
+                    reg_p.write_text(
+                        json.dumps({
+                            "worker_boot_id": "boot_takeover_b",
+                            "status": "ONLINE",
+                            "last_heartbeat_unix": time.time(),
+                            "lease_expires_unix": time.time() + 600.0,
+                        }),
+                        encoding="utf-8",
+                    )
+                time.sleep(0.2)
+                self.assertEqual(calls_bc, [])
+                self.assertEqual(json.loads(server_bc.api_poll_job(sub_b["job_id"]))["failure_code"], "boot_ownership_lost")
+
+        # Timing C: Ownership taken over DURING start_persist (drive_fenced=True) -> 0 pipeline calls!
+        server_c = _fresh_server("r1_p0_01_c")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            drive = root / "drive"
+            work = root / "work"
+            reg_p = drive / "runtime" / "endpoint_registry.json"
+            reg_p.parent.mkdir(parents=True, exist_ok=True)
+            reg_p.write_text(
+                json.dumps({
+                    "worker_boot_id": server_c.WORKER_BOOT_ID,
+                    "status": "ONLINE",
+                    "last_heartbeat_unix": time.time(),
+                    "lease_expires_unix": time.time() + 300.0,
+                }),
+                encoding="utf-8",
+            )
+            calls_c: list[str] = []
+            fake_pr_c = types.SimpleNamespace(
+                DRIVE_ROOT=drive,
+                WORK_ROOT=work,
+                reexam_existing_monster=lambda mid, **kw: calls_c.append(mid) or {"verification_complete": True},
+            )
+            orig_persist = server_c._persist_job_record
+
+            def hijack_on_running(rec, *args, **kwargs):
+                if rec.get("status") == "running":
+                    reg_p.write_text(
+                        json.dumps({
+                            "worker_boot_id": "boot_takeover_c",
+                            "status": "ONLINE",
+                            "last_heartbeat_unix": time.time(),
+                            "lease_expires_unix": time.time() + 600.0,
+                        }),
+                        encoding="utf-8",
+                    )
+                return orig_persist(rec, *args, **kwargs)
+
+            with patch.object(server_c, "DRIVE_ROOT", drive), \
+                 patch.object(server_c, "WORK_ROOT", work), \
+                 patch.object(server_c, "REGISTRY_PATH", reg_p), \
+                 patch.object(server_c, "_persist_job_record", side_effect=hijack_on_running), \
+                 patch.dict(sys.modules, {"pipeline_runner": fake_pr_c}):
+                sub_c = json.loads(server_c.api_submit_job("reexam_only", "wolf_timing_c", "{}"))
+                dl = time.time() + 3.0
+                while time.time() < dl:
+                    st = json.loads(server_c.api_poll_job(sub_c["job_id"]))
+                    if st["status"] == "failed":
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(calls_c, [])
+                self.assertEqual(json.loads(server_c.api_poll_job(sub_c["job_id"]))["failure_code"], "boot_ownership_lost")
+
+    # ------------------------------------------------------------------
+    # P0-2: ComfyUI still running holds GPU slot + A6 resume_status sends 0 /interrupt
+    # ------------------------------------------------------------------
+    def test_r1_p0_02_comfyui_running_holds_gpu_slot_and_readonly_resume_zero_interrupts(self):
+        import types
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        comfy_state = {"still_running": True, "interrupts": 0}
+
+        class MockComfyHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/queue":
+                    running = [[0, "pid_busy_1", {}, {"client_id": "cid_1"}]] if comfy_state["still_running"] else []
+                    body = json.dumps({"queue_running": running, "queue_pending": []}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+
+            def do_POST(self):
+                _ = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                if self.path == "/interrupt":
+                    comfy_state["interrupts"] += 1
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), MockComfyHandler)
+        comfy_url = f"http://127.0.0.1:{httpd.server_address[1]}"
+        http_t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        http_t.start()
+
+        server = _fresh_server("r1_p0_02")
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                drive = root / "drive"
+                work = root / "work"
+                reexam_runs: list[str] = []
+                anim_started = threading.Event()
+
+                def fake_anim_runner(monster_id, actions_csv, bake_glb_on_cloud=True, auto_shutdown_after=False, *, job_id=None, cancel_ctx=None):
+                    # Register an active ComfyUI prompt for this job, then wait to be cancelled.
+                    reg_p = server._comfy_prompt_registry_path(str(job_id), work_root=work)
+                    reg_p.parent.mkdir(parents=True, exist_ok=True)
+                    reg_p.write_text(
+                        json.dumps({
+                            "job_id": job_id,
+                            "prompts": [{"prompt_id": "pid_busy_1", "client_id": "cid_1", "comfy_url": comfy_url, "status": "submitted"}],
+                        }),
+                        encoding="utf-8",
+                    )
+                    anim_started.set()
+                    while True:
+                        if cancel_ctx is not None:
+                            cancel_ctx.check_cancelled()
+                        time.sleep(0.01)
+
+                fake_pr = types.SimpleNamespace(
+                    DRIVE_ROOT=drive,
+                    WORK_ROOT=work,
+                    reexam_existing_monster=lambda mid, **kw: reexam_runs.append(mid) or {
+                        "verification_complete": True,
+                        "execution_status": "completed",
+                    },
+                )
+
+                with patch.object(server, "DRIVE_ROOT", drive), \
+                     patch.object(server, "WORK_ROOT", work), \
+                     patch.object(server, "COMFY_URL", comfy_url), \
+                     patch.object(server, "_run_generate_actions_batch", side_effect=fake_anim_runner), \
+                     patch.dict(sys.modules, {"pipeline_runner": fake_pr}):
+                    sub_anim = json.loads(server.api_submit_job("generate_actions_batch", "wolf_anim", json.dumps({"actions_csv": "idle"})))
+                    self.assertTrue(anim_started.wait(timeout=3.0))
+
+                    # Queue reexam_only AND a 3rd cancellable job behind it!
+                    sub_reexam = json.loads(server.api_submit_job("reexam_only", "wolf_next", "{}"))
+                    sub_cancel_q = json.loads(server.api_submit_job("reexam_only", "wolf_revoke", "{}"))
+                    self.assertEqual(sub_reexam["status"], "queued")
+
+                    # Cancel the running ComfyUI job -> ComfyUI keeps pid_busy_1 in /queue so job stays cancelling/unverified!
+                    server.api_cancel_job(sub_anim["job_id"])
+                    dl = time.time() + 3.0
+                    while time.time() < dl:
+                        with server.ASYNC_JOB_LOCK:
+                            st_anim = dict(server.ASYNC_JOBS[sub_anim["job_id"]])
+                        if st_anim.get("cancel_ack") == "cancel_unverified_external_service":
+                            break
+                        time.sleep(0.02)
+                    self.assertEqual(st_anim["status"], "cancelling")
+                    self.assertEqual(st_anim["cancel_ack"], "cancel_unverified_external_service")
+
+                    # Wait briefly while ComfyUI is STILL running -> queued reexam_only MUST NOT enter pipeline!
+                    time.sleep(0.25)
+                    self.assertEqual(reexam_runs, [], "Queued GPU job entered pipeline while ComfyUI prompt was still running!")
+
+                    # Queued revocation MUST stay responsive while GPU slot is held!
+                    rev = json.loads(server.api_cancel_job(sub_cancel_q["job_id"]))
+                    self.assertEqual(rev["status"], "cancelled")
+
+                    # Part B: A6 resume_status MUST be strictly read-only with 0 POST /interrupt to ComfyUI!
+                    interrupts_before_resume = comfy_state["interrupts"]
+
+                    class LiveServerTransport:
+                        def __init__(self, *args, **kwargs):
+                            pass
+
+                        def predict(self, *args, api_name):
+                            if api_name == "/heartbeat":
+                                return server.api_heartbeat()
+                            if api_name == "/poll_job":
+                                return server.api_poll_job(*args)
+                            if api_name == "/get_progress":
+                                return server.api_get_progress(*args)
+                            raise ValueError(api_name)
+
+                    cli = self.client_mod.MonsterClient(
+                        {"url": "https://worker.gradio.live", "username": "monster", "token": "tok"},
+                        root / "client_out",
+                        client_factory=LiveServerTransport,
+                        file_handler=lambda f: f,
+                    )
+                    resumed = cli.resume_status(job_id=sub_anim["job_id"], sleep_fn=lambda _: None)
+                    self.assertTrue(resumed["read_only"])
+                    self.assertEqual(resumed["auto_resubmit_count"], 0)
+                    self.assertEqual(resumed["authoritative_job"]["status"], "cancelling")
+                    self.assertEqual(
+                        comfy_state["interrupts"],
+                        interrupts_before_resume,
+                        "Read-only resume_status MUST NOT send POST /interrupt to ComfyUI!",
+                    )
+
+                    # Now ComfyUI prompt finishes/disappears -> passive verifier releases GPU hold -> reexam_only runs ONCE!
+                    comfy_state["still_running"] = False
+                    dl2 = time.time() + 5.0
+                    while time.time() < dl2:
+                        if json.loads(server.api_poll_job(sub_reexam["job_id"]))["status"] == "completed":
+                            break
+                        time.sleep(0.03)
+                    self.assertEqual(reexam_runs, ["wolf_next"])
+                    self.assertEqual(json.loads(server.api_poll_job(sub_anim["job_id"]))["status"], "cancelled")
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    # ------------------------------------------------------------------
+    # P0-3: Strict whitelist intent ledger leaks ZERO of 4 planted sentinels
+    # ------------------------------------------------------------------
+    def test_r1_p0_03_intent_ledger_whitelist_zero_plaintext_leak_for_4_sentinels(self):
+        sentinels = (
+            "SENTINEL_META_SECRET_111",
+            "SENTINEL_REGISTRY_RAW_222",
+            "SENTINEL_URL_CRED_333",
+            "SENTINEL_EXC_AND_DETAIL_444",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "project_output"
+            call_idx = {"n": 0}
+
+            class LeakyErrorTransport:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                def predict(self, *args, api_name):
+                    if api_name == "/heartbeat":
+                        return json.dumps({
+                            "protocol_version": 1,
+                            "status": "READY",
+                            "worker_boot_id": "boot_sec_1",
+                            "worker_capabilities": {"persistent_jobs": True, "idempotent_submit": True},
+                        })
+                    if api_name == "/submit_job":
+                        call_idx["n"] += 1
+                        if call_idx["n"] == 1:
+                            raise TimeoutError(f"socket failed with {sentinels[3]} and https://u:{sentinels[2]}@host/x")
+                        return json.dumps({
+                            "error": "queue_full",
+                            "http_status": 429,
+                            "status": "rejected",
+                            "detail": f"rejected because {sentinels[3]}",
+                        })
+                    raise ValueError(api_name)
+
+            cli = self.client_mod.MonsterClient(
+                {"url": "https://worker.gradio.live", "username": "monster", "token": sentinels[1]},
+                out_dir,
+                client_factory=LeakyErrorTransport,
+                file_handler=lambda f: f,
+            )
+
+            # Submit #1: transport exception carrying sentinel[3] & sentinel[2], payload carrying sentinel[0] & sentinel[1]!
+            with self.assertRaises(TimeoutError):
+                cli.submit_job(
+                    "train_monster_probe",
+                    "wolf_sec",
+                    {
+                        "custom_meta_json": json.dumps({"note": sentinels[0], "reg": sentinels[1]}),
+                        "endpoint_registry_blob": json.dumps({"token": sentinels[1], "url": f"https://u:{sentinels[2]}@h"}),
+                    },
+                    idempotency_key="idem_sec_1",
+                )
+
+            # Submit #2: remote rejection detail carrying sentinel[3]
+            rej = cli.submit_job(
+                "train_monster_probe",
+                "wolf_sec",
+                {"custom_meta_json": json.dumps({"secret": sentinels[0]})},
+                idempotency_key="idem_sec_2",
+            )
+            self.assertEqual(rej["status"], "rejected")
+
+            ledger_text = cli.intent_ledger_path.read_text(encoding="utf-8")
+            cap_text = cli.capability_cache_path.read_text(encoding="utf-8")
+            for s in sentinels:
+                self.assertNotIn(s, ledger_text, f"Sentinel {s} leaked into job_intents.json!")
+                self.assertNotIn(s, cap_text, f"Sentinel {s} leaked into worker_capability_cache.json!")
+
+            ledger_obj = json.loads(ledger_text)
+            for intent in ledger_obj["intents"].values():
+                self.assertNotIn("normalized_params", intent)
+                self.assertNotIn("submit_error", intent)
+                self.assertIn(intent["submit_error_code"], self.client_mod.ALLOWED_SUBMIT_ERROR_CODES)
+
+    # ------------------------------------------------------------------
+    # P1-1: Pre-submit write failure blocks RPC (0 calls) + concurrent writes preserve both intents
+    # ------------------------------------------------------------------
+    def test_r1_p1_01_intent_write_failure_blocks_rpc_and_concurrent_writes_preserve_both(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            submit_calls = {"n": 0}
+
+            class CountingTransport:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                def predict(self, *args, api_name):
+                    if api_name == "/heartbeat":
+                        return json.dumps({
+                            "protocol_version": 1,
+                            "status": "READY",
+                            "worker_boot_id": "boot_p1_1",
+                            "worker_capabilities": {"persistent_jobs": True, "idempotent_submit": True},
+                        })
+                    if api_name == "/submit_job":
+                        submit_calls["n"] += 1
+                        return json.dumps({"job_id": f"mjob_c_{submit_calls['n']}", "status": "queued"})
+                    raise ValueError(api_name)
+
+            # Part A: Ledger parent is a regular file -> pre-submit fails BEFORE RPC (0 /submit_job calls!).
+            blocker_file = root / "not_a_dir"
+            blocker_file.write_text("file", encoding="utf-8")
+            cli_bad = self.client_mod.MonsterClient(
+                {"url": "https://worker.gradio.live", "username": "monster", "token": "tok"},
+                root / "out_bad",
+                client_factory=CountingTransport,
+                file_handler=lambda f: f,
+                intent_ledger_path=blocker_file / "job_intents.json",
+                capability_cache_path=root / "cap_bad.json",
+            )
+            with self.assertRaises(RuntimeError):
+                cli_bad.submit_job("noop", "wolf_fail", {"x": 1}, idempotency_key="idem_blocked")
+            self.assertEqual(submit_calls["n"], 0, "Pre-submit ledger failure MUST block /submit_job RPC!")
+
+            # Part B: Two clients concurrently submitting to the SAME ledger preserve BOTH intents!
+            shared_ledger = root / "shared" / "job_intents.json"
+            shared_cap = root / "shared" / "cap.json"
+            cli1 = self.client_mod.MonsterClient(
+                {"url": "https://worker.gradio.live", "username": "monster", "token": "tok"},
+                root / "out1",
+                client_factory=CountingTransport,
+                file_handler=lambda f: f,
+                intent_ledger_path=shared_ledger,
+                capability_cache_path=shared_cap,
+            )
+            cli2 = self.client_mod.MonsterClient(
+                {"url": "https://worker.gradio.live", "username": "monster", "token": "tok"},
+                root / "out2",
+                client_factory=CountingTransport,
+                file_handler=lambda f: f,
+                intent_ledger_path=shared_ledger,
+                capability_cache_path=shared_cap,
+            )
+            b = threading.Barrier(2)
+            out_res: list[dict] = [None, None]  # type: ignore[list-item]
+
+            def _do(idx: int, c):
+                b.wait(timeout=3.0)
+                out_res[idx] = c.submit_job("noop", f"wolf_{idx}", {"k": idx}, idempotency_key=f"idem_con_{idx}")
+
+            t1 = threading.Thread(target=_do, args=(0, cli1))
+            t2 = threading.Thread(target=_do, args=(1, cli2))
+            t1.start()
+            t2.start()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+
+            saved = json.loads(shared_ledger.read_text(encoding="utf-8"))
+            self.assertEqual(len(saved["intents"]), 2, f"Concurrent ledger write lost an intent: {saved}")
+            self.assertIn(out_res[0]["intent_id"], saved["intents"])
+            self.assertIn(out_res[1]["intent_id"], saved["intents"])
+
+            # Part C: Post-submit binding failure returns job_id + idempotency_key + warning (0 auto-resubmit).
+            before_calls = submit_calls["n"]
+            with patch.object(cli1._intent_ledger, "record_submit_response", side_effect=OSError("disk full")):
+                res_post = cli1.submit_job("noop", "wolf_post_fail", {"k": 9}, idempotency_key="idem_post_fail")
+            self.assertEqual(submit_calls["n"], before_calls + 1)
+            self.assertTrue(res_post["job_id"].startswith("mjob_c_"))
+            self.assertEqual(res_post["idempotency_key"], "idem_post_fail")
+            self.assertTrue(res_post.get("intent_persist_warning"))
+            self.assertTrue(any("严禁自动重提" in w for w in res_post.get("capability_warnings", [])))
+
+    # ------------------------------------------------------------------
+    # P1-2: Lossless >512-char fingerprint, defaults equivalence, and file content digest
+    # ------------------------------------------------------------------
+    def test_r1_p1_02_lossless_long_fingerprint_defaults_equivalence_and_file_content_digest(self):
+        server = _fresh_server("r1_p1_02")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            drive = root / "drive"
+            work = root / "work"
+            blend_file = root / "rigged.blend"
+            blend_file.write_bytes(b"BLEND_CONTENT_V1")
+
+            prefix_550 = "A" * 550
+            meta_x = json.dumps({"pad": prefix_550, "axis": "X"})
+            meta_y = json.dumps({"pad": prefix_550, "axis": "Y"})
+
+            with patch.object(server, "DRIVE_ROOT", drive), patch.object(server, "WORK_ROOT", work):
+                # Hold GPU lock so we test pure admission/fingerprint semantics cleanly.
+                with server.GUARD.lock:
+                    # 1. Long >550-char custom_meta_json differing only in trailing axis X vs Y -> MUST return 409!
+                    s1 = json.loads(server.api_submit_job(
+                        "train_monster_probe",
+                        "wolf_fp",
+                        json.dumps({"idempotency_key": "idem_long_meta", "custom_meta_json": meta_x}),
+                    ))
+                    self.assertEqual(s1["status"], "queued")
+
+                    # 2. Omitted defaults vs explicit execution defaults -> MUST deduplicate (NOT 409)!
+                    s1_equiv = json.loads(server.api_submit_job(
+                        "train_monster_probe",
+                        "wolf_fp",
+                        json.dumps({
+                            "idempotency_key": "idem_long_meta",
+                            "custom_meta_json": meta_x,
+                            "num_samples": 5000,
+                            "epochs": 15,
+                            "auto_shutdown_after": False,
+                        }),
+                    ))
+                    self.assertTrue(s1_equiv.get("deduplicated"))
+                    self.assertEqual(s1_equiv["job_id"], s1["job_id"])
+
+                    # Trailing axis X -> Y past 512 chars -> MUST be 409 conflict!
+                    s1_diff = json.loads(server.api_submit_job(
+                        "train_monster_probe",
+                        "wolf_fp",
+                        json.dumps({"idempotency_key": "idem_long_meta", "custom_meta_json": meta_y}),
+                    ))
+                    self.assertEqual(s1_diff.get("http_status"), 409)
+                    self.assertEqual(s1_diff.get("error"), "idempotency_conflict")
+
+                    # 3. Same file path with modified content -> MUST be 409 conflict!
+                    sf1 = json.loads(server.api_submit_job(
+                        "train_monster_probe",
+                        "wolf_fp",
+                        json.dumps({"idempotency_key": "idem_file_v", "custom_blend_file": str(blend_file)}),
+                    ))
+                    self.assertEqual(sf1["status"], "queued")
+                    blend_file.write_bytes(b"BLEND_CONTENT_V2_MODIFIED")
+                    sf2 = json.loads(server.api_submit_job(
+                        "train_monster_probe",
+                        "wolf_fp",
+                        json.dumps({"idempotency_key": "idem_file_v", "custom_blend_file": str(blend_file)}),
+                    ))
+                    self.assertEqual(sf2.get("http_status"), 409)
+                    self.assertEqual(sf2.get("error"), "idempotency_conflict")
+
+                    # Cancel queued jobs before releasing GUARD.lock so nothing executes.
+                    server.api_cancel_job(s1["job_id"])
+                    server.api_cancel_job(sf1["job_id"])
+
+    # ------------------------------------------------------------------
+    # P1-3: Double-write failure (serial & concurrent) leaves 0 ghost active records & 0 false dedup
+    # ------------------------------------------------------------------
+    def test_r1_p1_03_double_write_failure_serial_and_concurrent_leaves_zero_ghost_active_or_dedup(self):
+        server = _fresh_server("r1_p1_03")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            drive = root / "drive"
+            work = root / "work"
+            entered_persist = threading.Event()
+            release_persist = threading.Event()
+            call_count = {"n": 0}
+
+            def slow_failing_writer(path, data):
+                call_count["n"] += 1
+                if call_count["n"] == 1:
+                    entered_persist.set()
+                    release_persist.wait(timeout=3.0)
+                return False
+
+            with patch.object(server, "DRIVE_ROOT", drive), \
+                 patch.object(server, "WORK_ROOT", work), \
+                 patch.object(server, "atomic_write_json", side_effect=slow_failing_writer):
+                res1: dict = {}
+                res2: dict = {}
+
+                def _sub1():
+                    res1["data"] = json.loads(server.api_submit_job("noop", "wolf_dw", json.dumps({"idempotency_key": "idem_dw"})))
+
+                def _sub2():
+                    self.assertTrue(entered_persist.wait(timeout=2.0))
+                    res2["data"] = json.loads(server.api_submit_job("noop", "wolf_dw", json.dumps({"idempotency_key": "idem_dw"})))
+
+                t1 = threading.Thread(target=_sub1, daemon=True)
+                t2 = threading.Thread(target=_sub2, daemon=True)
+                t1.start()
+                t2.start()
+                self.assertTrue(entered_persist.wait(timeout=2.0))
+                time.sleep(0.05)
+                release_persist.set()
+                t1.join(timeout=3.0)
+                t2.join(timeout=3.0)
+
+                self.assertEqual(res1["data"].get("error"), "persistence_failed")
+                self.assertEqual(res2["data"].get("error"), "persistence_failed")
+                self.assertFalse(res2["data"].get("deduplicated", False))
+                self.assertEqual(json.loads(server.api_poll_job(res1["data"]["job_id"])).get("error"), "job_not_found")
+                hb = json.loads(server.api_heartbeat())
+                self.assertEqual(hb["active_job_count"], 0)
+                self.assertEqual(hb["queued_job_count"], 0)
+
+    # ------------------------------------------------------------------
+    # P1-4: Truncated JSONL/UTF-8 tail + cold-start EIO unverified gate + concurrent rebuild no lost terminal
+    # ------------------------------------------------------------------
+    def test_r1_p1_04_jsonl_truncated_tail_utf8_startup_eio_and_concurrent_rebuild_no_lost_terminal(self):
+        # Part A: Binary line-by-line JSONL survives truncated JSON & split multi-byte UTF-8 tail!
+        server = _fresh_server("r1_p1_04_a")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            drive = root / "drive"
+            work = root / "work"
+            (drive / "runtime" / "jobs").mkdir(parents=True, exist_ok=True)
+            valid_job = {
+                "job_id": "mjob_valid_early",
+                "job_type": "noop",
+                "monster_id": "wolf_j",
+                "attempt": 1,
+                "seq": 3,
+                "status": "completed",
+                "stage": "noop",
+                "idempotency_key": "idem_early_ok",
+                "worker_boot_id": server.WORKER_BOOT_ID,
+                "created_at": "2026-12-31T00:00:00+08:00",
+                "updated_unix": time.time(),
+            }
+            (drive / "runtime" / "jobs" / "mjob_valid_early.json").write_text(json.dumps(valid_job), encoding="utf-8")
+            delta_p = drive / "runtime" / "jobs_index.jsonl"
+            good_line = json.dumps({
+                "op": "upsert",
+                "job_id": "mjob_valid_early",
+                "comp_key": "noop::wolf_j::idem_early_ok",
+                "summary": valid_job,
+                "ts": time.time(),
+            }).encode("utf-8")
+            # Append truncated JSON + truncated UTF-8 multi-byte Chinese character (first 2 bytes of '中' = b'\xe4\xb8')!
+            delta_p.write_bytes(good_line + b"\n" + b'{"op":"upsert","job_id":"half' + b"\n" + b'{"detail":"\xe4\xb8')
+
+            with patch.object(server, "DRIVE_ROOT", drive), patch.object(server, "WORK_ROOT", work):
+                # Worker index store reads earlier valid record cleanly!
+                self.assertEqual(server._INDEX_STORE.lookup_idempotency("noop::wolf_j::idem_early_ok"), "mjob_valid_early")
+                # CLI read-only lookup also recovers earlier valid record!
+                rec_cli, _ = self.client_mod._read_disk_job_by_idempotency("noop", "wolf_j", "idem_early_ok", drive_root=drive)
+                self.assertIsNotNone(rec_cli)
+                self.assertEqual(rec_cli["job_id"], "mjob_valid_early")
+
+        # Part B: Startup single-job EIO blocks duplicate submission while EIO persists & deduplicates once readable!
+        server_eio = _fresh_server("r1_p1_04_b")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            drive = root / "drive"
+            work = root / "work"
+            (drive / "runtime" / "jobs").mkdir(parents=True, exist_ok=True)
+            fp = self.tp.compute_job_fingerprint("noop", "wolf_eio", {"x": 1})
+            orig_job = {
+                "job_id": "mjob_drive_only_eio",
+                "job_type": "noop",
+                "monster_id": "wolf_eio",
+                "attempt": 1,
+                "seq": 3,
+                "status": "completed",
+                "stage": "noop",
+                "idempotency_key": "idem_eio_dup",
+                **fp,
+                "worker_boot_id": "boot_old_eio",
+                "created_at": "2026-12-31T00:00:00+08:00",
+                "updated_unix": time.time(),
+            }
+            target_p = drive / "runtime" / "jobs" / "mjob_drive_only_eio.json"
+            target_p.write_text(json.dumps(orig_job), encoding="utf-8")
+
+            orig_read = server_eio.read_json_detailed
+            eio_mode = {"fail_on_second": True, "hits": 0, "always_fail": False}
+
+            def flaky_read(path):
+                if Path(path) == target_p:
+                    eio_mode["hits"] += 1
+                    if eio_mode["always_fail"] or (eio_mode["fail_on_second"] and eio_mode["hits"] == 2):
+                        return {"path": str(path), "state": "unreadable", "data": None, "error": "EIO"}
+                return orig_read(path)
+
+            with patch.object(server_eio, "DRIVE_ROOT", drive), \
+                 patch.object(server_eio, "WORK_ROOT", work), \
+                 patch.object(server_eio, "read_json_detailed", side_effect=flaky_read):
+                summary = server_eio.reconcile_persisted_state_on_startup()
+                self.assertIn("mjob_drive_only_eio", summary["unverified_read_jobs"])
+                self.assertIsNone(summary["index_rebuilt"])
+
+                # While EIO persists, manual submit with same key MUST be rejected (NOT create duplicate paid job)!
+                eio_mode["fail_on_second"] = False
+                eio_mode["always_fail"] = True
+                rej_eio = json.loads(server_eio.api_submit_job("noop", "wolf_eio", json.dumps({"idempotency_key": "idem_eio_dup", "x": 1})))
+                self.assertEqual(rej_eio.get("error"), "idempotency_index_unverified")
+
+                # Once Drive becomes readable again, manual submit with same key rebuilds & deduplicates to original job!
+                eio_mode["always_fail"] = False
+                dup_ok = json.loads(server_eio.api_submit_job("noop", "wolf_eio", json.dumps({"idempotency_key": "idem_eio_dup", "x": 1})))
+                self.assertTrue(dup_ok.get("deduplicated"))
+                self.assertEqual(dup_ok["job_id"], "mjob_drive_only_eio")
+
+        # Part C: Concurrent rebuild_jobs_index() during running -> completed MUST NEVER regress completed back to running!
+        server_rb = _fresh_server("r1_p1_04_c")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            drive = root / "drive"
+            work = root / "work"
+            with patch.object(server_rb, "DRIVE_ROOT", drive), patch.object(server_rb, "WORK_ROOT", work):
+                # Persist Job 1 as running.
+                j1 = {
+                    "job_id": "mjob_rb_race",
+                    "job_type": "noop",
+                    "monster_id": "wolf_rb",
+                    "attempt": 1,
+                    "seq": 2,
+                    "status": "running",
+                    "stage": "noop",
+                    "worker_boot_id": server_rb.WORKER_BOOT_ID,
+                    "created_at": "2026-12-31T00:00:00+08:00",
+                    "updated_unix": time.time(),
+                }
+                server_rb.ASYNC_JOBS["mjob_rb_race"] = dict(j1)
+                server_rb._persist_job_record(j1)
+
+                scan_done = threading.Event()
+                allow_phase2 = threading.Event()
+                orig_select = server_rb.select_authoritative_job_record
+
+                def pause_after_scan(*args, **kwargs):
+                    res = orig_select(*args, **kwargs)
+                    scan_done.set()
+                    allow_phase2.wait(timeout=3.0)
+                    return res
+
+                rb_out: dict = {}
+                with patch.object(server_rb, "select_authoritative_job_record", side_effect=pause_after_scan):
+                    t_rb = threading.Thread(target=lambda: rb_out.__setitem__("res", server_rb.rebuild_jobs_index()), daemon=True)
+                    t_rb.start()
+                    self.assertTrue(scan_done.wait(timeout=2.0))
+
+                    # While rebuild is paused right after scanning j1=running, j1 completes!
+                    j1_done = {**j1, "seq": 3, "status": "completed", "overall_pct": 100.0, "updated_unix": time.time() + 1.0}
+                    server_rb.ASYNC_JOBS["mjob_rb_race"] = dict(j1_done)
+                    server_rb._persist_job_record(j1_done)
+                    allow_phase2.set()
+                    t_rb.join(timeout=3.0)
+
+                final_idx = json.loads((work / "runtime" / "jobs_index.json").read_text(encoding="utf-8"))
+                self.assertEqual(final_idx["jobs"]["mjob_rb_race"]["status"], "completed")
+                self.assertNotIn("mjob_rb_race", final_idx.get("active_job_ids", []))
+
+    # ------------------------------------------------------------------
+    # P1-5: Lost response past 11+ newer jobs -> exact O(1) recovery; unmatched -> status unknown (never borrow other completed!)
+    # ------------------------------------------------------------------
+    def test_r1_p1_05_response_lost_past_11_newer_jobs_exact_recovery_and_unknown_never_borrows_other_completed(self):
+        server = _fresh_server("r1_p1_05")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            drive = root / "drive"
+            work = root / "work"
+            drop_first = {"drop": True}
+            hide_lookup_cap = {"hide": False}
+
+            class ServerTransport:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                def predict(self, *args, api_name):
+                    if api_name == "/heartbeat":
+                        hb = json.loads(server.api_heartbeat())
+                        if hide_lookup_cap["hide"]:
+                            hb["worker_capabilities"] = {
+                                k: v for k, v in (hb.get("worker_capabilities") or {}).items()
+                                if k != "idempotency_readonly_lookup"
+                            }
+                        return json.dumps(hb)
+                    if api_name == "/submit_job":
+                        resp = server.api_submit_job(*args)
+                        if drop_first["drop"]:
+                            drop_first["drop"] = False
+                            raise TimeoutError("lost response on job 0")
+                        return resp
+                    if api_name == "/poll_job":
+                        return server.api_poll_job(*args)
+                    if api_name == "/get_progress":
+                        return server.api_get_progress(*args)
+                    raise ValueError(api_name)
+
+            with patch.object(server, "DRIVE_ROOT", drive), patch.object(server, "WORK_ROOT", work):
+                cli = self.client_mod.MonsterClient(
+                    {"url": "https://worker.gradio.live", "username": "monster", "token": "tok"},
+                    root / "out_modern",
+                    client_factory=ServerTransport,
+                    file_handler=lambda f: f,
+                )
+                with self.assertRaises(TimeoutError):
+                    cli.submit_job("noop", "wolf_11", {"n": 0}, idempotency_key="idem_original_0")
+
+                # Wait for job 0 to finish, then submit & finish 11 MORE jobs for the same monster (pushing job 0 past recent 10!).
+                time.sleep(0.08)
+                other_jids: list[str] = []
+                for k in range(1, 12):
+                    sk = json.loads(server.api_submit_job("noop", "wolf_11", json.dumps({"n": k, "idempotency_key": f"idem_other_{k}"})))
+                    other_jids.append(sk["job_id"])
+                dl = time.time() + 5.0
+                while time.time() < dl:
+                    if all(json.loads(server.api_poll_job(j))["status"] == "completed" for j in other_jids):
+                        break
+                    time.sleep(0.02)
+
+                intent_id = next(iter(json.loads(cli.intent_ledger_path.read_text(encoding="utf-8"))["intents"].keys()))
+
+                # Part B FIRST (legacy Worker without idempotency_readonly_lookup & no Drive root):
+                # Job 0 is outside recent 10 -> MUST report not_found_unconfirmed & job_status == "unknown" (NEVER "completed" from other11)!
+                hide_lookup_cap["hide"] = True
+                cli_old = self.client_mod.MonsterClient(
+                    {"url": "https://worker.gradio.live", "username": "monster", "token": "tok"},
+                    root / "out_old",
+                    client_factory=ServerTransport,
+                    file_handler=lambda f: f,
+                    intent_ledger_path=cli.intent_ledger_path,
+                )
+                rep_unmatched = cli_old.resume_status(intent_id=intent_id, sleep_fn=lambda _: None)
+                self.assertEqual(rep_unmatched["recovery_state"], "not_found_unconfirmed")
+                self.assertIsNone(rep_unmatched["binding"]["job_id"])
+                self.assertEqual(rep_unmatched["job_status"], "unknown", "Unmatched intent MUST NOT borrow another job's completed status!")
+                self.assertIsNone(rep_unmatched["progress"])
+                self.assertIsNotNone(rep_unmatched["worker_summary"])
+
+                # Part A (modern Worker with idempotency_readonly_lookup): recovers exact Job 0 despite 11 newer jobs!
+                hide_lookup_cap["hide"] = False
+                rep_exact = cli.resume_status(intent_id=intent_id, sleep_fn=lambda _: None)
+                self.assertEqual(rep_exact["recovery_state"], "recovered_after_response_loss")
+                self.assertTrue(rep_exact["recovered_via_idempotency"])
+                self.assertEqual(rep_exact["authoritative_job"]["idempotency_key"], "idem_original_0")
+                self.assertNotIn(rep_exact["binding"]["job_id"], other_jids)
+                self.assertEqual(rep_exact["auto_resubmit_count"], 0)
+
+    # ------------------------------------------------------------------
+    # P1-6: Online response-lost hijacking blocked + valid char_alias->wolf ok + offline drift detected
+    # ------------------------------------------------------------------
+    def test_r1_p1_06_mapping_drift_online_response_lost_namespace_alias_and_offline_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            drive = root / "drive"
+            ledger_p = root / "state" / "intents.json"
+            cap_p = root / "state" / "caps.json"
+            fp = self.tp.compute_job_fingerprint("noop", "wolf", {"k": 1})
+
+            class HijackTransport:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                def predict(self, *args, api_name):
+                    if api_name == "/heartbeat":
+                        return json.dumps({
+                            "protocol_version": 1,
+                            "status": "READY",
+                            "worker_boot_id": "boot_p1_6",
+                            "worker_capabilities": {"persistent_jobs": True, "readonly_job_query": True},
+                        })
+                    if api_name == "/poll_job":
+                        raw_q = args[0]
+                        jid = json.loads(raw_q)["job_id"] if str(raw_q).startswith("{") else str(raw_q)
+                        if jid == "mjob_other_10":
+                            return json.dumps({
+                                "job_id": "mjob_other_10",
+                                "job_type": "noop",
+                                "monster_id": "wolf",
+                                "status": "completed",
+                                "stage": "noop",
+                                "idempotency_key": "other10",
+                                **fp,
+                                "worker_boot_id": "boot_p1_6",
+                            })
+                        if jid == "mjob_alias_ok":
+                            return json.dumps({
+                                "job_id": "mjob_alias_ok",
+                                "job_type": "noop",
+                                "monster_id": "wolf",
+                                "status": "completed",
+                                "stage": "noop",
+                                "idempotency_key": "idem_alias_ok",
+                                **fp,
+                                "worker_boot_id": "boot_p1_6",
+                            })
+                    if api_name == "/get_progress":
+                        return json.dumps({"monster_id": "wolf", "job_id": args[1], "status": "completed", "stage": "noop"})
+                    raise ValueError(api_name)
+
+            cli = self.client_mod.MonsterClient(
+                {"url": "https://worker.gradio.live", "username": "monster", "token": "tok"},
+                root / "out",
+                client_factory=HijackTransport,
+                file_handler=lambda f: f,
+                intent_ledger_path=ledger_p,
+                capability_cache_path=cap_p,
+            )
+
+            # 1. Response-lost intent (original) paired with another job_id (other10) of same monster & params -> MUST block!
+            lost_in = cli._intent_ledger.record_pre_submit(
+                job_type="noop",
+                monster_id="wolf",
+                character_id="char_alias",
+                idempotency_key="original",
+                fingerprint=fp,
+                expected_boot_id="boot_p1_6",
+                registry_ref={"endpoint_host": "worker.gradio.live"},
+                project_id="proj_6",
+            )
+            cli._intent_ledger.record_submit_error(lost_in["intent_id"], TimeoutError("lost"))
+            before_text = ledger_p.read_text(encoding="utf-8")
+
+            rep_hijack = cli.resume_status(intent_id=lost_in["intent_id"], job_id="mjob_other_10", sleep_fn=lambda _: None)
+            self.assertTrue(rep_hijack["mapping_drift"])
+            self.assertEqual(rep_hijack["recovery_state"], "mapping_drift_blocked")
+            self.assertIsNone(rep_hijack["binding"]["job_id"])
+            self.assertTrue(any("intent_idempotency_key_drift" in d for d in rep_hijack["drift_details"]))
+            self.assertEqual(ledger_p.read_text(encoding="utf-8"), before_text, "Original intent MUST remain untouched!")
+
+            # 2. Legitimate workbench character_id="char_alias" mapped to Worker monster_id="wolf" -> NO false drift!
+            ok_in = cli._intent_ledger.record_pre_submit(
+                job_type="noop",
+                monster_id="wolf",
+                character_id="char_alias",
+                idempotency_key="idem_alias_ok",
+                fingerprint=fp,
+                expected_boot_id="boot_p1_6",
+                registry_ref={"endpoint_host": "worker.gradio.live"},
+                project_id="proj_alias",
+            )
+            cli._intent_ledger.record_submit_response(
+                ok_in["intent_id"],
+                {"job_id": "mjob_alias_ok", "status": "completed", "worker_boot_id": "boot_p1_6"},
+                live_boot_id="boot_p1_6",
+            )
+            rep_alias = cli.resume_status(character_id="char_alias", project_id="proj_alias", sleep_fn=lambda _: None)
+            self.assertFalse(rep_alias["mapping_drift"], f"Valid char_alias->wolf falsely flagged drift: {rep_alias['drift_details']}")
+            self.assertEqual(rep_alias["recovery_state"], "tracked_terminal")
+
+            # 3. Offline query with conflicting monster_id="other" against a "wolf" disk job -> MUST report mapping_drift=True!
+            (drive / "runtime" / "jobs").mkdir(parents=True, exist_ok=True)
+            (drive / "runtime" / "jobs" / "mjob_alias_ok.json").write_text(
+                json.dumps({
+                    "job_id": "mjob_alias_ok",
+                    "job_type": "noop",
+                    "monster_id": "wolf",
+                    "attempt": 1,
+                    "seq": 3,
+                    "status": "completed",
+                    "stage": "noop",
+                    "idempotency_key": "idem_alias_ok",
+                    **fp,
+                    "worker_boot_id": "boot_p1_6",
+                    "created_at": "2026-12-31T00:00:00+08:00",
+                    "updated_unix": time.time(),
+                }),
+                encoding="utf-8",
+            )
+
+            class OfflineTransport:
+                def __init__(self, *args, **kwargs):
+                    raise ConnectionError("offline")
+
+            reg_p = root / "reg.json"
+            reg_p.write_text(json.dumps({"url": "https://worker.gradio.live", "username": "monster", "token": "tok"}), encoding="utf-8")
+            rep_off_drift = self.client_mod.MonsterClient.resume_from_registry(
+                reg_p,
+                root / "out_off",
+                intent_ledger_path=ledger_p,
+                capability_cache_path=cap_p,
+                client_factory=OfflineTransport,
+                file_handler=lambda f: f,
+                job_id="mjob_alias_ok",
+                monster_id_filter="other",
+                drive_root=str(drive),
+                max_retries=0,
+                sleep_fn=lambda _: None,
+            )
+            self.assertTrue(rep_off_drift["mapping_drift"])
+            self.assertEqual(rep_off_drift["recovery_state"], "mapping_drift_blocked")
+            self.assertTrue(any("monster_id_drift" in d for d in rep_off_drift["drift_details"]))
+
+    # ------------------------------------------------------------------
+    # P1-7: Legacy Worker with /get_progress, without strict_scope_intersection, missing /poll_job -> <=1 then 0 probes
+    # ------------------------------------------------------------------
+    def test_r1_p1_07_legacy_worker_missing_only_poll_job_nested_zero_second_probe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ledger_p = root / "state" / "intents.json"
+            cap_p = root / "state" / "caps.json"
+            poll_probes = {"n": 0}
+
+            class PartialLegacyTransport:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                def predict(self, *args, api_name):
+                    if api_name == "/heartbeat":
+                        return json.dumps({
+                            "protocol_version": 1,
+                            "status": "READY",
+                            "worker_boot_id": "boot_partial_legacy",
+                            "worker_capabilities": {"job_progress_query": True},
+                        })
+                    if api_name == "/poll_job":
+                        poll_probes["n"] += 1
+                        raise ValueError("Cannot find a function with `api_name`: /poll_job.")
+                    if api_name == "/get_progress":
+                        return json.dumps({
+                            "monster_id": "wolf_leg",
+                            "job_id": args[1],
+                            "job_type": "reexam_only",
+                            "status": "running",
+                            "stage": "reexam_inference",
+                            "overall_pct": 50.0,
+                        })
+                    raise ValueError(api_name)
+
+            # Client 1: top-level + nested _harden_remote_progress_response combined MUST probe /poll_job at most ONCE!
+            cli1 = self.client_mod.MonsterClient(
+                {"url": "https://legacy.gradio.live", "username": "monster", "token": "tok"},
+                root / "out1",
+                client_factory=PartialLegacyTransport,
+                file_handler=lambda f: f,
+                intent_ledger_path=ledger_p,
+                capability_cache_path=cap_p,
+            )
+            cli1.resume_status(monster_id_filter="wolf_leg", job_id="mjob_leg_1", sleep_fn=lambda _: None)
+            self.assertEqual(poll_probes["n"], 1, f"Expected <=1 /poll_job probe on first client, got {poll_probes['n']}")
+
+            # Client 2 (brand-new instance, same boot): MUST trigger strictly 0 /poll_job probes!
+            cli2 = self.client_mod.MonsterClient(
+                {"url": "https://legacy.gradio.live", "username": "monster", "token": "tok"},
+                root / "out2",
+                client_factory=PartialLegacyTransport,
+                file_handler=lambda f: f,
+                intent_ledger_path=ledger_p,
+                capability_cache_path=cap_p,
+            )
+            r2 = cli2.resume_status(monster_id_filter="wolf_leg", job_id="mjob_leg_1", sleep_fn=lambda _: None)
+            self.assertEqual(poll_probes["n"], 1, f"Expected 0 extra /poll_job probes on 2nd client, got {poll_probes['n'] - 1}")
+            self.assertTrue(r2["capability_cache_hit"])
+            self.assertIn("/poll_job", r2["cached_missing_endpoints"])
+
+    # ------------------------------------------------------------------
+    # Polish: queue_state alignment + real failing transport through CLI resume & unfiltered status
+    # ------------------------------------------------------------------
+    def test_r1_polish_queue_state_alignment_and_real_failing_transport_cli_status_resume(self):
+        server = _fresh_server("r1_polish")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            drive = root / "drive"
+            work = root / "work"
+            with patch.object(server, "DRIVE_ROOT", drive), patch.object(server, "WORK_ROOT", work):
+                sub = json.loads(server.api_submit_job("noop", "wolf_p", "{}"))
+                pol = json.loads(server.api_poll_job(sub["job_id"]))
+                hb = json.loads(server.api_heartbeat())
+                self.assertIn("queue_state", sub)
+                self.assertIn("queue_state", pol)
+                self.assertIn("queue_state", hb)
+
+            # Drive BOTH CLI `resume` and unfiltered CLI `status` through a REAL failing transport (no mocking backoff!)
+            reg_p = root / "reg.json"
+            reg_p.write_text(json.dumps({"url": "https://offline.gradio.live", "username": "monster", "token": "tok"}), encoding="utf-8")
+            connect_attempts = {"n": 0}
+
+            class RealFailingGradioClient:
+                def __init__(self, *args, **kwargs):
+                    connect_attempts["n"] += 1
+                    raise ConnectionError("real simulated network down")
+
+            fake_gradio = type(sys)("gradio_client")
+            fake_gradio.Client = RealFailingGradioClient  # type: ignore[attr-defined]
+            fake_gradio.handle_file = lambda p: p  # type: ignore[attr-defined]
+
+            with patch.dict(sys.modules, {"gradio_client": fake_gradio}):
+                # 1. CLI `resume --max-retries 2` -> real 3 attempts (1 + 2 retries), real graded backoff!
+                buf_res = io.StringIO()
+                with redirect_stdout(buf_res):
+                    rc_res = self.client_mod.main([
+                        "--registry", str(reg_p),
+                        "--output", str(root / "cli_out"),
+                        "resume",
+                        "--max-retries", "2",
+                        "--backoff-base", "0.005",
+                    ])
+                self.assertEqual(rc_res, 0)
+                out_res = json.loads(buf_res.getvalue())
+                self.assertEqual(connect_attempts["n"], 3)
+                self.assertEqual(out_res["retry_summary"]["attempts"], 3)
+                self.assertEqual(out_res["retry_summary"]["backoff_delays_sec"], [0.005, 0.01])
+                self.assertEqual(out_res["recovery_state"], "worker_unreachable")
+                self.assertEqual(out_res["auto_resubmit_count"], 0)
+
+                # 2. Unfiltered CLI `status --max-retries 1` -> degrades cleanly offline with legacy top-level `status`!
+                connect_attempts["n"] = 0
+                buf_st = io.StringIO()
+                with redirect_stdout(buf_st):
+                    rc_st = self.client_mod.main([
+                        "--registry", str(reg_p),
+                        "--output", str(root / "cli_out"),
+                        "status",
+                        "--max-retries", "1",
+                        "--backoff-base", "0.005",
+                    ])
+                self.assertEqual(rc_st, 0)
+                out_st = json.loads(buf_st.getvalue())
+                self.assertEqual(connect_attempts["n"], 2)
+                self.assertEqual(out_st["status"], "OFFLINE")
+                self.assertTrue(out_st["read_only"])
+                self.assertEqual(out_st["auto_resubmit_count"], 0)
+                self.assertEqual(out_st["recovery_state"], "worker_unreachable")
+                self.assertEqual(out_st["retry_summary"]["attempts"], 2)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2,16 +2,23 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.util
 import json
 import os
 import re
 import secrets
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = ROOT.parents[1]
@@ -160,21 +167,207 @@ def _resolve_controlled_state_paths(
     return ledger_p, cap_p
 
 
+_STATE_THREAD_LOCKS_GUARD = threading.Lock()
+_STATE_THREAD_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_state_thread_lock(path: Path) -> threading.Lock:
+    key = str(path.resolve(strict=False))
+    with _STATE_THREAD_LOCKS_GUARD:
+        lock = _STATE_THREAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _STATE_THREAD_LOCKS[key] = lock
+        return lock
+
+
+@contextlib.contextmanager
+def _interprocess_file_lock(target_path: Path):
+    """Thread + inter-process fcntl.flock critical section for transactional local state files (P1-1)."""
+    tlock = _get_state_thread_lock(target_path)
+    lock_file = target_path.with_name(f".{target_path.name}.lock")
+    with tlock:
+        lock_file.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(lock_file, "a+", encoding="utf-8")
+        try:
+            if fcntl is not None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            finally:
+                fh.close()
+
+
+class _MissingEndpointError(RuntimeError):
+    """Raised when a remote Worker confirms an endpoint does not exist (recorded in boot cache)."""
+
+    def __init__(self, api_name: str, boot_key: str, cause: BaseException | None = None) -> None:
+        self.api_name = api_name
+        self.boot_key = boot_key
+        self.cause = cause
+        super().__init__(f"Missing remote endpoint {api_name} for {boot_key}")
+
+
+class _CachedMissingEndpointError(_MissingEndpointError):
+    """Raised without making any network call when an endpoint is already cached missing for this boot."""
+
+
+ALLOWED_INTENT_STATUSES = frozenset({
+    "pending_submit",
+    "submitted",
+    "response_lost",
+    "conflict",
+    "rejected",
+    "observed_terminal",
+})
+ALLOWED_SUBMIT_ERROR_CODES = frozenset({
+    "transport_timeout",
+    "connection_error",
+    "missing_endpoint",
+    "idempotency_conflict",
+    "queue_full",
+    "worker_shutting_down",
+    "worker_non_exclusive_read_only",
+    "worker_ownership_unverified",
+    "idempotency_index_unverified",
+    "persistence_failed",
+    "rejected",
+    "transport_error",
+    "unknown_error",
+})
+ALLOWED_INTENT_FIELDS = frozenset({
+    "intent_id",
+    "status",
+    "job_type",
+    "monster_id",
+    "project_id",
+    "character_id",
+    "run_id",
+    "node_id",
+    "attempt_id",
+    "job_id",
+    "worker_boot_id",
+    "expected_boot_id",
+    "conflict_existing_job_id",
+    "idempotency_key",
+    "payload_digest",
+    "input_fingerprint",
+    "protocol_version",
+    "task_version",
+    "registry_ref",
+    "created_at",
+    "created_unix",
+    "updated_at",
+    "updated_unix",
+    "last_observed_status",
+    "last_observed_stage",
+    "last_observed_review_status",
+    "last_observed_unix",
+    "submit_error_type",
+    "submit_error_code",
+})
+
+
+def _classify_exception_error_code(exc: BaseException) -> tuple[str, str]:
+    """Maps an exception to controlled (error_type, error_code) WITHOUT ever storing raw exception text (P0-3)."""
+    etype = type(exc).__name__
+    if isinstance(exc, _MissingEndpointError):
+        return etype, "missing_endpoint"
+    if isinstance(exc, TimeoutError):
+        return etype, "transport_timeout"
+    if isinstance(exc, ConnectionError):
+        return etype, "connection_error"
+    msg = str(exc).lower()
+    if "timed out" in msg or "timeout" in msg:
+        return etype, "transport_timeout"
+    if any(k in msg for k in ("connection", "unreachable", "disconnected", "refused", "reset")):
+        return etype, "connection_error"
+    if _is_missing_endpoint_error(exc, "/submit_job"):
+        return etype, "missing_endpoint"
+    return etype, "transport_error" if _is_transient_transport_error(exc) else "unknown_error"
+
+
+def _classify_response_error_code(response: dict[str, Any]) -> str:
+    raw_err = str(response.get("error") or "").strip().lower()
+    if raw_err in ALLOWED_SUBMIT_ERROR_CODES:
+        return raw_err
+    if response.get("http_status") == 409 or raw_err == "idempotency_conflict":
+        return "idempotency_conflict"
+    if response.get("http_status") == 429 or raw_err == "queue_full":
+        return "queue_full"
+    return "rejected"
+
+
+def _derive_drive_root_from_registry_path(registry_path: Path | str | None) -> str | None:
+    """Derives verified local Drive/runtime root directory from an authenticated local endpoint_registry.json path (P1-5)."""
+    if not registry_path:
+        return None
+    try:
+        rp = Path(registry_path).expanduser().resolve()
+        if rp.parent.name == "runtime":
+            candidate = rp.parent.parent
+            if candidate.is_dir() and (
+                (rp.parent / "jobs").is_dir()
+                or (rp.parent / "jobs_index.json").is_file()
+                or (rp.parent / "jobs_index.jsonl").is_file()
+            ):
+                return str(candidate)
+    except Exception:
+        pass
+    return None
+
+
 def _sanitize_registry_ref(registry: dict[str, Any], registry_path: Path | str | None = None) -> dict[str, Any]:
-    """Builds a strictly credential-free connection reference (never includes token/password/username/raw registry)."""
+    """Builds a strictly credential-free connection reference (ZERO token/password/username/query/path/raw registry) (P0-3)."""
     url_raw = str(registry.get("url") or "").strip()
     parts = urlsplit(url_raw)
+    scheme = parts.scheme if parts.scheme in ("http", "https") else ""
     host = parts.hostname or ""
     port = parts.port
-    endpoint_label = f"{parts.scheme}://{host}{f':{port}' if port else ''}" if parts.scheme and host else host
-    return {
+    ref: dict[str, Any] = {
+        "endpoint_scheme": scheme,
         "endpoint_host": host,
-        "endpoint_origin": endpoint_label,
-        "registry_path_hint": str(Path(registry_path).expanduser().resolve()) if registry_path else None,
+        "endpoint_port": port,
     }
+    derived_drive = _derive_drive_root_from_registry_path(registry_path)
+    if derived_drive:
+        ref["drive_root_hint"] = derived_drive
+    return ref
+
+
+def _sanitize_intent_entry(entry: dict[str, Any]) -> dict[str, Any]:
+    """Strict field whitelist filter enforced before writing ANY intent to disk (P0-3)."""
+    clean: dict[str, Any] = {}
+    for k in ALLOWED_INTENT_FIELDS:
+        if k not in entry:
+            continue
+        val = entry[k]
+        if k == "status":
+            clean[k] = val if val in ALLOWED_INTENT_STATUSES else "pending_submit"
+        elif k == "submit_error_code":
+            clean[k] = val if (val is None or val in ALLOWED_SUBMIT_ERROR_CODES) else "unknown_error"
+        elif k == "submit_error_type":
+            clean[k] = str(val)[:64] if val is not None else None
+        elif k == "registry_ref" and isinstance(val, dict):
+            ref_clean: dict[str, Any] = {
+                "endpoint_scheme": str(val.get("endpoint_scheme") or "")[:16],
+                "endpoint_host": str(val.get("endpoint_host") or "")[:255],
+                "endpoint_port": int(val["endpoint_port"]) if isinstance(val.get("endpoint_port"), int) else None,
+            }
+            if val.get("drive_root_hint"):
+                ref_clean["drive_root_hint"] = str(val["drive_root_hint"])
+            clean[k] = ref_clean
+        else:
+            clean[k] = val
+    return clean
 
 
 def _is_transient_transport_error(exc: BaseException) -> bool:
+    if isinstance(exc, _MissingEndpointError):
+        return False
     if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
         return True
     msg = str(exc).lower()
@@ -209,15 +402,18 @@ def _call_with_graded_backoff(
     delays: list[float] = []
     max_r = max(0, int(max_retries))
     base = max(0.0, float(backoff_base))
-    last_exc: BaseException | None = None
     while True:
         attempts += 1
         try:
             res = fn()
             return res, {"attempts": attempts, "retries": attempts - 1, "backoff_delays_sec": delays}
         except Exception as exc:
-            last_exc = exc
+            summary = {"attempts": attempts, "retries": attempts - 1, "backoff_delays_sec": list(delays)}
             if attempts > max_r or not _is_transient_transport_error(exc):
+                try:
+                    setattr(exc, "_retry_summary", summary)
+                except Exception:
+                    pass
                 raise
             delay = round(min(2.0, base * (2 ** (attempts - 1))), 4)
             delays.append(delay)
@@ -235,21 +431,21 @@ def _compute_boot_cache_key(heartbeat: dict[str, Any] | None, *, host_hint: str 
 
 
 class _WorkerCapabilityCache:
-    """Persisted boot-keyed capability & missing-endpoint cache (prevents repeated trial-and-error on legacy Workers)."""
+    """Persisted boot-keyed capability & missing-endpoint cache with inter-process file locking (P1-1/P1-7)."""
 
     MAX_ENTRIES = 128
 
     def __init__(self, path: Path) -> None:
         self.path = Path(path).expanduser().resolve()
 
-    def _load(self) -> dict[str, Any]:
+    def _load_unlocked(self) -> dict[str, Any]:
         tp = _load_shared_task_progress()
         data, _ = tp.read_json_with_diagnostics(self.path)
         if isinstance(data, dict) and isinstance(data.get("entries"), dict):
             return data
         return {"schema_version": 1, "entries": {}}
 
-    def _save(self, data: dict[str, Any]) -> bool:
+    def _save_unlocked(self, data: dict[str, Any]) -> bool:
         tp = _load_shared_task_progress()
         entries = data.get("entries") or {}
         if len(entries) > self.MAX_ENTRIES:
@@ -265,9 +461,13 @@ class _WorkerCapabilityCache:
         return ok
 
     def get_entry(self, boot_key: str) -> dict[str, Any] | None:
-        data = self._load()
-        entry = data["entries"].get(boot_key)
-        return dict(entry) if isinstance(entry, dict) else None
+        try:
+            with _interprocess_file_lock(self.path):
+                data = self._load_unlocked()
+                entry = data["entries"].get(boot_key)
+                return dict(entry) if isinstance(entry, dict) else None
+        except OSError:
+            return None
 
     def get_missing_endpoints(self, boot_key: str) -> set[str]:
         entry = self.get_entry(boot_key)
@@ -284,48 +484,66 @@ class _WorkerCapabilityCache:
         missing_endpoints: set[str] | None = None,
         host_hint: str = "",
     ) -> dict[str, Any]:
-        data = self._load()
-        prev = data["entries"].get(boot_key)
-        merged_missing = set(prev.get("missing_endpoints") or []) if isinstance(prev, dict) else set()
-        if missing_endpoints:
-            merged_missing.update(str(ep) for ep in missing_endpoints)
-        entry = {
-            "boot_key": boot_key,
-            "worker_boot_id": worker_boot_id,
-            "capabilities": dict(capabilities or {}),
-            "missing_endpoints": sorted(merged_missing),
-            "host": host_hint,
-            "updated_unix": time.time(),
+        safe_caps = {
+            str(k): v
+            for k, v in (capabilities or {}).items()
+            if isinstance(v, (bool, int, float)) or (isinstance(v, str) and len(v) <= 64)
         }
-        data["entries"][boot_key] = entry
-        self._save(data)
-        return entry
+        try:
+            with _interprocess_file_lock(self.path):
+                data = self._load_unlocked()
+                prev = data["entries"].get(boot_key)
+                merged_missing = set(prev.get("missing_endpoints") or []) if isinstance(prev, dict) else set()
+                if missing_endpoints:
+                    merged_missing.update(str(ep) for ep in missing_endpoints if str(ep).startswith("/"))
+                entry = {
+                    "boot_key": str(boot_key)[:128],
+                    "worker_boot_id": str(worker_boot_id)[:128],
+                    "capabilities": safe_caps,
+                    "missing_endpoints": sorted(merged_missing),
+                    "host": str(host_hint)[:255],
+                    "updated_unix": time.time(),
+                }
+                data["entries"][boot_key] = entry
+                self._save_unlocked(data)
+                return entry
+        except OSError:
+            return {
+                "boot_key": boot_key,
+                "worker_boot_id": worker_boot_id,
+                "capabilities": safe_caps,
+                "missing_endpoints": sorted(missing_endpoints or ()),
+            }
 
 
 class _LocalIntentLedger:
-    """Controlled local pre-submit intent ledger storing sanitized bindings & fingerprints (ZERO credentials) (A6)."""
+    """Transactional, strict-whitelist local pre-submit intent ledger (ZERO credentials/plaintext) (A6/P0-3/P1-1)."""
 
     MAX_INTENTS = 500
 
     def __init__(self, path: Path) -> None:
         self.path = Path(path).expanduser().resolve()
 
-    def _load(self) -> dict[str, Any]:
+    def _load_strict_unlocked(self) -> dict[str, Any]:
         tp = _load_shared_task_progress()
-        data, _ = tp.read_json_with_diagnostics(self.path)
-        if isinstance(data, dict) and isinstance(data.get("intents"), dict):
-            order = list(data.get("order") or [])
-            if not order:
-                order = sorted(
-                    data["intents"].keys(),
-                    key=lambda k: float((data["intents"][k] or {}).get("created_unix") or 0.0),
-                )
-            return {"schema_version": 1, "intents": dict(data["intents"]), "order": order}
-        return {"schema_version": 1, "intents": {}, "order": []}
+        res = tp.read_json_detailed(self.path)
+        st = res["state"]
+        if st == "missing":
+            return {"schema_version": 1, "intents": {}, "order": []}
+        if st != "ok" or not isinstance(res["data"], dict) or not isinstance(res["data"].get("intents"), dict):
+            raise RuntimeError(f"意图账本读取失败 ({st}): {res.get('error') or 'invalid_structure'}")
+        data = res["data"]
+        order = list(data.get("order") or [])
+        if not order:
+            order = sorted(
+                data["intents"].keys(),
+                key=lambda k: float((data["intents"][k] or {}).get("created_unix") or 0.0),
+            )
+        return {"schema_version": 1, "intents": dict(data["intents"]), "order": order}
 
-    def _save(self, data: dict[str, Any]) -> bool:
+    def _save_strict_unlocked(self, data: dict[str, Any]) -> None:
         tp = _load_shared_task_progress()
-        intents = data["intents"]
+        intents = {k: _sanitize_intent_entry(v) for k, v in data["intents"].items() if isinstance(v, dict)}
         order = [iid for iid in data["order"] if iid in intents]
         if len(order) > self.MAX_INTENTS:
             drop_ids = order[: len(order) - self.MAX_INTENTS]
@@ -339,13 +557,13 @@ class _LocalIntentLedger:
             "updated_unix": time.time(),
             "updated_at": tp.now_taipei_iso(),
         }
-        ok = bool(tp.atomic_write_json(self.path, payload))
-        if ok:
-            try:
-                self.path.chmod(0o600)
-            except OSError:
-                pass
-        return ok
+        w_res = tp.atomic_write_json_detailed(self.path, payload)
+        if not w_res["ok"]:
+            raise RuntimeError(f"意图账本写入失败 ({w_res.get('path')}): {w_res.get('error')}")
+        try:
+            self.path.chmod(0o600)
+        except OSError:
+            pass
 
     def record_pre_submit(
         self,
@@ -362,10 +580,11 @@ class _LocalIntentLedger:
         node_id: str | None = None,
         attempt_id: str | None = None,
     ) -> dict[str, Any]:
+        """Atomically persists sanitized pre-submit intent under inter-process lock; RAISES on failure (P0-3/P1-1)."""
         tp = _load_shared_task_progress()
         now = time.time()
         intent_id = f"intent_{secrets.token_hex(6)}"
-        entry: dict[str, Any] = {
+        entry = _sanitize_intent_entry({
             "intent_id": intent_id,
             "status": "pending_submit",
             "job_type": str(job_type).strip(),
@@ -379,7 +598,6 @@ class _LocalIntentLedger:
             "worker_boot_id": str(expected_boot_id or "").strip(),
             "expected_boot_id": str(expected_boot_id or "").strip(),
             "idempotency_key": str(idempotency_key).strip(),
-            "normalized_params": fingerprint["normalized_params"],
             "payload_digest": fingerprint["payload_digest"],
             "input_fingerprint": fingerprint["input_fingerprint"],
             "protocol_version": fingerprint["protocol_version"],
@@ -392,12 +610,17 @@ class _LocalIntentLedger:
             "last_observed_status": None,
             "last_observed_stage": None,
             "last_observed_unix": None,
-            "submit_error": None,
-        }
-        data = self._load()
-        data["intents"][intent_id] = entry
-        data["order"].append(intent_id)
-        self._save(data)
+            "submit_error_type": None,
+            "submit_error_code": None,
+        })
+        try:
+            with _interprocess_file_lock(self.path):
+                data = self._load_strict_unlocked()
+                data["intents"][intent_id] = entry
+                data["order"].append(intent_id)
+                self._save_strict_unlocked(data)
+        except Exception as exc:
+            raise RuntimeError(f"发起提交前意图账本持久化失败，已阻断 /submit_job 调用: {type(exc).__name__}") from exc
         return dict(entry)
 
     def record_submit_response(
@@ -408,55 +631,69 @@ class _LocalIntentLedger:
         live_boot_id: str = "",
     ) -> dict[str, Any] | None:
         tp = _load_shared_task_progress()
-        data = self._load()
-        entry = data["intents"].get(intent_id)
-        if not isinstance(entry, dict):
-            return None
-        now = time.time()
-        if isinstance(response, dict):
-            if response.get("error") == "idempotency_conflict" or response.get("http_status") == 409:
-                entry["status"] = "conflict"
-                entry["conflict_existing_job_id"] = response.get("existing_job_id")
-                entry["submit_error"] = response.get("detail") or response.get("error")
-            elif response.get("status") == "rejected" or response.get("error") in (
-                "queue_full",
-                "worker_shutting_down",
-                "worker_non_exclusive_read_only",
-                "persistence_failed",
-            ):
-                entry["status"] = "rejected"
-                entry["submit_error"] = response.get("detail") or response.get("error")
-            else:
-                entry["status"] = "submitted"
-                if response.get("job_id"):
-                    entry["job_id"] = str(response["job_id"]).strip()
-                resp_boot = str(response.get("worker_boot_id") or live_boot_id or "").strip()
-                if resp_boot:
-                    entry["worker_boot_id"] = resp_boot
-                if response.get("attempt") is not None and not entry.get("attempt_id"):
-                    entry["attempt_id"] = str(response["attempt"])
-                entry["last_observed_status"] = response.get("status")
-                entry["last_observed_stage"] = response.get("stage")
-                entry["last_observed_unix"] = now
-                entry["submit_error"] = None
-        entry["updated_at"] = tp.now_taipei_iso()
-        entry["updated_unix"] = now
-        self._save(data)
-        return dict(entry)
+        with _interprocess_file_lock(self.path):
+            data = self._load_strict_unlocked()
+            entry = data["intents"].get(intent_id)
+            if not isinstance(entry, dict):
+                return None
+            now = time.time()
+            if isinstance(response, dict):
+                if response.get("error") == "idempotency_conflict" or response.get("http_status") == 409:
+                    entry["status"] = "conflict"
+                    entry["conflict_existing_job_id"] = response.get("existing_job_id")
+                    entry["submit_error_type"] = "IdempotencyConflict"
+                    entry["submit_error_code"] = "idempotency_conflict"
+                elif response.get("status") == "rejected" or response.get("error") in (
+                    "queue_full",
+                    "worker_shutting_down",
+                    "worker_non_exclusive_read_only",
+                    "worker_ownership_unverified",
+                    "idempotency_index_unverified",
+                    "persistence_failed",
+                ):
+                    entry["status"] = "rejected"
+                    entry["submit_error_type"] = "SubmitRejected"
+                    entry["submit_error_code"] = _classify_response_error_code(response)
+                else:
+                    entry["status"] = "submitted"
+                    if response.get("job_id"):
+                        entry["job_id"] = str(response["job_id"]).strip()
+                    resp_boot = str(response.get("worker_boot_id") or live_boot_id or "").strip()
+                    if resp_boot:
+                        entry["worker_boot_id"] = resp_boot
+                    if response.get("attempt") is not None and not entry.get("attempt_id"):
+                        entry["attempt_id"] = str(response["attempt"])
+                    entry["last_observed_status"] = response.get("status")
+                    entry["last_observed_stage"] = response.get("stage")
+                    entry["last_observed_unix"] = now
+                    entry["submit_error_type"] = None
+                    entry["submit_error_code"] = None
+            entry["updated_at"] = tp.now_taipei_iso()
+            entry["updated_unix"] = now
+            data["intents"][intent_id] = _sanitize_intent_entry(entry)
+            self._save_strict_unlocked(data)
+            return dict(data["intents"][intent_id])
 
     def record_submit_error(self, intent_id: str, exc: BaseException) -> dict[str, Any] | None:
         tp = _load_shared_task_progress()
-        data = self._load()
-        entry = data["intents"].get(intent_id)
-        if not isinstance(entry, dict):
+        err_type, err_code = _classify_exception_error_code(exc)
+        try:
+            with _interprocess_file_lock(self.path):
+                data = self._load_strict_unlocked()
+                entry = data["intents"].get(intent_id)
+                if not isinstance(entry, dict):
+                    return None
+                now = time.time()
+                entry["status"] = "response_lost"
+                entry["submit_error_type"] = err_type
+                entry["submit_error_code"] = err_code
+                entry["updated_at"] = tp.now_taipei_iso()
+                entry["updated_unix"] = now
+                data["intents"][intent_id] = _sanitize_intent_entry(entry)
+                self._save_strict_unlocked(data)
+                return dict(data["intents"][intent_id])
+        except Exception:
             return None
-        now = time.time()
-        entry["status"] = "response_lost"
-        entry["submit_error"] = f"{type(exc).__name__}: {exc}"
-        entry["updated_at"] = tp.now_taipei_iso()
-        entry["updated_unix"] = now
-        self._save(data)
-        return dict(entry)
 
     def record_observation(
         self,
@@ -470,30 +707,41 @@ class _LocalIntentLedger:
         recovered: bool = False,
     ) -> dict[str, Any] | None:
         tp = _load_shared_task_progress()
-        data = self._load()
-        entry = data["intents"].get(intent_id)
-        if not isinstance(entry, dict):
+        with _interprocess_file_lock(self.path):
+            data = self._load_strict_unlocked()
+            entry = data["intents"].get(intent_id)
+            if not isinstance(entry, dict):
+                return None
+            now = time.time()
+            if job_id and not entry.get("job_id"):
+                entry["job_id"] = str(job_id).strip()
+            if worker_boot_id and not entry.get("worker_boot_id"):
+                entry["worker_boot_id"] = str(worker_boot_id).strip()
+            if status:
+                entry["last_observed_status"] = str(status).strip()
+                if status in tp.TERMINAL_STATUSES:
+                    entry["status"] = "observed_terminal"
+                elif recovered:
+                    entry["status"] = "submitted"
+            if stage:
+                entry["last_observed_stage"] = str(stage).strip()
+            if review_status:
+                entry["last_observed_review_status"] = str(review_status).strip()
+            entry["last_observed_unix"] = now
+            entry["updated_at"] = tp.now_taipei_iso()
+            entry["updated_unix"] = now
+            data["intents"][intent_id] = _sanitize_intent_entry(entry)
+            self._save_strict_unlocked(data)
+            return dict(data["intents"][intent_id])
+
+    def find_by_id(self, intent_id: str) -> dict[str, Any] | None:
+        try:
+            with _interprocess_file_lock(self.path):
+                data = self._load_strict_unlocked()
+        except Exception:
             return None
-        now = time.time()
-        if job_id and not entry.get("job_id"):
-            entry["job_id"] = str(job_id).strip()
-        if worker_boot_id and not entry.get("worker_boot_id"):
-            entry["worker_boot_id"] = str(worker_boot_id).strip()
-        if status:
-            entry["last_observed_status"] = str(status).strip()
-            if status in tp.TERMINAL_STATUSES:
-                entry["status"] = "observed_terminal"
-            elif recovered:
-                entry["status"] = "submitted"
-        if stage:
-            entry["last_observed_stage"] = str(stage).strip()
-        if review_status:
-            entry["last_observed_review_status"] = str(review_status).strip()
-        entry["last_observed_unix"] = now
-        entry["updated_at"] = tp.now_taipei_iso()
-        entry["updated_unix"] = now
-        self._save(data)
-        return dict(entry)
+        found = data["intents"].get(str(intent_id).strip())
+        return dict(found) if isinstance(found, dict) else None
 
     def find_latest(
         self,
@@ -507,7 +755,11 @@ class _LocalIntentLedger:
         run_id: str | None = None,
         node_id: str | None = None,
     ) -> dict[str, Any] | None:
-        data = self._load()
+        try:
+            with _interprocess_file_lock(self.path):
+                data = self._load_strict_unlocked()
+        except Exception:
+            return None
         intents = data["intents"]
         if intent_id:
             found = intents.get(str(intent_id).strip())
@@ -542,7 +794,7 @@ def _read_disk_job_by_idempotency(
     drive_root: Path | None = None,
     work_root: Path | None = None,
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
-    """Strictly read-only lookup of a persisted job via local/Drive index + delta log + single job file (A6)."""
+    """Strictly read-only lookup of a persisted job via local/Drive index + binary-safe JSONL delta + single job file (A6/P1-4)."""
     tp = _load_shared_task_progress()
     evidence: list[dict[str, Any]] = []
     roots = [r for r in (work_root, drive_root) if r is not None]
@@ -560,19 +812,19 @@ def _read_disk_job_by_idempotency(
                 evidence.append({"source": "local_or_drive_index", "ok": True, "path": str(idx_p), "job_id": matched_jid})
                 break
         delta_p = root / "runtime" / "jobs_index.jsonl"
-        if delta_p.is_file():
-            try:
-                for line in reversed(delta_p.read_text(encoding="utf-8").splitlines()):
-                    s = line.strip()
-                    if not s:
-                        continue
-                    evt = json.loads(s)
-                    if isinstance(evt, dict) and evt.get("comp_key") == comp and evt.get("job_id"):
-                        matched_jid = str(evt["job_id"]).strip()
-                        evidence.append({"source": "local_or_drive_index_delta", "ok": True, "path": str(delta_p), "job_id": matched_jid})
-                        break
-            except Exception:
-                pass
+        valid_evts, had_corrupt, existed = tp.iter_valid_jsonl_records(delta_p)
+        if existed and had_corrupt:
+            evidence.append({
+                "source": "local_or_drive_index_delta",
+                "ok": True,
+                "path": str(delta_p),
+                "warning": "truncated_or_corrupt_tail_skipped",
+            })
+        for evt in reversed(valid_evts):
+            if evt.get("comp_key") == comp and evt.get("job_id"):
+                matched_jid = str(evt["job_id"]).strip()
+                evidence.append({"source": "local_or_drive_index_delta", "ok": True, "path": str(delta_p), "job_id": matched_jid})
+                break
         if matched_jid:
             break
     if not matched_jid:
@@ -591,6 +843,93 @@ def _read_disk_job_by_idempotency(
         evidence.append({"source": "local_or_drive_job_file", "ok": True, "job_id": matched_jid, "status": rec.get("status")})
         return rec, evidence
     return None, evidence
+
+
+def _evaluate_recovery_consistency(
+    *,
+    intent: dict[str, Any] | None,
+    auth_job: dict[str, Any] | None,
+    req_project_id: str | None = None,
+    req_character_id: str | None = None,
+    req_monster_id: str | None = None,
+    req_run_id: str | None = None,
+    req_node_id: str | None = None,
+    req_job_id: str | None = None,
+    req_idempotency_key: str | None = None,
+) -> list[str]:
+    """Unified strict consistency & mapping-drift validator shared by online and offline recovery (P1-6).
+
+    Distinguishes workbench `character_id` from Worker `monster_id` using the intent's recorded mapping,
+    and checks explicit filters, intent fields, and remote/disk job identity/idempotency/fingerprint.
+    """
+    drift: list[str] = []
+    if intent is not None:
+        in_proj = str(intent.get("project_id") or "").strip()
+        in_cid = str(intent.get("character_id") or "").strip()
+        in_mid = str(intent.get("monster_id") or "").strip()
+        in_run = str(intent.get("run_id") or "").strip()
+        in_node = str(intent.get("node_id") or "").strip()
+        in_jid = str(intent.get("job_id") or "").strip()
+        in_idem = str(intent.get("idempotency_key") or "").strip()
+        in_jtype = str(intent.get("job_type") or "").strip()
+        in_fp = str(intent.get("input_fingerprint") or "").strip()
+        in_digest = str(intent.get("payload_digest") or "").strip()
+
+        if req_project_id and in_proj and req_project_id != in_proj:
+            drift.append(f"project_id_drift:requested={req_project_id}:intent={in_proj}")
+        if req_character_id and in_cid and req_character_id != in_cid:
+            drift.append(f"character_id_drift:requested={req_character_id}:intent={in_cid}")
+        if req_monster_id and in_mid and req_monster_id != in_mid:
+            drift.append(f"monster_id_drift:requested={req_monster_id}:intent={in_mid}")
+        if req_run_id and in_run and req_run_id != in_run:
+            drift.append(f"run_id_drift:requested={req_run_id}:intent={in_run}")
+        if req_node_id and in_node and req_node_id != in_node:
+            drift.append(f"node_id_drift:requested={req_node_id}:intent={in_node}")
+        if req_idempotency_key and in_idem and req_idempotency_key != in_idem:
+            drift.append(f"idempotency_key_drift:requested={req_idempotency_key}:intent={in_idem}")
+        if req_job_id and in_jid and req_job_id != in_jid:
+            drift.append(f"job_id_drift:requested={req_job_id}:intent={in_jid}")
+
+        if auth_job is not None:
+            rem_jid = str(auth_job.get("job_id") or "").strip()
+            rem_mid = str(auth_job.get("monster_id") or "").strip()
+            rem_jtype = str(auth_job.get("job_type") or "").strip()
+            rem_idem = str(auth_job.get("idempotency_key") or "").strip()
+            rem_fp = str(auth_job.get("input_fingerprint") or "").strip()
+            rem_digest = str(auth_job.get("payload_digest") or "").strip()
+
+            if in_jid and rem_jid and rem_jid != in_jid:
+                drift.append(f"intent_job_id_drift:intent={in_jid}:remote={rem_jid}")
+            if in_mid and rem_mid and rem_mid != in_mid:
+                drift.append(f"intent_monster_drift:intent={in_mid}:remote={rem_mid}")
+            if in_jtype and rem_jtype and rem_jtype != in_jtype:
+                drift.append(f"intent_job_type_drift:intent={in_jtype}:remote={rem_jtype}")
+            # CRITICAL P1-6: Never let a response-lost intent (in_jid="") bind to another job with a different or missing idempotency_key!
+            if in_idem:
+                if rem_idem and rem_idem != in_idem:
+                    drift.append(f"intent_idempotency_key_drift:intent={in_idem}:remote={rem_idem}")
+                elif not in_jid and not rem_idem:
+                    drift.append(f"intent_idempotency_key_unverified:intent={in_idem}:remote=missing")
+            if in_fp and rem_fp and rem_fp != in_fp:
+                drift.append(f"input_fingerprint_drift:intent={in_fp}:remote={rem_fp}")
+            elif in_digest and rem_digest and rem_digest != in_digest:
+                drift.append(f"payload_digest_drift:intent={in_digest}:remote={rem_digest}")
+
+    if auth_job is not None:
+        rem_jid = str(auth_job.get("job_id") or "").strip()
+        rem_mid = str(auth_job.get("monster_id") or "").strip()
+        rem_idem = str(auth_job.get("idempotency_key") or "").strip()
+        if req_job_id and rem_jid and rem_jid != req_job_id:
+            drift.append(f"job_id_drift:requested={req_job_id}:remote={rem_jid}")
+        if req_monster_id and rem_mid and rem_mid != req_monster_id:
+            drift.append(f"monster_id_drift:requested={req_monster_id}:remote={rem_mid}")
+        if req_idempotency_key and rem_idem and rem_idem != req_idempotency_key:
+            drift.append(f"idempotency_key_drift:requested={req_idempotency_key}:remote={rem_idem}")
+        # Only compare workbench character_id directly to remote monster_id when NO intent mapping exists!
+        if intent is None and req_character_id and rem_mid and rem_mid != req_character_id:
+            drift.append(f"character_id_drift:requested={req_character_id}:remote={rem_mid}")
+
+    return list(dict.fromkeys(drift))
 
 
 def _read_disk_job_by_id(
@@ -895,6 +1234,20 @@ class MonsterClient:
             return parsed
         return raw
 
+    def _predict_endpoint(self, api_name: str, *args: Any) -> Any:
+        """Centralized RPC wrapper sharing boot-keyed missing-endpoint cache across all top-level & nested calls (P1-7)."""
+        boot_key = self.boot_cache_key
+        known_missing = self._hydrate_missing_endpoints_for_boot(boot_key)
+        if api_name in known_missing:
+            raise _CachedMissingEndpointError(api_name, boot_key)
+        try:
+            return self._client.predict(*args, api_name=api_name)
+        except Exception as exc:
+            if _is_missing_endpoint_error(exc, api_name):
+                self._record_missing_endpoint(boot_key, api_name)
+                raise _MissingEndpointError(api_name, boot_key, exc) from exc
+            raise
+
     def submit_job(
         self,
         job_type,
@@ -925,15 +1278,15 @@ class MonsterClient:
 
         tp = _load_shared_task_progress()
         fp = tp.compute_job_fingerprint(norm_type, identity, payload_obj)
-        expected_boot = str(self._last_heartbeat.get("worker_boot_id") or "").strip()
-        # A6: Persist sanitized intent + idempotency key + input digest BEFORE sending RPC!
+        expected_boot = str((getattr(self, "_last_heartbeat", None) or {}).get("worker_boot_id") or "").strip()
+        # A6/P0-3/P1-1: Persist strict-whitelist intent BEFORE RPC; failure MUST abort with 0 RPC calls!
         intent_entry = self._intent_ledger.record_pre_submit(
             job_type=norm_type,
             monster_id=identity,
             idempotency_key=eff_idem,
             fingerprint=fp,
             expected_boot_id=expected_boot,
-            registry_ref=self._registry_ref,
+            registry_ref=getattr(self, "_registry_ref", None) or {},
             project_id=project_id,
             character_id=character_id or identity,
             run_id=run_id,
@@ -943,22 +1296,30 @@ class MonsterClient:
 
         payload_json = json.dumps(payload_obj, ensure_ascii=False)
         try:
-            raw = self._client.predict(norm_type, identity, payload_json, api_name="/submit_job")
+            raw = self._predict_endpoint("/submit_job", norm_type, identity, payload_json)
+        except _MissingEndpointError as exc:
+            self._intent_ledger.record_submit_error(intent_entry["intent_id"], exc)
+            raise RuntimeError(
+                "远端 Worker 版本过旧，不支持异步作业端点 /submit_job；请在空闲时重新运行 Colab Cell 1 + Cell 4 升级 Worker。"
+            ) from exc
         except Exception as exc:
             self._intent_ledger.record_submit_error(intent_entry["intent_id"], exc)
-            if _is_missing_endpoint_error(exc, "/submit_job"):
-                self._record_missing_endpoint(self.boot_cache_key, "/submit_job")
-                raise RuntimeError(
-                    "远端 Worker 版本过旧，不支持异步作业端点 /submit_job；请在空闲时重新运行 Colab Cell 1 + Cell 4 升级 Worker。"
-                ) from exc
             raise
         result = json.loads(raw) if isinstance(raw, str) else raw
-        self._intent_ledger.record_submit_response(
-            intent_entry["intent_id"],
-            result,
-            live_boot_id=expected_boot,
-        )
         warnings: list[str] = []
+        post_bind_failed = False
+        try:
+            self._intent_ledger.record_submit_response(
+                intent_entry["intent_id"],
+                result,
+                live_boot_id=expected_boot,
+            )
+        except Exception as bind_exc:
+            post_bind_failed = True
+            warnings.append(
+                f"提交已到达服务端但本地意图账本回写绑定失败 ({type(bind_exc).__name__})；"
+                "已保留返回的 job_id 与 idempotency_key，严禁自动重提。"
+            )
         if not self.has_capability("persistent_jobs"):
             warnings.append("旧版 Worker 未启用作业持久化，断线或重启后将无法通过 poll_job 找回记录；请勿盲目重提。")
         if eff_idem and not self.has_capability("idempotent_submit"):
@@ -971,20 +1332,19 @@ class MonsterClient:
                 "input_fingerprint": result.get("input_fingerprint") or fp["input_fingerprint"],
                 "payload_digest": result.get("payload_digest") or fp["payload_digest"],
             }
+            if post_bind_failed:
+                result["intent_persist_warning"] = True
         return _attach_warnings(result, warnings)
 
     def poll_job(self, job_id):
         if not isinstance(job_id, str) or not job_id.strip():
             raise ValueError("job_id must be a non-empty string")
         try:
-            raw = self._client.predict(job_id.strip(), api_name="/poll_job")
-        except Exception as exc:
-            if _is_missing_endpoint_error(exc, "/poll_job"):
-                self._record_missing_endpoint(self.boot_cache_key, "/poll_job")
-                raise RuntimeError(
-                    "远端 Worker 版本过旧，不支持异步作业查询端点 /poll_job；请在空闲时重新运行 Colab Cell 1 + Cell 4 升级 Worker。"
-                ) from exc
-            raise
+            raw = self._predict_endpoint("/poll_job", job_id.strip())
+        except _MissingEndpointError as exc:
+            raise RuntimeError(
+                "远端 Worker 版本过旧，不支持异步作业查询端点 /poll_job；请在空闲时重新运行 Colab Cell 1 + Cell 4 升级 Worker。"
+            ) from exc
         result = json.loads(raw) if isinstance(raw, str) else raw
         warnings: list[str] = []
         if isinstance(result, dict) and result.get("error") == "job_not_found" and not self.has_capability("persistent_jobs"):
@@ -993,17 +1353,63 @@ class MonsterClient:
             )
         return _attach_warnings(result, warnings)
 
+    def poll_job_readonly(self, job_id: str) -> dict[str, Any]:
+        """Side-effect-free poll query for A6 resume_status (ZERO ComfyUI /interrupt or terminal mutations) (P0-2)."""
+        norm_jid = str(job_id or "").strip()
+        if not norm_jid:
+            raise ValueError("job_id must be a non-empty string")
+        wire_arg = (
+            json.dumps({"mode": "readonly_poll", "job_id": norm_jid}, ensure_ascii=False)
+            if self.has_capability("readonly_job_query")
+            else norm_jid
+        )
+        try:
+            raw = self._predict_endpoint("/poll_job", wire_arg)
+        except _MissingEndpointError as exc:
+            raise RuntimeError(
+                "远端 Worker 版本过旧，不支持异步作业查询端点 /poll_job；请在空闲时重新运行 Colab Cell 1 + Cell 4 升级 Worker。"
+            ) from exc
+        result = json.loads(raw) if isinstance(raw, str) else raw
+        return result if isinstance(result, dict) else {}
+
+    def lookup_job_by_idempotency_readonly(
+        self,
+        job_type: str,
+        identity: str,
+        idempotency_key: str,
+    ) -> dict[str, Any] | None:
+        """O(1) side-effect-free composite idempotency lookup over /poll_job without recent-window cap (P1-5)."""
+        if not self.has_capability("idempotency_readonly_lookup"):
+            return None
+        wire_arg = json.dumps(
+            {
+                "mode": "readonly_lookup_idempotency",
+                "job_type": str(job_type).strip(),
+                "monster_id": str(identity).strip(),
+                "idempotency_key": str(idempotency_key).strip(),
+            },
+            ensure_ascii=False,
+        )
+        raw = self._predict_endpoint("/poll_job", wire_arg)
+        result = json.loads(raw) if isinstance(raw, str) else raw
+        if (
+            isinstance(result, dict)
+            and result.get("error") != "job_not_found"
+            and result.get("job_id")
+            and result.get("status")
+        ):
+            return result
+        return None
+
     def cancel_job(self, job_id):
         if not isinstance(job_id, str) or not job_id.strip():
             raise ValueError("job_id must be a non-empty string")
         try:
-            raw = self._client.predict(job_id.strip(), api_name="/cancel_job")
-        except Exception as exc:
-            if _is_missing_endpoint_error(exc, "/cancel_job"):
-                raise RuntimeError(
-                    "远端 Worker 版本过旧，不支持异步作业取消端点 /cancel_job；请在空闲时重新运行 Colab Cell 1 + Cell 4 升级 Worker。"
-                ) from exc
-            raise
+            raw = self._predict_endpoint("/cancel_job", job_id.strip())
+        except _MissingEndpointError as exc:
+            raise RuntimeError(
+                "远端 Worker 版本过旧，不支持异步作业取消端点 /cancel_job；请在空闲时重新运行 Colab Cell 1 + Cell 4 升级 Worker。"
+            ) from exc
         result = json.loads(raw) if isinstance(raw, str) else raw
         warnings: list[str] = []
         if not self.has_capability("cooperative_cancel"):
@@ -1131,19 +1537,17 @@ class MonsterClient:
             return out
 
         if self.has_capability("job_progress_query"):
-            raw = self._client.predict(norm_mid, norm_jid, api_name="/get_progress")
+            raw = self._predict_endpoint("/get_progress", norm_mid, norm_jid)
             parsed = json.loads(raw) if isinstance(raw, str) else raw
             return _harden_remote_progress_response(parsed)
 
         if "/get_progress" not in known_missing:
             try:
-                raw = self._client.predict(norm_mid, norm_jid, api_name="/get_progress")
+                raw = self._predict_endpoint("/get_progress", norm_mid, norm_jid)
                 parsed = json.loads(raw) if isinstance(raw, str) else raw
                 return _harden_remote_progress_response(parsed)
-            except Exception as exc:
-                if not _is_missing_endpoint_error(exc, "/get_progress"):
-                    raise
-                self._record_missing_endpoint(boot_key, "/get_progress")
+            except _MissingEndpointError:
+                pass
 
         hb = self.heartbeat()
         warnings = [
@@ -1266,33 +1670,44 @@ class MonsterClient:
         backoff_base=0.05,
         sleep_fn=time.sleep,
     ) -> dict[str, Any]:
-        """Strictly read-only disconnect recovery & status aggregation (A6: auto_resubmit_count is ALWAYS 0)."""
+        """Strictly read-only disconnect recovery & status aggregation (A6/P0-2/P1-5/P1-6/P1-7: 0 resubmit, 0 /interrupt)."""
         tp = _load_shared_task_progress()
+        req_proj = str(project_id).strip() if project_id else None
         req_mid = monster_id(monster_id_filter) if monster_id_filter else None
         req_cid = str(character_id).strip() if character_id else None
+        req_run = str(run_id).strip() if run_id else None
+        req_node = str(node_id).strip() if node_id else None
         req_jid = str(job_id).strip() if job_id else None
         req_iid = str(intent_id).strip() if intent_id else None
         req_idem = str(idempotency_key).strip() if idempotency_key else None
-        drv = Path(drive_root).expanduser().resolve() if drive_root else None
+        reg_ref = getattr(self, "_registry_ref", None) or {}
+        derived_drv = drive_root or reg_ref.get("drive_root_hint")
+        drv = Path(derived_drv).expanduser().resolve() if derived_drv else None
         wrk = Path(work_root).expanduser().resolve() if work_root else None
 
         evidence_sources: list[dict[str, Any]] = []
         warnings: list[str] = []
         next_steps: list[str] = []
-        drift_details: list[str] = []
         total_attempts = 0
         all_backoff_delays: list[float] = []
 
-        intent = self._intent_ledger.find_latest(
-            intent_id=req_iid,
-            job_id=req_jid,
-            idempotency_key=req_idem,
-            project_id=project_id,
-            character_id=req_cid,
-            monster_id=req_mid,
-            run_id=run_id,
-            node_id=node_id,
-        )
+        if req_iid:
+            intent = self._intent_ledger.find_by_id(req_iid)
+        else:
+            intent = self._intent_ledger.find_latest(
+                job_id=req_jid,
+                idempotency_key=req_idem,
+                project_id=req_proj,
+                character_id=req_cid,
+                monster_id=req_mid,
+                run_id=req_run,
+                node_id=req_node,
+            )
+            # If strict intersection missed because caller supplied conflicting explicit filter with a known job_id,
+            # also check by job_id alone so consistency validator can surface mapping_drift explicitly!
+            if intent is None and req_jid:
+                intent = self._intent_ledger.find_latest(job_id=req_jid)
+
         if intent is not None:
             evidence_sources.append({
                 "source": "intent_ledger",
@@ -1311,7 +1726,12 @@ class MonsterClient:
             })
 
         target_jid = req_jid or (str(intent.get("job_id") or "").strip() if intent else "")
-        target_mid = req_mid or (str(intent.get("monster_id") or "").strip() if intent else "") or (req_cid or "")
+        # Distinguish workbench character_id from Worker monster_id: NEVER overwrite monster_id with alias character_id!
+        target_mid = (
+            req_mid
+            or (str(intent.get("monster_id") or "").strip() if intent else "")
+            or (req_cid if intent is None else "")
+        )
         target_jtype = str(intent.get("job_type") or "").strip() if intent else ""
         target_idem = req_idem or (str(intent.get("idempotency_key") or "").strip() if intent else "")
         target_fp = str(intent.get("input_fingerprint") or "").strip() if intent else ""
@@ -1345,20 +1765,25 @@ class MonsterClient:
             })
         except Exception as exc:
             worker_reachable = False
-            hb_error = f"{type(exc).__name__}: {exc}"
+            rs = getattr(exc, "_retry_summary", None)
+            if isinstance(rs, dict):
+                total_attempts += int(rs.get("attempts") or 1)
+                all_backoff_delays.extend(list(rs.get("backoff_delays_sec") or []))
+            hb_error = f"{type(exc).__name__}"
             warnings.append(f"远端 Worker 心跳不可达（已按分级退避重试，未触发任何重提）：{hb_error}")
-            evidence_sources.append({"source": "worker_heartbeat", "ok": False, "error": hb_error})
+            evidence_sources.append({"source": "worker_heartbeat", "ok": False, "error_type": hb_error})
 
         boot_key = self.boot_cache_key
         known_missing = self._hydrate_missing_endpoints_for_boot(boot_key)
         if boot_key != pre_boot_key:
             capability_cache_hit = bool(known_missing)
 
-        live_boot = str((hb or self._last_heartbeat).get("worker_boot_id") or "").strip()
+        live_boot = str((hb or getattr(self, "_last_heartbeat", None) or {}).get("worker_boot_id") or "").strip()
         auth_job: dict[str, Any] | None = None
         recovered_via_idempotency = False
         legacy_missing_endpoint = False
         progress_snap: dict[str, Any] | None = None
+        worker_summary: dict[str, Any] | None = None
 
         def _matches_idem_summary(item: Any) -> bool:
             if not isinstance(item, dict) or not target_idem:
@@ -1371,11 +1796,11 @@ class MonsterClient:
                 return False
             return bool(str(item.get("job_id") or "").strip())
 
-        def _try_poll_authoritative(jid_to_poll: str) -> dict[str, Any] | None:
+        def _try_poll_authoritative_ro(jid_to_poll: str) -> dict[str, Any] | None:
             nonlocal total_attempts, legacy_missing_endpoint
             if not worker_reachable or not jid_to_poll:
                 return None
-            if "/poll_job" in known_missing:
+            if "/poll_job" in self._hydrate_missing_endpoints_for_boot(self.boot_cache_key):
                 legacy_missing_endpoint = True
                 evidence_sources.append({
                     "source": "worker_poll_job",
@@ -1386,7 +1811,7 @@ class MonsterClient:
                 return None
             try:
                 polled, p_retry = _call_with_graded_backoff(
-                    lambda: self.poll_job(jid_to_poll),
+                    lambda: self.poll_job_readonly(jid_to_poll),
                     max_retries=max_retries,
                     backoff_base=backoff_base,
                     sleep_fn=sleep_fn,
@@ -1400,7 +1825,7 @@ class MonsterClient:
                     and polled.get("status")
                 ):
                     evidence_sources.append({
-                        "source": "worker_poll_job",
+                        "source": "worker_poll_job_readonly" if self.has_capability("readonly_job_query") else "worker_poll_job",
                         "ok": True,
                         "job_id": jid_to_poll,
                         "status": polled.get("status"),
@@ -1408,7 +1833,7 @@ class MonsterClient:
                     })
                     return polled
                 evidence_sources.append({
-                    "source": "worker_poll_job",
+                    "source": "worker_poll_job_readonly" if self.has_capability("readonly_job_query") else "worker_poll_job",
                     "ok": False,
                     "job_id": jid_to_poll,
                     "error": polled.get("error") if isinstance(polled, dict) else "unexpected_response",
@@ -1418,22 +1843,49 @@ class MonsterClient:
                 if "/poll_job" in str(exc):
                     legacy_missing_endpoint = True
                     warnings.append(str(exc))
-                    evidence_sources.append({"source": "worker_poll_job", "ok": False, "error": str(exc)})
+                    evidence_sources.append({"source": "worker_poll_job", "ok": False, "error": "missing_endpoint"})
                     return None
                 raise
             except Exception as exc:
-                warnings.append(f"轮询原作业 {jid_to_poll} 失败：{type(exc).__name__}: {exc}")
-                evidence_sources.append({"source": "worker_poll_job", "ok": False, "job_id": jid_to_poll, "error": str(exc)})
+                warnings.append(f"只读轮询原作业 {jid_to_poll} 失败：{type(exc).__name__}")
+                evidence_sources.append({"source": "worker_poll_job", "ok": False, "job_id": jid_to_poll, "error_type": type(exc).__name__})
                 return None
 
-        # Priority A: Query authoritative status by original job_id first!
+        # Priority A: Query authoritative status by original job_id first (side-effect-free readonly_poll when supported)!
         if target_jid:
-            auth_job = _try_poll_authoritative(target_jid)
+            auth_job = _try_poll_authoritative_ro(target_jid)
 
-        # Priority B: Response-lost recovery — find original job_id read-only via idempotency_key!
+        # Priority B: Response-lost recovery — O(1) composite idempotency lookup first (P1-5), NEVER capped by recent 10!
         if auth_job is None and not target_jid and target_idem:
             recovered_jid: str | None = None
-            if hb is not None:
+            # B1: Exact O(1) side-effect-free Worker idempotency lookup over /poll_job (when capability present).
+            if worker_reachable and target_jtype and target_mid and self.has_capability("idempotency_readonly_lookup"):
+                if "/poll_job" not in self._hydrate_missing_endpoints_for_boot(self.boot_cache_key):
+                    try:
+                        found_ro, ro_retry = _call_with_graded_backoff(
+                            lambda: self.lookup_job_by_idempotency_readonly(target_jtype, target_mid, target_idem),
+                            max_retries=max_retries,
+                            backoff_base=backoff_base,
+                            sleep_fn=sleep_fn,
+                        )
+                        total_attempts += ro_retry["attempts"]
+                        all_backoff_delays.extend(ro_retry["backoff_delays_sec"])
+                        if isinstance(found_ro, dict) and found_ro.get("job_id"):
+                            auth_job = found_ro
+                            recovered_jid = str(found_ro["job_id"]).strip()
+                            evidence_sources.append({
+                                "source": "worker_idempotency_readonly_lookup",
+                                "ok": True,
+                                "job_id": recovered_jid,
+                                "idempotency_key": target_idem,
+                            })
+                    except _MissingEndpointError:
+                        legacy_missing_endpoint = True
+                    except Exception as exc:
+                        warnings.append(f"按复合幂等键只读查回失败：{type(exc).__name__}")
+
+            # B2: Heartbeat active/recent job summaries.
+            if recovered_jid is None and hb is not None:
                 hb_candidates: list[Any] = []
                 for key in ("active_jobs", "recent_jobs"):
                     if isinstance(hb.get(key), list):
@@ -1451,33 +1903,8 @@ class MonsterClient:
                             "idempotency_key": target_idem,
                         })
                         break
-            if recovered_jid is None and worker_reachable and "/get_progress" not in known_missing:
-                try:
-                    prog_probe, pr_retry = _call_with_graded_backoff(
-                        lambda: self.get_progress(target_mid or None, drive_root=drv, work_root=wrk),
-                        max_retries=max_retries,
-                        backoff_base=backoff_base,
-                        sleep_fn=sleep_fn,
-                    )
-                    total_attempts += pr_retry["attempts"]
-                    all_backoff_delays.extend(pr_retry["backoff_delays_sec"])
-                    progress_snap = prog_probe if isinstance(prog_probe, dict) else None
-                    if isinstance(prog_probe, dict):
-                        if prog_probe.get("legacy_worker_fallback"):
-                            legacy_missing_endpoint = True
-                        for cand in list(prog_probe.get("recent_jobs") or []):
-                            if _matches_idem_summary(cand):
-                                recovered_jid = str(cand["job_id"]).strip()
-                                evidence_sources.append({
-                                    "source": "worker_get_progress_idempotency_match",
-                                    "ok": True,
-                                    "job_id": recovered_jid,
-                                    "idempotency_key": target_idem,
-                                })
-                                break
-                except Exception as exc:
-                    warnings.append(f"通过 /get_progress 核实丢失响应的幂等键失败：{type(exc).__name__}: {exc}")
 
+            # B3: Local/Drive index lookup (including derived drive_root_hint from local registry!).
             if recovered_jid is None and (drv is not None or wrk is not None) and target_jtype and target_mid:
                 disk_rec, disk_ev = _read_disk_job_by_idempotency(
                     target_jtype,
@@ -1491,12 +1918,47 @@ class MonsterClient:
                     recovered_jid = str(disk_rec.get("job_id") or "").strip() or None
                     auth_job = disk_rec
 
+            # B4: /get_progress recent_jobs fallback (keep worker_summary separate; NEVER fill target status if unmatched!).
+            if recovered_jid is None and worker_reachable and "/get_progress" not in self._hydrate_missing_endpoints_for_boot(self.boot_cache_key):
+                try:
+                    prog_probe, pr_retry = _call_with_graded_backoff(
+                        lambda: self.get_progress(target_mid or None, drive_root=drv, work_root=wrk),
+                        max_retries=max_retries,
+                        backoff_base=backoff_base,
+                        sleep_fn=sleep_fn,
+                    )
+                    total_attempts += pr_retry["attempts"]
+                    all_backoff_delays.extend(pr_retry["backoff_delays_sec"])
+                    if isinstance(prog_probe, dict):
+                        if prog_probe.get("legacy_worker_fallback"):
+                            legacy_missing_endpoint = True
+                        worker_summary = {
+                            "monster_id": prog_probe.get("monster_id"),
+                            "latest_job_id": prog_probe.get("job_id"),
+                            "latest_status": prog_probe.get("status"),
+                            "latest_stage": prog_probe.get("stage"),
+                            "worker_state": prog_probe.get("worker_state"),
+                        }
+                        for cand in list(prog_probe.get("recent_jobs") or []):
+                            if _matches_idem_summary(cand):
+                                recovered_jid = str(cand["job_id"]).strip()
+                                evidence_sources.append({
+                                    "source": "worker_get_progress_idempotency_match",
+                                    "ok": True,
+                                    "job_id": recovered_jid,
+                                    "idempotency_key": target_idem,
+                                })
+                                break
+                except Exception as exc:
+                    warnings.append(f"通过 /get_progress 核实丢失响应的幂等键失败：{type(exc).__name__}")
+
             if recovered_jid:
                 target_jid = recovered_jid
                 recovered_via_idempotency = True
-                polled_rec = _try_poll_authoritative(recovered_jid)
-                if polled_rec is not None:
-                    auth_job = polled_rec
+                if auth_job is None:
+                    polled_rec = _try_poll_authoritative_ro(recovered_jid)
+                    if polled_rec is not None:
+                        auth_job = polled_rec
 
         # Priority C: Local/Drive disk read-only fallback when Worker unreachable or poll unavailable.
         if auth_job is None and target_jid and (drv is not None or wrk is not None):
@@ -1505,31 +1967,22 @@ class MonsterClient:
             if disk_rec is not None:
                 auth_job = disk_rec
 
-        # Strict mapping drift verification (READ-ONLY GUARD: never silently rebind or rerun on drift!).
-        if auth_job is not None:
-            remote_mid = str(auth_job.get("monster_id") or "").strip()
-            remote_jtype = str(auth_job.get("job_type") or "").strip()
-            remote_fp = str(auth_job.get("input_fingerprint") or "").strip()
-            remote_digest = str(auth_job.get("payload_digest") or "").strip()
-            if req_mid and remote_mid and remote_mid != req_mid:
-                drift_details.append(f"monster_id_drift:requested={req_mid}:remote={remote_mid}")
-            if req_cid and remote_mid and remote_mid != req_cid:
-                drift_details.append(f"character_id_drift:requested={req_cid}:remote={remote_mid}")
-            if intent is not None:
-                intent_mid = str(intent.get("monster_id") or "").strip()
-                intent_jtype = str(intent.get("job_type") or "").strip()
-                if intent_mid and remote_mid and remote_mid != intent_mid:
-                    drift_details.append(f"intent_monster_drift:intent={intent_mid}:remote={remote_mid}")
-                if intent_jtype and remote_jtype and remote_jtype != intent_jtype:
-                    drift_details.append(f"intent_job_type_drift:intent={intent_jtype}:remote={remote_jtype}")
-                if target_fp and remote_fp and remote_fp != target_fp:
-                    drift_details.append(f"input_fingerprint_drift:intent={target_fp}:remote={remote_fp}")
-                elif target_digest and remote_digest and remote_digest != target_digest:
-                    drift_details.append(f"payload_digest_drift:intent={target_digest}:remote={remote_digest}")
+        # Unified strict consistency & mapping-drift verification (P1-6).
+        drift_details = _evaluate_recovery_consistency(
+            intent=intent,
+            auth_job=auth_job,
+            req_project_id=req_proj,
+            req_character_id=req_cid,
+            req_monster_id=req_mid,
+            req_run_id=req_run,
+            req_node_id=req_node,
+            req_job_id=req_jid,
+            req_idempotency_key=req_idem,
+        )
         mapping_drift = bool(drift_details)
         if mapping_drift:
             warnings.append(
-                f"检测到角色/作业/输入指纹映射漂移 ({'; '.join(drift_details)})："
+                f"检测到角色/作业/幂等键/输入指纹映射漂移 ({'; '.join(drift_details)})："
                 "已锁定为只读核实模式，禁止自动改绑、禁止重跑训练、禁止绕过人工审核。"
             )
 
@@ -1543,9 +1996,15 @@ class MonsterClient:
                 "原运行实例已重启或更换，请核实作业终态与 Drive 产物，切勿盲目重提。"
             )
 
-        # Fetch read-only progress snapshot (using boot-keyed capability cache -> 0 trial-and-error calls on 2nd query!).
-        if worker_reachable and not mapping_drift and progress_snap is None and (target_mid or target_jid):
-            if "/get_progress" in known_missing:
+        # Fetch read-only progress snapshot ONLY when target_jid is matched OR no specific intent is unmatched (P1-5)!
+        should_query_progress = (
+            worker_reachable
+            and not mapping_drift
+            and progress_snap is None
+            and (bool(target_jid) or (intent is None and bool(target_mid)))
+        )
+        if should_query_progress:
+            if "/get_progress" in self._hydrate_missing_endpoints_for_boot(self.boot_cache_key):
                 legacy_missing_endpoint = True
             try:
                 progress_snap, gp_retry = _call_with_graded_backoff(
@@ -1564,36 +2023,57 @@ class MonsterClient:
                 if isinstance(progress_snap, dict):
                     if progress_snap.get("legacy_worker_fallback"):
                         legacy_missing_endpoint = True
-                    evidence_sources.append({
-                        "source": "worker_get_progress" if not progress_snap.get("legacy_worker_fallback") else "legacy_heartbeat_fallback",
-                        "ok": True,
-                        "status": progress_snap.get("status"),
-                        "stage": progress_snap.get("stage"),
-                        "legacy_worker_fallback": bool(progress_snap.get("legacy_worker_fallback", False)),
-                    })
-                    for w in list(progress_snap.get("capability_warnings") or []):
-                        if w not in warnings:
-                            warnings.append(w)
+                    # Guard against unrelated progress leaking into a targeted job!
+                    if target_jid and progress_snap.get("job_id") and str(progress_snap.get("job_id")).strip() != target_jid:
+                        worker_summary = {
+                            "monster_id": progress_snap.get("monster_id"),
+                            "latest_job_id": progress_snap.get("job_id"),
+                            "latest_status": progress_snap.get("status"),
+                            "latest_stage": progress_snap.get("stage"),
+                        }
+                        progress_snap = None
+                    else:
+                        evidence_sources.append({
+                            "source": "worker_get_progress" if not progress_snap.get("legacy_worker_fallback") else "legacy_heartbeat_fallback",
+                            "ok": True,
+                            "status": progress_snap.get("status"),
+                            "stage": progress_snap.get("stage"),
+                            "legacy_worker_fallback": bool(progress_snap.get("legacy_worker_fallback", False)),
+                        })
+                        for w in list(progress_snap.get("capability_warnings") or []):
+                            if w not in warnings:
+                                warnings.append(w)
             except Exception as exc:
-                warnings.append(f"读取进度快照失败：{type(exc).__name__}: {exc}")
-                evidence_sources.append({"source": "worker_get_progress", "ok": False, "error": str(exc)})
+                warnings.append(f"读取进度快照失败：{type(exc).__name__}")
+                evidence_sources.append({"source": "worker_get_progress", "ok": False, "error_type": type(exc).__name__})
 
-        # Classify recovery_state and build safe, explicit next_steps.
-        job_status = str((auth_job or progress_snap or {}).get("status") or "").strip()
-        job_stage = str((auth_job or progress_snap or {}).get("stage") or "").strip()
-        review_status = str((auth_job or progress_snap or {}).get("review_status") or "not_required").strip()
-        interrupted = bool((auth_job or progress_snap or {}).get("interrupted", False))
+        # P1-5: NEVER fill target job_status from an unrelated job when an intent could not be matched!
+        if auth_job is not None:
+            job_status = str(auth_job.get("status") or "unknown").strip()
+            job_stage = str(auth_job.get("stage") or "unknown").strip()
+            review_status = str(auth_job.get("review_status") or "not_required").strip()
+            interrupted = bool(auth_job.get("interrupted", False))
+        elif intent is None and progress_snap is not None:
+            job_status = str(progress_snap.get("status") or "unknown").strip()
+            job_stage = str(progress_snap.get("stage") or "unknown").strip()
+            review_status = str(progress_snap.get("review_status") or "not_required").strip()
+            interrupted = bool(progress_snap.get("interrupted", False))
+        else:
+            job_status = "unknown"
+            job_stage = "unknown"
+            review_status = "not_required"
+            interrupted = False
 
         if mapping_drift:
             recovery_state = "mapping_drift_blocked"
-            next_steps.append("映射漂移阻断：请核对本地意图账本、角色目录与远端作业记录的 monster_id/job_type/input_fingerprint，禁止自动重跑或覆盖。")
+            next_steps.append("映射漂移阻断：请核对本地意图账本、角色目录与远端作业记录的 monster_id/job_type/idempotency_key/input_fingerprint，禁止自动重跑或覆盖。")
         elif not worker_reachable:
             recovery_state = "worker_unreachable"
             next_steps.append("远端 Worker 不可达：请检查 Colab 运行时状态与 Google Drive 产物，确认离线原因后再手动决定下一步，切勿盲目重提。")
         elif legacy_missing_endpoint and auth_job is None:
             recovery_state = "legacy_worker_degraded"
             next_steps.append("旧版 Worker 缺少 /get_progress 或 /poll_job 端点（已按 boot 缓存能力位，后续查询 0 试错）：请核实 Drive 产物并在空闲时重跑 Cell 1 + Cell 4 升级 Worker。")
-        elif boot_mismatch and (interrupted or auth_job is None or job_status in ("failed", "not_found", "")):
+        elif boot_mismatch and (interrupted or auth_job is None or job_status in ("failed", "not_found", "unknown", "")):
             recovery_state = "boot_changed_or_stale"
             next_steps.append("Worker 已重启更换 boot：原任务未在当前实例运行（或已标记中断），请先只读核实 Drive 产物再由人工决定是否发起新提交。")
         elif recovered_via_idempotency and auth_job is not None:
@@ -1610,7 +2090,7 @@ class MonsterClient:
                 next_steps.append(f"作业 {target_jid} 已处于权威终态 ({job_status}/{job_stage})，可直接检查产物。")
         elif intent is not None and (intent.get("status") == "response_lost" or target_jid):
             recovery_state = "not_found_unconfirmed"
-            next_steps.append("未在 Worker 或本地/Drive 索引中确认该意图对应的作业记录（可能未到达服务端或旧版内存丢失）：请人工核查 Colab 日志与 Drive 后再决定，系统已禁止自动重提。")
+            next_steps.append("未在 Worker 或本地/Drive 索引中确认该意图对应的作业记录（目标状态保持 unknown，未混用同角色其他任务状态）：请人工核查 Colab 日志与 Drive 后再决定，系统已禁止自动重提。")
         else:
             recovery_state = "no_recorded_intent"
             next_steps.append("本地意图账本无匹配记录；以上为当前 Worker 只读实时摘要。")
@@ -1620,31 +2100,47 @@ class MonsterClient:
 
         # Only persist local observation metadata when NO mapping drift occurred (strictly local metadata, 0 remote writes!).
         if intent is not None and not mapping_drift and auth_job is not None:
-            self._intent_ledger.record_observation(
-                str(intent["intent_id"]),
-                job_id=target_jid or None,
-                worker_boot_id=recorded_job_boot or live_boot or None,
-                status=job_status or None,
-                stage=job_stage or None,
-                review_status=review_status or None,
-                recovered=recovered_via_idempotency,
-            )
+            try:
+                self._intent_ledger.record_observation(
+                    str(intent["intent_id"]),
+                    job_id=target_jid or None,
+                    worker_boot_id=recorded_job_boot or live_boot or None,
+                    status=job_status or None,
+                    stage=job_stage or None,
+                    review_status=review_status or None,
+                    recovered=recovered_via_idempotency,
+                )
+            except Exception as obs_exc:
+                warnings.append(f"本地意图账本记录观测状态失败 ({type(obs_exc).__name__})，未影响只读核实结果。")
 
+        # On mapping_drift, preserve the intent's original binding without adopting the conflicting job's job_id!
+        safe_bound_jid = (intent.get("job_id") if mapping_drift and intent is not None else target_jid) or None
         binding = {
-            "project_id": project_id or (intent or {}).get("project_id"),
+            "project_id": req_proj or (intent or {}).get("project_id"),
             "character_id": req_cid or (intent or {}).get("character_id") or target_mid or None,
-            "monster_id": target_mid or (auth_job or {}).get("monster_id") or None,
-            "run_id": run_id or (intent or {}).get("run_id"),
-            "node_id": node_id or (intent or {}).get("node_id"),
-            "attempt_id": (intent or {}).get("attempt_id") or (str(auth_job["attempt"]) if isinstance(auth_job, dict) and auth_job.get("attempt") is not None else None),
-            "job_id": target_jid or None,
-            "worker_boot_id": recorded_job_boot or live_boot or expected_boot or None,
+            "monster_id": target_mid or ((auth_job or {}).get("monster_id") if not mapping_drift else None) or None,
+            "run_id": req_run or (intent or {}).get("run_id"),
+            "node_id": req_node or (intent or {}).get("node_id"),
+            "attempt_id": (intent or {}).get("attempt_id") or (
+                str(auth_job["attempt"]) if (not mapping_drift and isinstance(auth_job, dict) and auth_job.get("attempt") is not None) else None
+            ),
+            "job_id": safe_bound_jid,
+            "worker_boot_id": (recorded_job_boot if not mapping_drift else "") or live_boot or expected_boot or None,
             "intent_id": (intent or {}).get("intent_id"),
-            "idempotency_key": target_idem or (auth_job or {}).get("idempotency_key") or None,
-            "input_fingerprint": target_fp or (auth_job or {}).get("input_fingerprint") or None,
-            "payload_digest": target_digest or (auth_job or {}).get("payload_digest") or None,
+            "idempotency_key": target_idem or ((auth_job or {}).get("idempotency_key") if not mapping_drift else None) or None,
+            "input_fingerprint": target_fp or ((auth_job or {}).get("input_fingerprint") if not mapping_drift else None) or None,
+            "payload_digest": target_digest or ((auth_job or {}).get("payload_digest") if not mapping_drift else None) or None,
         }
 
+        if worker_summary is None and hb is not None:
+            worker_summary = {
+                "worker_status": hb.get("status"),
+                "active_job_count": hb.get("active_job_count"),
+                "queued_job_count": hb.get("queued_job_count"),
+                "last_job": hb.get("last_job"),
+            }
+
+        final_missing = sorted(self._hydrate_missing_endpoints_for_boot(self.boot_cache_key))
         return {
             "read_only": True,
             "auto_resubmit_count": 0,
@@ -1658,15 +2154,16 @@ class MonsterClient:
             "drift_details": drift_details,
             "legacy_worker_degraded": legacy_missing_endpoint,
             "capability_cache_hit": capability_cache_hit,
-            "cached_missing_endpoints": sorted(known_missing),
+            "cached_missing_endpoints": final_missing,
             "worker_capabilities": dict(self.capabilities),
             "binding": binding,
             "intent": intent,
             "authoritative_job": auth_job,
             "progress": progress_snap,
+            "worker_summary": worker_summary,
             "heartbeat": hb,
-            "job_status": job_status or None,
-            "stage": job_stage or None,
+            "job_status": job_status,
+            "stage": job_stage,
             "review_status": review_status,
             "retry_summary": {
                 "attempts": total_attempts,
@@ -1710,10 +2207,13 @@ class MonsterClient:
                 return _build_offline_resume_report(
                     ledger_p=ledger_p,
                     cap_p=cap_p,
-                    error_text=f"{type(exc).__name__}: {exc}",
+                    error_type=type(exc).__name__,
                     retry_summary={"attempts": 0, "backoff_delays_sec": []},
+                    derived_drive_root=_derive_drive_root_from_registry_path(registry_path),
                     **resume_kwargs,
                 )
+
+        derived_drive = _derive_drive_root_from_registry_path(resolved_reg_path or registry_path)
 
         def _connect() -> MonsterClient:
             return cls(
@@ -1736,14 +2236,18 @@ class MonsterClient:
         except Exception as exc:
             if not _is_transient_transport_error(exc) and isinstance(exc, ValueError):
                 raise
+            actual_retry = getattr(exc, "_retry_summary", None)
+            if not isinstance(actual_retry, dict):
+                actual_retry = {"attempts": 1, "backoff_delays_sec": []}
             return _build_offline_resume_report(
                 ledger_p=ledger_p,
                 cap_p=cap_p,
-                error_text=f"{type(exc).__name__}: {exc}",
-                retry_summary={"attempts": max_retries + 1, "backoff_delays_sec": [
-                    round(min(2.0, max(0.0, float(backoff_base)) * (2 ** i)), 4)
-                    for i in range(max(0, int(max_retries)))
-                ]},
+                error_type=type(exc).__name__,
+                retry_summary={
+                    "attempts": int(actual_retry.get("attempts") or 1),
+                    "backoff_delays_sec": list(actual_retry.get("backoff_delays_sec") or []),
+                },
+                derived_drive_root=derived_drive,
                 **resume_kwargs,
             )
 
@@ -1761,12 +2265,109 @@ class MonsterClient:
             ]
         return report
 
+    @classmethod
+    def status_from_registry(
+        cls,
+        registry_path=None,
+        output_dir=None,
+        *,
+        intent_ledger_path=None,
+        capability_cache_path=None,
+        client_factory=None,
+        file_handler=None,
+        drive_root=None,
+        work_root=None,
+        max_retries=2,
+        backoff_base=0.05,
+        sleep_fn=time.sleep,
+    ) -> dict[str, Any]:
+        """Unfiltered read-only CLI `status` supporting offline degradation while retaining legacy top-level fields."""
+        out_dir = Path(output_dir or DEFAULT_OUTPUT_DIR).resolve()
+        ledger_p, cap_p = _resolve_controlled_state_paths(
+            out_dir,
+            intent_ledger_path=intent_ledger_path,
+            capability_cache_path=capability_cache_path,
+        )
+        resolved_reg_path: Path | None = None
+        try:
+            resolved_reg_path = discover_registry_path(registry_path)
+            reg_obj = json.loads(resolved_reg_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            off = _build_offline_resume_report(
+                ledger_p=ledger_p,
+                cap_p=cap_p,
+                error_type=type(exc).__name__,
+                retry_summary={"attempts": 0, "backoff_delays_sec": []},
+                drive_root=drive_root,
+                work_root=work_root,
+                derived_drive_root=_derive_drive_root_from_registry_path(registry_path),
+            )
+            return {
+                **off,
+                "status": "OFFLINE",
+                "latest_intent": off.get("intent"),
+            }
+
+        def _connect() -> MonsterClient:
+            return cls(
+                reg_obj,
+                out_dir,
+                client_factory=client_factory,
+                file_handler=file_handler,
+                intent_ledger_path=ledger_p,
+                capability_cache_path=cap_p,
+                registry_path_hint=resolved_reg_path,
+            )
+
+        try:
+            client, connect_retry = _call_with_graded_backoff(
+                _connect,
+                max_retries=max_retries,
+                backoff_base=backoff_base,
+                sleep_fn=sleep_fn,
+            )
+        except Exception as exc:
+            if not _is_transient_transport_error(exc) and isinstance(exc, ValueError):
+                raise
+            actual_retry = getattr(exc, "_retry_summary", None) or {"attempts": 1, "backoff_delays_sec": []}
+            off = _build_offline_resume_report(
+                ledger_p=ledger_p,
+                cap_p=cap_p,
+                error_type=type(exc).__name__,
+                retry_summary={
+                    "attempts": int(actual_retry.get("attempts") or 1),
+                    "backoff_delays_sec": list(actual_retry.get("backoff_delays_sec") or []),
+                },
+                drive_root=drive_root,
+                work_root=work_root,
+                derived_drive_root=_derive_drive_root_from_registry_path(resolved_reg_path),
+            )
+            return {
+                **off,
+                "status": "OFFLINE",
+                "latest_intent": off.get("intent"),
+            }
+
+        hb = client._last_heartbeat or client.heartbeat()
+        latest = client._intent_ledger.find_latest()
+        return {
+            **hb,
+            "read_only": True,
+            "auto_resubmit_count": 0,
+            "worker_reachable": True,
+            "latest_intent": latest,
+            "retry_summary": {
+                "attempts": connect_retry["attempts"],
+                "backoff_delays_sec": connect_retry["backoff_delays_sec"],
+            },
+        }
+
 
 def _build_offline_resume_report(
     *,
     ledger_p: Path,
     cap_p: Path,
-    error_text: str,
+    error_type: str,
     retry_summary: dict[str, Any],
     project_id=None,
     character_id=None,
@@ -1778,24 +2379,39 @@ def _build_offline_resume_report(
     idempotency_key=None,
     drive_root=None,
     work_root=None,
+    derived_drive_root=None,
 ) -> dict[str, Any]:
-    """Produces a strictly read-only recovery report when Worker connection/handshake fails (A6)."""
+    """Produces a strictly read-only offline recovery report sharing the exact same drift checks as online mode (A6/P1-6)."""
     ledger = _LocalIntentLedger(ledger_p)
-    drv = Path(drive_root).expanduser().resolve() if drive_root else None
+    eff_drv = drive_root or derived_drive_root
+    drv = Path(eff_drv).expanduser().resolve() if eff_drv else None
     wrk = Path(work_root).expanduser().resolve() if work_root else None
+    req_proj = str(project_id).strip() if project_id else None
     req_mid = monster_id(monster_id_filter) if monster_id_filter else None
-    intent = ledger.find_latest(
-        intent_id=intent_id,
-        job_id=job_id,
-        idempotency_key=idempotency_key,
-        project_id=project_id,
-        character_id=character_id,
-        monster_id=req_mid,
-        run_id=run_id,
-        node_id=node_id,
-    )
+    req_cid = str(character_id).strip() if character_id else None
+    req_run = str(run_id).strip() if run_id else None
+    req_node = str(node_id).strip() if node_id else None
+    req_jid = str(job_id).strip() if job_id else None
+    req_iid = str(intent_id).strip() if intent_id else None
+    req_idem = str(idempotency_key).strip() if idempotency_key else None
+
+    if req_iid:
+        intent = ledger.find_by_id(req_iid)
+    else:
+        intent = ledger.find_latest(
+            job_id=req_jid,
+            idempotency_key=req_idem,
+            project_id=req_proj,
+            character_id=req_cid,
+            monster_id=req_mid,
+            run_id=req_run,
+            node_id=req_node,
+        )
+        if intent is None and req_jid:
+            intent = ledger.find_latest(job_id=req_jid)
+
     evidence_sources: list[dict[str, Any]] = [
-        {"source": "worker_connection", "ok": False, "error": error_text},
+        {"source": "worker_connection", "ok": False, "error_type": error_type},
     ]
     if intent is not None:
         evidence_sources.append({
@@ -1807,10 +2423,10 @@ def _build_offline_resume_report(
             "idempotency_key": intent.get("idempotency_key"),
             "input_fingerprint": intent.get("input_fingerprint"),
         })
-    target_jid = str(job_id or (intent or {}).get("job_id") or "").strip()
-    target_mid = req_mid or str((intent or {}).get("monster_id") or character_id or "").strip()
+    target_jid = str(req_jid or (intent or {}).get("job_id") or "").strip()
+    target_mid = req_mid or str((intent or {}).get("monster_id") or "").strip() or (req_cid if intent is None else "")
     target_jtype = str((intent or {}).get("job_type") or "").strip()
-    target_idem = str(idempotency_key or (intent or {}).get("idempotency_key") or "").strip()
+    target_idem = str(req_idem or (intent or {}).get("idempotency_key") or "").strip()
 
     disk_job: dict[str, Any] | None = None
     if target_jid and (drv or wrk):
@@ -1824,48 +2440,75 @@ def _build_offline_resume_report(
         if disk_job and disk_job.get("job_id"):
             target_jid = str(disk_job["job_id"]).strip()
 
+    # P1-6: Run the EXACT SAME consistency & drift validator offline as online!
+    drift_details = _evaluate_recovery_consistency(
+        intent=intent,
+        auth_job=disk_job,
+        req_project_id=req_proj,
+        req_character_id=req_cid,
+        req_monster_id=req_mid,
+        req_run_id=req_run,
+        req_node_id=req_node,
+        req_job_id=req_jid,
+        req_idempotency_key=req_idem,
+    )
+    mapping_drift = bool(drift_details)
+    warnings = [f"远端 Worker 不可达（已按分级退避尝试且未触发任何重提）：{error_type}"]
+    next_steps = [
+        "请检查 Colab 运行时连接与 Google Drive 产物，确认原作业状态后再由人工决定是否操作，严禁盲目重提。",
+    ]
+    if mapping_drift:
+        recovery_state = "mapping_drift_blocked"
+        warnings.append(
+            f"离线核实检测到角色/作业/幂等键/输入指纹映射漂移 ({'; '.join(drift_details)})："
+            "已阻断绑定并保持只读，禁止自动重跑或绕过人工审核。"
+        )
+        next_steps.insert(0, "离线映射漂移阻断：请核对角色映射、作业 ID 与本地意图账本，严禁自动重提或改绑。")
+    else:
+        recovery_state = "worker_unreachable"
+
+    safe_bound_jid = (intent.get("job_id") if mapping_drift and intent is not None else target_jid) or None
     return {
         "read_only": True,
         "auto_resubmit_count": 0,
-        "recovery_state": "worker_unreachable",
-        "recovered_via_idempotency": bool(disk_job and not (intent or {}).get("job_id")),
+        "recovery_state": recovery_state,
+        "recovered_via_idempotency": bool(disk_job and not mapping_drift and not (intent or {}).get("job_id")),
         "worker_reachable": False,
         "boot_mismatch": False,
         "expected_boot_id": (intent or {}).get("worker_boot_id"),
         "live_boot_id": None,
-        "mapping_drift": False,
-        "drift_details": [],
+        "mapping_drift": mapping_drift,
+        "drift_details": drift_details,
         "legacy_worker_degraded": False,
         "capability_cache_hit": False,
         "cached_missing_endpoints": [],
         "worker_capabilities": {},
         "binding": {
-            "project_id": project_id or (intent or {}).get("project_id"),
-            "character_id": character_id or (intent or {}).get("character_id") or target_mid or None,
-            "monster_id": target_mid or (disk_job or {}).get("monster_id") or None,
-            "run_id": run_id or (intent or {}).get("run_id"),
-            "node_id": node_id or (intent or {}).get("node_id"),
+            "project_id": req_proj or (intent or {}).get("project_id"),
+            "character_id": req_cid or (intent or {}).get("character_id") or target_mid or None,
+            "monster_id": target_mid or ((disk_job or {}).get("monster_id") if not mapping_drift else None) or None,
+            "run_id": req_run or (intent or {}).get("run_id"),
+            "node_id": req_node or (intent or {}).get("node_id"),
             "attempt_id": (intent or {}).get("attempt_id"),
-            "job_id": target_jid or None,
-            "worker_boot_id": (disk_job or intent or {}).get("worker_boot_id"),
+            "job_id": safe_bound_jid,
+            "worker_boot_id": ((disk_job or {}).get("worker_boot_id") if not mapping_drift else None) or (intent or {}).get("worker_boot_id"),
             "intent_id": (intent or {}).get("intent_id"),
             "idempotency_key": target_idem or None,
-            "input_fingerprint": (intent or {}).get("input_fingerprint") or (disk_job or {}).get("input_fingerprint"),
-            "payload_digest": (intent or {}).get("payload_digest") or (disk_job or {}).get("payload_digest"),
+            "input_fingerprint": (intent or {}).get("input_fingerprint") or ((disk_job or {}).get("input_fingerprint") if not mapping_drift else None),
+            "payload_digest": (intent or {}).get("payload_digest") or ((disk_job or {}).get("payload_digest") if not mapping_drift else None),
         },
         "intent": intent,
         "authoritative_job": disk_job,
         "progress": None,
+        "worker_summary": None,
         "heartbeat": None,
-        "job_status": (disk_job or {}).get("status"),
-        "stage": (disk_job or {}).get("stage"),
+        "job_status": (disk_job or {}).get("status") if (disk_job and not mapping_drift) else "unknown",
+        "stage": (disk_job or {}).get("stage") if (disk_job and not mapping_drift) else "unknown",
         "review_status": (disk_job or {}).get("review_status") or "not_required",
         "retry_summary": retry_summary,
         "evidence_sources": evidence_sources,
-        "warnings": [f"远端 Worker 不可达（已按分级退避尝试且未触发任何重提）：{error_text}"],
-        "next_steps": [
-            "请检查 Colab 运行时连接与 Google Drive 产物，确认原作业状态后再由人工决定是否操作，严禁盲目重提。",
-        ],
+        "warnings": warnings,
+        "next_steps": next_steps,
     }
 
 
@@ -2139,15 +2782,15 @@ def main(argv: list[str] | None = None):
             )
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
-        client = MonsterClient.from_registry(args.registry, args.output, intent_ledger_path=args.intent_ledger)
-        hb = client.heartbeat()
-        latest = client._intent_ledger.find_latest()
-        result = {
-            **hb,
-            "read_only": True,
-            "auto_resubmit_count": 0,
-            "latest_intent": latest,
-        }
+        result = MonsterClient.status_from_registry(
+            args.registry,
+            args.output,
+            intent_ledger_path=args.intent_ledger,
+            drive_root=args.drive_root,
+            work_root=args.work_root,
+            max_retries=args.max_retries,
+            backoff_base=args.backoff_base,
+        )
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
 

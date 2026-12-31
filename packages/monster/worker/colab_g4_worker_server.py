@@ -63,6 +63,7 @@ from task_progress import (
     dedupe_paths_preserve_order,
     get_gpu_telemetry_sampler,
     interpret_external_verifier_result,
+    iter_valid_jsonl_records,
     now_taipei_iso,
     now_taipei_str,
     read_json_detailed,
@@ -112,6 +113,8 @@ WORKER_CAPABILITIES: dict[str, Any] = {
     "queue_position_reporting": True,
     "incremental_jobs_index": True,
     "active_jobs_index": True,
+    "readonly_job_query": True,
+    "idempotency_readonly_lookup": True,
     "verified_shutdown": True,
     "throttled_progress_sync": True,
 }
@@ -119,6 +122,14 @@ WORKER_CAPABILITIES: dict[str, Any] = {
 
 class JobCancelledError(RuntimeError):
     """Raised inside worker execution when cooperative cancellation is confirmed."""
+
+
+class BootOwnershipLostError(RuntimeError):
+    """Raised when this Worker loses exclusive boot ownership before or during execution (P0-1)."""
+
+
+class IdempotencyUnverifiedError(RuntimeError):
+    """Raised when persisted job files are unreadable and idempotency cannot be safely confirmed (P1-4)."""
 
 
 class JobCancelContext:
@@ -269,6 +280,65 @@ def _extract_comfy_queue_items(queue_payload: Any) -> tuple[list[tuple[str, str 
     _collect(queue_payload.get("queue_running"), running)
     _collect(queue_payload.get("queue_pending"), pending)
     return running, pending
+
+
+def _check_comfy_prompts_stopped_readonly(
+    job_id: str,
+    *,
+    work_root: Path | None = None,
+    timeout: float = 2.0,
+) -> tuple[bool, str]:
+    """Passively verifies via GET /queue only (0 POST /interrupt) whether ComfyUI prompts have stopped (P0-2)."""
+    reg_path = _comfy_prompt_registry_path(job_id, work_root=work_root)
+    if not reg_path.exists():
+        return True, "no_external_comfy_prompts"
+    res = read_json_detailed(reg_path)
+    if res["state"] != "ok" or not isinstance(res["data"], dict):
+        return False, f"无法读取 ComfyUI prompt 登记文件 ({res.get('error')})"
+    prompts = res["data"].get("prompts")
+    if not isinstance(prompts, list) or not prompts:
+        return True, "no_external_comfy_prompts"
+    active_entries = [
+        p for p in prompts
+        if isinstance(p, dict)
+        and (str(p.get("prompt_id") or "").strip() or str(p.get("client_id") or "").strip())
+        and str(p.get("status") or "submitted").lower() not in ("completed", "cancelled", "failed")
+    ]
+    if not active_entries:
+        return True, "external_comfy_prompts_already_finished"
+
+    by_url: dict[str, list[dict[str, Any]]] = {}
+    for entry in active_entries:
+        url = str(entry.get("comfy_url") or COMFY_URL).rstrip("/")
+        by_url.setdefault(url, []).append(entry)
+
+    unresolved: list[str] = []
+    for base_url, entries in by_url.items():
+        try:
+            with urllib.request.urlopen(f"{base_url}/queue", timeout=timeout) as resp:
+                q_data = json.loads(resp.read().decode("utf-8"))
+            r_items, p_items = _extract_comfy_queue_items(q_data)
+            all_items = r_items + p_items
+            for e in entries:
+                e_pid = str(e.get("prompt_id") or "").strip()
+                e_cid = str(e.get("client_id") or "").strip()
+                observed = bool(e.get("observed_in_queue", False))
+                in_q = any((e_pid and pid == e_pid) or (e_cid and cid == e_cid) for pid, cid in all_items)
+                ambiguous = (not e_pid) and any(cid is None for _, cid in all_items)
+                if in_q or ambiguous:
+                    unresolved.append(f"{base_url}:{e_pid or e_cid or 'running'}")
+                elif not e_pid and not observed:
+                    unresolved.append(f"{base_url}:pending_submit({e_cid or 'unknown_client'})")
+                else:
+                    e["status"] = "cancelled"
+                    e["cancelled_verified_unix"] = time.time()
+        except Exception as exc:
+            unresolved.append(f"{base_url}:error({type(exc).__name__}:{exc})")
+
+    if unresolved:
+        return False, f"ComfyUI 外部任务仍在运行或未确认停止: {', '.join(unresolved)}"
+    atomic_write_json(reg_path, res["data"])
+    return True, "external_comfy_prompts_stopped_verified"
 
 
 def _cancel_and_verify_comfy_prompts(
@@ -604,10 +674,11 @@ class ColabLifecycleGuard:
             prev_accepting = self.accepting_jobs
             self.accepting_jobs = False
             with ASYNC_JOB_LOCK:
-                for jid in list(ACTIVE_JOB_IDS):
+                for jid in list(ACTIVE_JOB_IDS | _ADMITTING_JOB_IDS):
                     rec = ASYNC_JOBS.get(jid)
                     if rec is None:
                         ACTIVE_JOB_IDS.discard(jid)
+                        _ADMITTING_JOB_IDS.discard(jid)
                         continue
                     if exclude_job_id and jid == exclude_job_id:
                         continue
@@ -1166,6 +1237,7 @@ def write_task_progress(
 
 ASYNC_JOB_LOCK = threading.Lock()
 ACTIVE_JOB_IDS: set[str] = set()
+_ADMITTING_JOB_IDS: set[str] = set()
 _MEM_IDEMPOTENCY_INDEX: dict[str, str] = {}
 ASYNC_CANCEL_CTXS: dict[str, JobCancelContext] = {}
 _INFLIGHT_IDEMPOTENCY: dict[str, threading.Event] = {}
@@ -1176,11 +1248,21 @@ def _idempotency_composite_key(job_type: str, monster_id: str, idempotency_key: 
 
 
 def _sync_job_indexes_unlocked(job_id: str, rec: dict[str, Any] | None) -> None:
-    """Maintains O(1) in-memory ACTIVE_JOB_IDS and _MEM_IDEMPOTENCY_INDEX (call under ASYNC_JOB_LOCK)."""
+    """Maintains O(1) in-memory ACTIVE_JOB_IDS and _MEM_IDEMPOTENCY_INDEX (call under ASYNC_JOB_LOCK).
+
+    Pending unpersisted placeholders (`_admitting=True`) are NEVER published to ACTIVE_JOB_IDS or
+    _MEM_IDEMPOTENCY_INDEX until Step 3 persistence succeeds (P1-3).
+    """
     jid = str(job_id).strip()
     if not jid or not isinstance(rec, dict):
         ACTIVE_JOB_IDS.discard(jid)
+        _ADMITTING_JOB_IDS.discard(jid)
         return
+    if rec.get("_admitting"):
+        _ADMITTING_JOB_IDS.add(jid)
+        ACTIVE_JOB_IDS.discard(jid)
+        return
+    _ADMITTING_JOB_IDS.discard(jid)
     if str(rec.get("status") or "").strip() in ACTIVE_STATUSES:
         ACTIVE_JOB_IDS.add(jid)
     else:
@@ -1234,6 +1316,7 @@ class _TrackedJobsDict(dict):
     def clear(self) -> None:
         super().clear()
         ACTIVE_JOB_IDS.clear()
+        _ADMITTING_JOB_IDS.clear()
         _MEM_IDEMPOTENCY_INDEX.clear()
         if "SCHEDULER" in globals():
             SCHEDULER.prune_stale_tickets()
@@ -1253,7 +1336,17 @@ _ORDERED_WRITER_STARTED = False
 class _QueueTicket:
     """Single queued execution ticket shared by both async and sync GPU jobs."""
 
-    __slots__ = ("job_id", "job_type", "is_gpu", "mode", "cancel_ctx", "revoked", "grant_event", "done_event")
+    __slots__ = (
+        "job_id",
+        "job_type",
+        "is_gpu",
+        "mode",
+        "cancel_ctx",
+        "revoked",
+        "fenced_reason",
+        "grant_event",
+        "done_event",
+    )
 
     def __init__(self, job_id: str, job_type: str, *, is_gpu: bool, mode: str, cancel_ctx: JobCancelContext) -> None:
         self.job_id = job_id
@@ -1262,12 +1355,13 @@ class _QueueTicket:
         self.mode = mode  # "async" or "sync"
         self.cancel_ctx = cancel_ctx
         self.revoked = False
+        self.fenced_reason: str | None = None
         self.grant_event = threading.Event()
         self.done_event = threading.Event()
 
 
 class _SingleWorkerScheduler:
-    """Single-scheduler bounded queue with strict GPU concurrency 1 for unified sync/async admission (A5)."""
+    """Single-scheduler bounded queue with strict GPU concurrency 1, lease fencing, and external GPU holds (A5/P0-1/P0-2)."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -1280,17 +1374,106 @@ class _SingleWorkerScheduler:
         self._tickets: dict[str, _QueueTicket] = {}
         self._gpu_running_job_id: str | None = None
         self._nongpu_running_job_id: str | None = None
+        self._external_gpu_hold_jobs: set[str] = set()
         self._gpu_thread: threading.Thread | None = None
         self._nongpu_thread: threading.Thread | None = None
         self.spawned_thread_count: int = 0
 
     def _is_ticket_live_unlocked(self, ticket: _QueueTicket) -> bool:
-        if ticket.revoked or ticket.cancel_ctx.is_cancelled():
+        if ticket.revoked or ticket.fenced_reason or ticket.cancel_ctx.is_cancelled():
             return False
         rec = ASYNC_JOBS.get(ticket.job_id)
         if rec is None:
             return False
         return str(rec.get("status") or "") == "queued"
+
+    def _prune_external_holds_unlocked(self) -> None:
+        for jid in list(self._external_gpu_hold_jobs):
+            rec = ASYNC_JOBS.get(jid)
+            if rec is None:
+                self._external_gpu_hold_jobs.discard(jid)
+                continue
+            if str(rec.get("status") or "") != "cancelling" or rec.get("cancel_ack") != "cancel_unverified_external_service":
+                self._external_gpu_hold_jobs.discard(jid)
+
+    def hold_gpu_for_unverified_external(self, job_id: str) -> None:
+        """Keeps the GPU execution slot occupied while an independent ComfyUI prompt is still unverified (P0-2)."""
+        jid = str(job_id).strip()
+        if not jid:
+            return
+        with self._lock:
+            self._external_gpu_hold_jobs.add(jid)
+            self._gpu_cond.notify_all()
+
+    def release_external_gpu_hold(self, job_id: str) -> None:
+        """Releases the external GPU slot hold once ComfyUI cancellation is verified and wakes next queued GPU job (P0-2)."""
+        jid = str(job_id).strip()
+        if not jid:
+            return
+        with self._lock:
+            self._external_gpu_hold_jobs.discard(jid)
+            self._gpu_cond.notify_all()
+
+    def revoke_all_on_ownership_lost(self, reason: str) -> list[str]:
+        """Immediately revokes all queued/reserved tickets & wakes sync waiters upon losing exclusive boot lease (P0-1)."""
+        revoked_ids: list[str] = []
+        with self._lock:
+            all_tickets: list[_QueueTicket] = []
+            while self._gpu_queue:
+                all_tickets.append(self._gpu_queue.popleft())
+            while self._nongpu_queue:
+                all_tickets.append(self._nongpu_queue.popleft())
+            for rmap in (self._reserved_gpu, self._reserved_nongpu):
+                while rmap:
+                    _, tk = rmap.popitem()
+                    all_tickets.append(tk)
+            for jid, tk in list(self._tickets.items()):
+                if tk.mode == "sync" and tk not in all_tickets:
+                    # Also wake any sync ticket currently waiting for grant_event (already popped or queued).
+                    rec = ASYNC_JOBS.get(jid)
+                    if rec is not None and str(rec.get("status") or "") == "queued":
+                        all_tickets.append(tk)
+            for tk in all_tickets:
+                tk.revoked = True
+                tk.fenced_reason = reason
+                tk.grant_event.set()
+                tk.done_event.set()
+                if self._tickets.get(tk.job_id) is tk:
+                    self._tickets.pop(tk.job_id, None)
+                if tk.job_id not in revoked_ids:
+                    revoked_ids.append(tk.job_id)
+            self._gpu_cond.notify_all()
+            self._nongpu_cond.notify_all()
+
+        # Mark all revoked unstarted jobs locally as failed/boot_ownership_lost (ZERO Drive writes!).
+        local_copies: list[dict[str, Any]] = []
+        now = time.time()
+        with ASYNC_JOB_LOCK:
+            for jid in revoked_ids:
+                rec = ASYNC_JOBS.get(jid)
+                if rec is None or rec.get("status") != "queued":
+                    continue
+                _bump_job_seq(rec)
+                rec["status"] = "failed"
+                rec["interrupted"] = True
+                rec["failure_code"] = "boot_ownership_lost"
+                rec["error"] = (
+                    f"Worker 实例已丧失独占租约 ({reason})，未启动的排队任务已本地中止且禁止写入共享 Drive。"
+                )
+                rec["detail"] = "实例失权，排队任务已本地中止（未执行流水线）"
+                rec["eta_str"] = "已失权中止"
+                rec.pop("queue_position", None)
+                rec.pop("_admitting", None)
+                rec["finished_at"] = now_taipei_iso()
+                rec["finished_unix"] = now
+                rec["updated_at"] = now_taipei_str()
+                rec["updated_unix"] = now
+                _sync_job_indexes_unlocked(jid, rec)
+                ASYNC_CANCEL_CTXS.pop(jid, None)
+                local_copies.append(dict(rec))
+        for copy_rec in local_copies:
+            _persist_job_record(copy_rec)
+        return revoked_ids
 
     def _prune_queue_unlocked(self, q: deque[_QueueTicket]) -> None:
         kept: deque[_QueueTicket] = deque()
@@ -1310,6 +1493,7 @@ class _SingleWorkerScheduler:
         with self._lock:
             self._prune_queue_unlocked(self._gpu_queue)
             self._prune_queue_unlocked(self._nongpu_queue)
+            self._prune_external_holds_unlocked()
             for rmap in (self._reserved_gpu, self._reserved_nongpu):
                 for jid in list(rmap.keys()):
                     if jid not in ASYNC_JOBS:
@@ -1453,24 +1637,44 @@ class _SingleWorkerScheduler:
             return True
 
     def wait_for_sync_gpu_slot(self, job_id: str, cancel_ctx: JobCancelContext | None = None, poll_interval: float = 0.02) -> None:
-        """Blocks a sync GPU caller until the single GPU scheduler grants it the slot, supporting instant cancel."""
+        """Blocks a sync GPU caller until the single GPU scheduler grants it the slot, enforcing cancel & lease ownership (P0-1)."""
         with self._lock:
             tk = self._tickets.get(job_id)
         if tk is None:
+            own_state, own_reason = _check_live_boot_ownership_detailed()
+            if own_state == "fenced":
+                raise BootOwnershipLostError(f"同步作业失权中止: {own_reason}")
             return
         while True:
+            if tk.fenced_reason or not GUARD.exclusive_boot:
+                self.release_sync_gpu_slot(job_id)
+                raise BootOwnershipLostError(f"同步作业在排队等待 GPU 期间丧失实例独占权: {tk.fenced_reason or 'non_exclusive'}")
             if tk.revoked or (cancel_ctx is not None and cancel_ctx.is_cancelled()):
                 self.release_sync_gpu_slot(job_id)
                 raise JobCancelledError("同步作业在排队等待 GPU 期间已确认取消")
             with ASYNC_JOB_LOCK:
                 rec = ASYNC_JOBS.get(job_id)
+                if rec is not None and rec.get("failure_code") == "boot_ownership_lost":
+                    self.release_sync_gpu_slot(job_id)
+                    raise BootOwnershipLostError(str(rec.get("error") or "同步作业因实例失权已中止"))
                 if rec is not None and (rec.get("status") == "cancelled" or rec.get("cancel_requested")):
                     self.release_sync_gpu_slot(job_id)
                     raise JobCancelledError(str(rec.get("cancel_note") or "同步作业在排队等待 GPU 期间已确认取消"))
             if tk.grant_event.wait(timeout=poll_interval):
+                if tk.fenced_reason or not GUARD.exclusive_boot:
+                    self.release_sync_gpu_slot(job_id)
+                    raise BootOwnershipLostError(f"同步作业获槽时已丧失实例独占权: {tk.fenced_reason or 'non_exclusive'}")
                 if tk.revoked or (cancel_ctx is not None and cancel_ctx.is_cancelled()):
                     self.release_sync_gpu_slot(job_id)
                     raise JobCancelledError("同步作业在排队等待 GPU 期间已确认取消")
+                own_state, own_reason = _check_live_boot_ownership_detailed()
+                if own_state == "fenced":
+                    self.release_sync_gpu_slot(job_id)
+                    raise BootOwnershipLostError(f"同步作业获槽复核失权中止: {own_reason}")
+                if own_state == "unverified":
+                    # Pause until registry readability is restored or fenced.
+                    time.sleep(poll_interval)
+                    continue
                 return
 
     def release_sync_gpu_slot(self, job_id: str) -> None:
@@ -1504,6 +1708,7 @@ class _SingleWorkerScheduler:
         with self._lock:
             self._prune_queue_unlocked(self._gpu_queue)
             self._prune_queue_unlocked(self._nongpu_queue)
+            self._prune_external_holds_unlocked()
             gpu_depth = len(self._gpu_queue)
             nongpu_depth = len(self._nongpu_queue)
             return {
@@ -1513,27 +1718,70 @@ class _SingleWorkerScheduler:
                 "gpu_queue_depth": gpu_depth,
                 "non_gpu_queue_depth": nongpu_depth,
                 "gpu_running_job_id": self._gpu_running_job_id,
+                "external_gpu_hold_job_ids": sorted(self._external_gpu_hold_jobs),
                 "queued_gpu_job_ids": [tk.job_id for tk in self._gpu_queue],
                 "scheduler_threads_spawned": self.spawned_thread_count,
             }
 
     def _gpu_dispatch_loop(self) -> None:
         while True:
+            held_to_probe: list[str] = []
+            ticket: _QueueTicket | None = None
             with self._lock:
                 while True:
                     self._prune_queue_unlocked(self._gpu_queue)
+                    self._prune_external_holds_unlocked()
+                    if self._external_gpu_hold_jobs:
+                        # P0-2: Keep GPU slot occupied while ComfyUI external prompts remain unverified;
+                        # release lock while waiting so queued cancellations and queries stay instant.
+                        # Only probe passively when a queued GPU job is waiting to run so an idle hold
+                        # does not busy-poll ComfyUI or race with teardown after explicit poll confirmation.
+                        if self._gpu_queue:
+                            held_to_probe = sorted(self._external_gpu_hold_jobs)
+                            self._gpu_cond.wait(timeout=0.08)
+                            break
+                        self._gpu_cond.wait(timeout=0.5)
+                        continue
                     if self._gpu_queue:
-                        ticket = self._gpu_queue.popleft()
-                        self._gpu_running_job_id = ticket.job_id
+                        ticket = self._gpu_queue[0]
                         break
                     self._gpu_cond.wait(timeout=0.5)
+
+            if held_to_probe:
+                for held_jid in held_to_probe:
+                    try:
+                        _reverify_unverified_external_cancel_passive(held_jid)
+                    except Exception:
+                        pass
+                continue
+
+            if ticket is None:
+                continue
+
+            # P0-1: Check live boot ownership BEFORE popping/starting any queued paid GPU job!
+            own_state, own_reason = _check_live_boot_ownership_detailed()
+            if own_state == "fenced":
+                self.revoke_all_on_ownership_lost(own_reason or "scheduler_dispatch_fenced")
+                continue
+            if own_state == "unverified":
+                time.sleep(0.05)
+                continue
+
+            with self._lock:
+                self._prune_queue_unlocked(self._gpu_queue)
+                self._prune_external_holds_unlocked()
+                if self._external_gpu_hold_jobs or not self._gpu_queue or self._gpu_queue[0] is not ticket:
+                    continue
+                ticket = self._gpu_queue.popleft()
+                self._gpu_running_job_id = ticket.job_id
+
             try:
-                if ticket.revoked or ticket.cancel_ctx.is_cancelled():
+                if ticket.revoked or ticket.fenced_reason or ticket.cancel_ctx.is_cancelled():
                     continue
                 if ticket.mode == "sync":
                     ticket.grant_event.set()
-                    while not ticket.done_event.wait(timeout=0.1):
-                        if ticket.revoked:
+                    while not ticket.done_event.wait(timeout=0.05):
+                        if ticket.revoked or ticket.fenced_reason:
                             break
                 else:
                     _execute_async_job(ticket.job_id, from_scheduler=True)
@@ -1549,16 +1797,31 @@ class _SingleWorkerScheduler:
 
     def _nongpu_dispatch_loop(self) -> None:
         while True:
+            ticket: _QueueTicket | None = None
             with self._lock:
                 while True:
                     self._prune_queue_unlocked(self._nongpu_queue)
                     if self._nongpu_queue:
-                        ticket = self._nongpu_queue.popleft()
-                        self._nongpu_running_job_id = ticket.job_id
+                        ticket = self._nongpu_queue[0]
                         break
                     self._nongpu_cond.wait(timeout=0.5)
+            if ticket is None:
+                continue
+            own_state, own_reason = _check_live_boot_ownership_detailed()
+            if own_state == "fenced":
+                self.revoke_all_on_ownership_lost(own_reason or "nongpu_dispatch_fenced")
+                continue
+            if own_state == "unverified":
+                time.sleep(0.05)
+                continue
+            with self._lock:
+                self._prune_queue_unlocked(self._nongpu_queue)
+                if not self._nongpu_queue or self._nongpu_queue[0] is not ticket:
+                    continue
+                ticket = self._nongpu_queue.popleft()
+                self._nongpu_running_job_id = ticket.job_id
             try:
-                if ticket.revoked or ticket.cancel_ctx.is_cancelled():
+                if ticket.revoked or ticket.fenced_reason or ticket.cancel_ctx.is_cancelled():
                     continue
                 _execute_async_job(ticket.job_id, from_scheduler=True)
             except Exception:
@@ -1994,6 +2257,8 @@ class _JobIndexStore:
         self._last_compact_unix: float = 0.0
         self._index_present: bool = False
         self._index_corrupt: bool = False
+        self._index_incomplete: bool = False
+        self._unverified_job_ids: set[str] = set()
         self.full_index_write_count: int = 0
         self.delta_append_count: int = 0
         self.compaction_count: int = 0
@@ -2144,28 +2409,19 @@ class _JobIndexStore:
             else:
                 self._last_compact_unix = time.time()
 
-            # Replay incremental delta logs from both local and Drive in order.
+            # Replay incremental delta logs from both local and Drive in binary line-by-line mode (P1-4).
+            # Trailing truncated JSON or split multi-byte UTF-8 lines NEVER discard earlier valid records!
             delta_lines_total = 0
             for dpath in dedupe_paths_preserve_order(_jobs_index_delta_paths(w, d)):
-                if not dpath.is_file():
+                valid_evts, had_bad, existed = iter_valid_jsonl_records(dpath)
+                if not existed:
                     continue
-                try:
-                    raw_lines = dpath.read_text(encoding="utf-8").splitlines()
-                except Exception:
-                    continue
-                if raw_lines:
+                if valid_evts:
                     self._index_present = True
-                for line in raw_lines:
-                    s = line.strip()
-                    if not s:
-                        continue
-                    try:
-                        evt = json.loads(s)
-                    except Exception:
-                        self._index_corrupt = True
-                        continue
-                    if not isinstance(evt, dict):
-                        continue
+                if had_bad:
+                    self._index_corrupt = True
+                    self._index_incomplete = True
+                for evt in valid_evts:
                     jid = str(evt.get("job_id") or "").strip()
                     summary = evt.get("summary")
                     if jid and isinstance(summary, dict):
@@ -2179,6 +2435,26 @@ class _JobIndexStore:
             self._delta_count = delta_lines_total
             self._rebuild_recent_unlocked()
             self._sig = self._compute_sig(w, d)
+
+    def mark_unverified_startup(self, unverified_ids: list[str]) -> None:
+        with self._lock:
+            self._unverified_job_ids.update(str(j).strip() for j in unverified_ids if str(j).strip())
+            if self._unverified_job_ids:
+                self._index_incomplete = True
+
+    def clear_unverified_startup(self) -> None:
+        with self._lock:
+            self._unverified_job_ids.clear()
+            self._index_incomplete = False
+
+    def get_unverified_job_ids(self) -> list[str]:
+        with self._lock:
+            return sorted(self._unverified_job_ids)
+
+    def is_incomplete(self, work_root: Path | None = None, drive_root: Path | None = None) -> bool:
+        self.ensure_hydrated(work_root=work_root, drive_root=drive_root)
+        with self._lock:
+            return bool(self._index_incomplete or self._unverified_job_ids)
 
     def get_snapshot_dict(self, work_root: Path | None = None, drive_root: Path | None = None) -> dict[str, Any]:
         self.ensure_hydrated(work_root=work_root, drive_root=drive_root)
@@ -2504,23 +2780,27 @@ def _persist_job_record(
         drive_allowed = _verify_boot_ownership_before_shared_write(drive_root=d_root)
         job_drive_ok = bool(write_fn(drive_job_path, snap)) if drive_allowed else False
 
-        index_local_ok, index_drive_ok, index_compacted = _INDEX_STORE.record_incremental_update(
-            snap,
-            work_root=w_root,
-            drive_root=d_root,
-            write_fn=write_fn,
-            job_local_ok=job_local_ok,
-            job_drive_ok=job_drive_ok,
-            drive_allowed=drive_allowed,
-        )
-
         local_ok = job_local_ok
         drive_ok = job_drive_ok
         ok = local_ok or drive_ok
         if ok:
+            index_local_ok, index_drive_ok, index_compacted = _INDEX_STORE.record_incremental_update(
+                snap,
+                work_root=w_root,
+                drive_root=d_root,
+                write_fn=write_fn,
+                job_local_ok=job_local_ok,
+                job_drive_ok=job_drive_ok,
+                drive_allowed=drive_allowed,
+            )
             prev_att, prev_seq, prev_term = _PERSIST_HIGH_WATER.get(jid, (0, 0, False))
             if attempt > prev_att or seq >= prev_seq or is_term:
                 _PERSIST_HIGH_WATER[jid] = (max(attempt, prev_att), max(seq, prev_seq), prev_term or is_term)
+        else:
+            # P1-3: Never publish a double-write-failed job record to _INDEX_STORE!
+            index_local_ok = False
+            index_drive_ok = False
+            index_compacted = False
 
     pending_sync: list[str] = []
     warnings: list[str] = []
@@ -2567,7 +2847,7 @@ def _persist_job_record(
     }
 
 
-_BOOT_LEASE_LOCK = threading.Lock()
+_BOOT_LEASE_LOCK = threading.RLock()
 _BOOT_LEASE_STOP_EV: threading.Event | None = None
 _BOOT_LEASE_THREAD: threading.Thread | None = None
 
@@ -2581,7 +2861,7 @@ def _resolve_registry_path(drive_root: Path | None = None, registry_path: Path |
 
 
 def _mark_boot_ownership_lost(reason: str) -> None:
-    """Fences this Worker boot immediately upon losing endpoint_registry ownership (Q2 P0 #3)."""
+    """Fences this Worker boot immediately upon losing endpoint_registry ownership & revokes unstarted queue tickets (Q2/P0-1)."""
     with GUARD._state_lock:
         GUARD.exclusive_boot = False
         GUARD.accepting_jobs = False
@@ -2590,6 +2870,64 @@ def _mark_boot_ownership_lost(reason: str) -> None:
     with _BOOT_LEASE_LOCK:
         if _BOOT_LEASE_STOP_EV is not None:
             _BOOT_LEASE_STOP_EV.set()
+    try:
+        SCHEDULER.revoke_all_on_ownership_lost(reason)
+    except Exception:
+        pass
+
+
+def _check_live_boot_ownership_detailed(
+    *,
+    drive_root: Path | None = None,
+    registry_path: Path | None = None,
+) -> tuple[str, str | None]:
+    """Unified live ownership gate distinguishing ('owned', None), ('unverified', err), and ('fenced', reason) (P0-1)."""
+    if not GUARD.exclusive_boot:
+        return "fenced", "guard_exclusive_boot_false"
+    reg_p = _resolve_registry_path(drive_root=drive_root, registry_path=registry_path)
+    res = read_json_detailed(reg_p)
+    if res["state"] == "missing":
+        return "owned", None
+    if res["state"] in ("unreadable", "corrupt"):
+        return "unverified", f"registry_{res['state']}:{res.get('error')}"
+    if res["state"] == "ok" and isinstance(res["data"], dict):
+        is_live, reason = _is_other_boot_registry_live(res["data"])
+        if is_live:
+            _mark_boot_ownership_lost(f"live_ownership_check_fenced_by:{reason}")
+            return "fenced", reason
+        reg_status = str(res["data"].get("status") or "").upper()
+        reg_boot = str(res["data"].get("worker_boot_id") or "").strip()
+        if reg_boot and reg_boot != WORKER_BOOT_ID and reg_status == "ONLINE":
+            _mark_boot_ownership_lost(f"live_ownership_other_online_boot:{reg_boot}")
+            return "fenced", f"other_online_boot:{reg_boot}"
+    return "owned", None
+
+
+def _abort_job_on_ownership_lost_local_only(job_id: str, reason: str) -> None:
+    """Marks a job failed/boot_ownership_lost locally ONLY (never writes Drive) when fencing strikes before execution (P0-1)."""
+    now = time.time()
+    snap_copy: dict[str, Any] | None = None
+    with ASYNC_JOB_LOCK:
+        rec = ASYNC_JOBS.get(job_id)
+        ASYNC_CANCEL_CTXS.pop(job_id, None)
+        if rec is not None and rec.get("status") not in TERMINAL_STATUSES:
+            _bump_job_seq(rec)
+            rec["status"] = "failed"
+            rec["interrupted"] = True
+            rec["failure_code"] = "boot_ownership_lost"
+            rec["error"] = f"Worker 实例已丧失独占租约 ({reason})，已中止执行并禁止写入共享 Drive。"
+            rec["detail"] = "实例失权，任务已本地中止（未执行流水线）"
+            rec["eta_str"] = "已失权中止"
+            rec.pop("queue_position", None)
+            rec.pop("_admitting", None)
+            rec["finished_at"] = now_taipei_iso()
+            rec["finished_unix"] = now
+            rec["updated_at"] = now_taipei_str()
+            rec["updated_unix"] = now
+            _sync_job_indexes_unlocked(job_id, rec)
+            snap_copy = dict(rec)
+    if snap_copy is not None:
+        _persist_job_record(snap_copy)
 
 
 def _is_other_boot_registry_live(
@@ -2644,27 +2982,28 @@ def _renew_boot_lease(
     registry_path: Path | None = None,
 ) -> bool:
     """Refreshes the renewable boot lease timestamp ONLY when this boot owns exclusivity; fences on loss (Q2 P0 #3)."""
-    if not GUARD.exclusive_boot:
-        return False
-    reg_p = _resolve_registry_path(drive_root=drive_root, registry_path=registry_path)
-    res = read_json_detailed(reg_p)
-    if res["state"] != "ok" or not isinstance(res["data"], dict):
-        return False
-    reg = dict(res["data"])
-    reg_status = str(reg.get("status") or "").upper()
-    reg_boot = str(reg.get("worker_boot_id") or "").strip()
-    if reg_boot and reg_boot != WORKER_BOOT_ID:
-        is_live, reason = _is_other_boot_registry_live(reg)
-        if is_live or reg_status == "ONLINE":
-            _mark_boot_ownership_lost(f"lease_renew_saw_other_boot:{reason or reg_boot}")
-        return False
-    if reg_status != "ONLINE" or not GUARD.accepting_jobs:
-        return False
-    now = time.time()
-    reg["last_heartbeat_unix"] = now
-    reg["lease_expires_unix"] = now + BOOT_LEASE_TTL_SEC
-    reg["updated_at"] = now_taipei_str()
-    return bool(atomic_write_json(reg_p, reg))
+    with _BOOT_LEASE_LOCK:
+        if not GUARD.exclusive_boot:
+            return False
+        reg_p = _resolve_registry_path(drive_root=drive_root, registry_path=registry_path)
+        res = read_json_detailed(reg_p)
+        if res["state"] != "ok" or not isinstance(res["data"], dict):
+            return False
+        reg = dict(res["data"])
+        reg_status = str(reg.get("status") or "").upper()
+        reg_boot = str(reg.get("worker_boot_id") or "").strip()
+        if reg_boot and reg_boot != WORKER_BOOT_ID:
+            is_live, reason = _is_other_boot_registry_live(reg)
+            if is_live or reg_status == "ONLINE":
+                _mark_boot_ownership_lost(f"lease_renew_saw_other_boot:{reason or reg_boot}")
+            return False
+        if reg_status != "ONLINE" or not GUARD.accepting_jobs:
+            return False
+        now = time.time()
+        reg["last_heartbeat_unix"] = now
+        reg["lease_expires_unix"] = now + BOOT_LEASE_TTL_SEC
+        reg["updated_at"] = now_taipei_str()
+        return bool(atomic_write_json(reg_p, reg))
 
 
 def stop_boot_lease_renewer() -> None:
@@ -2896,8 +3235,33 @@ def _load_persisted_job(job_id: str, *, reconcile_stale: bool = True) -> dict[st
     return best
 
 
+def _is_summary_newer(candidate: dict[str, Any], baseline: dict[str, Any]) -> bool:
+    """Monotonic dominance predicate ensuring concurrent terminal/higher-seq updates never regress during rebuild (P1-4)."""
+    b_att = _safe_int(baseline.get("attempt"), 1)
+    b_seq = _safe_int(baseline.get("seq"), 0)
+    b_term = str(baseline.get("status") or "") in TERMINAL_STATUSES
+    b_ts = _safe_float(baseline.get("updated_unix"), 0.0)
+    c_att = _safe_int(candidate.get("attempt"), 1)
+    c_seq = _safe_int(candidate.get("seq"), 0)
+    c_term = str(candidate.get("status") or "") in TERMINAL_STATUSES
+    c_ts = _safe_float(candidate.get("updated_unix"), 0.0)
+    if c_att != b_att:
+        return c_att > b_att
+    if c_term != b_term:
+        return c_term
+    if c_seq != b_seq and c_seq > 0 and b_seq > 0:
+        return c_seq > b_seq
+    return c_ts > b_ts
+
+
 def rebuild_jobs_index() -> dict[str, Any]:
-    """Rebuilds jobs_index.json purely from authoritative individual job files across WORK and Drive (Q2)."""
+    """Rebuilds jobs_index.json from authoritative job files, serialized with incremental persistence (Q2/P1-4).
+
+    Phase 1 scans job files outside `_ORDERED_PERSIST_LOCK`; Phase 2 acquires `_ORDERED_PERSIST_LOCK`,
+    replays any concurrent delta JSONL and in-memory updates accumulated during the scan so newer
+    terminal transitions can NEVER be overwritten back to running, writes compacted snapshots, and
+    truncates delta logs only after the merged snapshot succeeds under the same lock.
+    """
     job_ids: set[str] = set()
     corrupt_files: list[str] = []
     unreadable_files: list[str] = []
@@ -2919,14 +3283,16 @@ def rebuild_jobs_index() -> dict[str, Any]:
     rebuilt_jobs: dict[str, Any] = {}
     rebuilt_idem: dict[str, str] = {}
     rebuilt_fps: dict[str, dict[str, Any]] = {}
-    rebuilt_active: list[str] = []
     quarantined: list[str] = []
     corrupt_jobs: list[str] = []
+    unreadable_jobs: list[str] = []
     for jid in sorted(job_ids):
         try:
             det = _read_job_copies_detailed(jid)
             if det["corrupt_sides"]:
                 corrupt_jobs.append(jid)
+            if det["any_unreadable"]:
+                unreadable_jobs.append(jid)
             sel = select_authoritative_job_record([det["local"], det["drive"]], job_id=jid)
             rec = sel["record"]
             if rec is None:
@@ -2936,8 +3302,6 @@ def rebuild_jobs_index() -> dict[str, Any]:
             snap = _snapshot_async_job(rec)
             summary = _job_summary_from_snap(snap)
             rebuilt_jobs[jid] = summary
-            if snap["status"] in ACTIVE_STATUSES:
-                rebuilt_active.append(jid)
             if snap.get("idempotency_key"):
                 comp = _idempotency_composite_key(snap["job_type"], snap["monster_id"], str(snap["idempotency_key"]))
                 rebuilt_idem[comp] = jid
@@ -2952,41 +3316,90 @@ def rebuild_jobs_index() -> dict[str, Any]:
             corrupt_jobs.append(jid)
             corrupt_files.append(f"{jid}:{type(exc).__name__}:{exc}")
 
-    now = time.time()
-    idx = {
-        "schema_version": PROGRESS_SCHEMA_VERSION,
-        "jobs": rebuilt_jobs,
-        "idempotency": rebuilt_idem,
-        "fingerprints": rebuilt_fps,
-        "active_job_ids": sorted(rebuilt_active),
-        "updated_unix": now,
-        "updated_at": now_taipei_str(),
-        "rebuilt_from_job_files": True,
-    }
-    active_idx = {
-        "schema_version": PROGRESS_SCHEMA_VERSION,
-        "worker_boot_id": WORKER_BOOT_ID,
-        "active_job_ids": sorted(rebuilt_active),
-        "active_jobs": {aj: rebuilt_jobs[aj] for aj in sorted(rebuilt_active) if aj in rebuilt_jobs},
-        "updated_unix": now,
-        "updated_at": now_taipei_str(),
-    }
-    local_idx_path, drive_idx_path = _jobs_index_paths()
-    local_active_path, drive_active_path = _active_jobs_index_paths()
-    drive_allowed = _verify_boot_ownership_before_shared_write()
-    local_ok = bool(atomic_write_json(local_idx_path, idx))
-    drive_ok = bool(atomic_write_json(drive_idx_path, idx)) if drive_allowed else False
-    if local_ok:
-        atomic_write_json(local_active_path, active_idx)
-    if drive_ok:
-        atomic_write_json(drive_active_path, active_idx)
-    _INDEX_STORE.replace_from_rebuild(
-        idx,
-        work_root=WORK_ROOT,
-        drive_root=DRIVE_ROOT,
-        local_ok=local_ok,
-        drive_ok=drive_ok,
-    )
+    def _merge_newer(jid: str, cand: dict[str, Any], comp_key: str | None = None, fp_meta: dict[str, Any] | None = None) -> None:
+        existing = rebuilt_jobs.get(jid)
+        if existing is None or _is_summary_newer(cand, existing):
+            rebuilt_jobs[jid] = dict(cand)
+            c_key = comp_key
+            if not c_key and cand.get("idempotency_key"):
+                c_key = _idempotency_composite_key(
+                    str(cand.get("job_type") or ""),
+                    str(cand.get("monster_id") or ""),
+                    str(cand.get("idempotency_key") or ""),
+                )
+            if c_key:
+                rebuilt_idem[c_key] = jid
+                rebuilt_fps[c_key] = fp_meta if isinstance(fp_meta, dict) else {
+                    "job_id": jid,
+                    "input_fingerprint": cand.get("input_fingerprint"),
+                    "payload_digest": cand.get("payload_digest"),
+                    "protocol_version": cand.get("protocol_version", PROTOCOL_VERSION),
+                    "task_version": cand.get("task_version", JOB_TASK_VERSION),
+                }
+
+    # Phase 2: Under _ORDERED_PERSIST_LOCK, replay concurrent deltas + in-memory updates, write, and truncate safely!
+    with _ORDERED_PERSIST_LOCK:
+        for dpath in dedupe_paths_preserve_order(_jobs_index_delta_paths(WORK_ROOT, DRIVE_ROOT)):
+            evts, _, _ = iter_valid_jsonl_records(dpath)
+            for evt in evts:
+                e_jid = str(evt.get("job_id") or "").strip()
+                e_sum = evt.get("summary")
+                if e_jid and isinstance(e_sum, dict):
+                    _merge_newer(
+                        e_jid,
+                        e_sum,
+                        comp_key=str(evt.get("comp_key") or "").strip() or None,
+                        fp_meta=evt.get("fingerprint") if isinstance(evt.get("fingerprint"), dict) else None,
+                    )
+        with ASYNC_JOB_LOCK:
+            for m_jid, m_rec in list(ASYNC_JOBS.items()):
+                if m_rec.get("_admitting"):
+                    continue
+                m_snap = _snapshot_async_job(m_rec)
+                _merge_newer(str(m_jid), _job_summary_from_snap(m_snap))
+
+        rebuilt_active = sorted(
+            jid for jid, summary in rebuilt_jobs.items() if str(summary.get("status") or "") in ACTIVE_STATUSES
+        )
+        now = time.time()
+        idx = {
+            "schema_version": PROGRESS_SCHEMA_VERSION,
+            "jobs": rebuilt_jobs,
+            "idempotency": rebuilt_idem,
+            "fingerprints": rebuilt_fps,
+            "active_job_ids": rebuilt_active,
+            "updated_unix": now,
+            "updated_at": now_taipei_str(),
+            "rebuilt_from_job_files": True,
+        }
+        active_idx = {
+            "schema_version": PROGRESS_SCHEMA_VERSION,
+            "worker_boot_id": WORKER_BOOT_ID,
+            "active_job_ids": rebuilt_active,
+            "active_jobs": {aj: rebuilt_jobs[aj] for aj in rebuilt_active if aj in rebuilt_jobs},
+            "updated_unix": now,
+            "updated_at": now_taipei_str(),
+        }
+        local_idx_path, drive_idx_path = _jobs_index_paths()
+        local_active_path, drive_active_path = _active_jobs_index_paths()
+        drive_allowed = _verify_boot_ownership_before_shared_write()
+        local_ok = bool(atomic_write_json(local_idx_path, idx))
+        drive_ok = bool(atomic_write_json(drive_idx_path, idx)) if drive_allowed else False
+        if local_ok:
+            atomic_write_json(local_active_path, active_idx)
+        if drive_ok:
+            atomic_write_json(drive_active_path, active_idx)
+        _INDEX_STORE.replace_from_rebuild(
+            idx,
+            work_root=WORK_ROOT,
+            drive_root=DRIVE_ROOT,
+            local_ok=local_ok,
+            drive_ok=drive_ok,
+        )
+        if not unreadable_files and not unreadable_jobs:
+            _INDEX_STORE.clear_unverified_startup()
+        else:
+            _INDEX_STORE.mark_unverified_startup(unreadable_jobs)
     return {
         "ok": local_ok or drive_ok,
         "local_ok": local_ok,
@@ -2997,12 +3410,13 @@ def rebuild_jobs_index() -> dict[str, Any]:
         "corrupt_jobs": corrupt_jobs,
         "corrupt_files": corrupt_files,
         "unreadable_files": unreadable_files,
+        "unreadable_jobs": unreadable_jobs,
         "index": idx,
     }
 
 
 def _scan_disk_for_idempotency(job_type: str, monster_id: str, idempotency_key: str) -> dict[str, Any] | None:
-    """O(1) hydrated index lookup outside ASYNC_JOB_LOCK; NEVER scans historical job directories during normal submission (A5)."""
+    """O(1) hydrated index lookup outside ASYNC_JOB_LOCK; NEVER scans historical job dirs on healthy hot path (A5/P1-4)."""
     comp = _idempotency_composite_key(job_type, monster_id, idempotency_key)
     jid = _INDEX_STORE.lookup_idempotency(comp)
     if jid:
@@ -3011,14 +3425,23 @@ def _scan_disk_for_idempotency(job_type: str, monster_id: str, idempotency_key: 
             return loaded
 
     index_present, index_corrupt = _INDEX_STORE.is_healthy_present()
-    if index_present and not index_corrupt:
+    index_incomplete = _INDEX_STORE.is_incomplete()
+    if index_present and not index_corrupt and not index_incomplete:
         return None
-    if index_corrupt:
-        # Index corruption recovery: rebuild once from authoritative job files and retry O(1) lookup.
-        rebuild_jobs_index()
+
+    # Only rebuild/verify when index is corrupt or incomplete (e.g. startup EIO blocked rebuild) — NEVER on healthy hot path!
+    if index_corrupt or index_incomplete:
+        rebuilt = rebuild_jobs_index()
         jid_after = _INDEX_STORE.lookup_idempotency(comp)
         if jid_after:
-            return _load_persisted_job(str(jid_after))
+            loaded_after = _load_persisted_job(str(jid_after))
+            if loaded_after is not None:
+                return loaded_after
+        if rebuilt.get("unreadable_files") or rebuilt.get("unreadable_jobs"):
+            raise IdempotencyUnverifiedError(
+                f"持久化作业副本存在未恢复的读取故障 (unreadable_jobs={rebuilt.get('unreadable_jobs')})，"
+                "无法确认幂等键唯一性，已阻止新的付费任务提交。"
+            )
     return None
 
 
@@ -3141,15 +3564,42 @@ def _admit_job_record(
                 wait_ev.wait(timeout=5.0)
                 continue
             # We own the in-flight slot: perform O(1) index lookup OUTSIDE ASYNC_JOB_LOCK!
-            disk_hit = _scan_disk_for_idempotency(norm_type, norm_mid, idem_key)
+            try:
+                disk_hit = _scan_disk_for_idempotency(norm_type, norm_mid, idem_key)
+            except IdempotencyUnverifiedError as unv_exc:
+                return (
+                    "rejected",
+                    {
+                        "error": "idempotency_index_unverified",
+                        "status": "rejected",
+                        "job_status": "rejected",
+                        "job_type": norm_type,
+                        "monster_id": norm_mid,
+                        "idempotency_key": idem_key,
+                        "worker_boot_id": WORKER_BOOT_ID,
+                        "detail": str(unv_exc),
+                    },
+                    None,
+                )
             if disk_hit is not None:
                 with ASYNC_JOB_LOCK:
                     existing = ASYNC_JOBS.setdefault(str(disk_hit["job_id"]), disk_hit)
                 return _resolve_duplicate_or_conflict(existing)
             break
 
-        # Step 2: Verify live boot ownership BEFORE admitting any new job (Q2 P0 #3), then atomic gate + queue reservation.
-        _verify_boot_ownership_before_shared_write()
+        # Step 2: Verify live boot ownership BEFORE admitting any new job (Q2 P0 #3 / P0-1), then atomic gate + queue reservation.
+        own_state, own_reason = _check_live_boot_ownership_detailed()
+        if own_state == "unverified":
+            return (
+                "rejected",
+                {
+                    "error": "worker_ownership_unverified",
+                    "status": "rejected",
+                    "detail": f"无法确认当前 Worker 实例独占租约 ({own_reason})，暂停受理新任务。",
+                    "worker_boot_id": WORKER_BOOT_ID,
+                },
+                None,
+            )
 
         now = time.time()
         prefix = "msync" if sync_mode else "mjob"
@@ -3269,19 +3719,38 @@ def _admit_job_record(
                     "updated_unix": now,
                     "result": None,
                     "error": None,
+                    "_admitting": True,
                 }
                 ASYNC_JOBS[job_id] = rec
                 ASYNC_CANCEL_CTXS[job_id] = cancel_ctx
                 snap_copy = dict(rec)
 
-        # Step 3: Persist placeholder OUTSIDE locks; roll back atomically if both WORK and Drive fail!
+        # Step 3: Persist placeholder OUTSIDE locks; roll back atomically if both WORK and Drive fail (P1-3)!
         persist_res = _persist_job_record(snap_copy)
-        if not persist_res["ok"]:
+        if not persist_res["ok"] or persist_res.get("drive_fenced"):
             if reserved_slot:
                 SCHEDULER.cancel_reservation(job_id)
             with ASYNC_JOB_LOCK:
                 ASYNC_JOBS.pop(job_id, None)
+                _ADMITTING_JOB_IDS.discard(job_id)
                 ASYNC_CANCEL_CTXS.pop(job_id, None)
+            if persist_res.get("drive_fenced"):
+                return (
+                    "rejected",
+                    {
+                        "error": "worker_non_exclusive_read_only",
+                        "status": "rejected",
+                        "job_id": job_id,
+                        "job_type": norm_type,
+                        "monster_id": norm_mid,
+                        "idempotency_key": idem_key,
+                        "persistence": persist_res,
+                        "warnings": persist_res["warnings"],
+                        "detail": "作业持久化期间实例已丧失 boot 独占权，已拦截启动以防止双实例并发写共享状态。",
+                        "worker_boot_id": WORKER_BOOT_ID,
+                    },
+                    None,
+                )
             return (
                 "rejected",
                 {
@@ -3300,9 +3769,31 @@ def _admit_job_record(
 
         with ASYNC_JOB_LOCK:
             rec_live = ASYNC_JOBS[job_id]
+            rec_live.pop("_admitting", None)
             rec_live["persistence"] = persist_res
             if persist_res["warnings"]:
                 rec_live["warnings"] = list(persist_res["warnings"])
+            _sync_job_indexes_unlocked(job_id, rec_live)
+
+        _renew_boot_lease()
+        if not GUARD.exclusive_boot:
+            if reserved_slot:
+                SCHEDULER.cancel_reservation(job_id)
+            _abort_job_on_ownership_lost_local_only(job_id, "admit_renew_boot_lease_lost")
+            return (
+                "rejected",
+                {
+                    "error": "worker_non_exclusive_read_only",
+                    "status": "rejected",
+                    "job_id": job_id,
+                    "job_type": norm_type,
+                    "monster_id": norm_mid,
+                    "idempotency_key": idem_key,
+                    "worker_boot_id": WORKER_BOOT_ID,
+                    "detail": "作业激活前续租发现已丧失 boot 独占权，已拦截启动。",
+                },
+                None,
+            )
 
         # Step 4: Activate reserved scheduler slot so single dispatcher picks it up in strict FIFO order!
         q_pos, q_depth_live = SCHEDULER.activate_reservation(job_id)
@@ -3316,7 +3807,7 @@ def _admit_job_record(
                 snap = _snapshot_async_job(snap_copy)
         snap["queue_depth"] = q_depth_live
         snap["max_queue_size"] = max(1, int(MAX_JOB_QUEUE_SIZE))
-        _renew_boot_lease()
+        snap["queue_state"] = SCHEDULER.queue_state()
         return "admitted", snap, cancel_ctx
     finally:
         if comp is not None and owner_ev is not None:
@@ -3659,7 +4150,9 @@ def reconcile_persisted_state_on_startup(*, exclusive_boot: bool | None = None) 
 
     # Rebuild jobs_index.json from authoritative job files when exclusive and no unreadability blocked reads.
     index_rebuild_result: dict[str, Any] | None = None
-    if exclusive and discovered_ids and not unverified_read_jobs:
+    if unverified_read_jobs:
+        _INDEX_STORE.mark_unverified_startup(unverified_read_jobs)
+    elif exclusive and discovered_ids:
         index_rebuild_result = rebuild_jobs_index()
 
     # Reconcile global current_task_progress.json without wiping terminal results or writing in read-only mode.
@@ -3842,13 +4335,21 @@ def _create_sync_job_record(job_type: str, monster_id: str) -> str:
 
 
 def _mark_sync_job_running(job_id: str, job_type: str) -> None:
-    """Transitions a sync job from queued -> running right after acquiring GUARD.lock (Q4 P0 #8)."""
+    """Transitions a sync job from queued -> running right after acquiring GUARD.lock, enforcing boot ownership (Q4/P0-1)."""
+    own_state, own_reason = _check_live_boot_ownership_detailed()
+    if own_state == "fenced":
+        _abort_job_on_ownership_lost_local_only(job_id, own_reason or "sync_before_running")
+        raise BootOwnershipLostError(f"同步作业在启动前丧失实例独占权: {own_reason}")
+    if own_state == "unverified":
+        raise BootOwnershipLostError(f"同步作业启动前无法确认实例独占权: {own_reason}")
     now = time.time()
     snap_copy: dict[str, Any] | None = None
     with ASYNC_JOB_LOCK:
         rec = ASYNC_JOBS.get(job_id)
         if rec is None:
             return
+        if rec.get("failure_code") == "boot_ownership_lost" or not GUARD.exclusive_boot:
+            raise BootOwnershipLostError(str(rec.get("error") or "同步作业因实例失权已中止"))
         if rec.get("status") == "cancelled" or rec.get("cancel_requested"):
             raise JobCancelledError(str(rec.get("cancel_note") or "等待 GPU 锁期间已确认取消"))
         if rec.get("status") == "queued":
@@ -3868,6 +4369,9 @@ def _mark_sync_job_running(job_id: str, job_type: str) -> None:
         with ASYNC_JOB_LOCK:
             if job_id in ASYNC_JOBS:
                 ASYNC_JOBS[job_id]["persistence"] = persist_res
+        if persist_res.get("drive_fenced") or not GUARD.exclusive_boot:
+            _abort_job_on_ownership_lost_local_only(job_id, "sync_start_persist_drive_fenced")
+            raise BootOwnershipLostError("同步作业启动持久化期间已丧失实例独占权 (drive_fenced)，已中止执行。")
 
 
 def _finalize_sync_job_record(
@@ -4172,6 +4676,10 @@ def _run_rig_candidates(
             gpu_lock_acquired = True
             if own_sync_job:
                 _mark_sync_job_running(active_job_id, "rig_candidates")
+            own_state, own_reason = _check_live_boot_ownership_detailed()
+            if own_state != "owned":
+                _abort_job_on_ownership_lost_local_only(active_job_id, own_reason or f"rig_candidates_{own_state}")
+                raise BootOwnershipLostError(f"rig_candidates 启动前未确认实例独占权 ({own_state}: {own_reason})")
             GUARD.busy = True
             GUARD.touch(f"Stage1_SkinTokens:{monster_id}")
             if cancel_ctx is not None:
@@ -4363,6 +4871,8 @@ def _run_rig_candidates(
                     eta_str="等待 G1 选型",
                 )
             return meta_text, str(bundle_zip)
+        except BootOwnershipLostError:
+            raise
         except JobCancelledError as exc:
             reason = str(exc) or "执行端已确认取消候选骨骼生成任务"
             if gpu_lock_acquired:
@@ -4487,6 +4997,10 @@ def _run_train_monster_probe(
             gpu_lock_acquired = True
             if own_sync_job:
                 _mark_sync_job_running(active_job_id, "train_monster_probe")
+            own_state, own_reason = _check_live_boot_ownership_detailed()
+            if own_state != "owned":
+                _abort_job_on_ownership_lost_local_only(active_job_id, own_reason or f"train_monster_probe_{own_state}")
+                raise BootOwnershipLostError(f"train_monster_probe 启动前未确认实例独占权 ({own_state}: {own_reason})")
             GUARD.busy = True
             GUARD.touch(f"Stage2_3_4_TrainExam:{monster_id}")
             if cancel_ctx is not None:
@@ -4812,6 +5326,8 @@ def _run_train_monster_probe(
             completed_cleanly = True
             archive_paths = [ckpt_path, exam_report_path]
             return report_str
+        except BootOwnershipLostError:
+            raise
         except JobCancelledError as exc:
             reason = str(exc) or "执行端已确认取消训练/考试任务"
             if gpu_lock_acquired:
@@ -4993,6 +5509,10 @@ def _run_reexam_only(
             gpu_lock_acquired = True
             if own_sync_job:
                 _mark_sync_job_running(active_job_id, "reexam_only")
+            own_state, own_reason = _check_live_boot_ownership_detailed()
+            if own_state != "owned":
+                _abort_job_on_ownership_lost_local_only(active_job_id, own_reason or f"reexam_only_{own_state}")
+                raise BootOwnershipLostError(f"reexam_only 启动前未确认实例独占权 ({own_state}: {own_reason})")
             GUARD.busy = True
             GUARD.touch(f"Stage4_FastReExam:{monster_id}")
             if cancel_ctx is not None:
@@ -5019,6 +5539,10 @@ def _run_reexam_only(
                 overall_pct=5.0,
                 eta_str="准备中",
             )
+            own_pre_pipe, own_pre_pipe_reason = _check_live_boot_ownership_detailed()
+            if own_pre_pipe != "owned":
+                _abort_job_on_ownership_lost_local_only(active_job_id, own_pre_pipe_reason or f"reexam_pre_pipeline_{own_pre_pipe}")
+                raise BootOwnershipLostError(f"reexam_only 调用流水线前失权 ({own_pre_pipe}: {own_pre_pipe_reason})")
             # Keep pipeline_runner roots aligned with server roots (including test patches).
             old_drv, old_wrk = pipeline_runner.DRIVE_ROOT, pipeline_runner.WORK_ROOT
             pipeline_runner.DRIVE_ROOT = DRIVE_ROOT
@@ -5146,6 +5670,8 @@ def _run_reexam_only(
                 m_drive / "exam_glb_roundtrip_report.json",
             ]
             return report_str
+        except BootOwnershipLostError:
+            raise
         except JobCancelledError as exc:
             reason = str(exc) or "执行端已确认取消复考任务"
             if gpu_lock_acquired:
@@ -5281,6 +5807,10 @@ def _run_generate_actions_batch(
             gpu_lock_acquired = True
             if own_sync_job:
                 _mark_sync_job_running(active_job_id, "generate_actions_batch")
+            own_state, own_reason = _check_live_boot_ownership_detailed()
+            if own_state != "owned":
+                _abort_job_on_ownership_lost_local_only(active_job_id, own_reason or f"generate_actions_batch_{own_state}")
+                raise BootOwnershipLostError(f"generate_actions_batch 启动前未确认实例独占权 ({own_state}: {own_reason})")
             GUARD.busy = True
             GUARD.touch(f"Stage5_6_AnimateBatch:{monster_id}")
             if cancel_ctx is not None:
@@ -5443,6 +5973,8 @@ def _run_generate_actions_batch(
             # Q3 P0 #5: ONLY Drive-resident deliverables count as Drive archive proof (NEVER local WORK zip!).
             anim_archive_paths = list(archived_drive_files)
             return res_json, str(out_zip)
+        except BootOwnershipLostError:
+            raise
         except JobCancelledError as exc:
             reason = str(exc) or "执行端已确认取消动作生成任务"
             if not gpu_lock_acquired:
@@ -5463,6 +5995,7 @@ def _run_generate_actions_batch(
                 raise
             comfy_ok, comfy_msg = _cancel_and_verify_comfy_prompts(active_job_id, work_root=WORK_ROOT)
             if not comfy_ok:
+                SCHEDULER.hold_gpu_for_unverified_external(active_job_id)
                 write_task_progress(
                     monster_id=monster_id,
                     job_id=active_job_id,
@@ -5675,27 +6208,18 @@ def _record_local_cancel_intent(job_id: str, monster_id: str, seq: int, work_roo
 
 
 _GPU_JOB_TYPES = frozenset({"rig_candidates", "train_monster_probe", "reexam_only", "generate_actions_batch"})
+_EXTERNAL_CANCEL_REVERIFY_LOCK = threading.Lock()
 
 
-def _reverify_unverified_external_cancel(job_id: str) -> None:
-    """Re-checks independent ComfyUI prompts when runner already exited with cancel_unverified_external_service."""
-    with ASYNC_JOB_LOCK:
-        rec = ASYNC_JOBS.get(job_id)
-        if rec is None:
-            return
-        if rec.get("status") != "cancelling" or rec.get("cancel_ack") != "cancel_unverified_external_service":
-            return
-        if job_id in ASYNC_CANCEL_CTXS:
-            return
-    comfy_ok, comfy_msg = _cancel_and_verify_comfy_prompts(job_id, work_root=WORK_ROOT)
-    if not comfy_ok:
-        return
+def _finalize_unverified_external_cancel_confirmed(job_id: str, comfy_msg: str) -> None:
+    """Transitions a previously unverified external-cancel job to cancelled and releases the GPU hold (P0-2)."""
     now = time.time()
     finished_at = now_taipei_iso()
     updated_at = now_taipei_str()
     with ASYNC_JOB_LOCK:
         rec = ASYNC_JOBS.get(job_id)
         if rec is None or rec.get("status") != "cancelling":
+            SCHEDULER.release_external_gpu_hold(job_id)
             return
         c_seq = _bump_job_seq(rec)
         rec["status"] = "cancelled"
@@ -5737,6 +6261,44 @@ def _reverify_unverified_external_cancel(job_id: str) -> None:
     with ASYNC_JOB_LOCK:
         if job_id in ASYNC_JOBS:
             ASYNC_JOBS[job_id]["persistence"] = persist_res
+    SCHEDULER.release_external_gpu_hold(job_id)
+
+
+def _reverify_unverified_external_cancel_passive(job_id: str) -> None:
+    """Passive GET /queue re-check used by the scheduler hold loop (0 POST /interrupt) (P0-2)."""
+    with _EXTERNAL_CANCEL_REVERIFY_LOCK:
+        with ASYNC_JOB_LOCK:
+            rec = ASYNC_JOBS.get(job_id)
+            if rec is None:
+                SCHEDULER.release_external_gpu_hold(job_id)
+                return
+            if rec.get("status") != "cancelling" or rec.get("cancel_ack") != "cancel_unverified_external_service":
+                SCHEDULER.release_external_gpu_hold(job_id)
+                return
+            if job_id in ASYNC_CANCEL_CTXS:
+                return
+        comfy_ok, comfy_msg = _check_comfy_prompts_stopped_readonly(job_id, work_root=WORK_ROOT)
+        if comfy_ok:
+            _finalize_unverified_external_cancel_confirmed(job_id, comfy_msg)
+
+
+def _reverify_unverified_external_cancel(job_id: str) -> None:
+    """Re-checks independent ComfyUI prompts when runner already exited with cancel_unverified_external_service."""
+    with _EXTERNAL_CANCEL_REVERIFY_LOCK:
+        with ASYNC_JOB_LOCK:
+            rec = ASYNC_JOBS.get(job_id)
+            if rec is None:
+                SCHEDULER.release_external_gpu_hold(job_id)
+                return
+            if rec.get("status") != "cancelling" or rec.get("cancel_ack") != "cancel_unverified_external_service":
+                SCHEDULER.release_external_gpu_hold(job_id)
+                return
+            if job_id in ASYNC_CANCEL_CTXS:
+                return
+        comfy_ok, comfy_msg = _cancel_and_verify_comfy_prompts(job_id, work_root=WORK_ROOT)
+        if not comfy_ok:
+            return
+        _finalize_unverified_external_cancel_confirmed(job_id, comfy_msg)
 
 
 def _execute_async_job(job_id: str, *, from_scheduler: bool = False) -> None:
@@ -5751,6 +6313,12 @@ def _execute_async_job(job_id: str, *, from_scheduler: bool = False) -> None:
         if cancel_ctx is None:
             cancel_ctx = JobCancelContext(job_id)
             ASYNC_CANCEL_CTXS[job_id] = cancel_ctx
+
+    # P0-1: Check live boot ownership BEFORE waiting for GPU lock or starting execution!
+    own_pre, own_pre_reason = _check_live_boot_ownership_detailed()
+    if own_pre == "fenced":
+        _abort_job_on_ownership_lost_local_only(job_id, own_pre_reason or "async_pre_lock_fenced")
+        return
 
     # Q4 P0 #8 & A5: Keep queued GPU jobs in status="queued" while waiting for GUARD.lock so cancel_job
     # can revoke them immediately without blocking on the active GPU job or clobbering global progress!
@@ -5791,9 +6359,18 @@ def _execute_async_job(job_id: str, *, from_scheduler: bool = False) -> None:
 
     post_shutdown_ctx: dict[str, Any] | None = None
     try:
+        # P0-1: Re-verify live boot ownership right after acquiring GPU lock and BEFORE entering running!
+        own_post, own_post_reason = _check_live_boot_ownership_detailed()
+        if own_post != "owned":
+            _abort_job_on_ownership_lost_local_only(job_id, own_post_reason or f"async_post_lock_{own_post}")
+            return
+
         with ASYNC_JOB_LOCK:
             rec = ASYNC_JOBS.get(job_id)
             if not rec or rec.get("status") != "queued":
+                ASYNC_CANCEL_CTXS.pop(job_id, None)
+                return
+            if not GUARD.exclusive_boot or rec.get("failure_code") == "boot_ownership_lost":
                 ASYNC_CANCEL_CTXS.pop(job_id, None)
                 return
             if rec.get("cancel_requested") or cancel_ctx.is_cancelled():
@@ -5837,6 +6414,11 @@ def _execute_async_job(job_id: str, *, from_scheduler: bool = False) -> None:
         with ASYNC_JOB_LOCK:
             if job_id in ASYNC_JOBS:
                 ASYNC_JOBS[job_id]["persistence"] = start_persist
+
+        # P0-1: If start persistence detected drive_fenced (ownership taken over mid-persist), ABORT with 0 pipeline calls!
+        if start_persist.get("drive_fenced") or not GUARD.exclusive_boot:
+            _abort_job_on_ownership_lost_local_only(job_id, "async_start_persist_drive_fenced")
+            return
 
         try:
             if job_type == "noop":
@@ -6064,9 +6646,13 @@ def _execute_async_job(job_id: str, *, from_scheduler: bool = False) -> None:
                     "required_actions": req_actions_for_shutdown,
                     "archived_by_action": archived_by_action_for_shutdown,
                 }
+        except BootOwnershipLostError as exc:
+            _abort_job_on_ownership_lost_local_only(job_id, str(exc))
         except JobCancelledError as exc:
             reason = str(exc) or "执行端已确认取消任务"
             comfy_ok, comfy_msg = _cancel_and_verify_comfy_prompts(job_id, work_root=WORK_ROOT)
+            if not comfy_ok:
+                SCHEDULER.hold_gpu_for_unverified_external(job_id)
             now = time.time()
             finished_at = now_taipei_iso()
             updated_at = now_taipei_str()
@@ -6227,14 +6813,97 @@ def api_submit_job(job_type: str, monster_id: str, payload_json: str = "{}") -> 
         sync_mode=False,
         idempotency_key=idem_key,
     )
+    if isinstance(info, dict) and "queue_state" not in info:
+        info = {**info, "queue_state": SCHEDULER.queue_state()}
     return json.dumps(info, ensure_ascii=False, indent=2)
 
 
-def api_poll_job(job_id: str) -> str:
-    """Endpoint 5b: Poll status, timestamps, and result/error of a persisted job (survives restart, rechecks mirrors)."""
+def _read_job_readonly_no_side_effects(job_id: str) -> dict[str, Any] | None:
+    """Pure side-effect-free authoritative job lookup (ZERO ComfyUI /interrupt, ZERO disk writes) (P0-2/P1-5)."""
     norm_id = str(job_id).strip()
+    if not norm_id:
+        return None
+    candidates: list[dict[str, Any]] = []
+    with ASYNC_JOB_LOCK:
+        mem_rec = ASYNC_JOBS.get(norm_id)
+        if mem_rec is not None and not mem_rec.get("_admitting"):
+            candidates.append(_snapshot_async_job(mem_rec))
+    det = _read_job_copies_detailed(norm_id)
+    if det["local"] is not None:
+        candidates.append(det["local"])
+    if det["drive"] is not None:
+        candidates.append(det["drive"])
+    if not candidates:
+        return None
+    sel = select_authoritative_job_record(candidates, job_id=norm_id)
+    rec = sel["record"]
+    if rec is None:
+        return None
+    snap = _snapshot_async_job(rec)
+    if det["any_unreadable"]:
+        snap["read_unverified"] = True
+    snap["queue_state"] = SCHEDULER.queue_state()
+    snap["read_only_query"] = True
+    return snap
+
+
+def api_poll_job(job_id: str) -> str:
+    """Endpoint 5b: Poll status, timestamps, and result/error of a persisted job.
+
+    Supports both plain job_id strings (retaining Stage 1 re-verification) and side-effect-free
+    structured JSON read-only queries (`readonly_poll` / `readonly_lookup_idempotency`) (P0-2/P1-5).
+    """
+    raw_arg = str(job_id).strip()
+    if raw_arg.startswith("{"):
+        try:
+            q_obj = json.loads(raw_arg)
+        except Exception:
+            q_obj = None
+        if isinstance(q_obj, dict) and q_obj.get("mode") in ("readonly_poll", "readonly_lookup_idempotency"):
+            mode = str(q_obj["mode"])
+            if mode == "readonly_poll":
+                target_jid = str(q_obj.get("job_id") or "").strip()
+                snap_ro = _read_job_readonly_no_side_effects(target_jid)
+                if snap_ro is None:
+                    return json.dumps(
+                        {"error": "job_not_found", "job_id": target_jid, "read_only_query": True, "queue_state": SCHEDULER.queue_state()},
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                return json.dumps(snap_ro, ensure_ascii=False, indent=2)
+            # mode == "readonly_lookup_idempotency": O(1) composite-key lookup without recent-window truncation!
+            q_type = str(q_obj.get("job_type") or "").strip()
+            q_mid = str(q_obj.get("monster_id") or "").strip()
+            q_idem = str(q_obj.get("idempotency_key") or "").strip()
+            comp = _idempotency_composite_key(q_type, q_mid, q_idem) if (q_type and q_idem) else ""
+            matched_jid: str | None = None
+            if comp:
+                with ASYNC_JOB_LOCK:
+                    matched_jid = _MEM_IDEMPOTENCY_INDEX.get(comp)
+                if not matched_jid:
+                    matched_jid = _INDEX_STORE.lookup_idempotency(comp)
+            if matched_jid:
+                snap_ro = _read_job_readonly_no_side_effects(matched_jid)
+                if snap_ro is not None:
+                    return json.dumps(snap_ro, ensure_ascii=False, indent=2)
+            return json.dumps(
+                {
+                    "error": "job_not_found",
+                    "job_type": q_type,
+                    "monster_id": q_mid,
+                    "idempotency_key": q_idem,
+                    "read_only_query": True,
+                    "queue_state": SCHEDULER.queue_state(),
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+
+    norm_id = raw_arg
     with ASYNC_JOB_LOCK:
         rec = ASYNC_JOBS.get(norm_id)
+        if rec is not None and rec.get("_admitting"):
+            rec = None
         needs_recheck = rec is not None and (
             bool(rec.get("read_unverified"))
             or (rec.get("status") in ACTIVE_STATUSES and rec.get("worker_boot_id") != WORKER_BOOT_ID)
@@ -6259,10 +6928,16 @@ def api_poll_job(job_id: str) -> str:
                             rec["warnings"] = list(loaded["warnings"])
                         _sync_job_indexes_unlocked(norm_id, rec)
     if rec is None:
-        return json.dumps({"error": "job_not_found", "job_id": str(job_id)}, ensure_ascii=False, indent=2)
+        return json.dumps(
+            {"error": "job_not_found", "job_id": str(job_id), "queue_state": SCHEDULER.queue_state()},
+            ensure_ascii=False,
+            indent=2,
+        )
     _reverify_unverified_external_cancel(norm_id)
     with ASYNC_JOB_LOCK:
-        return json.dumps(_snapshot_async_job(ASYNC_JOBS[norm_id]), ensure_ascii=False, indent=2)
+        out_snap = _snapshot_async_job(ASYNC_JOBS[norm_id])
+    out_snap["queue_state"] = SCHEDULER.queue_state()
+    return json.dumps(out_snap, ensure_ascii=False, indent=2)
 
 
 def api_cancel_job(job_id: str) -> str:

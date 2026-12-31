@@ -60,9 +60,11 @@
   "orientation_contract": "monster-reviewed-orientation-v1",
   "optional_capabilities": {
     "bounded_job_queue": "Single-scheduler bounded queue with strict GPU concurrency 1 and explicit queue_full (429) rejection",
-    "queue_position_reporting": "Exposes live 1-based queue_position and queue_state on submit, poll, heartbeat, and progress responses",
-    "idempotency_fingerprint_check": "Persists canonical normalized_params, payload_digest, and input_fingerprint; rejects same composite key with different inputs as 409 conflict",
+    "queue_position_reporting": "Exposes live 1-based queue_position and queue_state on submit_job, poll_job, heartbeat, and get_progress responses",
+    "idempotency_fingerprint_check": "Persists lossless canonical payload_digest, file digests, and input_fingerprint; rejects same composite key with different inputs as 409 conflict",
     "incremental_jobs_index": "Appends incremental jobs_index.jsonl deltas with threshold/periodic compaction to jobs_index.json without scanning historical job directories",
-    "active_jobs_index": "Maintains an independent active_jobs index so heartbeat reports all active jobs without full sorting or top-5 truncation"
+    "active_jobs_index": "Maintains an independent active_jobs index so heartbeat reports all active jobs without full sorting or top-5 truncation",
+    "readonly_job_query": "Supports side-effect-free readonly_poll queries over /poll_job without triggering external service interrupt or terminal mutations",
+    "idempotency_readonly_lookup": "Supports O(1) side-effect-free composite idempotency key lookup over /poll_job without recent-window truncation"
   }
 }

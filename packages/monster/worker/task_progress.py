@@ -1452,13 +1452,114 @@ def resolve_progress_snapshot(
     }
 
 
+JOB_TYPE_EXECUTION_DEFAULTS: dict[str, dict[str, Any]] = {
+    "rig_candidates": {
+        "run_auto_audit": True,
+    },
+    "train_monster_probe": {
+        "num_samples": 5000,
+        "epochs": 15,
+        "auto_shutdown_after": False,
+    },
+    "reexam_only": {
+        "rerender_exam": False,
+        "auto_shutdown_after": False,
+    },
+    "generate_actions_batch": {
+        "actions_csv": "",
+        "bake_glb_on_cloud": True,
+        "auto_shutdown_after": False,
+    },
+    "noop": {},
+}
+
+FILE_INPUT_PAYLOAD_KEYS = frozenset({
+    "input_glb_file",
+    "custom_blend_file",
+    "rig_meta_file",
+    "checkpoint_file",
+    "video_file",
+})
+
+
+def iter_valid_jsonl_records(path: Path) -> tuple[list[dict[str, Any]], bool, bool]:
+    """Reads a JSONL file in binary mode line-by-line, tolerating trailing truncated JSON or UTF-8 (P1-4).
+
+    Returns (valid_records, had_corrupt_or_truncated_line, file_existed).
+    """
+    try:
+        raw_bytes = path.read_bytes()
+    except FileNotFoundError:
+        return [], False, False
+    except OSError:
+        return [], True, True
+
+    records: list[dict[str, Any]] = []
+    had_corrupt = False
+    for raw_line in raw_bytes.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        try:
+            text = stripped.decode("utf-8")
+            obj = json.loads(text)
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            had_corrupt = True
+            continue
+        if not isinstance(obj, dict):
+            had_corrupt = True
+            continue
+        records.append(obj)
+    return records, had_corrupt, True
+
+
 def _is_sensitive_key(key: str) -> bool:
     low = str(key or "").strip().lower()
     return any(marker in low for marker in SENSITIVE_KEY_MARKERS)
 
 
+def _hash_file_sha256(path: Path) -> dict[str, Any] | None:
+    try:
+        resolved = path.expanduser().resolve()
+        if not resolved.is_file():
+            return None
+        st = resolved.stat()
+        h = hashlib.sha256()
+        with open(resolved, "rb") as fh:
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return {
+            "path": str(resolved),
+            "size": int(st.st_size),
+            "content_sha256": f"sha256:{h.hexdigest()}",
+        }
+    except OSError:
+        return None
+
+
+def _canonicalize_full_for_hash(value: Any) -> Any:
+    """Lossless canonical representation for cryptographic fingerprinting — NEVER truncates strings or depth (P1-2)."""
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return value
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, dict):
+        return {str(k): _canonicalize_full_for_hash(value[k]) for k in sorted(value.keys(), key=lambda item: str(item))}
+    if isinstance(value, (list, tuple)):
+        return [_canonicalize_full_for_hash(v) for v in value]
+    if isinstance(value, (set, frozenset)):
+        items = [_canonicalize_full_for_hash(v) for v in value]
+        return sorted(items, key=lambda x: json.dumps(x, sort_keys=True, ensure_ascii=False))
+    return str(value)
+
+
 def sanitize_for_summary(value: Any, *, max_str: int = 512, depth: int = 0) -> Any:
-    """Recursively produces a deterministic, credential-free, JSON-serializable summary."""
+    """Recursively produces a deterministic, credential-free, JSON-serializable display summary (NEVER used for hashing)."""
     if depth > 8:
         return "<max_depth>"
     if value is None or isinstance(value, (bool, int, float)):
@@ -1484,55 +1585,79 @@ def sanitize_for_summary(value: Any, *, max_str: int = 512, depth: int = 0) -> A
     return str(value)[:max_str]
 
 
-def normalize_job_payload(
+def _normalize_job_payload_full(
     job_type: str,
     monster_id: str,
     payload: dict[str, Any] | None,
-) -> dict[str, Any]:
-    """Canonicalizes semantic job parameters while stripping transient request/idempotency metadata (A5/A6)."""
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    """Lossless canonicalization applying real execution defaults and binding local file content digests (P1-2)."""
     norm_type = str(job_type or "").strip()
     raw = dict(payload or {})
-    semantic: dict[str, Any] = {}
+    defaults = JOB_TYPE_EXECUTION_DEFAULTS.get(norm_type, {})
+    semantic: dict[str, Any] = dict(defaults)
+
     for k, v in raw.items():
         ks = str(k).strip()
         if not ks or ks in TRANSIENT_PAYLOAD_KEYS:
-            continue
-        if _is_sensitive_key(ks):
             continue
         if v is None:
             continue
         semantic[ks] = v
 
-    # Apply canonical type coercion for well-known job parameters without fabricating absent optional keys.
+    # Apply canonical type coercion matching real Worker execution semantics.
     if norm_type == "rig_candidates":
-        if "run_auto_audit" in semantic:
-            semantic["run_auto_audit"] = bool(semantic["run_auto_audit"])
+        semantic["run_auto_audit"] = bool(semantic.get("run_auto_audit", True))
         if "input_glb_file" in semantic:
             semantic["input_glb_file"] = str(semantic["input_glb_file"]).strip()
     elif norm_type == "train_monster_probe":
-        if "num_samples" in semantic:
-            semantic["num_samples"] = _safe_int(semantic["num_samples"], 5000)
-        if "epochs" in semantic:
-            semantic["epochs"] = _safe_int(semantic["epochs"], 15)
-        if "auto_shutdown_after" in semantic:
-            semantic["auto_shutdown_after"] = bool(semantic["auto_shutdown_after"])
+        semantic["num_samples"] = _safe_int(semantic.get("num_samples", 5000), 5000)
+        semantic["epochs"] = _safe_int(semantic.get("epochs", 15), 15)
+        semantic["auto_shutdown_after"] = bool(semantic.get("auto_shutdown_after", False))
         if "custom_blend_file" in semantic:
             semantic["custom_blend_file"] = str(semantic["custom_blend_file"]).strip()
+        if "custom_meta_json" in semantic and isinstance(semantic["custom_meta_json"], str):
+            raw_meta = semantic["custom_meta_json"].strip()
+            try:
+                parsed_meta = json.loads(raw_meta)
+                semantic["custom_meta_json"] = _canonicalize_full_for_hash(parsed_meta)
+            except Exception:
+                semantic["custom_meta_json"] = raw_meta
     elif norm_type == "reexam_only":
-        if "rerender_exam" in semantic:
-            semantic["rerender_exam"] = bool(semantic["rerender_exam"])
-        if "auto_shutdown_after" in semantic:
-            semantic["auto_shutdown_after"] = bool(semantic["auto_shutdown_after"])
+        semantic["rerender_exam"] = bool(semantic.get("rerender_exam", False))
+        semantic["auto_shutdown_after"] = bool(semantic.get("auto_shutdown_after", False))
     elif norm_type == "generate_actions_batch":
-        if "actions_csv" in semantic:
-            parts = [p.strip() for p in str(semantic["actions_csv"]).split(",") if p.strip()]
-            semantic["actions_csv"] = ",".join(parts)
-        if "bake_glb_on_cloud" in semantic:
-            semantic["bake_glb_on_cloud"] = bool(semantic["bake_glb_on_cloud"])
-        if "auto_shutdown_after" in semantic:
-            semantic["auto_shutdown_after"] = bool(semantic["auto_shutdown_after"])
+        parts = [p.strip() for p in str(semantic.get("actions_csv", "")).split(",") if p.strip()]
+        semantic["actions_csv"] = ",".join(parts)
+        semantic["bake_glb_on_cloud"] = bool(semantic.get("bake_glb_on_cloud", True))
+        semantic["auto_shutdown_after"] = bool(semantic.get("auto_shutdown_after", False))
 
-    return sanitize_for_summary(semantic)
+    # Bind content SHA-256 for any existing local file inputs so same-path content edits produce a new fingerprint.
+    file_digests: dict[str, dict[str, Any]] = {}
+    for ks, val in list(semantic.items()):
+        if isinstance(val, (str, Path)) and (
+            ks in FILE_INPUT_PAYLOAD_KEYS or ks.endswith("_file") or ks.endswith("_path")
+        ):
+            val_str = str(val).strip()
+            if val_str:
+                p_cand = Path(val_str)
+                finfo = _hash_file_sha256(p_cand)
+                if finfo is not None:
+                    semantic[ks] = finfo["path"]
+                    file_digests[ks] = finfo
+                else:
+                    semantic[ks] = val_str
+
+    return _canonicalize_full_for_hash(semantic), file_digests
+
+
+def normalize_job_payload(
+    job_type: str,
+    monster_id: str,
+    payload: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Returns a sanitized, display-safe normalized parameter summary (NEVER hashed directly for fingerprints)."""
+    full_norm, _ = _normalize_job_payload_full(job_type, monster_id, payload)
+    return sanitize_for_summary(full_norm)
 
 
 def compute_job_fingerprint(
@@ -1544,15 +1669,18 @@ def compute_job_fingerprint(
     task_version: str = JOB_TASK_VERSION,
     explicit_input_fingerprint: str | None = None,
 ) -> dict[str, Any]:
-    """Computes deterministic normalized params, payload digest, and input_fingerprint (A5/A6)."""
+    """Computes lossless deterministic payload_digest & input_fingerprint with execution defaults & file digests (P1-2)."""
     norm_type = str(job_type or "").strip()
     norm_mid = str(monster_id or "").strip()
-    norm_params = normalize_job_payload(norm_type, norm_mid, payload)
+    full_params, file_digests = _normalize_job_payload_full(norm_type, norm_mid, payload)
+    display_summary = sanitize_for_summary(full_params)
+
     canonical_payload_json = json.dumps(
         {
             "job_type": norm_type,
             "monster_id": norm_mid,
-            "params": norm_params,
+            "params": full_params,
+            "file_digests": file_digests,
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -1572,6 +1700,7 @@ def compute_job_fingerprint(
             "job_type": norm_type,
             "monster_id": norm_mid,
             "payload_digest": payload_digest,
+            "file_digests": file_digests,
             "explicit_input_fingerprint": explicit_fp or None,
         },
         sort_keys=True,
@@ -1580,9 +1709,10 @@ def compute_job_fingerprint(
     )
     input_fingerprint = "sha256:" + hashlib.sha256(fp_envelope.encode("utf-8")).hexdigest()
     return {
-        "normalized_params": norm_params,
+        "normalized_params": display_summary,
         "payload_digest": payload_digest,
         "input_fingerprint": input_fingerprint,
+        "file_digests": file_digests,
         "protocol_version": int(protocol_version),
         "task_version": str(task_version),
     }
@@ -1626,8 +1756,10 @@ def check_idempotency_fingerprint_match(
         return True, None
 
     # Truly legacy pre-A5 record missing both input_fingerprint and payload:
-    # allow backward-compatible dedupe ONLY when requested semantic params are empty.
-    req_params = requested_fp.get("normalized_params")
-    if isinstance(req_params, dict) and not req_params:
+    # allow backward-compatible dedupe ONLY when requested params equal default params for that job_type.
+    jtype = str(existing_rec.get("job_type") or "").strip()
+    mid = str(existing_rec.get("monster_id") or "").strip()
+    default_fp = compute_job_fingerprint(jtype, mid, {})
+    if req_fp == default_fp["input_fingerprint"]:
         return True, "legacy_record_without_fingerprint"
     return False, "legacy_record_missing_fingerprint"
