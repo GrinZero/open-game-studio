@@ -13,7 +13,18 @@ import { spawnSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { runtimeCopyFilter } from "./runtime-copy.mjs";
+import {
+  isProtectedRuntimeRelativePath,
+  runtimeCopyFilter,
+} from "./runtime-copy.mjs";
+import { buildControlledSkillsManifest } from "./export-package-skills.mjs";
+import { syncSkillsRoot } from "./sync-skill-mirror.mjs";
+import {
+  RUNTIME_DEPS_STATE_FILE,
+  RUNTIME_MANIFEST_FILE,
+  collectManagedRuntimeManifest,
+  computeDependencyFingerprint,
+} from "./sync-runtime.mjs";
 
 // The plugin cache contains only skills and configuration. Its runtime lives
 // outside the cache so Codex can replace the cache without losing dependencies.
@@ -72,6 +83,7 @@ for (const entry of [
   "AGENTS.md",
   "samples",
   "scripts",
+  "skills",
 ]) {
   const destination = path.join(stagedRuntime, entry);
   mkdirSync(path.dirname(destination), { recursive: true });
@@ -81,17 +93,54 @@ for (const entry of [
     filter: (source) => runtimeCopyFilter(entry, source, repo),
   });
 }
+json(
+  path.join(stagedRuntime, RUNTIME_MANIFEST_FILE),
+  collectManagedRuntimeManifest(repo),
+);
+json(
+  path.join(stagedRuntime, RUNTIME_DEPS_STATE_FILE),
+  computeDependencyFingerprint(repo),
+);
+function preserveProtectedRuntimePaths(fromRuntime, toRuntime, currentRel = "") {
+  const dir = currentRel ? path.join(fromRuntime, currentRel) : fromRuntime;
+  if (!existsSync(dir)) return;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const rel = currentRel ? `${currentRel}/${entry.name}` : entry.name;
+    if (rel === "node_modules") continue;
+    if (isProtectedRuntimeRelativePath(rel)) {
+      const target = path.join(toRuntime, rel);
+      if (!existsSync(target)) {
+        mkdirSync(path.dirname(target), { recursive: true });
+        renameSync(path.join(fromRuntime, rel), target);
+      }
+      continue;
+    }
+    if (entry.isDirectory()) {
+      preserveProtectedRuntimePaths(fromRuntime, toRuntime, rel);
+    }
+  }
+}
 // Finish the new copy before stopping this installer's service. Replacing the
-// whole owned runtime also removes stale code/dependencies during upgrades.
+// whole owned runtime also removes stale code/dependencies during upgrades
+// while preserving runtime-owned virtual environments, registries and credentials.
 const domain = `gui/${process.getuid()}`;
 spawnSync("launchctl", ["bootout", `${domain}/${label}`], { stdio: "ignore" });
 const previousRuntime = path.join(base, "runtime-previous");
 rmSync(previousRuntime, { recursive: true, force: true });
 if (existsSync(runtime)) renameSync(runtime, previousRuntime);
 renameSync(stagedRuntime, runtime);
-rmSync(previousRuntime, { recursive: true, force: true });
-cpSync(path.join(repo, "skills"), path.join(plugin, "skills"), {
-  recursive: true,
+if (existsSync(previousRuntime)) {
+  preserveProtectedRuntimePaths(previousRuntime, runtime);
+  rmSync(previousRuntime, { recursive: true, force: true });
+}
+const controlledSkillsManifest = buildControlledSkillsManifest(repo);
+mkdirSync(path.join(plugin, "skills"), { recursive: true });
+syncSkillsRoot(path.join(repo, "skills"), path.join(plugin, "skills"), {
+  allowedRoot: plugin,
+  manifest: controlledSkillsManifest,
+  allowLegacyAdoption: true,
+  onConflict: "preserve",
+  reportAll: true,
 });
 mkdirSync(path.join(plugin, "assets"), { recursive: true });
 cpSync(

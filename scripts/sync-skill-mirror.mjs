@@ -7,6 +7,7 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
   rmdirSync,
   writeFileSync,
@@ -15,8 +16,20 @@ import path from "node:path";
 
 export const SKILL_MARKER_FILE = ".package-skill.json";
 
+function sha256Buffer(buf) {
+  return createHash("sha256").update(buf).digest("hex");
+}
+
 function sha256File(filePath) {
-  return createHash("sha256").update(readFileSync(filePath)).digest("hex");
+  return sha256Buffer(readFileSync(filePath));
+}
+
+export function computeSkillDigest(filesMap) {
+  const hash = createHash("sha256");
+  for (const rel of Object.keys(filesMap).sort()) {
+    hash.update(`${rel}\0${filesMap[rel]}\n`);
+  }
+  return hash.digest("hex");
 }
 
 function isWithinBase(baseReal, targetReal) {
@@ -53,9 +66,25 @@ function assertNoSymlinkSegments(targetPath, stopAtBase) {
   }
 }
 
-function collectFilesRecursive(rootDir, prefix = "", out = {}) {
-  for (const entry of readdirSync(rootDir, { withFileTypes: true })) {
-    if (entry.name === SKILL_MARKER_FILE || entry.name === "__pycache__" || entry.name.endsWith(".pyc")) {
+function isIgnoredEntry(name) {
+  return (
+    name === SKILL_MARKER_FILE ||
+    name === "__pycache__" ||
+    name === ".venv" ||
+    name === ".blender-venv" ||
+    name === "node_modules" ||
+    name === ".DS_Store" ||
+    name.endsWith(".pyc") ||
+    name.endsWith(".pyo")
+  );
+}
+
+export function collectFilesRecursive(rootDir, prefix = "", out = {}) {
+  const entries = readdirSync(rootDir, { withFileTypes: true }).sort((a, b) =>
+    a.name.localeCompare(b.name),
+  );
+  for (const entry of entries) {
+    if (isIgnoredEntry(entry.name)) {
       continue;
     }
     const full = path.join(rootDir, entry.name);
@@ -73,7 +102,7 @@ function collectFilesRecursive(rootDir, prefix = "", out = {}) {
   return out;
 }
 
-function readMarker(dstDir) {
+export function readMarker(dstDir) {
   const markerPath = path.join(dstDir, SKILL_MARKER_FILE);
   if (!existsSync(markerPath)) return null;
   const st = lstatSync(markerPath);
@@ -101,15 +130,118 @@ function removeEmptyParentDirs(dirPath, stopAtDir) {
   }
 }
 
+function atomicCopyFile(srcPath, dstPath) {
+  const dir = path.dirname(dstPath);
+  mkdirSync(dir, { recursive: true });
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(dstPath)}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
+  );
+  try {
+    cpSync(srcPath, tmpPath);
+    renameSync(tmpPath, dstPath);
+  } catch (error) {
+    rmSync(tmpPath, { force: true });
+    throw error;
+  }
+}
+
+function atomicWriteText(dstPath, content) {
+  const dir = path.dirname(dstPath);
+  mkdirSync(dir, { recursive: true });
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(dstPath)}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
+  );
+  try {
+    writeFileSync(tmpPath, content);
+    renameSync(tmpPath, dstPath);
+  } catch (error) {
+    rmSync(tmpPath, { force: true });
+    throw error;
+  }
+}
+
+function markerMatchesSource(marker, expectedSource, skillName) {
+  if (!marker || typeof marker.source !== "string") return false;
+  if (marker.source === expectedSource) return true;
+  // Backward compatibility: older root-skill markers may store bare skill name.
+  if (expectedSource === `skills/${skillName}` && marker.source === skillName) {
+    return true;
+  }
+  return false;
+}
+
 /**
- * Safely mirror a single package skill directory into `dstDir`.
+ * Determine whether an existing unmarked destination directory can be provably attributed
+ * to this plugin (either exact match to incoming source, or exact unmodified match to a
+ * known previous release baseline). Never adopts modified or unknown directories.
+ */
+function matchUnmarkedLegacyOwnership(dstFilesCurrent, srcFiles, knownBaselines = []) {
+  if (!("SKILL.md" in dstFilesCurrent)) {
+    return { matched: false, reason: "missing_skill_md" };
+  }
+
+  // 1. Exact unmodified match against incoming source (e.g. legacy cpSync of same release)
+  const srcKeys = Object.keys(srcFiles);
+  const allSrcPresentAndIdentical =
+    srcKeys.length > 0 &&
+    srcKeys.every((rel) => dstFilesCurrent[rel] === srcFiles[rel]);
+  if (allSrcPresentAndIdentical) {
+    return {
+      matched: true,
+      prevManaged: { ...srcFiles },
+      reason: "exact_source_match",
+    };
+  }
+
+  // 2. Match against known legacy release baselines (every file in baseline present & unmodified,
+  //    or already equal to incoming source; no colliding unmanaged file).
+  for (const baseline of knownBaselines) {
+    if (!baseline || typeof baseline !== "object" || Array.isArray(baseline)) continue;
+    const baseFiles =
+      baseline.files && typeof baseline.files === "object"
+        ? baseline.files
+        : baseline;
+    const baseKeys = Object.keys(baseFiles);
+    if (baseKeys.length === 0 || !("SKILL.md" in baseFiles)) continue;
+    // SKILL.md must match either the known baseline or the incoming source.
+    if (
+      dstFilesCurrent["SKILL.md"] !== baseFiles["SKILL.md"] &&
+      dstFilesCurrent["SKILL.md"] !== srcFiles["SKILL.md"]
+    ) {
+      continue;
+    }
+    // Every baseline file that still exists on disk must have its provable hash (baseline or incoming).
+    const allBaselineFilesUnmodified = baseKeys.every((rel) => {
+      if (!(rel in dstFilesCurrent)) return false;
+      return (
+        dstFilesCurrent[rel] === baseFiles[rel] ||
+        dstFilesCurrent[rel] === srcFiles[rel]
+      );
+    });
+    if (!allBaselineFilesUnmodified) continue;
+    return {
+      matched: true,
+      prevManaged: { ...baseFiles },
+      reason: "known_legacy_baseline_match",
+    };
+  }
+
+  return { matched: false, reason: "unverified_legacy_directory" };
+}
+
+/**
+ * Safely mirror a single managed skill directory into `dstDir`.
  *
  * Security invariants:
  * - Rejects empty/root paths, missing `SKILL.md` in source, any symlink segment on source/dest/entries,
  *   and realpath escapes outside `allowedRoot`.
- * - Requires matching `.package-skill.json` ownership (`source`) before modifying an existing target.
+ * - Requires matching `.package-skill.json` ownership (`source`) OR provable legacy baseline ownership
+ *   (when `allowLegacyAdoption: true`) before modifying an existing target.
  * - Only removes files explicitly listed in the previous `managedFiles` manifest whose on-disk SHA-256
  *   still matches (never deletes user-owned or user-modified files).
+ * - Skips copying files whose on-disk SHA-256 already matches incoming SHA-256 (0 unnecessary writes).
  */
 export function mirrorSkillDir(srcDir, dstDir, options = {}) {
   const srcAbs = assertNonRootPath(srcDir, "源技能目录");
@@ -124,7 +256,11 @@ export function mirrorSkillDir(srcDir, dstDir, options = {}) {
   const srcStat = lstatSync(srcAbs);
   if (!srcStat.isDirectory()) throw new Error(`源技能路径不是目录: ${srcAbs}`);
   const skillMdPath = path.join(srcAbs, "SKILL.md");
-  if (!existsSync(skillMdPath) || lstatSync(skillMdPath).isSymbolicLink() || !lstatSync(skillMdPath).isFile()) {
+  if (
+    !existsSync(skillMdPath) ||
+    lstatSync(skillMdPath).isSymbolicLink() ||
+    !lstatSync(skillMdPath).isFile()
+  ) {
     throw new Error(`源技能目录缺少有效的 SKILL.md: ${srcAbs}`);
   }
 
@@ -135,7 +271,9 @@ export function mirrorSkillDir(srcDir, dstDir, options = {}) {
     if (existsSync(dstAbs)) {
       const dstReal = realpathSync(dstAbs);
       if (!isWithinBase(allowedReal, dstReal) || dstReal === allowedReal) {
-        throw new Error(`目标技能目录越界或等于允许根目录: ${dstReal} not strictly inside ${allowedReal}`);
+        throw new Error(
+          `目标技能目录越界或等于允许根目录: ${dstReal} not strictly inside ${allowedReal}`,
+        );
       }
       if (!lstatSync(dstAbs).isDirectory()) {
         throw new Error(`目标技能路径不是普通目录: ${dstAbs}`);
@@ -143,31 +281,90 @@ export function mirrorSkillDir(srcDir, dstDir, options = {}) {
     }
   }
 
+  const skillName = options.skillName || path.basename(srcAbs);
+  const srcMarker = readMarker(srcAbs);
   const expectedSource =
     options.sourceId ||
-    readMarker(srcAbs)?.source ||
-    path.basename(srcAbs);
+    srcMarker?.source ||
+    skillName;
 
   const srcFiles = collectFilesRecursive(srcAbs);
+  const contentDigest = computeSkillDigest(srcFiles);
   const removedFiles = [];
   const skippedUserFiles = [];
   const writtenFiles = [];
+  const unchangedFiles = [];
+  const existedBefore = existsSync(dstAbs);
+  let dstFilesCurrent = {};
+  let prevManaged = {};
+  let existingMarker = null;
+  let adoptedLegacy = false;
 
-  if (existsSync(dstAbs)) {
-    const marker = readMarker(dstAbs);
-    if (!marker || marker.source !== expectedSource) {
-      throw new Error(
-        `拒绝覆盖非本工具管理或来源不匹配的技能目录: ${dstAbs} (expected=${expectedSource}, actual=${marker?.source || "none"})`,
-      );
-    }
-    const dstReal = realpathSync(dstAbs);
-    const prevManaged =
-      marker.managedFiles && typeof marker.managedFiles === "object" && !Array.isArray(marker.managedFiles)
-        ? marker.managedFiles
-        : {};
-
+  if (existedBefore) {
+    existingMarker = readMarker(dstAbs);
     // Verify no symlink exists inside dst before mutating anything
-    const dstFilesCurrent = collectFilesRecursive(dstAbs);
+    dstFilesCurrent = collectFilesRecursive(dstAbs);
+
+    if (existingMarker) {
+      if (!markerMatchesSource(existingMarker, expectedSource, skillName)) {
+        const message = `拒绝覆盖非本工具管理或来源不匹配的技能目录: ${dstAbs} (expected=${expectedSource}, actual=${existingMarker.source || "none"})`;
+        if (options.onConflict === "preserve") {
+          return {
+            source: expectedSource,
+            status: "conflict_preserved",
+            writtenFiles: [],
+            unchangedFiles: [],
+            removedFiles: [],
+            skippedUserFiles: [],
+            conflicts: [message],
+            contentDigest,
+            adoptedLegacy: false,
+            driftDetected: true,
+          };
+        }
+        throw new Error(message);
+      }
+      prevManaged =
+        existingMarker.managedFiles &&
+        typeof existingMarker.managedFiles === "object" &&
+        !Array.isArray(existingMarker.managedFiles)
+          ? existingMarker.managedFiles
+          : {};
+    } else {
+      // Unmarked existing target directory
+      const canAdopt =
+        Boolean(options.allowLegacyAdoption) && !options.requireExplicitMarker;
+      const legacyMatch = canAdopt
+        ? matchUnmarkedLegacyOwnership(
+            dstFilesCurrent,
+            srcFiles,
+            options.knownBaselines || [],
+          )
+        : { matched: false, reason: "unmarked_directory" };
+
+      if (!legacyMatch.matched) {
+        const message = `拒绝覆盖非本工具管理或来源不匹配的技能目录: ${dstAbs} (expected=${expectedSource}, actual=none, reason=${legacyMatch.reason})`;
+        if (options.onConflict === "preserve") {
+          return {
+            source: expectedSource,
+            status: "conflict_preserved",
+            writtenFiles: [],
+            unchangedFiles: [],
+            removedFiles: [],
+            skippedUserFiles: [],
+            conflicts: [message],
+            contentDigest,
+            adoptedLegacy: false,
+            driftDetected: true,
+          };
+        }
+        throw new Error(message);
+      }
+      prevManaged = legacyMatch.prevManaged;
+      adoptedLegacy = true;
+    }
+
+    const dstReal = realpathSync(dstAbs);
 
     // Pre-flight overwrite conflict check BEFORE any write or delete!
     const conflicts = [];
@@ -184,6 +381,20 @@ export function mirrorSkillDir(srcDir, dstDir, options = {}) {
       }
     }
     if (conflicts.length > 0 && !options.force) {
+      if (options.onConflict === "preserve") {
+        return {
+          source: expectedSource,
+          status: "conflict_preserved",
+          writtenFiles: [],
+          unchangedFiles: [],
+          removedFiles: [],
+          skippedUserFiles: [],
+          conflicts,
+          contentDigest,
+          adoptedLegacy: false,
+          driftDetected: true,
+        };
+      }
       throw new Error(
         `检测到目标目录文件冲突，已中止同步且未做任何修改或删除: ${conflicts.join("; ")}`,
       );
@@ -218,56 +429,230 @@ export function mirrorSkillDir(srcDir, dstDir, options = {}) {
     const s = path.join(srcAbs, rel);
     const d = path.join(dstAbs, rel);
     assertNoSymlinkSegments(d, dstAbs);
-    mkdirSync(path.dirname(d), { recursive: true });
-    cpSync(s, d);
+    if (existedBefore && dstFilesCurrent[rel] === srcFiles[rel] && existsSync(d)) {
+      unchangedFiles.push(rel);
+      continue;
+    }
+    atomicCopyFile(s, d);
     writtenFiles.push(rel);
   }
 
   const nextMarker = {
+    schemaVersion: 1,
+    managedBy: "codex-game-studio",
     source: expectedSource,
+    contentDigest,
     managedFiles: srcFiles,
   };
-  writeFileSync(
-    path.join(dstAbs, SKILL_MARKER_FILE),
-    JSON.stringify(nextMarker, null, 2) + "\n",
-  );
+  const nextMarkerJson = JSON.stringify(nextMarker, null, 2) + "\n";
+  const markerPath = path.join(dstAbs, SKILL_MARKER_FILE);
+  const existingMarkerRaw = existsSync(markerPath)
+    ? readFileSync(markerPath, "utf8")
+    : null;
+  let markerWritten = false;
+  if (existingMarkerRaw !== nextMarkerJson) {
+    atomicWriteText(markerPath, nextMarkerJson);
+    markerWritten = true;
+  }
+
+  const status = !existedBefore
+    ? "added"
+    : writtenFiles.length > 0 || removedFiles.length > 0
+      ? "updated"
+      : "unchanged";
 
   return {
     source: expectedSource,
+    status,
     writtenFiles,
+    unchangedFiles,
     removedFiles,
     skippedUserFiles,
+    conflicts: [],
+    contentDigest,
+    adoptedLegacy,
+    markerWritten,
+    driftDetected: status !== "unchanged" || adoptedLegacy,
+  };
+}
+
+/**
+ * Inspect target skills directory against a controlled skills manifest without modifying disk.
+ * Detects missing skills, content drift (even when version string is unchanged), and user conflicts.
+ */
+export function detectSkillsDrift(manifest, dstSkillsRoot, options = {}) {
+  const dstRoot = assertNonRootPath(dstSkillsRoot, "目标 skills 根目录");
+  const requireMarkers = options.requireMarkers !== false;
+  const skills = manifest?.skills || {};
+  const entries = [];
+  let driftedCount = 0;
+
+  for (const name of Object.keys(skills).sort()) {
+    const expected = skills[name];
+    const dstDir = path.join(dstRoot, name);
+    if (!existsSync(dstDir)) {
+      driftedCount += 1;
+      entries.push({
+        skill: name,
+        source: expected.source,
+        status: "missing",
+        expectedDigest: expected.contentDigest,
+        actualDigest: null,
+        driftedFiles: Object.keys(expected.files || {}).sort(),
+      });
+      continue;
+    }
+    const marker = readMarker(dstDir);
+    const actualFiles = collectFilesRecursive(dstDir);
+    const expectedFiles = expected.files || {};
+    const driftedFiles = [];
+    for (const rel of Object.keys(expectedFiles).sort()) {
+      if (actualFiles[rel] !== expectedFiles[rel]) {
+        driftedFiles.push(rel);
+      }
+    }
+    const prevManaged = marker?.managedFiles || {};
+    for (const rel of Object.keys(prevManaged).sort()) {
+      if (!(rel in expectedFiles) && rel in actualFiles) {
+        driftedFiles.push(rel);
+      }
+    }
+    const actualDigest = computeSkillDigest(actualFiles);
+    const sourceMismatch = requireMarkers
+      ? !marker || !markerMatchesSource(marker, expected.source, name)
+      : false;
+    const markerDigestMismatch = requireMarkers
+      ? marker?.contentDigest !== expected.contentDigest
+      : false;
+    const hasDrift =
+      driftedFiles.length > 0 || sourceMismatch || markerDigestMismatch;
+    if (hasDrift) driftedCount += 1;
+    entries.push({
+      skill: name,
+      source: expected.source,
+      status: hasDrift ? "drifted" : "in_sync",
+      markerPresent: Boolean(marker),
+      sourceMismatch,
+      expectedDigest: expected.contentDigest,
+      actualDigest,
+      driftedFiles,
+    });
+  }
+
+  return {
+    skillCount: entries.length,
+    driftedCount,
+    inSync: driftedCount === 0,
+    skills: entries,
   };
 }
 
 /**
  * Mirror every managed skill directory from `srcSkillsRoot` into `dstSkillsRoot`.
- * Only touches skills that exist in `srcSkillsRoot` with a valid `SKILL.md` and matching ownership.
+ * Supports both legacy invocation (`skipUnmanaged: true`) and manifest-driven controlled sync
+ * covering all 12 root skills + package-exported skills with itemized per-skill outcomes.
  */
 export function syncSkillsRoot(srcSkillsRoot, dstSkillsRoot, options = {}) {
   const srcRoot = assertNonRootPath(srcSkillsRoot, "源 skills 根目录");
   const dstRoot = assertNonRootPath(dstSkillsRoot, "目标 skills 根目录");
   assertNoSymlinkSegments(dstRoot, options.allowedRoot || path.dirname(dstRoot));
   if (!existsSync(srcRoot)) return [];
+
+  const manifestSkills = options.manifest?.skills || null;
+  const knownLegacyBaselines = options.knownLegacyBaselines || {};
   const results = [];
-  for (const entry of readdirSync(srcRoot, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue;
-    const s = path.join(srcRoot, entry.name);
+
+  const skillNames = manifestSkills
+    ? Object.keys(manifestSkills).sort()
+    : readdirSync(srcRoot, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory())
+        .map((entry) => entry.name)
+        .sort();
+
+  for (const name of skillNames) {
+    const s = path.join(srcRoot, name);
     if (!existsSync(path.join(s, "SKILL.md"))) continue;
-    const d = path.join(dstRoot, entry.name);
-    if (options.onlyExisting && !existsSync(d)) continue;
-    // Skip non-package skills cleanly if not managed by this tool when syncing a shared root
-    if (options.skipUnmanaged && existsSync(d)) {
+    const d = path.join(dstRoot, name);
+    const manifestEntry = manifestSkills?.[name] || null;
+    const srcMarker = readMarker(s);
+    const expectedSource =
+      manifestEntry?.source ||
+      srcMarker?.source ||
+      (manifestSkills ? `skills/${name}` : name);
+
+    if (options.onlyExisting && !existsSync(d)) {
+      if (options.reportAll) {
+        results.push({
+          skill: name,
+          source: expectedSource,
+          status: "skipped_missing",
+          writtenFiles: [],
+          unchangedFiles: [],
+          removedFiles: [],
+          skippedUserFiles: [],
+          conflicts: [],
+          contentDigest: manifestEntry?.contentDigest || null,
+          adoptedLegacy: false,
+          markerWritten: false,
+          driftDetected: false,
+        });
+      }
+      continue;
+    }
+
+    // Global shared directories (e.g. ~/.agents/skills) ONLY sync explicitly managed skills.
+    if (options.requireExplicitMarker && existsSync(d)) {
       const m = readMarker(d);
-      const srcMarker = readMarker(s);
+      if (!markerMatchesSource(m, expectedSource, name)) {
+        if (options.reportAll) {
+          results.push({
+            skill: name,
+            source: expectedSource,
+            status: "conflict_preserved",
+            writtenFiles: [],
+            unchangedFiles: [],
+            removedFiles: [],
+            skippedUserFiles: [],
+            conflicts: [
+              `全局目录中技能未受本工具托管或来源不匹配，已保留原样: ${d} (expected=${expectedSource}, actual=${m?.source || "none"})`,
+            ],
+            contentDigest: manifestEntry?.contentDigest || null,
+            adoptedLegacy: false,
+            markerWritten: false,
+            driftDetected: false,
+          });
+        }
+        continue;
+      }
+    }
+
+    // Legacy `skipUnmanaged` behavior (when no controlled manifest is supplied)
+    if (options.skipUnmanaged && !manifestSkills && existsSync(d)) {
+      const m = readMarker(d);
       if (!m || !srcMarker || m.source !== srcMarker.source) continue;
     }
+
+    const baselinesForSkill = Array.isArray(knownLegacyBaselines[name])
+      ? knownLegacyBaselines[name]
+      : knownLegacyBaselines[name]
+        ? [knownLegacyBaselines[name]]
+        : [];
+
+    const res = mirrorSkillDir(s, d, {
+      allowedRoot: dstRoot,
+      skillName: name,
+      sourceId: expectedSource,
+      force: options.force,
+      allowLegacyAdoption:
+        options.allowLegacyAdoption ?? Boolean(manifestSkills && !options.requireExplicitMarker),
+      requireExplicitMarker: Boolean(options.requireExplicitMarker),
+      knownBaselines: baselinesForSkill,
+      onConflict: options.onConflict || (manifestSkills ? "preserve" : "throw"),
+    });
+
     results.push({
-      skill: entry.name,
-      ...mirrorSkillDir(s, d, {
-        allowedRoot: dstRoot,
-        sourceId: readMarker(s)?.source || entry.name,
-      }),
+      skill: name,
+      ...res,
     });
   }
   return results;
