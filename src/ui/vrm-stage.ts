@@ -28,6 +28,43 @@ export type StageStatus = {
   duration: number;
 };
 
+export interface VrmStageRuntimeDeps {
+  createRenderer?: () => {
+    domElement: HTMLElement;
+    outputColorSpace: string;
+    setPixelRatio(r: number): void;
+    setSize(w: number, h: number, updateStyle?: boolean): void;
+    render(scene: THREE.Scene, camera: THREE.Camera): void;
+    dispose(): void;
+    forceContextLoss(): void;
+  };
+  createControls?: (
+    camera: THREE.PerspectiveCamera,
+    domElement: HTMLElement,
+  ) => {
+    enableDamping: boolean;
+    maxPolarAngle: number;
+    minDistance: number;
+    maxDistance: number;
+    target: THREE.Vector3;
+    update(): boolean | void;
+    dispose(): void;
+    addEventListener(type: string, listener: () => void): void;
+    removeEventListener(type: string, listener: () => void): void;
+  };
+  loadVrm?: (src: string) => Promise<{ scene: THREE.Object3D; userData: { vrm?: VRM } }>;
+  scheduleFrame?: (cb: (now: number) => void) => number;
+  cancelFrame?: (id: number) => void;
+  now?: () => number;
+  documentRef?: Pick<
+    Document,
+    "visibilityState" | "addEventListener" | "removeEventListener"
+  >;
+  ResizeObserverCtor?: typeof ResizeObserver;
+  IntersectionObserverCtor?: typeof IntersectionObserver;
+  devicePixelRatio?: number;
+}
+
 const CAMERA_EPSILON_SQ = 1e-8;
 
 export function createVrmStage(
@@ -35,15 +72,23 @@ export function createVrmStage(
   src: string,
   onStatus: (s: StageStatus) => void,
   onTime: (t: number) => void,
+  deps?: VrmStageRuntimeDeps,
 ) {
   const scene = new THREE.Scene();
-  const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  const renderer = deps?.createRenderer
+    ? deps.createRenderer()
+    : new THREE.WebGLRenderer({ antialias: true, alpha: true });
+  const dpr =
+    deps?.devicePixelRatio ??
+    (typeof window !== "undefined" ? window.devicePixelRatio : 1);
+  renderer.setPixelRatio(Math.min(dpr, 2));
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   host.append(renderer.domElement);
   renderer.domElement.setAttribute("aria-label", "VRM 实时动作画面");
   const camera = new THREE.PerspectiveCamera(32, 1, 0.01, 1000);
-  const controls = new OrbitControls(camera, renderer.domElement);
+  const controls = deps?.createControls
+    ? deps.createControls(camera, renderer.domElement)
+    : new OrbitControls(camera, renderer.domElement);
   controls.enableDamping = true;
   controls.maxPolarAngle = Math.PI * 0.92;
   scene.add(new THREE.HemisphereLight(0xffffff, 0x8792a5, 2.4));
@@ -72,7 +117,7 @@ export function createVrmStage(
   let rootY = 0;
   let rootRotation = 0;
   let loadId = 0;
-  let lastReport = 0;
+  let lastReport = -Infinity;
   let hasLastCamera = false;
   const lastCameraPos = new THREE.Vector3();
   const lastCameraQuat = new THREE.Quaternion();
@@ -95,12 +140,16 @@ export function createVrmStage(
     }
   };
 
+  // Self-managed single requestAnimationFrame loop: tail-schedules next frame ONLY if still active,
+  // avoiding Three.js 0.183.2 WebGLAnimation post-callback RAF leaks.
   const controller = createVrmRenderController({
-    setLoopActive(active) {
+    scheduleFrame: deps?.scheduleFrame,
+    cancelFrame: deps?.cancelFrame,
+    now: deps?.now,
+    onLoopStateChange(active) {
       host.dataset.renderLoop = active ? "active" : "idle";
-      renderer.setAnimationLoop(active ? renderTick : null);
     },
-    onRenderFrame({ now, delta, playing, poseDirty }) {
+    onRenderFrame({ now, delta, playing, forcePoseUpdate }) {
       if (vrm) {
         if (playing) {
           time = (time + delta) % duration;
@@ -108,11 +157,11 @@ export function createVrmStage(
           // Keep playback in wall-clock time while giving the spring solver bounded steps.
           const steps = Math.max(1, Math.ceil(delta * 60));
           for (let step = 0; step < steps; step++) vrm.update(delta / steps);
-        } else if (poseDirty) {
+        } else if (forcePoseUpdate) {
           applyPose();
           vrm.update(0);
         }
-        if ((playing && now - lastReport > 100) || poseDirty) {
+        if (forcePoseUpdate || (playing && now - lastReport >= 100)) {
           onTime(time);
           host.dataset.time = time.toFixed(3);
           lastReport = now;
@@ -134,11 +183,6 @@ export function createVrmStage(
     },
   });
 
-  function renderTick(now: number) {
-    if (disposed) return;
-    controller.tick(now);
-  }
-
   const onControlStart = () => controller.setCameraInteracting(true);
   const onControlEnd = () => controller.setCameraInteracting(false);
   const onControlChange = () => controller.requestRender({ settleFrames: 2 });
@@ -146,17 +190,24 @@ export function createVrmStage(
   controls.addEventListener("end", onControlEnd);
   controls.addEventListener("change", onControlChange);
 
+  const docRef =
+    deps?.documentRef ?? (typeof document !== "undefined" ? document : undefined);
   const onVisibilityChange = () => {
-    controller.setPageVisible(document.visibilityState !== "hidden");
+    if (docRef) controller.setPageVisible(docRef.visibilityState !== "hidden");
   };
-  if (typeof document !== "undefined") {
-    controller.setPageVisible(document.visibilityState !== "hidden");
-    document.addEventListener("visibilitychange", onVisibilityChange);
+  if (docRef) {
+    controller.setPageVisible(docRef.visibilityState !== "hidden");
+    docRef.addEventListener("visibilitychange", onVisibilityChange);
   }
 
+  const IntersectionObs =
+    deps?.IntersectionObserverCtor ??
+    (typeof IntersectionObserver !== "undefined"
+      ? IntersectionObserver
+      : undefined);
   let intersectionObserver: IntersectionObserver | undefined;
-  if (typeof IntersectionObserver !== "undefined") {
-    intersectionObserver = new IntersectionObserver((entries) => {
+  if (IntersectionObs) {
+    intersectionObserver = new IntersectionObs((entries) => {
       const entry = entries[entries.length - 1];
       if (entry) controller.setInViewport(entry.isIntersecting);
     });
@@ -189,22 +240,33 @@ export function createVrmStage(
       duration,
     });
   };
-  const resize = new ResizeObserver(() => {
-    const { width, height } = host.getBoundingClientRect();
-    if (!width || !height) return;
-    renderer.setSize(width, height, false);
-    camera.aspect = width / height;
-    camera.updateProjectionMatrix();
-    controller.requestRender({ settleFrames: 1 });
-  });
-  resize.observe(host);
+  const ResizeObs =
+    deps?.ResizeObserverCtor ??
+    (typeof ResizeObserver !== "undefined" ? ResizeObserver : undefined);
+  let resize: ResizeObserver | undefined;
+  if (ResizeObs) {
+    resize = new ResizeObs(() => {
+      const { width, height } = host.getBoundingClientRect();
+      if (!width || !height) return;
+      renderer.setSize(width, height, false);
+      camera.aspect = width / height;
+      camera.updateProjectionMatrix();
+      controller.requestRender({ settleFrames: 1 });
+    });
+    resize.observe(host);
+  }
   status("loading");
   controller.start();
 
-  const loader = new GLTFLoader();
-  loader.register((parser) => new VRMLoaderPlugin(parser));
-  loader
-    .loadAsync(src)
+  const loadPromise = deps?.loadVrm
+    ? deps.loadVrm(src)
+    : (() => {
+        const loader = new GLTFLoader();
+        loader.register((parser) => new VRMLoaderPlugin(parser));
+        return loader.loadAsync(src);
+      })();
+
+  loadPromise
     .then((gltf) => {
       if (disposed) {
         VRMUtils.deepDispose(gltf.scene);
@@ -348,14 +410,12 @@ export function createVrmStage(
       disposed = true;
       ++loadId;
       controller.dispose();
-      if (typeof document !== "undefined") {
-        document.removeEventListener("visibilitychange", onVisibilityChange);
-      }
+      docRef?.removeEventListener("visibilitychange", onVisibilityChange);
       intersectionObserver?.disconnect();
       controls.removeEventListener("start", onControlStart);
       controls.removeEventListener("end", onControlEnd);
       controls.removeEventListener("change", onControlChange);
-      resize.disconnect();
+      resize?.disconnect();
       controls.dispose();
       mixer?.stopAllAction();
       if (vrm) {

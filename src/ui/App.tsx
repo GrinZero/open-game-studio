@@ -1044,6 +1044,17 @@ function Workspace({
     node?: StudioNode;
     preview?: boolean;
   }>({});
+  const handleCanvasNote = useCallback(
+    (
+      position?: { x: number; y: number },
+      node?: StudioNode,
+      preview?: boolean,
+    ) => {
+      setNoteAction({ position, node, preview });
+      setModal("note");
+    },
+    [],
+  );
   const [handoff, setHandoff] = useState<{
     canvasId: string;
     nodeIds: string[];
@@ -1828,10 +1839,7 @@ function Workspace({
                 onImageDrop={dropImages}
                 resolvedTheme={resolvedTheme}
                 notify={notify}
-                onNote={(position, node, preview) => {
-                  setNoteAction({ position, node, preview });
-                  setModal("note");
-                }}
+                onNote={handleCanvasNote}
                 onRenameNote={setRenameNote}
                 onImport={(position) => {
                   setImportPosition(position);

@@ -101,6 +101,28 @@ try {
     indexHtml.includes('<div id="root"></div>'),
     "Production HTTP UI index must render root container",
   );
+  const scriptMatches = [...indexHtml.matchAll(/<script[^>]+src="([^"]+)"/g)].map(
+    (m) => m[1],
+  );
+  assert.ok(
+    scriptMatches.length > 0,
+    "Production HTTP UI index must reference at least one JS bundle",
+  );
+  let httpMarkerFound = false;
+  for (const scriptSrc of scriptMatches) {
+    const scriptUrl = scriptSrc.startsWith("http")
+      ? scriptSrc
+      : `${baseUrl}${scriptSrc.startsWith("/") ? "" : "/"}${scriptSrc}`;
+    const scriptText = await (await fetch(scriptUrl)).text();
+    if (scriptText.includes(versionMarker)) {
+      httpMarkerFound = true;
+      break;
+    }
+  }
+  assert.ok(
+    httpMarkerFound,
+    `HTTP served JS bundle must contain ${versionMarker}`,
+  );
 
   await client.connect(transport);
   const resource = await client.readResource({

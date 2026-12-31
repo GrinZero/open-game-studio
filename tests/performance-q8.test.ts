@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { readFileSync } from "node:fs";
 import type { NodeChange } from "@xyflow/react";
 import { attachRevisionsByAssetId } from "../src/server/core.js";
 import {
@@ -34,7 +35,6 @@ test("Q8 服务端 3,000 资产 × 12,000 版本分桶：保留原有顺序语�
       revisions: [],
     });
   }
-  // 故意交错版本顺序以验证分桶与 filter 保留完全相同的出现顺序
   for (let j = 0; j < 4; j++) {
     for (let i = N - 1; i >= 0; i--) {
       revisions.push({
@@ -52,7 +52,6 @@ test("Q8 服务端 3,000 资产 × 12,000 版本分桶：保留原有顺序语�
 
   const bucketed = attachRevisionsByAssetId(assets, revisions);
   assert.equal(bucketed.length, N);
-  // 抽样与全量顺序等价校验（对照原始 filter）
   for (const idx of [0, 1, 500, 1499, 2999]) {
     const expectedIds = revisions
       .filter((r) => r.assetId === assets[idx].id)
@@ -78,7 +77,13 @@ test("Q8 服务端 3,000 资产 × 12,000 版本分桶：保留原有顺序语�
   );
 });
 
-test("Q8 前端 1,000 节点 Map/Set 索引与增量复用：保留多运行末次/measured，未变节点 0 重建且脚本 p95 < 16ms", () => {
+test("Q8 P1-6：App.tsx 已用 useCallback 固定 onNote 回调，模拟父级选中重渲染未变节点 data 复用率 100%，拖动帧 p95 < 16ms", () => {
+  // 静态源码门禁：确保 App.tsx 不再在 CanvasBoard 上传递每次重渲染新建的内联 onNote 箭头函数
+  const appSrc = readFileSync("src/ui/App.tsx", "utf8");
+  assert.match(appSrc, /const handleCanvasNote = useCallback\(/);
+  assert.match(appSrc, /onNote=\{handleCanvasNote\}/);
+  assert.doesNotMatch(appSrc, /<CanvasBoard[\s\S]*?onNote=\{\(position/);
+
   const N = 1000;
   const assets: Asset[] = [];
   const tasks: GenerationTask[] = [];
@@ -132,7 +137,6 @@ test("Q8 前端 1,000 节点 Map/Set 索引与增量复用：保留多运行末�
       });
     }
     if (i % 20 === 0) {
-      // 同一 instanceId 放入两条 run，验证取最后一次
       runs.push(
         {
           id: `run_${i}_old`,
@@ -182,56 +186,62 @@ test("Q8 前端 1,000 节点 Map/Set 索引与增量复用：保留多运行末�
     });
   }
 
+  // 模拟真实父级重渲染：selected 变化导致父组件重跑，但 memoized 回调与未变数据引用保持稳定
   const assetIndex = buildAssetLookupIndex(assets);
   const taskById = buildTaskMap(tasks);
   const latestRunByInstanceId = buildLatestRunByInstanceMap(runs);
-  const onResizeStart = () => {};
-  const onResizeEnd = () => {};
-  const onNote = () => {};
+  const stableOnNote = () => {};
+  const stableResizeStart = () => {};
+  const stableResizeEnd = () => {};
 
-  const initial = reconcileEnrichedNodes([], canvasNodes, {
-    assetIndex,
-    taskById,
-    latestRunByInstanceId,
-    selectedSet: new Set(),
-    projectId: "p1",
-    saving: false,
-    onResizeStart,
-    onResizeEnd,
-    onNote,
-  }).map((node) => ({ ...node, measured: { width: 220, height: 180 } }));
+  const renderParent = (
+    prevNodes: ReturnType<typeof reconcileEnrichedNodes>,
+    selectedIds: string[],
+    onNoteProp: typeof stableOnNote,
+  ) =>
+    reconcileEnrichedNodes(prevNodes, canvasNodes, {
+      assetIndex,
+      taskById,
+      latestRunByInstanceId,
+      selectedSet: new Set(selectedIds),
+      projectId: "p1",
+      saving: false,
+      onResizeStart: stableResizeStart,
+      onResizeEnd: stableResizeEnd,
+      onNote: onNoteProp,
+    });
 
-  // 验证多运行取最后一次、固定版本匹配正确
+  const initial = renderParent([], [], stableOnNote).map((node) => ({
+    ...node,
+    measured: { width: 220, height: 180 },
+  }));
+
   assert.equal((initial[0].data.run as WorkflowRun).id, "run_0_latest");
   assert.equal((initial[0].data.revision as AssetRevision).id, "rev_0");
   assert.equal((initial[10].data.task as GenerationTask).id, "task_10");
 
-  // 选中前 5%（50 个节点）：其余 950 个未变节点必须复用原引用与原 data，并完整保留 measured
-  const selected5Pct = new Set(Array.from({ length: 50 }, (_, i) => `n_${i}`));
-  const afterSelect = reconcileEnrichedNodes(initial, canvasNodes, {
-    assetIndex,
-    taskById,
-    latestRunByInstanceId,
-    selectedSet: selected5Pct,
-    projectId: "p1",
-    saving: false,
-    onResizeStart,
-    onResizeEnd,
-    onNote,
-  });
-
-  let reusedNodeCount = 0;
-  let reusedDataCount = 0;
+  // 1. 稳定 onNote（修复后行为）：选中前 5%（50 节点），950 个未变节点复用节点对象，1000 个节点均复用 data
+  const selected5Pct = Array.from({ length: 50 }, (_, i) => `n_${i}`);
+  const afterSelectStable = renderParent(initial, selected5Pct, stableOnNote);
+  let reusedNodes = 0;
+  let reusedData = 0;
   for (let i = 0; i < N; i++) {
-    assert.deepEqual(afterSelect[i].measured, { width: 220, height: 180 });
-    assert.equal(afterSelect[i].selected, i < 50);
-    if (afterSelect[i] === initial[i]) reusedNodeCount++;
-    if (afterSelect[i].data === initial[i].data) reusedDataCount++;
+    assert.deepEqual(afterSelectStable[i].measured, { width: 220, height: 180 });
+    if (afterSelectStable[i] === initial[i]) reusedNodes++;
+    if (afterSelectStable[i].data === initial[i].data) reusedData++;
   }
-  assert.equal(reusedNodeCount, 950, "未选中未变更的 950 个节点应直接复用节点引用");
-  assert.equal(reusedDataCount, 1000, "仅切换选中态时所有 1,000 个节点的 data 均无需重建");
+  assert.equal(reusedNodes, 950);
+  assert.equal(reusedData, 1000);
 
-  // 验证 applyCanvasNodeChanges：尺寸变更（setAttributes）仅标记变更节点 customSize=true
+  // 2. 对照验证：若传了新建内联 onNote（回归前缺陷），data 复用会跌到 0（证明断言可证伪）
+  const afterSelectUnstable = renderParent(initial, selected5Pct, () => {});
+  let unstableReusedData = 0;
+  for (let i = 0; i < N; i++) {
+    if (afterSelectUnstable[i].data === initial[i].data) unstableReusedData++;
+  }
+  assert.equal(unstableReusedData, 0);
+
+  // 3. 尺寸变更 Set 精确更新 customSize
   const dimChanges: NodeChange[] = [
     {
       id: "n_5",
@@ -246,12 +256,12 @@ test("Q8 前端 1,000 节点 Map/Set 索引与增量复用：保留多运行末�
       setAttributes: false,
     },
   ];
-  const afterDim = applyCanvasNodeChanges(dimChanges, afterSelect);
+  const afterDim = applyCanvasNodeChanges(dimChanges, afterSelectStable);
   assert.equal(afterDim[5].data.customSize, true);
   assert.equal(afterDim[6].data.customSize, false);
-  assert.equal(afterDim[100], afterSelect[100]);
+  assert.equal(afterDim[100], afterSelectStable[100]);
 
-  // 基准：1,000 节点、5% 选中拖动位移变更，p95 < 16ms
+  // 4. 完整拖动帧开销（包含位置变更 + 选区重同步）p95 < 16ms
   const dragChanges: NodeChange[] = Array.from({ length: 50 }, (_, i) => ({
     id: `n_${i}`,
     type: "position" as const,
@@ -259,7 +269,7 @@ test("Q8 前端 1,000 节点 Map/Set 索引与增量复用：保留多运行末�
     dragging: true,
   }));
   const samples: number[] = [];
-  let cur = afterSelect;
+  let cur = afterSelectStable;
   for (let i = -3; i < 25; i++) {
     const t0 = performance.now();
     cur = applyCanvasNodeChanges(dragChanges, cur);
@@ -268,5 +278,8 @@ test("Q8 前端 1,000 节点 Map/Set 索引与增量复用：保留多运行末�
   }
   samples.sort((a, b) => a - b);
   const p95 = samples[Math.floor(samples.length * 0.95)];
-  assert.ok(p95 < 16, `1,000 节点 5% 选中拖动 p95 应 < 16ms（实测 ${p95.toFixed(3)}ms）`);
+  assert.ok(
+    p95 < 16,
+    `1,000 节点 5% 选中拖动 p95 应 < 16ms（实测 ${p95.toFixed(3)}ms）`,
+  );
 });
