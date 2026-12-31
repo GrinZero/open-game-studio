@@ -82,6 +82,18 @@ export interface StudioStateHooks {
     stateFile: string;
     tmpFile: string;
   }) => void;
+  onBeforeAtomicSwap?: (ctx: {
+    projectId: string;
+    seq: number;
+    stateFile: string;
+    tmpFile: string;
+    backupFile: string;
+  }) => void;
+  onBeforeRestoreBackup?: (ctx: {
+    projectId: string;
+    stateFile: string;
+    backupFile: string;
+  }) => void;
   onStateExportAfterRenameBeforeConfirm?: (ctx: {
     projectId: string;
     seq: number;
@@ -427,6 +439,7 @@ function parseAndValidatePortableState(raw: string): ParsedPortableState {
         "STATE_FILE_CORRUPT",
       );
     }
+    const seenIds = new Set<string>();
     for (let i = 0; i < val.length; i++) {
       const item = val[i];
       if (
@@ -442,6 +455,15 @@ function parseAndValidatePortableState(raw: string): ParsedPortableState {
           "STATE_FILE_CORRUPT",
         );
       }
+      const rowId = (item as Record<string, unknown>).id as string;
+      if (seenIds.has(rowId)) {
+        fail(
+          `项目快照 .game-studio/state.json 表 ${table} 存在重复主键 id=${rowId}，已保留原件并中止操作`,
+          409,
+          "STATE_FILE_CORRUPT",
+        );
+      }
+      seenIds.add(rowId);
     }
   }
   return obj as unknown as ParsedPortableState;
@@ -1074,8 +1096,39 @@ export class StudioCore {
     }
     return next;
   }
+  private getSupersededShas(db: DatabaseSync): string[] {
+    const raw = getMeta(db, "supersededStateShas");
+    if (!raw) return [];
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed)
+        ? parsed.filter((x): x is string => typeof x === "string")
+        : [];
+    } catch {
+      return [];
+    }
+  }
+  private recordSupersededSha(db: DatabaseSync, sha: string | undefined) {
+    if (!sha) return;
+    const list = this.getSupersededShas(db).filter((x) => x !== sha);
+    list.push(sha);
+    const bounded = list.length > 64 ? list.slice(list.length - 64) : list;
+    setMeta(db, "supersededStateShas", JSON.stringify(bounded));
+  }
+  private findOrphanedStateBackups(root: string): string[] {
+    const dir = path.join(root, ".game-studio");
+    if (!existsSync(dir)) return [];
+    try {
+      return readdirSync(dir)
+        .filter((name) => name.startsWith(".state.json.prev."))
+        .map((name) => path.join(dir, name));
+    } catch {
+      return [];
+    }
+  }
   private hydrateFromExternalState(
     db: DatabaseSync,
+    root: string,
     project: Project | undefined,
     parsed: ParsedPortableState,
     sha256: string,
@@ -1090,8 +1143,27 @@ export class StudioCore {
       projectId: project?.id ?? expectedBaseline?.storedId,
       fileSha: sha256,
     });
+    const stateFile = path.join(root, ".game-studio", "state.json");
     createProjectTables(db);
     transaction(db, () => {
+      // Re-verify disk state.json inside the SQLite write lock to close TOCTOU window.
+      if (!existsSync(stateFile)) {
+        fail(
+          "项目状态冲突：外部导入期间 .game-studio/state.json 已消失，请重试。",
+          409,
+          "STATE_SYNC_CONFLICT",
+        );
+      }
+      const liveDiskRaw = readFileSync(within(root, stateFile), "utf8");
+      const liveDiskSha = createHash("sha256").update(liveDiskRaw).digest("hex");
+      if (liveDiskSha !== sha256) {
+        fail(
+          "项目状态冲突：外部导入期间 .game-studio/state.json 内容已变更，请重试。",
+          409,
+          "STATE_SYNC_CONFLICT",
+        );
+      }
+
       const currentStoredId = getMeta(db, "projectId");
       const currentRecordedSha = getMeta(db, "stateSha256");
       const currentChangeSeq = getMetaInt(db, "changeSeq");
@@ -1168,6 +1240,13 @@ export class StudioCore {
           );
         }
       }
+      if (this.getSupersededShas(db).includes(sha256)) {
+        fail(
+          "项目状态冲突：外部 state.json 命中历史已淘汰快照摘要，拒绝版本回退。",
+          409,
+          "STATE_SYNC_CONFLICT",
+        );
+      }
 
       setMeta(db, "projectId", currentStoredId);
       setMeta(db, "projectMeta", json(parsed.project));
@@ -1180,14 +1259,19 @@ export class StudioCore {
           }
         }
       }
-      // Advance local sequence for a legitimate external edit so restoring the old file is rejected.
-      const nextSeq =
-        publishedHighWater > 0
-          ? Math.max(publishedHighWater, parsed.changeSeq ?? 0) + 1
-          : Math.max(parsed.changeSeq ?? 1, 1);
-      setMeta(db, "changeSeq", String(nextSeq));
-      setMeta(db, "pendingExportSeq", String(nextSeq));
-      setMeta(db, "exportedSeq", String(nextSeq));
+      // Keep exportedSeq equal to the ACTUAL confirmed disk sequence (never fabricate a higher
+      // unwritten exportedSeq), while recording the superseded hash so rollback to prior digests is rejected.
+      const acceptedSeq = Math.max(
+        currentExportedSeq,
+        currentChangeSeq,
+        parsed.changeSeq ?? 1,
+      );
+      if (currentRecordedSha && currentRecordedSha !== sha256) {
+        this.recordSupersededSha(db, currentRecordedSha);
+      }
+      setMeta(db, "changeSeq", String(acceptedSeq));
+      setMeta(db, "pendingExportSeq", String(acceptedSeq));
+      setMeta(db, "exportedSeq", String(acceptedSeq));
       setMeta(db, "stateSha256", sha256);
     });
 
@@ -1221,7 +1305,7 @@ export class StudioCore {
       const raw = readFileSync(within(root, stateFile), "utf8");
       const sha256 = createHash("sha256").update(raw).digest("hex");
       const parsed = parseAndValidatePortableState(raw);
-      return this.hydrateFromExternalState(db, project, parsed, sha256);
+      return this.hydrateFromExternalState(db, root, project, parsed, sha256);
     }
 
     // Case 2: Local DB has committed mutations not yet confirmed exported.
@@ -1230,8 +1314,8 @@ export class StudioCore {
       if (fileExists) {
         const raw = readFileSync(within(root, stateFile), "utf8");
         const fileSha = createHash("sha256").update(raw).digest("hex");
-        if (recordedSha && fileSha !== recordedSha) {
-          // Check whether crash happened after atomic rename but before SQLite confirm.
+        if (!recordedSha || fileSha !== recordedSha) {
+          // Check whether crash happened after atomic publish but before SQLite confirm.
           db.exec("BEGIN");
           let currentPayload: { serialized: string; sha256: string };
           try {
@@ -1248,12 +1332,42 @@ export class StudioCore {
           }
           if (fileSha === currentPayload.sha256) {
             // Pure read paths MUST NOT write meta even to confirm rename-before-confirm.
+            // Write and repair paths re-verify seq & disk digest inside the write transaction before confirming.
             if (options.allowRepairExport) {
               transaction(db, () => {
-                if (getMetaInt(db, "exportedSeq") < targetSeq) {
-                  setMeta(db, "exportedSeq", String(targetSeq));
+                const freshChangeSeq = getMetaInt(db, "changeSeq");
+                const freshPendingSeq = getMetaInt(db, "pendingExportSeq");
+                const freshExportedSeq = getMetaInt(db, "exportedSeq");
+                const freshTargetSeq = Math.max(freshChangeSeq, freshPendingSeq);
+                const freshRecordedSha = getMeta(db, "stateSha256");
+                if (freshTargetSeq <= freshExportedSeq) return;
+                if (!existsSync(stateFile)) {
+                  fail(
+                    "项目状态冲突：待确认的 .game-studio/state.json 已缺失，请检查后重试。",
+                    409,
+                    "STATE_SYNC_CONFLICT",
+                  );
                 }
-                setMeta(db, "stateSha256", fileSha);
+                const liveRaw = readFileSync(within(root, stateFile), "utf8");
+                const liveSha = createHash("sha256").update(liveRaw).digest("hex");
+                const freshPayload = this.buildPortableState(
+                  db,
+                  root,
+                  project,
+                  freshTargetSeq,
+                );
+                if (liveSha !== freshPayload.sha256) {
+                  fail(
+                    "项目状态冲突：待发布确认期间 .game-studio/state.json 已被外部修改；已保留双方数据，禁止覆盖。",
+                    409,
+                    "STATE_SYNC_CONFLICT",
+                  );
+                }
+                if (freshRecordedSha && freshRecordedSha !== liveSha) {
+                  this.recordSupersededSha(db, freshRecordedSha);
+                }
+                setMeta(db, "exportedSeq", String(freshTargetSeq));
+                setMeta(db, "stateSha256", liveSha);
               });
             }
             return project;
@@ -1263,6 +1377,24 @@ export class StudioCore {
             409,
             "STATE_SYNC_CONFLICT",
           );
+        }
+      } else {
+        // Check if an orphaned displacement backup holds an unknown external edit from a crash mid-swap.
+        for (const bak of this.findOrphanedStateBackups(root)) {
+          try {
+            const bakSha = createHash("sha256")
+              .update(readFileSync(bak, "utf8"))
+              .digest("hex");
+            if (recordedSha && bakSha !== recordedSha) {
+              fail(
+                `项目状态冲突：检测到中断替换遗留的外部修改备份 (${path.basename(bak)})，已保留原件并中止覆盖。`,
+                409,
+                "STATE_SYNC_CONFLICT",
+              );
+            }
+          } catch (bakErr) {
+            if (bakErr instanceof StudioError) throw bakErr;
+          }
         }
       }
       // File is missing or equals the known previously published hash: never downgrade DB.
@@ -1281,7 +1413,7 @@ export class StudioCore {
     const sha256 = createHash("sha256").update(raw).digest("hex");
     if (recordedSha === sha256) return project;
     const parsed = parseAndValidatePortableState(raw);
-    return this.hydrateFromExternalState(db, project, parsed, sha256, {
+    return this.hydrateFromExternalState(db, root, project, parsed, sha256, {
       storedId,
       recordedSha,
       changeSeq,
@@ -1356,6 +1488,9 @@ export class StudioCore {
               curExported <= effectiveSeq &&
               (!recordedSha || curSha === recordedSha || curSha === payload.sha256)
             ) {
+              if (curSha && curSha !== payload.sha256) {
+                this.recordSupersededSha(db, curSha);
+              }
               setMeta(db, "exportedSeq", String(effectiveSeq));
               setMeta(db, "stateSha256", payload.sha256);
             }
@@ -1410,7 +1545,8 @@ export class StudioCore {
         dir,
         `.state.json.prev.${process.pid}.${randomUUID()}`,
       );
-      let backupCreated = false;
+      let backupPreserved = false;
+      let backupMatchesExpected = false;
       try {
         ensureStudioGitignore(dir);
         this.stateHooks?.onStateExportWrite?.({
@@ -1430,7 +1566,7 @@ export class StudioCore {
           tmpFile,
         });
 
-        // Re-verify target right before atomic swap to catch external edits during write window.
+        // Re-verify target right before displacement swap to catch external edits during write window.
         const nowExists = existsSync(stateFile);
         if (nowExists) {
           const currentRaw = readFileSync(within(p.root, stateFile), "utf8");
@@ -1445,23 +1581,6 @@ export class StudioCore {
               "STATE_SYNC_CONFLICT",
             );
           }
-          // Retain hardlink to replaced inode to detect in-place modification across final swap.
-          try {
-            linkSync(stateFile, backupFile);
-            backupCreated = true;
-            const targetIno = statSync(stateFile).ino;
-            const backupIno = statSync(backupFile).ino;
-            if (targetIno !== backupIno) {
-              fail(
-                "项目状态冲突：导出替换瞬间检测到外部原子替换 .game-studio/state.json；已保留外部文件。",
-                409,
-                "STATE_SYNC_CONFLICT",
-              );
-            }
-          } catch (linkErr) {
-            if (linkErr instanceof StudioError) throw linkErr;
-            backupCreated = false;
-          }
         } else if (expectedDiskSha !== undefined) {
           fail(
             "项目状态冲突：导出写盘窗口期间 .game-studio/state.json 被外部删除；请核对后修复。",
@@ -1470,39 +1589,131 @@ export class StudioCore {
           );
         }
 
-        renameSync(tmpFile, stateFile);
-        fsyncDirectoryBestEffort(dir);
+        // Hook right after pre-check and immediately before the filesystem displacement swap.
+        this.stateHooks?.onBeforeAtomicSwap?.({
+          projectId: p.id,
+          seq: effectiveSeq,
+          stateFile,
+          tmpFile,
+          backupFile,
+        });
 
-        if (backupCreated) {
+        if (nowExists) {
+          // Step 1: Atomically displace the ACTUAL current target (whether original, in-place edited,
+          // or externally atomically swapped) into a unique backup path so it can NEVER be silently unlinked.
+          try {
+            renameSync(stateFile, backupFile);
+            backupPreserved = true;
+          } catch (dispErr: any) {
+            if (dispErr?.code === "ENOENT") {
+              fail(
+                "项目状态冲突：导出替换瞬间 .game-studio/state.json 被外部移除；已中止发布。",
+                409,
+                "STATE_SYNC_CONFLICT",
+              );
+            }
+            throw dispErr;
+          }
+
+          // Step 2: Publish tmpFile via NON-OVERWRITING linkSync so a concurrent external save into
+          // stateFile between Step 1 and Step 2 fails with EEXIST instead of being overwritten!
+          try {
+            linkSync(tmpFile, stateFile);
+          } catch (pubErr: any) {
+            if (pubErr?.code === "EEXIST") {
+              // External writer placed a brand-new state.json right after displacement.
+              // Keep that external state.json untouched, and only remove backupFile if it was our known base.
+              try {
+                const bakSha = createHash("sha256")
+                  .update(readFileSync(backupFile, "utf8"))
+                  .digest("hex");
+                if (bakSha === expectedDiskSha) {
+                  unlinkSync(backupFile);
+                  backupPreserved = false;
+                }
+              } catch {}
+              fail(
+                "项目状态冲突：导出替换瞬间检测到外部原子创建 .game-studio/state.json；已保留外部文件。",
+                409,
+                "STATE_SYNC_CONFLICT",
+              );
+            }
+            // Publish failed for another reason; restore displaced backup back to stateFile if possible.
+            try {
+              if (!existsSync(stateFile)) {
+                renameSync(backupFile, stateFile);
+                fsyncDirectoryBestEffort(dir);
+                backupPreserved = false;
+              }
+            } catch {}
+            throw pubErr;
+          }
+          try {
+            unlinkSync(tmpFile);
+          } catch {}
+          fsyncDirectoryBestEffort(dir);
+
+          // Step 3: Verify the displaced backup STILL matches expectedDiskSha before deleting it.
           const replacedRaw = readFileSync(backupFile, "utf8");
           const replacedSha = createHash("sha256")
             .update(replacedRaw)
             .digest("hex");
           if (replacedSha !== expectedDiskSha) {
-            // External editor wrote in-place right before rename; restore external bytes and fail loudly!
-            const restoreTmp = path.join(
-              dir,
-              `.state.json.restore.${process.pid}.${randomUUID()}`,
-            );
+            // An external editor EITHER atomically swapped a new file OR modified in-place right before Step 1!
+            // Restore the displaced external file safely; NEVER unlink backupFile if restore fails!
+            let currentStateMatchesOurs = false;
             try {
-              writeAndFsyncTempFile(restoreTmp, replacedRaw);
-              renameSync(restoreTmp, stateFile);
-              fsyncDirectoryBestEffort(dir);
-            } catch {
+              const curLiveSha = createHash("sha256")
+                .update(readFileSync(stateFile, "utf8"))
+                .digest("hex");
+              currentStateMatchesOurs = curLiveSha === payload.sha256;
+            } catch {}
+            if (currentStateMatchesOurs) {
               try {
-                rmSync(restoreTmp, { force: true });
-              } catch {}
+                this.stateHooks?.onBeforeRestoreBackup?.({
+                  projectId: p.id,
+                  stateFile,
+                  backupFile,
+                });
+                renameSync(backupFile, stateFile);
+                fsyncDirectoryBestEffort(dir);
+                backupPreserved = false;
+              } catch {
+                // Restore failed: KEEP unique backupFile intact on disk!
+                backupPreserved = true;
+              }
             }
             fail(
-              "项目状态冲突：替换瞬间检测到外部原位修改 .game-studio/state.json；已恢复外部文件并中止确认。",
+              backupPreserved
+                ? `项目状态冲突：替换瞬间检测到外部修改 .game-studio/state.json，恢复原路径失败，外部内容已完整保留在 ${path.basename(backupFile)}。`
+                : "项目状态冲突：替换瞬间检测到外部修改 .game-studio/state.json；已完整恢复外部文件并中止确认。",
               409,
               "STATE_SYNC_CONFLICT",
             );
           }
+          backupMatchesExpected = true;
           try {
             unlinkSync(backupFile);
+            backupPreserved = false;
           } catch {}
-          backupCreated = false;
+        } else {
+          // No pre-existing state.json: publish via NON-OVERWRITING linkSync so a concurrent external creation is never overwritten.
+          try {
+            linkSync(tmpFile, stateFile);
+          } catch (pubErr: any) {
+            if (pubErr?.code === "EEXIST") {
+              fail(
+                "项目状态冲突：首次导出瞬间检测到外部已创建 .game-studio/state.json；已保留外部文件。",
+                409,
+                "STATE_SYNC_CONFLICT",
+              );
+            }
+            throw pubErr;
+          }
+          try {
+            unlinkSync(tmpFile);
+          } catch {}
+          fsyncDirectoryBestEffort(dir);
         }
 
         this.stateHooks?.onStateExportAfterRenameBeforeConfirm?.({
@@ -1514,7 +1725,8 @@ export class StudioCore {
         try {
           rmSync(tmpFile, { force: true });
         } catch {}
-        if (backupCreated) {
+        // NEVER delete a unique backup unless proven equal to expectedDiskSha AND stateFile exists!
+        if (backupPreserved && backupMatchesExpected && existsSync(stateFile)) {
           try {
             unlinkSync(backupFile);
           } catch {}
@@ -1534,6 +1746,9 @@ export class StudioCore {
           curExported <= effectiveSeq &&
           (!recordedSha || curSha === recordedSha || curSha === payload.sha256)
         ) {
+          if (curSha && curSha !== payload.sha256) {
+            this.recordSupersededSha(db, curSha);
+          }
           setMeta(db, "exportedSeq", String(effectiveSeq));
           setMeta(db, "stateSha256", payload.sha256);
         }
@@ -1731,9 +1946,11 @@ export class StudioCore {
     fn: (db: DatabaseSync, p: Project) => T,
     options: { forceCommit?: boolean } = {},
   ): T {
+    // Write entries first confirm any matching renamed snapshot (or repair pending export)
+    // BEFORE mutating business tables so a prior confirm-crash never locks out future writes.
     const { db, project } = this.openProjectDb(id, {
-      allowRepairExport: false,
-      strictRetry: false,
+      allowRepairExport: true,
+      strictRetry: true,
     });
     try {
       let committedSeq: number | undefined;
@@ -1784,9 +2001,11 @@ export class StudioCore {
     }
   }
   inProject<T>(id: string, fn: (db: DatabaseSync, p: Project) => T): T {
+    // Write entries first confirm any matching renamed snapshot (or repair pending export)
+    // BEFORE mutating business tables so a prior confirm-crash never locks out future writes.
     const { db, project } = this.openProjectDb(id, {
-      allowRepairExport: false,
-      strictRetry: false,
+      allowRepairExport: true,
+      strictRetry: true,
     });
     try {
       const beforeChanges = getTotalChanges(db);

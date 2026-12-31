@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   utimesSync,
@@ -475,6 +476,314 @@ test("Q1 HTTP / MCP 双实例交错写入：单调序号不倒退、state.json �
     assert.equal(existsSync(path.join(x.studioDir, ".state.export.lock")), false);
   } finally {
     mcpCore.close();
+    x.clean();
+  }
+});
+
+test("Q1 R2 P0-1：导出改名后确认前抛错，纯读零写盘，清故障后直接再次 importFiles 不锁死项目", () => {
+  let crashAfterRename = false;
+  const capturedSql: string[] = [];
+  const x = setupProject({
+    onDbSql: (sql) => capturedSql.push(sql),
+    onStateExportAfterRenameBeforeConfirm: () => {
+      if (crashAfterRename) throw new Error("simulated crash after rename before confirm");
+    },
+  });
+  try {
+    // seq=1 初始提交正常完成
+    const rev1 = x.core.importFiles(x.project.id, [
+      { name: "first.md", bytes: Buffer.from("# first") },
+    ]);
+    assert.equal(JSON.parse(readFileSync(x.stateFile, "utf8")).assets.length, 1);
+
+    // 触发 seq=2 改名后、SQLite 确认前中断 -> 返回 STATE_EXPORT_PENDING
+    crashAfterRename = true;
+    assert.throws(
+      () =>
+        x.core.importFiles(x.project.id, [
+          { name: "second.md", bytes: Buffer.from("# second") },
+        ]),
+      (err: unknown) =>
+        err instanceof StudioError && err.code === "STATE_EXPORT_PENDING",
+    );
+
+    // 清除故障后纯读：仍可见 2 项资产（DB 已提交），且严格 0 写盘 / 0 DB 写
+    crashAfterRename = false;
+    capturedSql.length = 0;
+    const past = new Date(Date.now() - 30_000);
+    utimesSync(x.stateFile, past, past);
+    const statBeforeRead = statSync(x.stateFile);
+    const snapMid = x.core.snapshot(x.project.id);
+    assert.equal(snapMid.assets.length, 2);
+    assert.equal(statSync(x.stateFile).mtimeMs, statBeforeRead.mtimeMs);
+    assert.deepEqual(
+      capturedSql.filter(isSqlWriteOrCheckpoint),
+      [],
+      "确认中断后纯读不得写入 DB 或改写 state.json",
+    );
+
+    // 不调用 repairProjectState，直接再次普通写入 importFiles -> 应先确认已匹配待发布快照，再成功写入第 3 项，绝不锁死 409！
+    const rev3 = x.core.importFiles(x.project.id, [
+      { name: "third.md", bytes: Buffer.from("# third") },
+    ]);
+    assert.ok(rev3.id && rev3.id !== rev1.id);
+
+    const snapAfter = x.core.snapshot(x.project.id);
+    assert.equal(snapAfter.assets.length, 3);
+    const repaired = x.core.repairProjectState(x.project.id);
+    assert.equal(repaired.exportedSeq, repaired.changeSeq);
+    const diskState = JSON.parse(readFileSync(x.stateFile, "utf8"));
+    assert.equal(diskState.assets.length, 3);
+  } finally {
+    x.clean();
+  }
+});
+
+test("Q1 R2 P0-3：替换最后瞬间外部同目录原子改名与原位写均不静默覆盖，恢复失败保留唯一备份", () => {
+  // 1. 最后窗口外部同目录临时文件原子改名换入 external-atomic
+  let injectMode: "none" | "atomic" | "inplace" | "restore-fail" = "none";
+  let capturedBackupPath = "";
+  const x = setupProject({
+    onBeforeAtomicSwap: ({ stateFile, backupFile }) => {
+      capturedBackupPath = backupFile;
+      if (injectMode === "none") return;
+      const cur = JSON.parse(readFileSync(stateFile, "utf8"));
+      if (injectMode === "atomic") {
+        cur.project.name = "external-atomic";
+        const extTmp = path.join(path.dirname(stateFile), ".ext-editor-tmp.json");
+        writeFileSync(extTmp, `${JSON.stringify(cur, null, 2)}\n`);
+        renameSync(extTmp, stateFile);
+      } else if (injectMode === "inplace") {
+        cur.project.name = "external-inplace";
+        writeFileSync(stateFile, `${JSON.stringify(cur, null, 2)}\n`);
+      } else if (injectMode === "restore-fail") {
+        cur.project.name = "external-restore-fail";
+        const extTmp = path.join(path.dirname(stateFile), ".ext-editor-fail.json");
+        writeFileSync(extTmp, `${JSON.stringify(cur, null, 2)}\n`);
+        renameSync(extTmp, stateFile);
+      }
+      injectMode = "none";
+    },
+    onBeforeRestoreBackup: () => {
+      if (failNextRestore) {
+        failNextRestore = false;
+        throw new Error("simulated restore failure");
+      }
+    },
+  });
+  let failNextRestore = false;
+  try {
+    x.core.importFiles(x.project.id, [
+      { name: "base.md", bytes: Buffer.from("# base") },
+    ]);
+
+    // (a) 外部原子改名换入 -> 必须 409 STATE_SYNC_CONFLICT 且磁盘完整保留 external-atomic
+    injectMode = "atomic";
+    assert.throws(
+      () =>
+        x.core.importFiles(x.project.id, [
+          { name: "ours-atomic.md", bytes: Buffer.from("# ours") },
+        ]),
+      (err: unknown) =>
+        err instanceof StudioError &&
+        err.status === 409 &&
+        err.code === "STATE_SYNC_CONFLICT",
+    );
+    assert.equal(
+      JSON.parse(readFileSync(x.stateFile, "utf8")).project.name,
+      "external-atomic",
+      "外部同目录原子改名写入绝不可被静默覆盖",
+    );
+  } finally {
+    x.clean();
+  }
+
+  // (b) 原位写对照：同样返回 409 且完整保留 external-inplace
+  let mode2: "none" | "inplace" = "none";
+  const y = setupProject({
+    onBeforeAtomicSwap: ({ stateFile }) => {
+      if (mode2 !== "inplace") return;
+      mode2 = "none";
+      const cur = JSON.parse(readFileSync(stateFile, "utf8"));
+      cur.project.name = "external-inplace";
+      writeFileSync(stateFile, `${JSON.stringify(cur, null, 2)}\n`);
+    },
+  });
+  try {
+    y.core.importFiles(y.project.id, [
+      { name: "base2.md", bytes: Buffer.from("# base2") },
+    ]);
+    mode2 = "inplace";
+    assert.throws(
+      () =>
+        y.core.importFiles(y.project.id, [
+          { name: "ours-inplace.md", bytes: Buffer.from("# ours") },
+        ]),
+      (err: unknown) =>
+        err instanceof StudioError &&
+        err.status === 409 &&
+        err.code === "STATE_SYNC_CONFLICT",
+    );
+    assert.equal(
+      JSON.parse(readFileSync(y.stateFile, "utf8")).project.name,
+      "external-inplace",
+    );
+  } finally {
+    y.clean();
+  }
+
+  // (c) 恢复失败绝不能删掉唯一备份文件
+  let mode3: "none" | "fail" = "none";
+  let backup3 = "";
+  const z = setupProject({
+    onBeforeAtomicSwap: ({ stateFile, backupFile }) => {
+      if (mode3 !== "fail") return;
+      mode3 = "none";
+      backup3 = backupFile;
+      const cur = JSON.parse(readFileSync(stateFile, "utf8"));
+      cur.project.name = "external-sole-backup";
+      const extTmp = path.join(path.dirname(stateFile), ".ext-sole-tmp.json");
+      writeFileSync(extTmp, `${JSON.stringify(cur, null, 2)}\n`);
+      renameSync(extTmp, stateFile);
+    },
+    onBeforeRestoreBackup: () => {
+      throw new Error("simulated restore rename EIO");
+    },
+  });
+  try {
+    z.core.importFiles(z.project.id, [
+      { name: "base3.md", bytes: Buffer.from("# base3") },
+    ]);
+    mode3 = "fail";
+    assert.throws(
+      () =>
+        z.core.importFiles(z.project.id, [
+          { name: "ours3.md", bytes: Buffer.from("# ours3") },
+        ]),
+      (err: unknown) =>
+        err instanceof StudioError &&
+        err.status === 409 &&
+        err.code === "STATE_SYNC_CONFLICT",
+    );
+    assert.ok(backup3 && existsSync(backup3), "恢复失败时唯一备份文件必须保留在磁盘上");
+    assert.equal(
+      JSON.parse(readFileSync(backup3, "utf8")).project.name,
+      "external-sole-backup",
+    );
+  } finally {
+    z.clean();
+  }
+  assert.ok(capturedBackupPath);
+});
+
+test("Q1 R2 P0-4：无 DB 克隆中 revisions 含重复主键 ID，link/create 立即报 STATE_FILE_CORRUPT 且原件完好", () => {
+  const src = setupProject();
+  const cloneDir = mkdtempSync(path.join(os.tmpdir(), "studio-q1-dupid-"));
+  const cloneCore = new StudioCore(path.join(cloneDir, "registry"));
+  try {
+    src.core.importFiles(src.project.id, [
+      { name: "hero.md", bytes: Buffer.from("# hero doc") },
+    ]);
+    const validState = JSON.parse(readFileSync(src.stateFile, "utf8"));
+    assert.equal(validState.revisions.length, 1);
+
+    // 构造含重复主键 ID 的损坏克隆快照（第二条同 ID 的 files 为空）
+    const dupState = structuredClone(validState);
+    dupState.revisions.push({
+      ...dupState.revisions[0],
+      files: [],
+    });
+    const dupRaw = `${JSON.stringify(dupState, null, 2)}\n`;
+    const cloneRoot = path.join(cloneDir, "cloned-project");
+    mkdirSync(path.join(cloneRoot, ".game-studio"), { recursive: true });
+    const cloneStateFile = path.join(cloneRoot, ".game-studio", "state.json");
+    writeFileSync(cloneStateFile, dupRaw);
+
+    for (const action of ["link", "create"] as const) {
+      assert.throws(
+        () =>
+          cloneCore.projectManage({
+            action,
+            name: "重复主键克隆",
+            root: cloneRoot,
+          }),
+        (err: unknown) =>
+          err instanceof StudioError &&
+          err.status === 409 &&
+          err.code === "STATE_FILE_CORRUPT",
+        `${action} 遇到同表重复主键必须立即报 STATE_FILE_CORRUPT`,
+      );
+    }
+
+    assert.equal(
+      readFileSync(cloneStateFile, "utf8"),
+      dupRaw,
+      "损坏克隆原 state.json 字节必须原封不动",
+    );
+    assert.equal(
+      existsSync(path.join(cloneRoot, ".game-studio", "studio.db")),
+      false,
+      "预校验失败不得创建 studio.db",
+    );
+    assert.equal(cloneCore.listProjects().length, 0);
+  } finally {
+    cloneCore.close();
+    rmSync(cloneDir, { recursive: true, force: true });
+    src.clean();
+  }
+});
+
+test("Q1 R2 P1-1：连续两次外部编辑同一 seq=2 文件平滑同步不报 409，同时仍拒绝回滚至历史摘要", () => {
+  const x = setupProject();
+  try {
+    x.core.importFiles(x.project.id, [
+      { name: "doc.md", bytes: Buffer.from("# v1") },
+    ]);
+    const originalRaw = readFileSync(x.stateFile, "utf8");
+    const originalObj = JSON.parse(originalRaw);
+    assert.equal(originalObj.changeSeq, 2);
+
+    // 外部第 1 次改名（保持 changeSeq=2）
+    const edit1Obj = structuredClone(originalObj);
+    edit1Obj.project.name = "外部首次改名";
+    const edit1Raw = `${JSON.stringify(edit1Obj, null, 2)}\n`;
+    writeFileSync(x.stateFile, edit1Raw);
+
+    const snap1 = x.core.snapshot(x.project.id);
+    assert.equal(snap1.project.name, "外部首次改名");
+
+    // 在同一文件上外部第 2 次改名（仍保持 changeSeq=2）-> 必须平滑同步不报 409！
+    const edit2Obj = structuredClone(edit1Obj);
+    edit2Obj.project.name = "外部二次改名";
+    const edit2Raw = `${JSON.stringify(edit2Obj, null, 2)}\n`;
+    writeFileSync(x.stateFile, edit2Raw);
+
+    const snap2 = x.core.snapshot(x.project.id);
+    assert.equal(snap2.project.name, "外部二次改名");
+    const rep2 = x.core.repairProjectState(x.project.id);
+    assert.equal(rep2.exportedSeq, 2);
+
+    // 尝试回滚到历史摘要（originalRaw 或 edit1Raw）-> 仍必须报 409 STATE_SYNC_CONFLICT！
+    writeFileSync(x.stateFile, originalRaw);
+    assert.throws(
+      () => x.core.snapshot(x.project.id),
+      (err: unknown) =>
+        err instanceof StudioError &&
+        err.status === 409 &&
+        err.code === "STATE_SYNC_CONFLICT",
+      "回滚到历史已淘汰快照摘要必须拒绝",
+    );
+
+    // 恢复 edit2Raw 后继续本地正常写入，序号应平滑递增到 3
+    writeFileSync(x.stateFile, edit2Raw);
+    x.core.importFiles(x.project.id, [
+      { name: "doc2.md", bytes: Buffer.from("# v2") },
+    ]);
+    const finalDisk = JSON.parse(readFileSync(x.stateFile, "utf8"));
+    assert.equal(finalDisk.changeSeq, 3);
+    assert.equal(finalDisk.project.name, "外部二次改名");
+    assert.equal(finalDisk.assets.length, 2);
+  } finally {
     x.clean();
   }
 });
