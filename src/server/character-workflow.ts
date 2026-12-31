@@ -144,12 +144,50 @@ function resolveProjectFileSafe(
   return resolvedFile;
 }
 
+function reconcileCharacterDag(run: WorkflowRun): void {
+  if (!run.dag || !run.dag.length) return;
+  const prevStatusByKey = new Map<string, CharacterDagNode["status"]>();
+  for (const node of run.dag) {
+    prevStatusByKey.set(node.key, node.status);
+  }
+  recomputeCharacterDag(run);
+  const byKey = new Map<string, CharacterDagNode>();
+  for (const node of run.dag) byKey.set(node.key, node);
+
+  for (const node of run.dag) {
+    if (node.mode !== "review") continue;
+    const parentDeps = node.dependsOn
+      .map((depKey) => byKey.get(depKey))
+      .filter((x): x is CharacterDagNode => Boolean(x));
+    const anyParentStale = parentDeps.some((d) => d.stale);
+    const allParentsSatisfied = areDagDependenciesSatisfied(node, byKey);
+
+    if (allParentsSatisfied) {
+      if (node.status === "awaiting_review" && node.stale) {
+        node.stale = false;
+        delete node.completedInputStamp;
+      }
+    } else {
+      if (node.status.startsWith("awaiting_")) {
+        node.status = "pending";
+      }
+      if (
+        anyParentStale ||
+        prevStatusByKey.get(node.key) === "awaiting_review"
+      ) {
+        node.stale = true;
+      }
+    }
+  }
+}
+
 function updateRunRowWithCas(
   db: DatabaseSync,
   run: WorkflowRun,
   expectedPrevRevision: number,
   review?: ReviewDecision,
 ): WorkflowRun {
+  reconcileCharacterDag(run);
   syncDagToMacroSteps(run);
   run.updatedAt = now();
   const result = db
@@ -193,6 +231,7 @@ function insertRun(
   run: WorkflowRun,
 ): WorkflowRun {
   return core.inProjectTransaction(projectId, (db) => {
+    reconcileCharacterDag(run);
     syncDagToMacroSteps(run);
     run.updatedAt = now();
     db.prepare("INSERT INTO runs(id,data) VALUES (?,?)").run(
@@ -1370,7 +1409,7 @@ export function createStandaloneCharacterRun(
       run.steps[0].status = "succeeded";
       run.steps[0].stale = false;
     }
-    recomputeCharacterDag(run);
+    reconcileCharacterDag(run);
     run.revision++;
     return saveRun(core, a.projectId, run);
   }
@@ -1458,7 +1497,7 @@ export function createStandaloneCharacterRun(
   run.steps[0].outputRevisionIds = [briefRev.id];
   run.steps[0].status = "succeeded";
   run.steps[0].stale = false;
-  recomputeCharacterDag(run);
+  reconcileCharacterDag(run);
   run.revision++;
   return saveRun(core, a.projectId, run);
 }
@@ -1505,7 +1544,7 @@ export function listClaimableDagNodes(core: StudioCore, input: unknown) {
   }> = [];
 
   for (const run of runs) {
-    recomputeCharacterDag(run);
+    reconcileCharacterDag(run);
     const byKey = new Map((run.dag || []).map((n) => [n.key, n]));
     for (const node of run.dag || []) {
       if (a.stageGroup && node.stageGroup !== a.stageGroup) continue;
@@ -1591,7 +1630,7 @@ export function claimDagNode(core: StudioCore, input: unknown): WorkflowRun {
         `版本冲突：当前版本 ${run.revision}，请求版本 ${a.expectedRevision}`,
       );
     }
-    recomputeCharacterDag(run);
+    reconcileCharacterDag(run);
     const node = run.dag?.find((n) => n.key === a.nodeKey);
     if (!node) throw new StudioError(404, `DAG 节点不存在：${a.nodeKey}`);
     if (node.mode === "review") {
@@ -1873,7 +1912,7 @@ export function submitDagNodeOutput(
         `角色运行状态为 ${preRun.status}，禁止提交节点产物`,
       );
     }
-    recomputeCharacterDag(preRun);
+    reconcileCharacterDag(preRun);
     const preNode = preRun.dag?.find((n) => n.key === a.nodeKey);
     if (!preNode) throw new StudioError(404, `DAG 节点不存在：${a.nodeKey}`);
     if (preNode.mode === "review") {
@@ -1971,7 +2010,7 @@ export function submitDagNodeOutput(
             `角色运行状态为 ${run.status}，禁止提交节点 ${a.nodeKey} 产物`,
           );
         }
-        recomputeCharacterDag(run);
+        reconcileCharacterDag(run);
         const targetNode = run.dag?.find((n) => n.key === a.nodeKey);
         if (!targetNode) throw new StudioError(404, `DAG 节点不存在：${a.nodeKey}`);
         if (targetNode.mode === "review") {
@@ -2247,6 +2286,8 @@ export function submitDagNodeOutput(
     };
 
     if (a.nodeKey === "monster_intake") {
+      const prevArchetype = monster.archetype;
+      const prevTopology = JSON.stringify(monster.topologySpec || {});
       if (submittedRevs[0]) {
         const rev = revById.get(submittedRevs[0]);
         monster.sourceModelRevisionId = submittedRevs[0];
@@ -2267,6 +2308,24 @@ export function submitDagNodeOutput(
             typeof monster.topologySpec
           >),
         };
+      }
+      const intakeConfigChanged =
+        monster.archetype !== prevArchetype ||
+        JSON.stringify(monster.topologySpec || {}) !== prevTopology;
+      if (intakeConfigChanged) {
+        monster.gate10Summary = undefined;
+        monster.bakedGlbRevisionId = undefined;
+        for (const n of run.dag || []) {
+          if (n.key === "monster_intake") continue;
+          n.stale =
+            n.outputRevisionIds.length > 0 ||
+            n.status === "succeeded" ||
+            n.status === "awaiting_review";
+          n.status = "pending";
+          delete n.completedInputStamp;
+          delete n.lease;
+        }
+        run.status = "active";
       }
       mergedMetrics.archetype = monster.archetype;
       mergedMetrics.hasSourceModel = Boolean(monster.sourceModelRevisionId);
@@ -2336,7 +2395,7 @@ export function submitDagNodeOutput(
         delete targetNode.lease;
         clearNodeHeartbeat(db, run.id, targetNode.key);
         targetNode.updatedAt = now();
-        recomputeCharacterDag(run);
+        reconcileCharacterDag(run);
         run.revision = prevRevision + 1;
         return updateRunRowWithCas(db, run, prevRevision);
       }
@@ -2531,7 +2590,7 @@ export function submitDagNodeOutput(
   delete targetNode.lease;
   clearNodeHeartbeat(db, run.id, targetNode.key);
   targetNode.updatedAt = now();
-  recomputeCharacterDag(run);
+  reconcileCharacterDag(run);
   run.revision = prevRevision + 1;
   return updateRunRowWithCas(db, run, prevRevision);
       },
@@ -2720,7 +2779,7 @@ export function decideDagGate(core: StudioCore, input: unknown): WorkflowRun {
       `版本冲突：当前版本 ${run.revision}，请求版本 ${a.expectedRevision}`,
     );
   }
-  recomputeCharacterDag(run);
+  reconcileCharacterDag(run);
   const node = run.dag?.find((n) => n.key === a.nodeKey);
   if (!node) throw new StudioError(404, "审核关卡不存在");
   if (node.mode !== "review") {
@@ -2802,6 +2861,7 @@ export function decideDagGate(core: StudioCore, input: unknown): WorkflowRun {
   } else {
     node.status = "pending";
     node.stale = true;
+    delete node.completedInputStamp;
     node.note = `返修要求：${a.comment}`;
     run.status = "active";
     for (const depKey of node.dependsOn) {
@@ -2825,7 +2885,11 @@ export function decideDagGate(core: StudioCore, input: unknown): WorkflowRun {
       ]) {
         const ds = run.dag?.find((n) => n.key === dsKey);
         if (ds) {
-          ds.stale = true;
+          ds.stale =
+            ds.stale ||
+            ds.outputRevisionIds.length > 0 ||
+            ds.status === "succeeded" ||
+            ds.status === "awaiting_review";
           ds.status = "pending";
           delete ds.completedInputStamp;
           delete ds.lease;
@@ -2833,7 +2897,7 @@ export function decideDagGate(core: StudioCore, input: unknown): WorkflowRun {
       }
     }
   }
-  recomputeCharacterDag(run);
+  reconcileCharacterDag(run);
   run.revision = initialRevision + 1;
   return core.inProjectTransaction(a.projectId, (db) => {
     const fresh = loadRunFromDb(db, a.runId);
@@ -2849,7 +2913,7 @@ export function decideDagGate(core: StudioCore, input: unknown): WorkflowRun {
         `角色运行状态已变为 ${fresh.status}，中止审核提交`,
       );
     }
-    recomputeCharacterDag(fresh);
+    reconcileCharacterDag(fresh);
     const freshNode = fresh.dag?.find((n) => n.key === a.nodeKey);
     if (
       !freshNode ||
@@ -2938,7 +3002,7 @@ export function selectDagCandidate(
     if (candGate && candGate.status === "succeeded") {
       candGate.completedInputStamp = candGate.inputStamp;
     }
-    recomputeCharacterDag(forked);
+    reconcileCharacterDag(forked);
     const savedFork = insertRun(core, a.projectId, forked);
     return { run: savedFork, branched: true, parentRunId: run.id };
   }
@@ -2957,7 +3021,7 @@ export function selectDagCandidate(
       candNode.outputRevisionIds.unshift(target.revisionId);
     }
   }
-  recomputeCharacterDag(run);
+  reconcileCharacterDag(run);
   run.revision++;
   return { run: saveRun(core, a.projectId, run), branched: false };
 }
@@ -3127,13 +3191,16 @@ export function editCharacterViewSlot(
       for (const node of freshRun.dag || []) {
         if (node === dagNode) continue;
         node.stale =
-          node.outputRevisionIds.length > 0 || node.status === "succeeded";
+          node.outputRevisionIds.length > 0 ||
+          node.status === "succeeded" ||
+          node.status === "awaiting_review";
         node.status = "pending";
+        delete node.completedInputStamp;
         delete node.lease;
         clearNodeHeartbeat(db, freshRun.id, node.key);
       }
       freshRun.status = "active";
-      recomputeCharacterDag(freshRun);
+      reconcileCharacterDag(freshRun);
       dagNode.completedInputStamp = dagNode.inputStamp;
     } else if (dagNode && revId && !dagNode.outputRevisionIds.includes(revId)) {
       dagNode.outputRevisionIds = [
@@ -3141,7 +3208,7 @@ export function editCharacterViewSlot(
         ...dagNode.outputRevisionIds.slice(0, 7),
       ];
     }
-    recomputeCharacterDag(freshRun);
+    reconcileCharacterDag(freshRun);
     freshRun.revision = initialRevision + 1;
     return updateRunRowWithCas(db, freshRun, initialRevision);
   });
@@ -3402,20 +3469,24 @@ export function updateMonsterConfig(
     (Boolean(a.archetype) && monster.archetype !== prevArchetype) ||
     (Boolean(a.topologySpec) &&
       JSON.stringify(monster.topologySpec || {}) !== prevTopology);
+  const sourceChanged = Boolean(
+    a.sourceModelRevisionId &&
+      a.sourceModelRevisionId !== monster.sourceModelRevisionId,
+  );
   if (a.activePreviewRevisionId) {
     monster.activePreviewRevisionId = a.activePreviewRevisionId;
   }
-  if (
-    (a.sourceModelRevisionId &&
-      a.sourceModelRevisionId !== monster.sourceModelRevisionId) ||
-    configChanged
-  ) {
+  if (sourceChanged || configChanged) {
     monster.gate10Summary = undefined;
     monster.bakedGlbRevisionId = undefined;
-    if (configChanged && !a.sourceModelRevisionId) {
+    if (configChanged && !sourceChanged) {
       for (const n of run.dag || []) {
         if (n.key === "monster_intake") continue;
-        n.stale = n.outputRevisionIds.length > 0 || n.status === "succeeded";
+        n.stale =
+          n.stale ||
+          n.outputRevisionIds.length > 0 ||
+          n.status === "succeeded" ||
+          n.status === "awaiting_review";
         n.status = "pending";
         delete n.completedInputStamp;
         delete n.lease;
@@ -3424,10 +3495,7 @@ export function updateMonsterConfig(
     }
   }
 
-  if (
-    a.sourceModelRevisionId &&
-    a.sourceModelRevisionId !== monster.sourceModelRevisionId
-  ) {
+  if (sourceChanged) {
     if (run.dag?.some((n) => n.status === "running")) {
       throw new StudioError(409, "请等待当前节点制作结束后再更换静态怪物模型");
     }
@@ -3491,12 +3559,15 @@ export function updateMonsterConfig(
       for (const node of run.dag || []) {
         if (node === intakeNode) continue;
         node.stale =
-          node.outputRevisionIds.length > 0 || node.status === "succeeded";
+          node.outputRevisionIds.length > 0 ||
+          node.status === "succeeded" ||
+          node.status === "awaiting_review";
         node.status = "pending";
+        delete node.completedInputStamp;
         delete node.lease;
       }
       run.status = "active";
-      recomputeCharacterDag(run);
+      reconcileCharacterDag(run);
       intakeNode.completedInputStamp = intakeNode.inputStamp;
     }
   } else {
@@ -3510,7 +3581,7 @@ export function updateMonsterConfig(
     }
   }
 
-  recomputeCharacterDag(run);
+  reconcileCharacterDag(run);
   run.revision++;
   return saveRun(core, a.projectId, run);
 }
@@ -4249,7 +4320,7 @@ export function autoAdvanceCharacterDagSync(
   const advancedNodes: string[] = [];
 
   for (let pass = 0; pass < 12; pass++) {
-    recomputeCharacterDag(run);
+    reconcileCharacterDag(run);
     const readyReview = (run.dag || []).find(
       (n) => n.mode === "review" && n.status === "awaiting_review",
     );
@@ -4316,7 +4387,7 @@ export async function autoAdvanceToNextGate(
   const advancedNodes: string[] = [];
 
   for (let pass = 0; pass < 12; pass++) {
-    recomputeCharacterDag(run);
+    reconcileCharacterDag(run);
     const readyReview = (run.dag || []).find(
       (n) => n.mode === "review" && n.status === "awaiting_review",
     );
@@ -5051,7 +5122,7 @@ with zipfile.ZipFile(zp, 'r') as z:
       node.note = `已从 Charakuru 项目导入 (${charName})`;
     }
   }
-  recomputeCharacterDag(run);
+  reconcileCharacterDag(run);
   for (const node of run.dag || []) {
     if (node.status === "succeeded") {
       node.stale = false;
@@ -5148,7 +5219,7 @@ export function skipDagNode(core: StudioCore, input: unknown): WorkflowRun {
     delete node.lease;
     clearNodeHeartbeat(db, run.id, node.key);
     node.updatedAt = now();
-    recomputeCharacterDag(run);
+    reconcileCharacterDag(run);
     run.revision = prevRevision + 1;
     return updateRunRowWithCas(db, run, prevRevision);
   });
