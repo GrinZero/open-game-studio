@@ -2885,7 +2885,11 @@ export function decideDagGate(core: StudioCore, input: unknown): WorkflowRun {
       ]) {
         const ds = run.dag?.find((n) => n.key === dsKey);
         if (ds) {
-          ds.stale = true;
+          ds.stale =
+            ds.stale ||
+            ds.outputRevisionIds.length > 0 ||
+            ds.status === "succeeded" ||
+            ds.status === "awaiting_review";
           ds.status = "pending";
           delete ds.completedInputStamp;
           delete ds.lease;
@@ -3465,20 +3469,21 @@ export function updateMonsterConfig(
     (Boolean(a.archetype) && monster.archetype !== prevArchetype) ||
     (Boolean(a.topologySpec) &&
       JSON.stringify(monster.topologySpec || {}) !== prevTopology);
+  const sourceChanged = Boolean(
+    a.sourceModelRevisionId &&
+      a.sourceModelRevisionId !== monster.sourceModelRevisionId,
+  );
   if (a.activePreviewRevisionId) {
     monster.activePreviewRevisionId = a.activePreviewRevisionId;
   }
-  if (
-    (a.sourceModelRevisionId &&
-      a.sourceModelRevisionId !== monster.sourceModelRevisionId) ||
-    configChanged
-  ) {
+  if (sourceChanged || configChanged) {
     monster.gate10Summary = undefined;
     monster.bakedGlbRevisionId = undefined;
-    if (configChanged && !a.sourceModelRevisionId) {
+    if (configChanged && !sourceChanged) {
       for (const n of run.dag || []) {
         if (n.key === "monster_intake") continue;
         n.stale =
+          n.stale ||
           n.outputRevisionIds.length > 0 ||
           n.status === "succeeded" ||
           n.status === "awaiting_review";
@@ -3490,10 +3495,7 @@ export function updateMonsterConfig(
     }
   }
 
-  if (
-    a.sourceModelRevisionId &&
-    a.sourceModelRevisionId !== monster.sourceModelRevisionId
-  ) {
+  if (sourceChanged) {
     if (run.dag?.some((n) => n.status === "running")) {
       throw new StudioError(409, "请等待当前节点制作结束后再更换静态怪物模型");
     }

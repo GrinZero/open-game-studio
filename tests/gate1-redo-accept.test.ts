@@ -943,3 +943,427 @@ test("多父依赖审核门（character_whole candidates_gate）返修：仅单�
     x.clean();
   }
 });
+
+test("Round 1 P0：显式传回同 sourceModelRevisionId 且改 topologySpec 时 4 种时点均标脏撤租约并 409，同配置重复保存无副作用", () => {
+  const x = setup();
+  try {
+    const modelM = x.importGlb("same_model_p0.glb");
+
+    // 1) 时点①：Gate 1 返修后再进入 awaiting_review，传相同 modelM + 改 forwardAxis -> 必须标脏并 409；重复传同配置则无副作用
+    const runWaiting = createStandaloneCharacterRun(x.core, {
+      projectId: x.project.id,
+      templateId: "monster_vnext",
+      characterName: "P0待审兽",
+      archetype: "quadruped",
+      sourceModelRevisionId: modelM.id,
+    });
+    const wSkin1 = x.claimAndSubmitSkin(runWaiting.id, "p0-w-1");
+    decideDagGate(x.core, {
+      projectId: x.project.id,
+      runId: runWaiting.id,
+      nodeKey: "monster_rig_gate",
+      decision: "request_changes",
+      comment: "初次返修",
+      expectedRevision: wSkin1.revision,
+    });
+    const wSkin2 = x.claimAndSubmitSkin(runWaiting.id, "p0-w-2");
+    assert.equal(wSkin2.dag!.find((n) => n.key === "monster_rig_gate")!.status, "awaiting_review");
+    assert.equal(wSkin2.dag!.find((n) => n.key === "monster_rig_gate")!.stale, false);
+
+    // 同模型 ID + 同配置重复保存：无副作用，不标脏，不阻断审核
+    const wNoop = updateMonsterConfig(x.core, {
+      projectId: x.project.id,
+      runId: runWaiting.id,
+      sourceModelRevisionId: modelM.id,
+      archetype: "quadruped",
+      topologySpec: { forwardAxis: "+Z", upAxis: "+Y" },
+      expectedRevision: wSkin2.revision,
+    });
+    assert.equal(wNoop.dag!.find((n) => n.key === "monster_rig_skinning")!.status, "succeeded");
+    assert.equal(wNoop.dag!.find((n) => n.key === "monster_rig_skinning")!.stale, false);
+    assert.equal(wNoop.dag!.find((n) => n.key === "monster_rig_gate")!.status, "awaiting_review");
+    assert.equal(wNoop.dag!.find((n) => n.key === "monster_rig_gate")!.stale, false);
+
+    // 同模型 ID + 改 topologySpec.forwardAxis -> 必须失效旧蒙皮与 Gate 1 并 409
+    const wChanged = updateMonsterConfig(x.core, {
+      projectId: x.project.id,
+      runId: runWaiting.id,
+      sourceModelRevisionId: modelM.id,
+      topologySpec: { forwardAxis: "-Y" },
+      expectedRevision: wNoop.revision,
+    });
+    assert.equal(wChanged.dagState!.monster!.topologySpec?.forwardAxis, "-Y");
+    assert.equal(wChanged.dag!.find((n) => n.key === "monster_rig_skinning")!.stale, true);
+    assert.equal(wChanged.dag!.find((n) => n.key === "monster_rig_skinning")!.status, "awaiting_agent");
+    assert.equal(wChanged.dag!.find((n) => n.key === "monster_rig_gate")!.status, "pending");
+    assert.equal(wChanged.dag!.find((n) => n.key === "monster_rig_gate")!.stale, true);
+    assert.throws(
+      () =>
+        decideDagGate(x.core, {
+          projectId: x.project.id,
+          runId: runWaiting.id,
+          nodeKey: "monster_rig_gate",
+          decision: "accept",
+          expectedRevision: wChanged.revision,
+        }),
+      (err) => err instanceof StudioError && err.status === 409,
+    );
+    // 重新蒙皮后可正常通过
+    const wSkin3 = x.claimAndSubmitSkin(runWaiting.id, "p0-w-3-negY");
+    const wAccepted = decideDagGate(x.core, {
+      projectId: x.project.id,
+      runId: runWaiting.id,
+      nodeKey: "monster_rig_gate",
+      decision: "accept",
+      comment: "新朝向重绑通过",
+      expectedRevision: wSkin3.revision,
+    });
+    assert.equal(wAccepted.dag!.find((n) => n.key === "monster_rig_gate")!.status, "succeeded");
+
+    // 2) 时点②：返修认领在途（提交前）传相同 modelM + 改 forwardAxis -> 撤销在途租约，旧令牌提交 409，Gate 1 409
+    const runInflight = createStandaloneCharacterRun(x.core, {
+      projectId: x.project.id,
+      templateId: "monster_vnext",
+      characterName: "P0在途兽",
+      archetype: "quadruped",
+      sourceModelRevisionId: modelM.id,
+    });
+    const infSkin1 = x.claimAndSubmitSkin(runInflight.id, "p0-inf-1");
+    decideDagGate(x.core, {
+      projectId: x.project.id,
+      runId: runInflight.id,
+      nodeKey: "monster_rig_gate",
+      decision: "request_changes",
+      comment: "打回返修",
+      expectedRevision: infSkin1.revision,
+    });
+    const infClaim = claimDagNode(x.core, {
+      projectId: x.project.id,
+      runId: runInflight.id,
+      nodeKey: "monster_rig_skinning",
+      agentId: "local-monster-runner",
+    });
+    const infLease = infClaim.dag!.find((n) => n.key === "monster_rig_skinning")!.lease!;
+    const oldTopologyEntries = x.makeSkinEntries(runInflight.id, infLease.attemptId!, "old-topology");
+
+    // 同模型 ID + 同配置重复保存不撤销在途租约
+    const infNoop = updateMonsterConfig(x.core, {
+      projectId: x.project.id,
+      runId: runInflight.id,
+      sourceModelRevisionId: modelM.id,
+      topologySpec: { forwardAxis: "+Z" },
+      expectedRevision: infClaim.revision,
+    });
+    assert.equal(infNoop.dag!.find((n) => n.key === "monster_rig_skinning")!.status, "running");
+    assert.equal(infNoop.dag!.find((n) => n.key === "monster_rig_skinning")!.lease?.attemptId, infLease.attemptId);
+
+    // 同模型 ID + 改 forwardAxis 必须撤销在途租约
+    const infChanged = updateMonsterConfig(x.core, {
+      projectId: x.project.id,
+      runId: runInflight.id,
+      sourceModelRevisionId: modelM.id,
+      topologySpec: { forwardAxis: "-Y" },
+      expectedRevision: infNoop.revision,
+    });
+    assert.equal(infChanged.dag!.find((n) => n.key === "monster_rig_skinning")!.lease, undefined);
+    assert.equal(infChanged.dag!.find((n) => n.key === "monster_rig_skinning")!.status, "awaiting_agent");
+    assert.equal(infChanged.dag!.find((n) => n.key === "monster_rig_skinning")!.stale, true);
+    assert.equal(infChanged.dag!.find((n) => n.key === "monster_rig_gate")!.stale, true);
+
+    // 旧在途租约即使省略 expectedRevision 也必须 409 拒绝
+    assert.throws(
+      () =>
+        submitDagNodeOutput(
+          x.core,
+          {
+            projectId: x.project.id,
+            runId: runInflight.id,
+            nodeKey: "monster_rig_skinning",
+            agentId: "local-monster-runner",
+            attemptId: infLease.attemptId,
+            leaseGeneration: infLease.leaseGeneration,
+            revisionIds: [],
+          },
+          oldTopologyEntries,
+        ),
+      (err) => err instanceof StudioError && err.status === 409,
+    );
+    assert.throws(
+      () =>
+        decideDagGate(x.core, {
+          projectId: x.project.id,
+          runId: runInflight.id,
+          nodeKey: "monster_rig_gate",
+          decision: "accept",
+          expectedRevision: infChanged.revision,
+        }),
+      (err) => err instanceof StudioError && err.status === 409,
+    );
+
+    // 3) 时点③：Gate 1 已通过（succeeded）后传相同 modelM + 改 topologySpec -> Gate 1 标脏并重置，无法继续认领下游或直接 accept
+    const runAccepted = createStandaloneCharacterRun(x.core, {
+      projectId: x.project.id,
+      templateId: "monster_vnext",
+      characterName: "P0已通过兽",
+      archetype: "quadruped",
+      sourceModelRevisionId: modelM.id,
+    });
+    const accSkin1 = x.claimAndSubmitSkin(runAccepted.id, "p0-acc-1");
+    const accG1 = decideDagGate(x.core, {
+      projectId: x.project.id,
+      runId: runAccepted.id,
+      nodeKey: "monster_rig_gate",
+      decision: "accept",
+      comment: "通过 Gate 1",
+      expectedRevision: accSkin1.revision,
+    });
+    assert.equal(accG1.dag!.find((n) => n.key === "monster_rig_gate")!.status, "succeeded");
+
+    const accChanged = updateMonsterConfig(x.core, {
+      projectId: x.project.id,
+      runId: runAccepted.id,
+      sourceModelRevisionId: modelM.id,
+      topologySpec: { forwardAxis: "-Y" },
+      expectedRevision: accG1.revision,
+    });
+    assert.equal(accChanged.dag!.find((n) => n.key === "monster_rig_skinning")!.stale, true);
+    assert.equal(accChanged.dag!.find((n) => n.key === "monster_rig_gate")!.status, "pending");
+    assert.equal(accChanged.dag!.find((n) => n.key === "monster_rig_gate")!.stale, true);
+    assert.throws(
+      () =>
+        decideDagGate(x.core, {
+          projectId: x.project.id,
+          runId: runAccepted.id,
+          nodeKey: "monster_rig_gate",
+          decision: "accept",
+          expectedRevision: accChanged.revision,
+        }),
+      (err) => err instanceof StudioError && err.status === 409,
+    );
+    assert.throws(
+      () =>
+        claimDagNode(x.core, {
+          projectId: x.project.id,
+          runId: runAccepted.id,
+          nodeKey: "monster_track_retarget",
+          agentId: "track-a",
+        }),
+      (err) => err instanceof StudioError && err.status === 409,
+    );
+
+    // 4) 时点④：双轨 Gate 2 待审（awaiting_review）时传相同 modelM + 改 topologySpec -> Gate 1/2 标脏重置且 Gate 2 accept 严格返回 409（非 400）
+    const runG2 = createStandaloneCharacterRun(x.core, {
+      projectId: x.project.id,
+      templateId: "monster_vnext",
+      characterName: "P0门禁二兽",
+      archetype: "quadruped",
+      sourceModelRevisionId: modelM.id,
+    });
+    x.claimAndSubmitSkin(runG2.id, "p0-g2-skin");
+    decideDagGate(x.core, {
+      projectId: x.project.id,
+      runId: runG2.id,
+      nodeKey: "monster_rig_gate",
+      decision: "accept",
+      comment: "Gate 1 ok",
+    });
+    submitDagNodeOutput(x.core, {
+      projectId: x.project.id,
+      runId: runG2.id,
+      nodeKey: "monster_track_retarget",
+      revisionIds: [x.importGlb("p0_g2_a.glb").id],
+    });
+    submitDagNodeOutput(x.core, {
+      projectId: x.project.id,
+      runId: runG2.id,
+      nodeKey: "monster_track_video_recon",
+      revisionIds: [x.importGlb("p0_g2_b.glb").id],
+    });
+    submitDagNodeOutput(x.core, {
+      projectId: x.project.id,
+      runId: runG2.id,
+      nodeKey: "monster_spatiotemporal_solve",
+      revisionIds: [x.importGlb("p0_g2_solve.glb").id],
+    });
+    const g2Baked = x.importGlb("p0_g2_baked.glb");
+    const atG2 = submitDagNodeOutput(x.core, {
+      projectId: x.project.id,
+      runId: runG2.id,
+      nodeKey: "monster_10gate_audit",
+      revisionIds: [g2Baked.id],
+      payload: { gate10Summary: makeValidGate10Summary(g2Baked.sha256, "quadruped") },
+    });
+
+    // 同模型 ID + 同配置重复保存不破坏 Gate 2 与 gate10Summary
+    const g2Noop = updateMonsterConfig(x.core, {
+      projectId: x.project.id,
+      runId: runG2.id,
+      sourceModelRevisionId: modelM.id,
+      topologySpec: { forwardAxis: "+Z" },
+      expectedRevision: atG2.revision,
+    });
+    assert.equal(g2Noop.dag!.find((n) => n.key === "monster_delivery_gate")!.status, "awaiting_review");
+    assert.equal(g2Noop.dag!.find((n) => n.key === "monster_delivery_gate")!.stale, false);
+    assert.ok(g2Noop.dagState!.monster!.gate10Summary);
+
+    // 同模型 ID + 改 topologySpec -> Gate 1/2 标脏重置且 Gate 2 accept 严格返回 409（绝不落入 400）
+    const g2Changed = updateMonsterConfig(x.core, {
+      projectId: x.project.id,
+      runId: runG2.id,
+      sourceModelRevisionId: modelM.id,
+      topologySpec: { forwardAxis: "-Y" },
+      expectedRevision: g2Noop.revision,
+    });
+    assert.equal(g2Changed.dag!.find((n) => n.key === "monster_rig_gate")!.status, "pending");
+    assert.equal(g2Changed.dag!.find((n) => n.key === "monster_rig_gate")!.stale, true);
+    assert.equal(g2Changed.dag!.find((n) => n.key === "monster_delivery_gate")!.status, "pending");
+    assert.equal(g2Changed.dag!.find((n) => n.key === "monster_delivery_gate")!.stale, true);
+    assert.equal(g2Changed.dagState!.monster!.gate10Summary, undefined);
+    assert.throws(
+      () =>
+        decideDagGate(x.core, {
+          projectId: x.project.id,
+          runId: runG2.id,
+          nodeKey: "monster_delivery_gate",
+          decision: "accept",
+          expectedRevision: g2Changed.revision,
+        }),
+      (err) => err instanceof StudioError && err.status === 409,
+    );
+  } finally {
+    x.clean();
+  }
+});
+
+test("Round 1 P1：Gate 1 初次返修后首轮双轨 A/B 并行提交可正常合并（无 409），真实旧产物打回仍标脏且一般旧版本仍 409", () => {
+  const x = setup();
+  try {
+    const model = x.importGlb("p1_parallel_static.glb");
+    const run0 = createStandaloneCharacterRun(x.core, {
+      projectId: x.project.id,
+      templateId: "monster_vnext",
+      characterName: "P1并行兽",
+      archetype: "quadruped",
+      sourceModelRevisionId: model.id,
+    });
+
+    // 初次蒙皮 -> Gate 1 request_changes（此时下游 A/B 从未运行且无产物）
+    const skin1 = x.claimAndSubmitSkin(run0.id, "p1-skin-1");
+    const rejected1 = decideDagGate(x.core, {
+      projectId: x.project.id,
+      runId: run0.id,
+      nodeKey: "monster_rig_gate",
+      decision: "request_changes",
+      comment: "返修权重",
+      expectedRevision: skin1.revision,
+    });
+    assert.equal(rejected1.dag!.find((n) => n.key === "monster_track_retarget")!.stale, false);
+    assert.equal(rejected1.dag!.find((n) => n.key === "monster_track_video_recon")!.stale, false);
+    assert.equal(rejected1.dag!.find((n) => n.key === "monster_delivery_gate")!.stale, false);
+
+    // 重新蒙皮并 accept Gate 1
+    const skin2 = x.claimAndSubmitSkin(run0.id, "p1-skin-2");
+    const accepted1 = decideDagGate(x.core, {
+      projectId: x.project.id,
+      runId: run0.id,
+      nodeKey: "monster_rig_gate",
+      decision: "accept",
+      comment: "返修通过，开始双轨制作",
+      expectedRevision: skin2.revision,
+    });
+    assert.equal(accepted1.dag!.find((n) => n.key === "monster_track_retarget")!.stale, false);
+    assert.equal(accepted1.dag!.find((n) => n.key === "monster_track_video_recon")!.stale, false);
+
+    // 并行认领 Track A 与 Track B
+    const claimA = claimDagNode(x.core, {
+      projectId: x.project.id,
+      runId: run0.id,
+      nodeKey: "monster_track_retarget",
+      agentId: "agent-track-a",
+      agentName: "Track A",
+    });
+    const leaseA = claimA.dag!.find((n) => n.key === "monster_track_retarget")!.lease!;
+    const claimB = claimDagNode(x.core, {
+      projectId: x.project.id,
+      runId: run0.id,
+      nodeKey: "monster_track_video_recon",
+      agentId: "agent-track-b",
+      agentName: "Track B",
+    });
+    const leaseB = claimB.dag!.find((n) => n.key === "monster_track_video_recon")!.lease!;
+    const revWhenBClaimed = claimB.revision;
+    assert.equal(claimB.dag!.find((n) => n.key === "monster_track_retarget")!.stale, false);
+    assert.equal(claimB.dag!.find((n) => n.key === "monster_track_video_recon")!.stale, false);
+
+    // A 先提交升版，B 携认领期 expectedRevision 与有效令牌并行提交必须合并成功（无 409）
+    const revA = x.importGlb("p1_track_a_v1.glb");
+    const revB = x.importGlb("p1_track_b_v1.glb");
+    const afterA = submitDagNodeOutput(x.core, {
+      projectId: x.project.id,
+      runId: run0.id,
+      nodeKey: "monster_track_retarget",
+      agentId: "agent-track-a",
+      attemptId: leaseA.attemptId,
+      leaseGeneration: leaseA.leaseGeneration,
+      revisionIds: [revA.id],
+    });
+    assert.equal(afterA.revision, revWhenBClaimed + 1);
+
+    const afterB = submitDagNodeOutput(x.core, {
+      projectId: x.project.id,
+      runId: run0.id,
+      nodeKey: "monster_track_video_recon",
+      agentId: "agent-track-b",
+      attemptId: leaseB.attemptId,
+      leaseGeneration: leaseB.leaseGeneration,
+      expectedRevision: revWhenBClaimed,
+      revisionIds: [revB.id],
+    });
+    assert.equal(afterB.dag!.find((n) => n.key === "monster_track_retarget")!.status, "succeeded");
+    assert.equal(afterB.dag!.find((n) => n.key === "monster_track_video_recon")!.status, "succeeded");
+    assert.ok(afterB.dagState!.monster!.motionRevisionIds.includes(revA.id));
+    assert.ok(afterB.dagState!.monster!.motionRevisionIds.includes(revB.id));
+
+    // 一般旧版本提交（如非并行节点 monster_spatiotemporal_solve 携带过期 expectedRevision）仍严格返回 409
+    const solveClaim = claimDagNode(x.core, {
+      projectId: x.project.id,
+      runId: run0.id,
+      nodeKey: "monster_spatiotemporal_solve",
+      agentId: "solver-agent",
+    });
+    const solveLease = solveClaim.dag!.find((n) => n.key === "monster_spatiotemporal_solve")!.lease!;
+    assert.throws(
+      () =>
+        submitDagNodeOutput(x.core, {
+          projectId: x.project.id,
+          runId: run0.id,
+          nodeKey: "monster_spatiotemporal_solve",
+          agentId: "solver-agent",
+          attemptId: solveLease.attemptId,
+          leaseGeneration: solveLease.leaseGeneration,
+          expectedRevision: solveClaim.revision - 1,
+          revisionIds: [x.importGlb("p1_solve_stale_rev.glb").id],
+        }),
+      (err) => err instanceof StudioError && err.status === 409,
+    );
+
+    // 真实旧产物打回验证：当 A/B 均已产生真实产物后再次对 Gate 1 执行 request_changes，
+    // 有旧产物的 A/B 必须保留 stale=true，未完成过的 monster_10gate_audit / monster_delivery_gate 保持 stale=false
+    const rejectedAfterTracks = decideDagGate(x.core, {
+      projectId: x.project.id,
+      runId: run0.id,
+      nodeKey: "monster_rig_gate",
+      decision: "request_changes",
+      comment: "发现绑定问题，作废已有双轨产物",
+      expectedRevision: solveClaim.revision,
+    });
+    assert.equal(rejectedAfterTracks.dag!.find((n) => n.key === "monster_track_retarget")!.stale, true);
+    assert.equal(rejectedAfterTracks.dag!.find((n) => n.key === "monster_track_video_recon")!.stale, true);
+    assert.equal(rejectedAfterTracks.dag!.find((n) => n.key === "monster_spatiotemporal_solve")!.lease, undefined);
+    assert.equal(rejectedAfterTracks.dag!.find((n) => n.key === "monster_spatiotemporal_solve")!.stale, false);
+    assert.equal(rejectedAfterTracks.dag!.find((n) => n.key === "monster_10gate_audit")!.stale, false);
+    assert.equal(rejectedAfterTracks.dag!.find((n) => n.key === "monster_delivery_gate")!.stale, false);
+  } finally {
+    x.clean();
+  }
+});
