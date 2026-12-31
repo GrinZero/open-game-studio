@@ -19,8 +19,27 @@ import {
   characterProductionPrompt,
   codexNewSessionUrl,
 } from "../shared/codex-collaboration.js";
+import type { ProjectChangeVersionResponse } from "../shared/snapshot-sync.js";
 
-export function projectChangeVersion(core: StudioCore, projectId: string) {
+export function projectChangeVersion(
+  core: StudioCore,
+  projectId: string,
+  options?: {
+    verifyExternalState?: boolean;
+    externalCheckIntervalMs?: number;
+  },
+): ProjectChangeVersionResponse {
+  return core.readSyncCursor(projectId, options);
+}
+
+/**
+ * Legacy 4-table full JSON digest — retained strictly for shadow-mode verification
+ * tests to prove zero missed changes vs lightweight changeSeq/liveSeq.
+ */
+export function legacyFullTableChangeDigest(
+  core: StudioCore,
+  projectId: string,
+) {
   const { db, project } = core.db(projectId);
   try {
     const digest = createHash("sha256").update(project.updatedAt);
@@ -34,7 +53,6 @@ export function projectChangeVersion(core: StudioCore, projectId: string) {
       .prepare("SELECT value FROM meta WHERE key='liveSeq'")
       .get() as { value: string } | undefined;
     digest.update(`liveSeq:${liveSeqRow?.value ?? "0"}`);
-    // Some existing edits increment entity revisions without appending an event.
     for (const table of ["assets", "canvases", "runs", "tasks"]) {
       digest.update(
         JSON.stringify(
@@ -49,6 +67,120 @@ export function projectChangeVersion(core: StudioCore, projectId: string) {
     return { version: digest.digest("hex") };
   } finally {
     db.close();
+  }
+}
+
+export interface ProjectChangeSubscriber {
+  onChange: (state: ProjectChangeVersionResponse) => void;
+  onKeepalive?: () => void;
+  onError?: (error: unknown) => void;
+}
+
+interface WatchedProjectEntry {
+  projectId: string;
+  latest: ProjectChangeVersionResponse;
+  subscribers: Set<ProjectChangeSubscriber>;
+  timer: ReturnType<typeof setInterval>;
+  ticks: number;
+}
+
+/**
+ * Single shared watcher per project: multiple HTTP SSE connections to the same
+ * project share one lightweight single-row sequence poll (zero 4-table scans).
+ */
+export class ProjectChangeHub {
+  private watchers = new Map<string, WatchedProjectEntry>();
+  private pollCount = 0;
+
+  constructor(
+    private core: StudioCore,
+    private pollIntervalMs = 500,
+    private keepaliveEveryTicks = 30,
+  ) {}
+
+  getStats() {
+    let totalSubscribers = 0;
+    for (const w of this.watchers.values()) {
+      totalSubscribers += w.subscribers.size;
+    }
+    return {
+      watchedProjects: this.watchers.size,
+      totalSubscribers,
+      pollCount: this.pollCount,
+    };
+  }
+
+  subscribe(
+    projectId: string,
+    subscriber: ProjectChangeSubscriber,
+  ): () => void {
+    let entry = this.watchers.get(projectId);
+    if (!entry) {
+      const initial = projectChangeVersion(this.core, projectId);
+      this.pollCount++;
+      const subscribers = new Set<ProjectChangeSubscriber>();
+      const timer = setInterval(() => {
+        const active = this.watchers.get(projectId);
+        if (!active || active.subscribers.size === 0) return;
+        try {
+          const next = projectChangeVersion(this.core, projectId);
+          this.pollCount++;
+          if (next.version !== active.latest.version) {
+            active.latest = next;
+            for (const sub of [...active.subscribers]) {
+              try {
+                sub.onChange(next);
+              } catch {}
+            }
+          } else if (++active.ticks % this.keepaliveEveryTicks === 0) {
+            for (const sub of [...active.subscribers]) {
+              try {
+                sub.onKeepalive?.();
+              } catch {}
+            }
+          }
+        } catch (error) {
+          this.watchers.delete(projectId);
+          clearInterval(active.timer);
+          for (const sub of [...active.subscribers]) {
+            try {
+              sub.onError?.(error);
+            } catch {}
+          }
+        }
+      }, this.pollIntervalMs);
+      timer.unref();
+      entry = {
+        projectId,
+        latest: initial,
+        subscribers,
+        timer,
+        ticks: 0,
+      };
+      this.watchers.set(projectId, entry);
+    }
+    entry.subscribers.add(subscriber);
+    subscriber.onChange(entry.latest);
+
+    let unsubscribed = false;
+    return () => {
+      if (unsubscribed) return;
+      unsubscribed = true;
+      const active = this.watchers.get(projectId);
+      if (!active) return;
+      active.subscribers.delete(subscriber);
+      if (active.subscribers.size === 0) {
+        clearInterval(active.timer);
+        this.watchers.delete(projectId);
+      }
+    };
+  }
+
+  close() {
+    for (const entry of this.watchers.values()) {
+      clearInterval(entry.timer);
+    }
+    this.watchers.clear();
   }
 }
 

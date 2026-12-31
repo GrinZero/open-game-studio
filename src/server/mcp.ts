@@ -18,6 +18,7 @@ import { dispatch, tools } from "./operations.js";
 import { uiRequest, uiRequestSchema } from "./ui.js";
 import { assetHttpOrigin } from "./asset-http.js";
 import { codexWorkspace } from "./codex-workspace.js";
+import { formatMcpToolText, shouldUseCompactMcpText } from "./mcp-format.js";
 const core = new StudioCore();
 reconcileGenerations(core);
 const server = new McpServer({ name: "game-studio", version: "0.1.14" });
@@ -92,8 +93,15 @@ for (const [name, tool] of Object.entries(tools)) {
         name,
         name === "studio_open" ? await openingArgs(args, extra._meta) : args,
       );
+      const compact = shouldUseCompactMcpText({
+        args,
+        meta: extra._meta,
+        clientCapabilities: server.server.getClientCapabilities() as
+          | Record<string, unknown>
+          | undefined,
+      });
       return {
-        content: [{ type: "text", text: JSON.stringify(result) }],
+        content: [{ type: "text", text: formatMcpToolText(name, result, compact) }],
         structuredContent: { schemaVersion: 1, result },
       };
     } catch (error) {

@@ -28,6 +28,10 @@ import {
   launchRequest,
   subscribeLaunch,
 } from "./workbench-launch";
+import {
+  applySnapshotDelta,
+  type SnapshotDeltaResponse,
+} from "../shared/snapshot-sync";
 import { ProjectLiveSync } from "./ProjectLiveSync";
 import {
   useCallback,
@@ -318,6 +322,9 @@ export function App() {
   const activeLaunch = useRef(0);
   const activeProject = useRef(projectId);
   activeProject.current = projectId;
+  const snapshotRef = useRef(snapshot);
+  snapshotRef.current = snapshot;
+  const syncRequestId = useRef(0);
   const [homeNavigation, setHomeNavigation] = useResponsivePanel(
     "(max-width: 1100px)",
   );
@@ -378,15 +385,60 @@ export function App() {
     setProjects(await request<Project[]>("/api/projects"));
   }, []);
 
-  const refresh = useCallback(async () => {
-    if (projectId) {
+  const syncProject = useCallback(
+    async (options?: { forceFull?: boolean; verifyExternal?: boolean }) => {
+      if (!projectId) {
+        await refreshProjects();
+        return;
+      }
       const epoch = activeLaunch.current;
+      const reqId = ++syncRequestId.current;
+      const current = snapshotRef.current;
+      const cursor =
+        current && current.project.id === projectId ? current.sync : undefined;
+      if (cursor && !options?.forceFull) {
+        const params = new URLSearchParams({
+          changeSeq: String(cursor.changeSeq),
+          liveSeq: String(cursor.liveSeq),
+          syncEpoch: cursor.syncEpoch,
+          projectMetaSeq: String(cursor.projectMetaSeq),
+        });
+        const delta = await request<SnapshotDeltaResponse>(
+          `/api/projects/${projectId}/delta?${params}`,
+        );
+        if (
+          activeProject.current !== projectId ||
+          epoch !== activeLaunch.current ||
+          reqId < syncRequestId.current
+        ) {
+          return;
+        }
+        if (delta.mode !== "noop") {
+          setSnapshot((prev) => applySnapshotDelta(prev, delta));
+        } else if (delta.cursor) {
+          setSnapshot((prev) => (prev ? { ...prev, sync: delta.cursor } : prev));
+        }
+        if (delta.projectMetaChanged) {
+          await refreshProjects();
+        }
+        return;
+      }
       const next = await request<ProjectSnapshot>(`/api/projects/${projectId}`);
-      if (activeProject.current === projectId && epoch === activeLaunch.current)
+      if (
+        activeProject.current === projectId &&
+        epoch === activeLaunch.current &&
+        reqId >= syncRequestId.current
+      ) {
         setSnapshot(next);
-    }
-    await refreshProjects();
-  }, [projectId, refreshProjects]);
+      }
+      await refreshProjects();
+    },
+    [projectId, refreshProjects],
+  );
+
+  const refresh = useCallback(async () => {
+    await syncProject({ forceFull: false });
+  }, [syncProject]);
 
   useEffect(() => {
     refreshProjects()
@@ -1626,6 +1678,7 @@ function Workspace({
             </span>
             <ProjectLiveSync
               projectId={s.project.id}
+              initialVersion={s.sync?.version}
               refresh={refresh}
               paused={saving || busy}
             />

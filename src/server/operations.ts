@@ -48,6 +48,7 @@ export const tools = {
       taskId: id.optional(),
       workspaceRoot: z.string().max(4096).optional(),
       workspaceRoots: z.array(z.string().max(4096)).max(32).optional(),
+      compact: z.boolean().optional(),
     }),
   },
   project_manage: {
@@ -71,8 +72,29 @@ export const tools = {
     }),
   },
   project_open: {
-    description: "读取显式指定项目的资源、画布、运行、审核与导出快照。",
-    schema: z.object({ projectId: id }),
+    description:
+      "读取显式指定项目的快照，或按 sections（header/canvas/assets/tasks/runs/reviews/exports/history）与 canvasId 按需投影，避免大项目全量拉取。",
+    schema: z.object({
+      projectId: id,
+      sections: z
+        .array(
+          z.enum([
+            "header",
+            "canvas",
+            "assets",
+            "tasks",
+            "runs",
+            "reviews",
+            "exports",
+            "history",
+          ]),
+        )
+        .optional(),
+      canvasId: id.optional(),
+      includeRevisions: z.boolean().optional(),
+      taskSummaryOnly: z.boolean().optional(),
+      compact: z.boolean().optional(),
+    }),
   },
   asset_search: {
     description: "检索项目资源，分页返回摘要，latest 不代表工作流已采用版本。",
@@ -82,6 +104,7 @@ export const tools = {
       kind: z.string().optional(),
       cursor: z.number().int().min(0).default(0),
       limit: z.number().int().min(1).max(100).default(30),
+      compact: z.boolean().optional(),
     }),
   },
   document_save: {
@@ -194,11 +217,19 @@ export const tools = {
   },
   asset_inspect: {
     description: "读取资源的全部版本和跨画布使用位置。",
-    schema: z.object({ projectId: id, assetId: id }),
+    schema: z.object({
+      projectId: id,
+      assetId: id,
+      compact: z.boolean().optional(),
+    }),
   },
   canvas_open: {
     description: "读取画布语义、布局、视口和独立版本号。",
-    schema: z.object({ projectId: id, canvasId: id }),
+    schema: z.object({
+      projectId: id,
+      canvasId: id,
+      compact: z.boolean().optional(),
+    }),
   },
   canvas_manage: {
     description:
@@ -239,7 +270,11 @@ export const tools = {
   },
   workflow_get: {
     description: "读取运行快照、待处理步骤及审核历史。",
-    schema: z.object({ projectId: id, runId: id }),
+    schema: z.object({
+      projectId: id,
+      runId: id,
+      compact: z.boolean().optional(),
+    }),
   },
   workflow_decide: {
     description:
@@ -325,7 +360,12 @@ export const tools = {
   selection_context: {
     description:
       "获取明确选择集的项目、画布、资源固定版本及制作上下文；不自动发起 Agent 任务。",
-    schema: z.object({ projectId: id, canvasId: id, nodeIds: z.array(id) }),
+    schema: z.object({
+      projectId: id,
+      canvasId: id,
+      nodeIds: z.array(id),
+      compact: z.boolean().optional(),
+    }),
   },
 } as const;
 export type ToolName = keyof typeof tools;
@@ -394,29 +434,19 @@ export function dispatch(
     case "project_manage":
       return core.projectManage(a);
     case "project_open":
-      return core.snapshot(a.projectId);
-    case "asset_search": {
-      const list = core
-        .snapshot(a.projectId)
-        .assets.filter(
-          (x) =>
-            !x.archived &&
-            (!a.kind || x.kind === a.kind) &&
-            `${x.name} ${x.tags.join(" ")}`
-              .toLowerCase()
-              .includes(a.query.toLowerCase()),
-        );
-      return {
-        assets: list
-          .slice(a.cursor, a.cursor + a.limit)
-          .map(({ revisions, ...x }) => ({
-            ...x,
-            versionCount: revisions.length,
-          })),
-        cursor: a.cursor + a.limit < list.length ? a.cursor + a.limit : null,
-        total: list.length,
-      };
-    }
+      return core.projectProjection(a.projectId, {
+        sections: a.sections,
+        canvasId: a.canvasId,
+        includeRevisions: a.includeRevisions,
+        taskSummaryOnly: a.taskSummaryOnly,
+      });
+    case "asset_search":
+      return core.searchAssets(a.projectId, {
+        query: a.query,
+        kind: a.kind,
+        cursor: a.cursor,
+        limit: a.limit,
+      });
     case "document_save":
       return core.documentSave(a);
     case "generation_capabilities":
@@ -443,31 +473,10 @@ export function dispatch(
       return core.importPaths(a.projectId, a.fileRefs, a);
     case "asset_manage":
       return core.assetManage(a);
-    case "asset_inspect": {
-      const s = core.snapshot(a.projectId);
-      const asset = s.assets.find((x) => x.id === a.assetId);
-      if (!asset) throw new StudioError(404, "资源不存在");
-      return {
-        asset,
-        references: s.canvases.flatMap((c) =>
-          c.nodes
-            .filter((n) => n.data.assetId === a.assetId)
-            .map((n) => ({
-              canvasId: c.id,
-              canvasName: c.name,
-              nodeId: n.id,
-              revisionId: n.data.revisionId,
-            })),
-        ),
-      };
-    }
-    case "canvas_open": {
-      const c = core
-        .snapshot(a.projectId)
-        .canvases.find((c) => c.id === a.canvasId);
-      if (!c) throw new StudioError(404, "画布不存在");
-      return c;
-    }
+    case "asset_inspect":
+      return core.inspectAsset(a.projectId, a.assetId);
+    case "canvas_open":
+      return core.openCanvas(a.projectId, a.canvasId);
     case "canvas_manage":
       return core.canvasManage(a);
     case "canvas_patch":
@@ -477,13 +486,14 @@ export function dispatch(
     case "workflow_start":
       return core.start(a);
     case "workflow_get": {
-      const s = core.snapshot(a.projectId);
-      const r = s.runs.find((r) => r.id === a.runId);
-      if (!r) throw new StudioError(404, "运行不存在");
+      const { run: r, reviews } = core.getWorkflowRunWithReviews(
+        a.projectId,
+        a.runId,
+      );
       return {
         run: r,
         executionInputs: core.runInputs(a.projectId, r),
-        reviews: s.reviews.filter((d) => d.runId === r.id),
+        reviews,
         nextAction: r.steps.find((s) => s.status.startsWith("awaiting_")),
         claimableDagNodes: listClaimableDagNodes(core, {
           projectId: a.projectId,

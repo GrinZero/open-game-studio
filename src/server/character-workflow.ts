@@ -24,7 +24,9 @@ import {
   StudioCore,
   StudioError,
   overlayRunHeartbeats,
+  type BatchImportEntry,
   type DagNodeHeartbeatRecord,
+  type PreparedBatchImport,
 } from "./core.js";
 import { generationCapabilities } from "./generation.js";
 import {
@@ -1836,6 +1838,7 @@ export function quarantineDagNode(
 export function submitDagNodeOutput(
   core: StudioCore,
   input: unknown,
+  extraBatchEntries?: BatchImportEntry[],
 ): WorkflowRun {
   const a = z
     .object({
@@ -1856,9 +1859,13 @@ export function submitDagNodeOutput(
     })
     .parse(input);
 
-  const submittedRevs = [...a.revisionIds];
-  if (a.fileRefs.length > 0) {
-    // Pre-validate run status, lease & node before importing external fileRefs outside the runs write lock.
+  const hasBatchFiles =
+    a.fileRefs.length > 0 || Boolean(extraBatchEntries?.length);
+  let preparedBatch: PreparedBatchImport | undefined;
+
+  if (hasBatchFiles) {
+    // Phase 1 (outside SQLite write lock): Pre-validate run status, node, lease,
+    // expectedRevision / parallel-merge eligibility, and dependencies BEFORE expensive I/O.
     const preRun = getRunOrFail(core, a.projectId, a.runId);
     if (preRun.status === "cancelled") {
       throw new StudioError(
@@ -1881,101 +1888,163 @@ export function submitDagNodeOutput(
       agentId: a.agentId,
       action: "submit",
     });
-    for (const fileRef of a.fileRefs) {
-      const imported = core.importPaths(a.projectId, [fileRef], {
-        name: `${preNode.title} - ${path.basename(fileRef)}`,
-        runId: preRun.id,
-        allowExternalCopy: true,
-        sourceRef: `DAG:${preNode.key}`,
-      });
-      submittedRevs.push(imported.id);
-    }
-  }
-
-  return core.inProjectTransaction(a.projectId, (db, project) => {
-    const run = loadRunFromDb(db, a.runId);
-    const prevRevision = run.revision;
-    if (run.status === "cancelled") {
-      throw new StudioError(
-        409,
-        `角色运行状态为 ${run.status}，禁止提交节点 ${a.nodeKey} 产物`,
-      );
-    }
-    recomputeCharacterDag(run);
-    const targetNode = run.dag?.find((n) => n.key === a.nodeKey);
-    if (!targetNode) throw new StudioError(404, `DAG 节点不存在：${a.nodeKey}`);
-    if (targetNode.mode === "review") {
-      throw new StudioError(
-        400,
-        `人工审核门禁关卡 ${a.nodeKey} 禁止通过 submit 接口跳过，请使用 decide-gate 决策`,
-      );
-    }
-    validateNodeLeaseOrThrow(targetNode, {
-      attemptId: a.attemptId,
-      leaseGeneration: a.leaseGeneration,
-      agentId: a.agentId,
-      action: "submit",
-    });
-    const byKeyPre = new Map((run.dag || []).map((n) => [n.key, n]));
-    const unmetDeps = getUnmetDagDependencies(targetNode, byKeyPre).map(
+    const byKeyPreCheck = new Map((preRun.dag || []).map((n) => [n.key, n]));
+    const preUnmetDeps = getUnmetDagDependencies(preNode, byKeyPreCheck).map(
       (d) => d.key,
     );
-    if (a.expectedRevision !== undefined && run.revision !== a.expectedRevision) {
-      const claimedStamp = targetNode.lease?.claimedInputStamp;
+    if (
+      a.expectedRevision !== undefined &&
+      preRun.revision !== a.expectedRevision
+    ) {
+      const claimedStamp = preNode.lease?.claimedInputStamp;
       const inputsUnchanged =
-        claimedStamp !== undefined && targetNode.inputStamp === claimedStamp;
+        claimedStamp !== undefined && preNode.inputStamp === claimedStamp;
       const canMergeParallelSibling = Boolean(
-        run.status === "active" &&
+        preRun.status === "active" &&
           a.attemptId &&
-          targetNode.parallelGroup &&
-          targetNode.status === "running" &&
-          !targetNode.stale &&
-          targetNode.lease?.attemptId === a.attemptId &&
+          preNode.parallelGroup &&
+          preNode.status === "running" &&
+          !preNode.stale &&
+          preNode.lease?.attemptId === a.attemptId &&
           inputsUnchanged &&
-          unmetDeps.length === 0,
+          preUnmetDeps.length === 0,
       );
       if (!canMergeParallelSibling) {
         throw new StudioError(
           409,
-          `版本冲突：当前版本 ${run.revision}，请求版本 ${a.expectedRevision}`,
+          `版本冲突：当前版本 ${preRun.revision}，请求版本 ${a.expectedRevision}`,
         );
       }
     }
-    const templateIdForSubmit = resolveWorkflowTemplateId(run);
-    if (templateIdForSubmit === "monster_vnext" && unmetDeps.length > 0) {
+    if (
+      resolveWorkflowTemplateId(preRun) === "monster_vnext" &&
+      preUnmetDeps.length > 0
+    ) {
       throw new StudioError(
         409,
-        `Monster vNext 节点 ${a.nodeKey} 前置依赖未满足：${unmetDeps.join(", ")}`,
+        `Monster vNext 节点 ${a.nodeKey} 前置依赖未满足：${preUnmetDeps.join(", ")}`,
       );
     }
 
-    const state = run.dagState!;
-    const revById = new Map<string, AssetRevision>();
-    const revRows = db
-      .prepare("SELECT data FROM revisions")
-      .all() as Array<{ data: string }>;
-    for (const row of revRows) {
-      const r = JSON.parse(row.data) as AssetRevision;
-      revById.set(r.id, r);
-    }
-    if (templateIdForSubmit === "monster_vnext") {
-      const missingRevs = submittedRevs.filter((id) => !revById.has(id));
-      if (missingRevs.length > 0) {
+    const entries: BatchImportEntry[] = [
+      ...(extraBatchEntries || []),
+      ...a.fileRefs.map((fileRef) => ({
+        filePaths: [fileRef],
+        allowExternalCopy: true,
+        name: `${preNode.title} - ${path.basename(fileRef)}`,
+        runId: preRun.id,
+        sourceRef: `DAG:${preNode.key}`,
+      })),
+    ];
+    preparedBatch = core.prepareBatchImport(
+      a.projectId,
+      entries,
+      `${preRun.id}:${preNode.key}:${a.attemptId || "direct"}`,
+    );
+  }
+
+  let committedRun: WorkflowRun;
+  try {
+    committedRun = core.inProjectTransaction(a.projectId, (db, project) => {
+      const run = loadRunFromDb(db, a.runId);
+      const prevRevision = run.revision;
+      if (run.status === "cancelled") {
         throw new StudioError(
-          400,
-          `提交的 revision 不存在于当前项目：${missingRevs.join(", ")}`,
+          409,
+          `角色运行状态为 ${run.status}，禁止提交节点 ${a.nodeKey} 产物`,
         );
       }
-      if (
-        submittedRevs.length === 0 &&
-        !(a.nodeKey === "monster_intake" && state.monster?.sourceModelRevisionId)
-      ) {
+      recomputeCharacterDag(run);
+      const targetNode = run.dag?.find((n) => n.key === a.nodeKey);
+      if (!targetNode) throw new StudioError(404, `DAG 节点不存在：${a.nodeKey}`);
+      if (targetNode.mode === "review") {
         throw new StudioError(
           400,
-          `Monster vNext 产出节点 ${a.nodeKey} 必须提交至少一个真实产物 revision（禁止空提交回填输入）`,
+          `人工审核门禁关卡 ${a.nodeKey} 禁止通过 submit 接口跳过，请使用 decide-gate 决策`,
         );
       }
-    }
+      validateNodeLeaseOrThrow(targetNode, {
+        attemptId: a.attemptId,
+        leaseGeneration: a.leaseGeneration,
+        agentId: a.agentId,
+        action: "submit",
+      });
+      const byKeyPre = new Map((run.dag || []).map((n) => [n.key, n]));
+      const unmetDeps = getUnmetDagDependencies(targetNode, byKeyPre).map(
+        (d) => d.key,
+      );
+      if (a.expectedRevision !== undefined && run.revision !== a.expectedRevision) {
+        const claimedStamp = targetNode.lease?.claimedInputStamp;
+        const inputsUnchanged =
+          claimedStamp !== undefined && targetNode.inputStamp === claimedStamp;
+        const canMergeParallelSibling = Boolean(
+          run.status === "active" &&
+            a.attemptId &&
+            targetNode.parallelGroup &&
+            targetNode.status === "running" &&
+            !targetNode.stale &&
+            targetNode.lease?.attemptId === a.attemptId &&
+            inputsUnchanged &&
+            unmetDeps.length === 0,
+        );
+        if (!canMergeParallelSibling) {
+          throw new StudioError(
+            409,
+            `版本冲突：当前版本 ${run.revision}，请求版本 ${a.expectedRevision}`,
+          );
+        }
+      }
+      const templateIdForSubmit = resolveWorkflowTemplateId(run);
+      if (templateIdForSubmit === "monster_vnext" && unmetDeps.length > 0) {
+        throw new StudioError(
+          409,
+          `Monster vNext 节点 ${a.nodeKey} 前置依赖未满足：${unmetDeps.join(", ")}`,
+        );
+      }
+
+      const submittedRevs = [...a.revisionIds];
+      const state = run.dagState!;
+      const revById = new Map<string, AssetRevision>();
+      const revRows = db
+        .prepare("SELECT data FROM revisions")
+        .all() as Array<{ data: string }>;
+      for (const row of revRows) {
+        const r = JSON.parse(row.data) as AssetRevision;
+        revById.set(r.id, r);
+      }
+
+      // Phase 2 (inside the SINGLE short atomic SQLite transaction):
+      // Register all staged batch revisions together with the DAG node update.
+      if (preparedBatch) {
+        const batchRevs = core.commitBatchImportInTransaction(
+          db,
+          project,
+          preparedBatch,
+        );
+        for (const rev of batchRevs) {
+          submittedRevs.push(rev.id);
+          revById.set(rev.id, rev);
+        }
+      }
+
+      if (templateIdForSubmit === "monster_vnext") {
+        const missingRevs = submittedRevs.filter((id) => !revById.has(id));
+        if (missingRevs.length > 0) {
+          throw new StudioError(
+            400,
+            `提交的 revision 不存在于当前项目：${missingRevs.join(", ")}`,
+          );
+        }
+        if (
+          submittedRevs.length === 0 &&
+          !(a.nodeKey === "monster_intake" && state.monster?.sourceModelRevisionId)
+        ) {
+          throw new StudioError(
+            400,
+            `Monster vNext 产出节点 ${a.nodeKey} 必须提交至少一个真实产物 revision（禁止空提交回填输入）`,
+          );
+        }
+      }
 
   // Update domain state based on nodeKey
   if (a.nodeKey === "source_illustration" && submittedRevs[0]) {
@@ -2437,7 +2506,24 @@ export function submitDagNodeOutput(
   recomputeCharacterDag(run);
   run.revision = prevRevision + 1;
   return updateRunRowWithCas(db, run, prevRevision);
-  });
+    });
+  } catch (error) {
+    // Only reclaim this batch's own staging dir & targets on transaction failure!
+    // Never delete committed files if state.json export failed after SQLite commit.
+    if (
+      preparedBatch &&
+      !(error instanceof StudioError && error.code === "STATE_EXPORT_PENDING")
+    ) {
+      preparedBatch.cleanup();
+    }
+    throw error;
+  }
+  if (preparedBatch) {
+    try {
+      rmSync(preparedBatch.batchDir, { recursive: true, force: true });
+    } catch {}
+  }
+  return committedRun;
 }
 
 function buildDefaultSegmentation(): {
@@ -3661,25 +3747,78 @@ async function runLocalMonsterSkinAsync(
   let npzPath: string;
   let padsPath: string | undefined;
   let previewGlbPath: string | undefined;
-  let blendBytes: Buffer;
-  let npzBytes: Buffer;
-  let padsBytes: Buffer | undefined;
-  let previewGlbBytes: Buffer | undefined;
-  let reportBytes: Buffer;
+  const skinningBatchEntries: BatchImportEntry[] = [];
   try {
     blendPath = ensureInsideWorkDir(report.out_blend, "out_blend");
     npzPath = ensureInsideWorkDir(report.out_rig_npz, "out_rig_npz");
-    blendBytes = readFileSync(blendPath);
-    npzBytes = readFileSync(npzPath);
-    reportBytes = readFileSync(outReportPath);
-    if (typeof report.out_contact_pads === "string" && existsSync(report.out_contact_pads)) {
-      padsPath = ensureInsideWorkDir(report.out_contact_pads, "out_contact_pads");
-      padsBytes = readFileSync(padsPath);
+    const checkNonEmpty = (filePath: string, label: string) => {
+      if (!existsSync(filePath) || statSync(filePath).size === 0) {
+        throw new Error(`输出文件缺失或为空：${label}=${filePath}`);
+      }
+    };
+    checkNonEmpty(blendPath, "out_blend");
+    checkNonEmpty(npzPath, "out_rig_npz");
+    checkNonEmpty(outReportPath, "out_report");
+    if (
+      typeof report.out_preview_glb === "string" &&
+      existsSync(report.out_preview_glb)
+    ) {
+      previewGlbPath = ensureInsideWorkDir(
+        report.out_preview_glb,
+        "out_preview_glb",
+      );
+      checkNonEmpty(previewGlbPath, "out_preview_glb");
+      skinningBatchEntries.push({
+        filePaths: [previewGlbPath],
+        fileNames: ["rig_preview.glb"],
+        allowExternalCopy: true,
+        name: `${state0.characterName} - 绑定预览 GLB`,
+        runId,
+        sourceRef: "DAG:monster_rig_skinning",
+      });
     }
-    if (typeof report.out_preview_glb === "string" && existsSync(report.out_preview_glb)) {
-      previewGlbPath = ensureInsideWorkDir(report.out_preview_glb, "out_preview_glb");
-      previewGlbBytes = readFileSync(previewGlbPath);
+    skinningBatchEntries.push({
+      filePaths: [blendPath],
+      fileNames: ["rig_vnext_geodesic.blend"],
+      allowExternalCopy: true,
+      name: `${state0.characterName} - 测地重绑`,
+      runId,
+      sourceRef: "DAG:monster_rig_skinning",
+    });
+    skinningBatchEntries.push({
+      filePaths: [npzPath],
+      fileNames: ["vnext_rig_data.npz"],
+      allowExternalCopy: true,
+      name: `${state0.characterName} - ConvexHull Rig Data`,
+      runId,
+      sourceRef: "DAG:monster_rig_skinning",
+    });
+    if (
+      typeof report.out_contact_pads === "string" &&
+      existsSync(report.out_contact_pads)
+    ) {
+      padsPath = ensureInsideWorkDir(
+        report.out_contact_pads,
+        "out_contact_pads",
+      );
+      checkNonEmpty(padsPath, "out_contact_pads");
+      skinningBatchEntries.push({
+        filePaths: [padsPath],
+        fileNames: ["contact_pads.json"],
+        allowExternalCopy: true,
+        name: `${state0.characterName} - 足垫接触定义`,
+        runId,
+        sourceRef: "DAG:monster_rig_skinning",
+      });
     }
+    skinningBatchEntries.push({
+      filePaths: [outReportPath],
+      fileNames: ["gate1_rig_report.json"],
+      allowExternalCopy: true,
+      name: `${state0.characterName} - Gate 1 报告`,
+      runId,
+      sourceRef: "DAG:monster_rig_skinning",
+    });
   } catch (e) {
     const msg = `Gate 1 输出文件核验失败（已取消登记）：${e instanceof Error ? e.message : String(e)}`;
     failDagNode(core, {
@@ -3694,43 +3833,6 @@ async function runLocalMonsterSkinAsync(
     throw new StudioError(500, msg);
   }
 
-  // All output buffers validated first — now register cleanly
-  const revIds: string[] = [];
-  if (previewGlbBytes) {
-    const previewRev = core.importFiles(
-      projectId,
-      [{ name: "rig_preview.glb", bytes: previewGlbBytes }],
-      { name: `${state0.characterName} - 绑定预览 GLB`, runId, sourceRef: "DAG:monster_rig_skinning" },
-    );
-    revIds.push(previewRev.id);
-  }
-  const rigRev = core.importFiles(
-    projectId,
-    [{ name: "rig_vnext_geodesic.blend", bytes: blendBytes }],
-    { name: `${state0.characterName} - 测地重绑`, runId, sourceRef: "DAG:monster_rig_skinning" },
-  );
-  revIds.push(rigRev.id);
-  const hullRev = core.importFiles(
-    projectId,
-    [{ name: "vnext_rig_data.npz", bytes: npzBytes }],
-    { name: `${state0.characterName} - ConvexHull Rig Data`, runId, sourceRef: "DAG:monster_rig_skinning" },
-  );
-  revIds.push(hullRev.id);
-  if (padsBytes) {
-    const padsRev = core.importFiles(
-      projectId,
-      [{ name: "contact_pads.json", bytes: padsBytes }],
-      { name: `${state0.characterName} - 足垫接触定义`, runId, sourceRef: "DAG:monster_rig_skinning" },
-    );
-    revIds.push(padsRev.id);
-  }
-  const auditRev = core.importFiles(
-    projectId,
-    [{ name: "gate1_rig_report.json", bytes: reportBytes }],
-    { name: `${state0.characterName} - Gate 1 报告`, runId, sourceRef: "DAG:monster_rig_skinning" },
-  );
-  revIds.push(auditRev.id);
-
   const purify = isObjectRecord(report.purify) ? report.purify : {};
   const skinning = isObjectRecord(report.skinning) ? report.skinning : {};
   const gate1 = isObjectRecord(report.gate1_deformation_audit) ? report.gate1_deformation_audit : {};
@@ -3738,27 +3840,34 @@ async function runLocalMonsterSkinAsync(
     ? purify.removed_parasitic_bones.map(String)
     : [];
 
-  return submitDagNodeOutput(core, {
-    projectId,
-    runId,
-    nodeKey,
-    agentId: "local-monster-runner",
-    attemptId,
-    leaseGeneration,
-    revisionIds: revIds,
-    note: `本地测地重绑完成（Gate 1: ${report.passed ? "PASS" : "FAIL"}）`,
-    metrics: {
-      boneCount: asFiniteNumber(purify.kept_bones) ?? 0,
-      removedParasiticBonesCount: removedList.length,
-      geodesicDiffusionSec: asFiniteNumber(skinning.elapsed_sec) ?? 0,
-      maxInfluences: asFiniteNumber(skinning.max_influences) ?? 4,
-      stressMaxStretch: asFiniteNumber(gate1.peak_max_edge_stretch) ?? 0,
-      gate1Passed: Boolean(report.passed),
+  // Atomic batch commit: stages all 3-5 outputs outside SQLite write lock (after
+  // lease/revision pre-check), then commits all revisions + node + evidence + events
+  // in ONE short SQLite transaction.
+  return submitDagNodeOutput(
+    core,
+    {
+      projectId,
+      runId,
+      nodeKey,
+      agentId: "local-monster-runner",
+      attemptId,
+      leaseGeneration,
+      revisionIds: [],
+      note: `本地测地重绑完成（Gate 1: ${report.passed ? "PASS" : "FAIL"}）`,
+      metrics: {
+        boneCount: asFiniteNumber(purify.kept_bones) ?? 0,
+        removedParasiticBonesCount: removedList.length,
+        geodesicDiffusionSec: asFiniteNumber(skinning.elapsed_sec) ?? 0,
+        maxInfluences: asFiniteNumber(skinning.max_influences) ?? 4,
+        stressMaxStretch: asFiniteNumber(gate1.peak_max_edge_stretch) ?? 0,
+        gate1Passed: Boolean(report.passed),
+      },
+      payload: {
+        removedParasiticBones: removedList,
+      },
     },
-    payload: {
-      removedParasiticBones: removedList,
-    },
-  });
+    skinningBatchEntries,
+  );
 }
 
 export function advanceCharacterDagNodeSync(core: StudioCore, input: unknown): WorkflowRun {

@@ -2,7 +2,8 @@ import { studioBuild } from "../shared/build.js";
 import { reconcileGenerations } from "./generation.js";
 import express from "express";
 import multer from "multer";
-import { existsSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { createWriteStream, existsSync, mkdirSync, rmSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import { StudioCore, StudioError } from "./core.js";
@@ -18,9 +19,16 @@ import { verifyAssetHttpUrl } from "./asset-http.js";
 import {
   openCharacterSession,
   projectChangeVersion,
+  ProjectChangeHub,
 } from "./codex-collaboration.js";
+import {
+  MAX_IMPORT_COLLECTION_BYTES,
+  MAX_IMPORT_FILES,
+  type StagedImportFile,
+} from "./upload-sessions.js";
 const app = express();
 const core = new StudioCore();
+const changeHub = new ProjectChangeHub(core);
 reconcileGenerations(core, { fullSweep: true });
 let generationRecoveryTick = 0;
 const generationRecovery = setInterval(() => {
@@ -96,30 +104,54 @@ app.get("/api/health", (_req, res) =>
 );
 app.get("/api/projects", (_req, res) => res.json(core.listProjects()));
 app.get("/api/projects/:id/change-version", (req, res) =>
-  res.json(projectChangeVersion(core, req.params.id)),
+  res.json(
+    projectChangeVersion(core, req.params.id, {
+      verifyExternalState: req.query.verifyExternal === "1",
+    }),
+  ),
 );
+app.get("/api/projects/:id/delta", (req, res) => {
+  const parseOptInt = (v: unknown) => {
+    if (typeof v !== "string" || v === "") return undefined;
+    const n = Number(v);
+    return Number.isSafeInteger(n) && n >= 0 ? n : undefined;
+  };
+  res.json(
+    core.snapshotDelta(req.params.id, {
+      changeSeq: parseOptInt(req.query.changeSeq),
+      liveSeq: parseOptInt(req.query.liveSeq),
+      projectMetaSeq: parseOptInt(req.query.projectMetaSeq),
+      syncEpoch:
+        typeof req.query.syncEpoch === "string"
+          ? req.query.syncEpoch
+          : undefined,
+    }),
+  );
+});
 app.get("/api/projects/:id/changes", (req, res) => {
-  let version = projectChangeVersion(core, req.params.id).version;
   res.setHeader("Content-Type", "text/event-stream");
   res.setHeader("Cache-Control", "no-cache, no-transform");
   res.setHeader("Connection", "keep-alive");
   res.flushHeaders();
-  const send = () => res.write(`data: ${JSON.stringify({ version })}\n\n`);
-  send();
-  let ticks = 0;
-  const timer = setInterval(() => {
-    try {
-      const next = projectChangeVersion(core, req.params.id).version;
-      if (next !== version) {
-        version = next;
-        send();
-      } else if (++ticks % 30 === 0) res.write(": keepalive\n\n");
-    } catch {
-      res.end();
-    }
-  }, 500);
-  timer.unref();
-  res.on("close", () => clearInterval(timer));
+  let closed = false;
+  const unsubscribe = changeHub.subscribe(req.params.id, {
+    onChange: (state) => {
+      if (!closed) res.write(`data: ${JSON.stringify(state)}\n\n`);
+    },
+    onKeepalive: () => {
+      if (!closed) res.write(": keepalive\n\n");
+    },
+    onError: () => {
+      if (!closed) {
+        closed = true;
+        res.end();
+      }
+    },
+  });
+  res.on("close", () => {
+    closed = true;
+    unsubscribe();
+  });
 });
 app.post(
   "/api/projects/:id/character-workflow/open-codex-session",
@@ -180,31 +212,147 @@ app.post("/api/projects/:id/import-paths", (req, res) => {
 app.post("/api/tools/:tool", async (req, res) =>
   res.json(await dispatch(core, req.params.tool, req.body)),
 );
+interface StreamingUploadContext {
+  stageDir: string;
+  totalBytes: number;
+  fileCount: number;
+  aborted: boolean;
+  cleaned: boolean;
+  cleanup: () => void;
+}
+type RequestWithUploadCtx = express.Request & {
+  __uploadCtx?: StreamingUploadContext;
+};
+interface StagedMulterFile extends Express.Multer.File {
+  stagedPath?: string;
+  stagedSha256?: string;
+  stagedSize?: number;
+}
+function ensureUploadCtx(req: RequestWithUploadCtx): StreamingUploadContext {
+  if (req.__uploadCtx) return req.__uploadCtx;
+  const projectId = String(req.params.id || "");
+  const workDir = core.getProjectWorkDir(projectId);
+  const stageDir = path.join(workDir, `.http-upload-${randomUUID()}`);
+  mkdirSync(stageDir, { recursive: true });
+  const ctx: StreamingUploadContext = {
+    stageDir,
+    totalBytes: 0,
+    fileCount: 0,
+    aborted: false,
+    cleaned: false,
+    cleanup() {
+      if (ctx.cleaned) return;
+      ctx.cleaned = true;
+      try {
+        rmSync(stageDir, { recursive: true, force: true });
+      } catch {}
+    },
+  };
+  req.on("aborted", () => {
+    ctx.aborted = true;
+    ctx.cleanup();
+  });
+  req.__uploadCtx = ctx;
+  return ctx;
+}
+const streamingUploadStorage: multer.StorageEngine = {
+  _handleFile(req, file, cb) {
+    let ctx: StreamingUploadContext;
+    try {
+      ctx = ensureUploadCtx(req as RequestWithUploadCtx);
+    } catch (error) {
+      return cb(error as Error);
+    }
+    if (ctx.aborted) {
+      return cb(new StudioError(499, "上传已取消"));
+    }
+    const index = ctx.fileCount++;
+    if (ctx.fileCount > MAX_IMPORT_FILES) {
+      ctx.cleanup();
+      return cb(new StudioError(400, "每次提交 1 至 12 个文件"));
+    }
+    const tempPath = path.join(ctx.stageDir, `${index}.part`);
+    const out = createWriteStream(tempPath, { flags: "wx", mode: 0o644 });
+    const hash = createHash("sha256");
+    let fileSize = 0;
+    let settled = false;
+    const failStream = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      file.stream.unpipe(out);
+      file.stream.resume();
+      out.destroy();
+      ctx.cleanup();
+      cb(err);
+    };
+    file.stream.on("data", (chunk: Buffer) => {
+      if (settled) return;
+      if (ctx.aborted) {
+        failStream(new StudioError(499, "上传已取消"));
+        return;
+      }
+      fileSize += chunk.length;
+      ctx.totalBytes += chunk.length;
+      if (ctx.totalBytes > MAX_IMPORT_COLLECTION_BYTES) {
+        failStream(new StudioError(400, "文件集超过 200 MB"));
+        return;
+      }
+      hash.update(chunk);
+    });
+    file.stream.on("error", (err) => failStream(err));
+    out.on("error", (err) => failStream(err));
+    out.on("finish", () => {
+      if (settled) return;
+      if (ctx.aborted) {
+        failStream(new StudioError(499, "上传已取消"));
+        return;
+      }
+      settled = true;
+      cb(null, {
+        path: tempPath,
+        size: fileSize,
+        stagedPath: tempPath,
+        stagedSha256: hash.digest("hex"),
+        stagedSize: fileSize,
+      } as Partial<StagedMulterFile>);
+    });
+    file.stream.pipe(out);
+  },
+  _removeFile(req, _file, cb) {
+    (req as RequestWithUploadCtx).__uploadCtx?.cleanup();
+    cb(null);
+  },
+};
 const upload = multer({
-  storage: multer.memoryStorage(),
+  storage: streamingUploadStorage,
   limits: {
-    fileSize: 200 * 1024 * 1024,
-    files: 12,
+    fileSize: MAX_IMPORT_COLLECTION_BYTES,
+    files: MAX_IMPORT_FILES,
     fields: 8,
     fieldSize: 12000,
   },
 });
 app.post("/api/projects/:id/import", upload.array("files", 12), (req, res) => {
-  const files = req.files as Express.Multer.File[];
-  const opts = z
-    .object({
-      name: z.string().optional(),
-      assetId: z.string().optional(),
-      sourceRef: z.string().optional(),
-    })
-    .parse(req.body);
-  res.json(
-    core.importFiles(
-      req.params.id as string,
-      files.map((f) => ({ name: f.originalname, bytes: f.buffer })),
-      opts,
-    ),
-  );
+  const ctx = (req as RequestWithUploadCtx).__uploadCtx;
+  try {
+    const files = (req.files as StagedMulterFile[]) || [];
+    const opts = z
+      .object({
+        name: z.string().optional(),
+        assetId: z.string().optional(),
+        sourceRef: z.string().optional(),
+      })
+      .parse(req.body);
+    const staged: StagedImportFile[] = files.map((f) => ({
+      name: f.originalname,
+      tempPath: f.stagedPath || f.path,
+      sizeBytes: f.stagedSize ?? f.size,
+      sha256: f.stagedSha256 || "",
+    }));
+    res.json(core.importStagedFiles(req.params.id as string, staged, opts));
+  } finally {
+    ctx?.cleanup();
+  }
 });
 app.get("/api/projects/:id/files/:revisionId/:index", (req, res) => {
   const index = z.coerce.number().int().nonnegative().parse(req.params.index);
@@ -274,6 +422,7 @@ const server = app.listen(port, "127.0.0.1", () =>
 );
 const stop = () => {
   clearInterval(generationRecovery);
+  changeHub.close();
   server.close(() => {
     core.close();
     process.exit(0);

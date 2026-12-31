@@ -101,25 +101,122 @@ function base64(bytes: Uint8Array) {
     binary += String.fromCharCode(...bytes.subarray(offset, offset + 32768));
   return btoa(binary);
 }
+const maxImportFiles = 12;
+const maxFileBytes = 200 * 1024 * 1024;
+const singleShotUploadThreshold = 512 * 1024;
+
+function validateFormDataCollection(form: FormData): File[] {
+  const files = form.getAll("files") as File[];
+  if (!files.length || files.length > maxImportFiles)
+    throw new Error("每次提交 1 至 12 个文件");
+  let total = 0;
+  for (const f of files) {
+    if (f.size === 0) throw new Error("不能导入空文件");
+    total += f.size;
+    if (total > maxFileBytes) throw new Error("文件集超过 200 MB");
+  }
+  return files;
+}
+
+async function uploadFormDataChunked<T>(
+  url: string,
+  form: FormData,
+  files: File[],
+  signal?: AbortSignal,
+): Promise<T> {
+  const name = (form.get("name") as string | null) || undefined;
+  const assetId = (form.get("assetId") as string | null) || undefined;
+  const session = await appRequest<{
+    sessionId: string;
+    chunkSize: number;
+  }>(
+    {
+      path: `${url}/session`,
+      method: "POST",
+      body: {
+        files: files.map((f) => ({ name: f.name, sizeBytes: f.size })),
+        name,
+        assetId,
+      },
+    },
+    signal,
+  );
+  const chunkSize = Math.min(Math.max(session.chunkSize || 512 * 1024, 64 * 1024), 512 * 1024);
+  try {
+    for (let fileIndex = 0; fileIndex < files.length; fileIndex++) {
+      const file = files[fileIndex];
+      let offset = 0;
+      while (offset < file.size) {
+        signal?.throwIfAborted();
+        const slice = file.slice(offset, Math.min(offset + chunkSize, file.size));
+        const bytes = new Uint8Array(await slice.arrayBuffer());
+        await appRequest(
+          {
+            path: `${url}/chunk`,
+            method: "POST",
+            body: {
+              sessionId: session.sessionId,
+              fileIndex,
+              offset,
+              base64: base64(bytes),
+            },
+          },
+          signal,
+        );
+        offset += bytes.length;
+      }
+    }
+    signal?.throwIfAborted();
+    return await appRequest<T>(
+      {
+        path: `${url}/commit`,
+        method: "POST",
+        body: { sessionId: session.sessionId },
+      },
+      signal,
+    );
+  } catch (error) {
+    void appRequest({
+      path: `${url}/abort`,
+      method: "POST",
+      body: { sessionId: session.sessionId },
+    }).catch(() => {});
+    throw error;
+  }
+}
+
 export async function request<T>(url: string, init?: RequestInit): Promise<T> {
-  if (appTransport) {
-    let body: unknown;
-    if (init?.body instanceof FormData) {
-      const form = init.body;
-      const files = form.getAll("files") as File[];
-      if (files.reduce((size, f) => size + f.size, 0) > 200 * 1024 * 1024)
-        throw new Error("文件集超过 200 MB");
-      body = {
+  if (init?.body instanceof FormData) {
+    const files = validateFormDataCollection(init.body);
+    if (appTransport) {
+      const total = files.reduce((sum, f) => sum + f.size, 0);
+      if (total > singleShotUploadThreshold && /\/import$/.test(url)) {
+        return uploadFormDataChunked<T>(
+          url,
+          init.body,
+          files,
+          init.signal || undefined,
+        );
+      }
+      const body = {
         files: await Promise.all(
           files.map(async (f) => ({
             name: f.name,
             base64: base64(new Uint8Array(await f.arrayBuffer())),
           })),
         ),
-        name: form.get("name") || undefined,
-        assetId: form.get("assetId") || undefined,
+        name: init.body.get("name") || undefined,
+        assetId: init.body.get("assetId") || undefined,
       };
-    } else if (typeof init?.body === "string") body = JSON.parse(init.body);
+      return appRequest<T>(
+        { path: url, method: init?.method || "GET", body },
+        init?.signal || undefined,
+      );
+    }
+  }
+  if (appTransport) {
+    let body: unknown;
+    if (typeof init?.body === "string") body = JSON.parse(init.body);
     return appRequest<T>(
       { path: url, method: init?.method || "GET", body },
       init?.signal || undefined,
@@ -140,20 +237,51 @@ export function call<T = any>(name: string, args: unknown) {
 export const fileUrl = (projectId: string, revisionId: string, index = 0) =>
   `/api/projects/${projectId}/files/${revisionId}/${index}`;
 
-const maxFileBytes = 200 * 1024 * 1024;
+async function sha256Hex(blob: Blob): Promise<string | undefined> {
+  if (typeof crypto === "undefined" || !crypto.subtle?.digest) return undefined;
+  const buf = await blob.arrayBuffer();
+  const digest = await crypto.subtle.digest("SHA-256", buf);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function releaseTransferBestEffort(route: string, transferId?: string) {
+  if (!transferId || !appTransport) return;
+  void appRequest({
+    path: route,
+    method: "GET",
+    transferId,
+    cancelTransfer: true,
+  }).catch(() => {});
+}
+
 async function readFile(
   route: string,
   signal: AbortSignal,
 ): Promise<AssetFile> {
+  let pendingTransfer:
+    | { transferId?: string; sha256?: string; total?: number }
+    | undefined;
   try {
     const file = await appRequest<{
       url: string;
       mime: string;
       name: string;
       total: number;
+      sha256?: string;
+      transferId?: string;
     }>({ path: `${route}/http`, method: "GET" }, signal);
+    pendingTransfer = {
+      transferId: file.transferId,
+      sha256: file.sha256,
+      total: file.total,
+    };
     signal.throwIfAborted();
-    if (file.total > maxFileBytes) throw new Error("文件超过 200 MB");
+    if (file.total > maxFileBytes) {
+      releaseTransferBestEffort(route, file.transferId);
+      throw new Error("文件超过 200 MB");
+    }
     const response = await fetch(file.url, {
       credentials: "omit",
       referrerPolicy: "no-referrer",
@@ -163,49 +291,111 @@ async function readFile(
     const blob = await response.blob();
     if (blob.size !== file.total || blob.type.split(";")[0] !== file.mime)
       throw new Error("文件传输无效");
+    if (file.sha256) {
+      const actualHash = await sha256Hex(blob);
+      if (actualHash && actualHash !== file.sha256) {
+        throw new Error("文件完整性校验失败");
+      }
+    }
+    releaseTransferBestEffort(route, file.transferId);
     return { blob, name: file.name };
   } catch (error) {
-    signal.throwIfAborted();
+    if (signal.aborted) {
+      releaseTransferBestEffort(route, pendingTransfer?.transferId);
+      signal.throwIfAborted();
+    }
     // Older hosts may block loopback HTTP or still have the previous CSP.
-    // Keep the bridge usable there without retaining abandoned transfers.
-    return readBridgeFile(route, signal);
+    // Reuse the already-verified transfer handle so fallback never re-hashes.
+    return readBridgeFile(route, signal, pendingTransfer);
   }
 }
 async function readBridgeFile(
   route: string,
   signal: AbortSignal,
+  initialTransfer?: { transferId?: string; sha256?: string; total?: number },
 ): Promise<AssetFile> {
-  const chunks: BlobPart[] = [];
-  let offset = 0,
-    mime = "application/octet-stream",
-    name = "asset";
-  while (true) {
-    signal.throwIfAborted();
-    const chunk = await appRequest<{
-      base64: string;
-      mime: string;
-      name: string;
-      total: number;
-      next: number;
-      eof: boolean;
-    }>(
-      {
-        path: route,
-        method: "GET",
-        offset,
-      },
-      signal,
-    );
-    if (chunk.total > maxFileBytes || (!chunk.eof && chunk.next <= offset))
-      throw new Error("文件传输无效");
-    chunks.push(Uint8Array.from(atob(chunk.base64), (c) => c.charCodeAt(0)));
-    mime = chunk.mime;
-    name = chunk.name;
-    offset = chunk.next;
-    if (chunk.eof) break;
+  const maxAttempts = 2;
+  let activeTransferId = initialTransfer?.transferId;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const chunks: BlobPart[] = [];
+    let offset = 0;
+    let mime = "application/octet-stream";
+    let name = "asset";
+    let expectedTotal = attempt === 0 ? initialTransfer?.total : undefined;
+    let expectedSha256 = attempt === 0 ? initialTransfer?.sha256 : undefined;
+    let completed = false;
+    const onAbort = () => releaseTransferBestEffort(route, activeTransferId);
+    signal.addEventListener("abort", onAbort, { once: true });
+    try {
+      while (true) {
+        signal.throwIfAborted();
+        const chunk = await appRequest<{
+          base64: string;
+          mime: string;
+          name: string;
+          total: number;
+          next: number;
+          eof: boolean;
+          transferId?: string;
+          sha256?: string;
+        }>(
+          {
+            path: route,
+            method: "GET",
+            offset,
+            ...(activeTransferId ? { transferId: activeTransferId } : {}),
+          },
+          signal,
+        );
+        if (chunk.transferId) activeTransferId = chunk.transferId;
+        if (chunk.sha256 && !expectedSha256) expectedSha256 = chunk.sha256;
+        if (expectedTotal === undefined) expectedTotal = chunk.total;
+        if (
+          chunk.total > maxFileBytes ||
+          chunk.total !== expectedTotal ||
+          (!chunk.eof && chunk.next <= offset)
+        ) {
+          throw new Error("文件传输无效");
+        }
+        chunks.push(
+          Uint8Array.from(atob(chunk.base64), (c) => c.charCodeAt(0)),
+        );
+        mime = chunk.mime;
+        name = chunk.name;
+        offset = chunk.next;
+        if (chunk.eof) {
+          completed = true;
+          activeTransferId = undefined;
+          break;
+        }
+      }
+      const blob = new Blob(chunks, { type: mime });
+      if (expectedTotal !== undefined && blob.size !== expectedTotal) {
+        throw new Error("文件传输长度不一致");
+      }
+      if (expectedSha256) {
+        const actualHash = await sha256Hex(blob);
+        if (actualHash && actualHash !== expectedSha256) {
+          throw new Error("源文件在传输期间发生变化，请重新获取");
+        }
+      }
+      return { blob, name };
+    } catch (error) {
+      if (!completed) {
+        releaseTransferBestEffort(route, activeTransferId);
+        activeTransferId = undefined;
+      }
+      signal.throwIfAborted();
+      const message = error instanceof Error ? error.message : String(error);
+      const retryable =
+        attempt + 1 < maxAttempts &&
+        /发生变化|已过期|句柄无效|长度不一致/.test(message);
+      if (!retryable) throw error;
+    } finally {
+      signal.removeEventListener("abort", onAbort);
+    }
   }
-  const blob = new Blob(chunks, { type: mime });
-  return { blob, name };
+  throw new Error("文件传输失败");
 }
 const fileCache = new AssetFileCache(readFile);
 export function useAssetFileUrl(

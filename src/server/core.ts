@@ -58,6 +58,28 @@ import {
   inspectGlbDeformableFile,
   selectSingleGlbFileFromRevision,
 } from "./glb-contract.js";
+import {
+  copyFileStreamingVerified,
+  identifyFilePath,
+  ProjectFileDedupIndex,
+  sameFileIdentity,
+  serializeFileIdentity,
+  statFileIdentity,
+  streamHashFile,
+  type FileIdentity,
+  type StreamingIoTelemetry,
+} from "./file-streaming.js";
+import { AssetTransferManager } from "./transfer-handles.js";
+import {
+  BoundedUploadSessionManager,
+  MAX_IMPORT_COLLECTION_BYTES,
+  MAX_IMPORT_FILES,
+  type StagedImportFile,
+} from "./upload-sessions.js";
+import type {
+  ProjectSyncCursor,
+  SnapshotDeltaResponse,
+} from "../shared/snapshot-sync.js";
 
 export class StudioError extends Error {
   constructor(
@@ -104,6 +126,10 @@ export interface StudioStateHooks {
     fileSha: string;
   }) => void;
   onDbSql?: (sql: string) => void;
+  onVerifyBytesRead?: (bytes: number, filePath: string) => void;
+  onChunkBytesRead?: (bytes: number, filePath: string) => void;
+  onDedupDirWalk?: (root: string, fileCount: number) => void;
+  onDedupHashRead?: (filePath: string, cacheHit: boolean) => void;
 }
 function fail(message: string, status = 400, code?: string): never {
   throw new StudioError(status, message, code);
@@ -536,21 +562,60 @@ function withProjectExportLock<T>(root: string, fn: () => T): T {
     } catch {}
   }
 }
+const ENTITY_CHANGE_TRIGGERS_SQL = `
+CREATE TABLE IF NOT EXISTS entity_changes(seq INTEGER PRIMARY KEY AUTOINCREMENT,entity_type TEXT NOT NULL,entity_id TEXT NOT NULL,op TEXT NOT NULL,change_seq INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_entity_changes_change_seq ON entity_changes(change_seq);
+CREATE TABLE IF NOT EXISTS live_change_runs(live_seq INTEGER NOT NULL,run_id TEXT NOT NULL,PRIMARY KEY(live_seq,run_id));
+CREATE INDEX IF NOT EXISTS idx_revisions_asset_id ON revisions(json_extract(data, '$.assetId'));
+CREATE TRIGGER IF NOT EXISTS trg_ec_assets_ins AFTER INSERT ON assets BEGIN INSERT INTO entity_changes(entity_type,entity_id,op,change_seq) VALUES ('assets',NEW.id,'upsert',0); END;
+CREATE TRIGGER IF NOT EXISTS trg_ec_assets_upd AFTER UPDATE ON assets BEGIN INSERT INTO entity_changes(entity_type,entity_id,op,change_seq) VALUES ('assets',NEW.id,'upsert',0); END;
+CREATE TRIGGER IF NOT EXISTS trg_ec_assets_del AFTER DELETE ON assets BEGIN INSERT INTO entity_changes(entity_type,entity_id,op,change_seq) VALUES ('assets',OLD.id,'delete',0); END;
+CREATE TRIGGER IF NOT EXISTS trg_ec_revisions_ins AFTER INSERT ON revisions BEGIN INSERT INTO entity_changes(entity_type,entity_id,op,change_seq) VALUES ('revisions',COALESCE(json_extract(NEW.data,'$.assetId'),NEW.id),'upsert',0); END;
+CREATE TRIGGER IF NOT EXISTS trg_ec_revisions_upd AFTER UPDATE ON revisions BEGIN INSERT INTO entity_changes(entity_type,entity_id,op,change_seq) VALUES ('revisions',COALESCE(json_extract(NEW.data,'$.assetId'),NEW.id),'upsert',0); END;
+CREATE TRIGGER IF NOT EXISTS trg_ec_revisions_del AFTER DELETE ON revisions BEGIN INSERT INTO entity_changes(entity_type,entity_id,op,change_seq) VALUES ('revisions',COALESCE(json_extract(OLD.data,'$.assetId'),OLD.id),'delete',0); END;
+CREATE TRIGGER IF NOT EXISTS trg_ec_canvases_ins AFTER INSERT ON canvases BEGIN INSERT INTO entity_changes(entity_type,entity_id,op,change_seq) VALUES ('canvases',NEW.id,'upsert',0); END;
+CREATE TRIGGER IF NOT EXISTS trg_ec_canvases_upd AFTER UPDATE ON canvases BEGIN INSERT INTO entity_changes(entity_type,entity_id,op,change_seq) VALUES ('canvases',NEW.id,'upsert',0); END;
+CREATE TRIGGER IF NOT EXISTS trg_ec_canvases_del AFTER DELETE ON canvases BEGIN INSERT INTO entity_changes(entity_type,entity_id,op,change_seq) VALUES ('canvases',OLD.id,'delete',0); END;
+CREATE TRIGGER IF NOT EXISTS trg_ec_tasks_ins AFTER INSERT ON tasks BEGIN INSERT INTO entity_changes(entity_type,entity_id,op,change_seq) VALUES ('tasks',NEW.id,'upsert',0); END;
+CREATE TRIGGER IF NOT EXISTS trg_ec_tasks_upd AFTER UPDATE ON tasks BEGIN INSERT INTO entity_changes(entity_type,entity_id,op,change_seq) VALUES ('tasks',NEW.id,'upsert',0); END;
+CREATE TRIGGER IF NOT EXISTS trg_ec_tasks_del AFTER DELETE ON tasks BEGIN INSERT INTO entity_changes(entity_type,entity_id,op,change_seq) VALUES ('tasks',OLD.id,'delete',0); END;
+CREATE TRIGGER IF NOT EXISTS trg_ec_runs_ins AFTER INSERT ON runs BEGIN INSERT INTO entity_changes(entity_type,entity_id,op,change_seq) VALUES ('runs',NEW.id,'upsert',0); END;
+CREATE TRIGGER IF NOT EXISTS trg_ec_runs_upd AFTER UPDATE ON runs BEGIN INSERT INTO entity_changes(entity_type,entity_id,op,change_seq) VALUES ('runs',NEW.id,'upsert',0); END;
+CREATE TRIGGER IF NOT EXISTS trg_ec_runs_del AFTER DELETE ON runs BEGIN INSERT INTO entity_changes(entity_type,entity_id,op,change_seq) VALUES ('runs',OLD.id,'delete',0); END;
+CREATE TRIGGER IF NOT EXISTS trg_ec_reviews_ins AFTER INSERT ON reviews BEGIN INSERT INTO entity_changes(entity_type,entity_id,op,change_seq) VALUES ('reviews',NEW.id,'upsert',0); END;
+CREATE TRIGGER IF NOT EXISTS trg_ec_reviews_upd AFTER UPDATE ON reviews BEGIN INSERT INTO entity_changes(entity_type,entity_id,op,change_seq) VALUES ('reviews',NEW.id,'upsert',0); END;
+CREATE TRIGGER IF NOT EXISTS trg_ec_reviews_del AFTER DELETE ON reviews BEGIN INSERT INTO entity_changes(entity_type,entity_id,op,change_seq) VALUES ('reviews',OLD.id,'delete',0); END;
+CREATE TRIGGER IF NOT EXISTS trg_ec_exports_ins AFTER INSERT ON exports BEGIN INSERT INTO entity_changes(entity_type,entity_id,op,change_seq) VALUES ('exports',NEW.id,'upsert',0); END;
+CREATE TRIGGER IF NOT EXISTS trg_ec_exports_upd AFTER UPDATE ON exports BEGIN INSERT INTO entity_changes(entity_type,entity_id,op,change_seq) VALUES ('exports',NEW.id,'upsert',0); END;
+CREATE TRIGGER IF NOT EXISTS trg_ec_exports_del AFTER DELETE ON exports BEGIN INSERT INTO entity_changes(entity_type,entity_id,op,change_seq) VALUES ('exports',OLD.id,'delete',0); END;
+CREATE TRIGGER IF NOT EXISTS trg_ec_hb_ins AFTER INSERT ON dag_node_heartbeats BEGIN INSERT INTO entity_changes(entity_type,entity_id,op,change_seq) VALUES ('heartbeat',NEW.run_id,'upsert',0); END;
+CREATE TRIGGER IF NOT EXISTS trg_ec_hb_upd AFTER UPDATE ON dag_node_heartbeats BEGIN INSERT INTO entity_changes(entity_type,entity_id,op,change_seq) VALUES ('heartbeat',NEW.run_id,'upsert',0); END;
+CREATE TRIGGER IF NOT EXISTS trg_ec_hb_del AFTER DELETE ON dag_node_heartbeats BEGIN INSERT INTO entity_changes(entity_type,entity_id,op,change_seq) VALUES ('heartbeat',OLD.run_id,'delete',0); END;
+`;
+
+const DELTA_HISTORY_WINDOW = 500;
+
 function createProjectTables(db: DatabaseSync) {
   db.exec(
-    `CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY,value TEXT NOT NULL); ${["assets", "revisions", "canvases", "runs", "reviews", "exports", "plans", "operations", "tasks"].map((t) => `CREATE TABLE IF NOT EXISTS ${t}(id TEXT PRIMARY KEY,data TEXT NOT NULL);`).join(" ")} CREATE TABLE IF NOT EXISTS dag_node_heartbeats(id TEXT PRIMARY KEY,run_id TEXT NOT NULL,node_key TEXT NOT NULL,data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT,kind TEXT NOT NULL,data TEXT NOT NULL,created_at TEXT NOT NULL); CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(json_extract(data, '$.status'));`,
+    `CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY,value TEXT NOT NULL); ${["assets", "revisions", "canvases", "runs", "reviews", "exports", "plans", "operations", "tasks"].map((t) => `CREATE TABLE IF NOT EXISTS ${t}(id TEXT PRIMARY KEY,data TEXT NOT NULL);`).join(" ")} CREATE TABLE IF NOT EXISTS dag_node_heartbeats(id TEXT PRIMARY KEY,run_id TEXT NOT NULL,node_key TEXT NOT NULL,data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT,kind TEXT NOT NULL,data TEXT NOT NULL,created_at TEXT NOT NULL); CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(json_extract(data, '$.status')); ${ENTITY_CHANGE_TRIGGERS_SQL}`,
   );
 }
-function ensureProjectSchema(db: DatabaseSync) {
+function ensureProjectSchema(
+  db: DatabaseSync,
+  options: { allowWrite?: boolean } = { allowWrite: true },
+) {
   const existing = new Set(
     (
       db
         .prepare(
-          "SELECT name FROM sqlite_master WHERE name IN ('tasks', 'dag_node_heartbeats', 'idx_tasks_status')",
+          "SELECT name FROM sqlite_master WHERE name IN ('tasks', 'dag_node_heartbeats', 'idx_tasks_status', 'entity_changes', 'live_change_runs', 'idx_revisions_asset_id', 'trg_ec_assets_ins', 'trg_ec_hb_ins')",
         )
         .all() as { name: string }[]
     ).map((r) => r.name),
   );
+  if (!options.allowWrite) {
+    return;
+  }
   if (!existing.has("tasks")) {
     db.exec(
       "CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,data TEXT NOT NULL)",
@@ -565,6 +630,15 @@ function ensureProjectSchema(db: DatabaseSync) {
     db.exec(
       "CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(json_extract(data, '$.status'))",
     );
+  }
+  if (
+    !existing.has("entity_changes") ||
+    !existing.has("live_change_runs") ||
+    !existing.has("idx_revisions_asset_id") ||
+    !existing.has("trg_ec_assets_ins") ||
+    !existing.has("trg_ec_hb_ins")
+  ) {
+    db.exec(ENTITY_CHANGE_TRIGGERS_SQL);
   }
 }
 export interface DagNodeHeartbeatRecord {
@@ -968,8 +1042,76 @@ export interface ImportFile {
   name: string;
   bytes: Buffer;
 }
+export interface BatchImportEntry {
+  files?: ImportFile[];
+  filePaths?: string[];
+  fileNames?: string[];
+  allowExternalCopy?: boolean;
+  name?: string;
+  assetId?: string;
+  parentRevisionIds?: string[];
+  runId?: string;
+  sourceRef?: string;
+}
+export interface PreparedBatchImportItem {
+  assetId: string;
+  revId: string;
+  oldAsset?: Asset;
+  classified: Array<{
+    name: string;
+    kind: AssetKind;
+    mime: string;
+    role: AssetFile["role"];
+    sizeBytes: number;
+    sha256: string;
+  }>;
+  recordFiles: AssetFile[];
+  needsWrite: boolean;
+  stagedDir: string;
+  targetDir: string;
+  options: {
+    name?: string;
+    assetId?: string;
+    parentRevisionIds?: string[];
+    runId?: string;
+    sourceRef?: string;
+  };
+}
+export interface PreparedBatchImport {
+  batchId: string;
+  projectId: string;
+  projectRoot: string;
+  ownerToken: string;
+  batchDir: string;
+  manifestPath: string;
+  items: PreparedBatchImportItem[];
+  movedTargets: string[];
+  cleanup: () => void;
+}
+export interface ProjectProjectionOptions {
+  sections?: Array<
+    | "header"
+    | "canvas"
+    | "assets"
+    | "tasks"
+    | "runs"
+    | "reviews"
+    | "exports"
+    | "history"
+  >;
+  canvasId?: string;
+  includeRevisions?: boolean;
+  taskSummaryOnly?: boolean;
+}
 export class StudioCore {
   registry: DatabaseSync;
+  readonly transfers = new AssetTransferManager();
+  readonly uploadSessions = new BoundedUploadSessionManager();
+  readonly dedupIndex = new ProjectFileDedupIndex();
+  private externalStateIdentityCache = new Map<
+    string,
+    { identityKey: string; verifiedAt: number }
+  >();
   constructor(
     public configDir = process.env.STUDIO_HOME ||
       path.join(os.homedir(), ".game-studio"),
@@ -981,7 +1123,27 @@ export class StudioCore {
       "CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,data TEXT NOT NULL);",
     );
   }
+  private ioTelemetry(): StreamingIoTelemetry | undefined {
+    if (
+      !this.stateHooks?.onVerifyBytesRead &&
+      !this.stateHooks?.onChunkBytesRead &&
+      !this.stateHooks?.onDedupDirWalk &&
+      !this.stateHooks?.onDedupHashRead
+    ) {
+      return undefined;
+    }
+    return {
+      onVerifyBytesRead: this.stateHooks.onVerifyBytesRead,
+      onChunkBytesRead: this.stateHooks.onChunkBytesRead,
+      onDedupDirWalk: this.stateHooks.onDedupDirWalk,
+      onDedupHashRead: this.stateHooks.onDedupHashRead,
+    };
+  }
   close() {
+    this.transfers.clear();
+    this.uploadSessions.clear();
+    this.dedupIndex.clear();
+    this.externalStateIdentityCache.clear();
     this.registry.close();
   }
   listProjects(): Project[] {
@@ -1029,17 +1191,58 @@ export class StudioCore {
     const sha256 = createHash("sha256").update(serialized).digest("hex");
     return { serialized, sha256 };
   }
-  private recordProjectCommit(db: DatabaseSync, p: Project): number {
+  private ensureSyncEpoch(db: DatabaseSync): string {
+    let epoch = getMeta(db, "syncEpoch");
+    if (!epoch) {
+      epoch = uid("ep");
+      setMeta(db, "syncEpoch", epoch);
+    }
+    return epoch;
+  }
+  private tableExists(db: DatabaseSync, name: string): boolean {
+    return Boolean(
+      db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?")
+        .get(name),
+    );
+  }
+  private recordProjectCommit(
+    db: DatabaseSync,
+    p: Project,
+    prevProjectMeta?: string,
+  ): number {
+    this.ensureSyncEpoch(db);
     const nextSeq =
       Math.max(
         getMetaInt(db, "changeSeq"),
         getMetaInt(db, "pendingExportSeq"),
         getMetaInt(db, "exportedSeq"),
       ) + 1;
+    const prevMeta =
+      prevProjectMeta !== undefined ? prevProjectMeta : getMeta(db, "projectMeta");
+    const nextMeta = json(buildProjectMeta(p));
     setMeta(db, "projectId", p.id);
-    setMeta(db, "projectMeta", json(buildProjectMeta(p)));
+    setMeta(db, "projectMeta", nextMeta);
+    if (prevMeta !== nextMeta || !getMeta(db, "projectMetaSeq")) {
+      setMeta(db, "projectMetaSeq", String(nextSeq));
+    }
     setMeta(db, "changeSeq", String(nextSeq));
     setMeta(db, "pendingExportSeq", String(nextSeq));
+    if (this.tableExists(db, "entity_changes")) {
+      db.prepare(
+        "DELETE FROM entity_changes WHERE entity_type='heartbeat' AND change_seq=0",
+      ).run();
+      db.prepare(
+        "UPDATE entity_changes SET change_seq=? WHERE change_seq=0",
+      ).run(nextSeq);
+      const minKept = Math.max(0, nextSeq - DELTA_HISTORY_WINDOW);
+      if (minKept > getMetaInt(db, "minDeltaSeq")) {
+        db.prepare(
+          "DELETE FROM entity_changes WHERE change_seq > 0 AND change_seq < ?",
+        ).run(minKept);
+        setMeta(db, "minDeltaSeq", String(minKept));
+      }
+    }
     return nextSeq;
   }
   private syncRegistryFromPortableMeta(
@@ -1184,10 +1387,20 @@ export class StudioCore {
           }
         }
         const initSeq = parsed.changeSeq ?? 1;
+        setMeta(db, "syncEpoch", uid("ep"));
         setMeta(db, "changeSeq", String(initSeq));
+        setMeta(db, "projectMetaSeq", String(initSeq));
         setMeta(db, "pendingExportSeq", String(initSeq));
         setMeta(db, "exportedSeq", String(initSeq));
+        setMeta(db, "minDeltaSeq", String(initSeq));
+        setMeta(db, "minLiveSeq", String(getMetaInt(db, "liveSeq")));
         setMeta(db, "stateSha256", sha256);
+        if (this.tableExists(db, "entity_changes")) {
+          db.exec("DELETE FROM entity_changes");
+        }
+        if (this.tableExists(db, "live_change_runs")) {
+          db.exec("DELETE FROM live_change_runs");
+        }
         return;
       }
 
@@ -1269,10 +1482,21 @@ export class StudioCore {
       if (currentRecordedSha && currentRecordedSha !== sha256) {
         this.recordSupersededSha(db, currentRecordedSha);
       }
+      // Rotate syncEpoch on external hydration so incremental clients cleanly resync full snapshot.
+      setMeta(db, "syncEpoch", uid("ep"));
       setMeta(db, "changeSeq", String(acceptedSeq));
+      setMeta(db, "projectMetaSeq", String(acceptedSeq));
       setMeta(db, "pendingExportSeq", String(acceptedSeq));
       setMeta(db, "exportedSeq", String(acceptedSeq));
+      setMeta(db, "minDeltaSeq", String(acceptedSeq));
+      setMeta(db, "minLiveSeq", String(getMetaInt(db, "liveSeq")));
       setMeta(db, "stateSha256", sha256);
+      if (this.tableExists(db, "entity_changes")) {
+        db.exec("DELETE FROM entity_changes");
+      }
+      if (this.tableExists(db, "live_change_runs")) {
+        db.exec("DELETE FROM live_change_runs");
+      }
     });
 
     if (project) {
@@ -1753,6 +1977,14 @@ export class StudioCore {
           setMeta(db, "stateSha256", payload.sha256);
         }
       });
+      try {
+        if (existsSync(stateFile)) {
+          this.externalStateIdentityCache.set(p.id, {
+            identityKey: serializeFileIdentity(statFileIdentity(stateFile)),
+            verifiedAt: Date.now(),
+          });
+        }
+      } catch {}
     });
   }
   repairProjectState(projectId: string) {
@@ -1917,6 +2149,15 @@ export class StudioCore {
       else ensureProjectSchema(d);
       const synced = this.reconcileStateOnOpen(d, p.root, p, options);
       if (synced) p = synced;
+      const stateFile = path.join(p.root, ".game-studio", "state.json");
+      try {
+        if (existsSync(stateFile)) {
+          this.externalStateIdentityCache.set(p.id, {
+            identityKey: serializeFileIdentity(statFileIdentity(stateFile)),
+            verifiedAt: Date.now(),
+          });
+        }
+      } catch {}
       return { db: d, project: p };
     } catch (error) {
       d.close();
@@ -1956,11 +2197,16 @@ export class StudioCore {
       let committedSeq: number | undefined;
       const result = transaction(db, () => {
         const beforeChanges = getTotalChanges(db);
+        const beforeProjectMeta = getMeta(db, "projectMeta");
         const value = fn(db, project);
         const mutated =
           options.forceCommit || getTotalChanges(db) > beforeChanges;
         if (mutated) {
-          committedSeq = this.recordProjectCommit(db, project);
+          committedSeq = this.recordProjectCommit(
+            db,
+            project,
+            beforeProjectMeta,
+          );
         }
         return value;
       });
@@ -1989,11 +2235,38 @@ export class StudioCore {
       strictRetry: false,
     });
     try {
+      ensureProjectSchema(db, { allowWrite: true });
       return transaction(db, () => {
         const value = fn(db, project);
         // Local-only live sequence notifies SSE/MCP live-sync without touching run.revision or state.json.
         const nextLiveSeq = getMetaInt(db, "liveSeq") + 1;
         setMeta(db, "liveSeq", String(nextLiveSeq));
+        if (
+          this.tableExists(db, "entity_changes") &&
+          this.tableExists(db, "live_change_runs")
+        ) {
+          const touched = db
+            .prepare(
+              "SELECT DISTINCT entity_id FROM entity_changes WHERE entity_type='heartbeat' AND change_seq=0",
+            )
+            .all() as Array<{ entity_id: string }>;
+          const ins = db.prepare(
+            "INSERT OR IGNORE INTO live_change_runs(live_seq, run_id) VALUES (?, ?)",
+          );
+          for (const row of touched) {
+            ins.run(nextLiveSeq, row.entity_id);
+          }
+          db.prepare(
+            "DELETE FROM entity_changes WHERE entity_type='heartbeat' AND change_seq=0",
+          ).run();
+          const minKeptLive = Math.max(0, nextLiveSeq - DELTA_HISTORY_WINDOW);
+          if (minKeptLive > getMetaInt(db, "minLiveSeq")) {
+            db.prepare("DELETE FROM live_change_runs WHERE live_seq < ?").run(
+              minKeptLive,
+            );
+            setMeta(db, "minLiveSeq", String(minKeptLive));
+          }
+        }
         return value;
       });
     } finally {
@@ -2010,6 +2283,7 @@ export class StudioCore {
     try {
       const beforeChanges = getTotalChanges(db);
       const beforeSeq = getMetaInt(db, "changeSeq");
+      const beforeProjectMeta = getMeta(db, "projectMeta");
       const result = fn(db, project);
       const afterSeq = getMetaInt(db, "changeSeq");
       const afterChanges = getTotalChanges(db);
@@ -2017,7 +2291,7 @@ export class StudioCore {
         this.exportProjectState(db, project, afterSeq);
       } else if (afterChanges > beforeChanges) {
         const seq = transaction(db, () =>
-          this.recordProjectCommit(db, project),
+          this.recordProjectCommit(db, project, beforeProjectMeta),
         );
         this.exportProjectState(db, project, seq);
       }
@@ -2181,25 +2455,43 @@ export class StudioCore {
     p: Project,
     r: AssetRevision,
     index: number,
-  ) {
+  ): {
+    file: string;
+    metadata: AssetFile;
+    identity: FileIdentity;
+    changed: boolean;
+  } {
     const f = r.files[index];
     if (!f) fail("文件不存在", 404);
     const file = path.join(p.root, f.relativePath);
     if (!existsSync(file)) fail("资源文件丢失，请重新导入", 404);
     const resolved = within(p.root, file);
     if (!statSync(resolved).isFile()) fail("资源文件无效", 404);
-    const bytes = readFileSync(resolved);
-    const sha256 = createHash("sha256").update(bytes).digest("hex");
-    const changed = sha256 !== f.sha256 || bytes.length !== f.sizeBytes;
+    const hashed = streamHashFile(resolved, {
+      failFn: fail,
+      onBytesRead: this.stateHooks?.onVerifyBytesRead,
+    });
+    const changed =
+      hashed.sha256 !== f.sha256 || hashed.sizeBytes !== f.sizeBytes;
     if (changed) {
-      if (bytes.length === 0) fail("不能导入空文件");
-      const identified = identify(f.name, bytes);
-      f.sha256 = sha256;
-      f.sizeBytes = bytes.length;
+      if (hashed.sizeBytes === 0) fail("不能导入空文件");
+      const identified = identifyFilePath(
+        f.name,
+        resolved,
+        hashed.sizeBytes,
+        fail,
+      );
+      f.sha256 = hashed.sha256;
+      f.sizeBytes = hashed.sizeBytes;
       f.mime = identified.mime;
       f.role = identified.role;
     }
-    return { file: resolved, metadata: f, bytes, changed };
+    return {
+      file: resolved,
+      metadata: f,
+      identity: hashed.identity,
+      changed,
+    };
   }
   private refreshFileMetadata(
     db: DatabaseSync,
@@ -2213,39 +2505,149 @@ export class StudioCore {
     }
     return res;
   }
+  private buildSyncCursor(
+    db: DatabaseSync,
+    project: Project,
+  ): { cursor: ProjectSyncCursor; uncommittedSeq: number; minDeltaSeq: number; minLiveSeq: number } {
+    const metaRows = db
+      .prepare(
+        "SELECT key, value FROM meta WHERE key IN ('changeSeq','liveSeq','syncEpoch','projectMetaSeq','minDeltaSeq','minLiveSeq','projectId')",
+      )
+      .all() as Array<{ key: string; value: string }>;
+    const map = new Map(metaRows.map((r) => [r.key, r.value]));
+    const parseIntSafe = (k: string) => {
+      const raw = map.get(k);
+      if (!raw) return 0;
+      const n = Number.parseInt(raw, 10);
+      return Number.isFinite(n) && n >= 0 ? n : 0;
+    };
+    const changeSeq = parseIntSafe("changeSeq");
+    const liveSeq = parseIntSafe("liveSeq");
+    const projectMetaSeq = parseIntSafe("projectMetaSeq") || changeSeq;
+    const minDeltaSeq = parseIntSafe("minDeltaSeq");
+    const minLiveSeq = parseIntSafe("minLiveSeq");
+    const syncEpoch = map.get("syncEpoch") || map.get("projectId") || project.id;
+    let uncommittedSeq = 0;
+    if (this.tableExists(db, "entity_changes")) {
+      const row = db
+        .prepare("SELECT MAX(seq) AS seq FROM entity_changes WHERE change_seq=0")
+        .get() as { seq: number | null } | undefined;
+      uncommittedSeq = row?.seq ? Number(row.seq) : 0;
+    }
+    const version = `${syncEpoch}:${changeSeq}:${liveSeq}:${projectMetaSeq}${uncommittedSeq > 0 ? `:u${uncommittedSeq}` : ""}`;
+    return {
+      cursor: {
+        changeSeq,
+        liveSeq,
+        syncEpoch,
+        projectMetaSeq,
+        version,
+      },
+      uncommittedSeq,
+      minDeltaSeq,
+      minLiveSeq,
+    };
+  }
+  readSyncCursor(
+    projectId: string,
+    options: {
+      verifyExternalState?: boolean;
+      externalCheckIntervalMs?: number;
+    } = {},
+  ): ProjectSyncCursor & { externalStateVerified: boolean } {
+    const project = get<Project>(this.registry, "projects", projectId);
+    if (!existsSync(project.root)) fail("项目目录丢失，请重新定位目录", 409);
+    if (!hasProjectStore(project.root))
+      fail("项目数据库丢失，请重新定位原项目", 409);
+    const dir = path.join(project.root, ".game-studio");
+    const dbFile = path.join(dir, "studio.db");
+    const stateFile = path.join(dir, "state.json");
+    const nowMs = Date.now();
+    const intervalMs = options.externalCheckIntervalMs ?? 10_000;
+    let needsExternalVerify = Boolean(options.verifyExternalState) || !existsSync(dbFile);
+    let currentStateIdentity: string | undefined;
+    if (existsSync(stateFile)) {
+      try {
+        currentStateIdentity = serializeFileIdentity(statFileIdentity(stateFile));
+        const cached = this.externalStateIdentityCache.get(projectId);
+        if (
+          !cached ||
+          cached.identityKey !== currentStateIdentity ||
+          nowMs - cached.verifiedAt >= intervalMs
+        ) {
+          needsExternalVerify = true;
+        }
+      } catch {
+        needsExternalVerify = true;
+      }
+    } else if (this.externalStateIdentityCache.has(projectId)) {
+      needsExternalVerify = true;
+    }
+
+    if (needsExternalVerify) {
+      const { db, project: synced } = this.openProjectDb(projectId, {
+        allowRepairExport: false,
+        strictRetry: false,
+      });
+      try {
+        const { cursor } = this.buildSyncCursor(db, synced);
+        return { ...cursor, externalStateVerified: true };
+      } finally {
+        db.close();
+      }
+    }
+
+    within(project.root, dbFile);
+    const db = openDb(dbFile, this.stateHooks?.onDbSql);
+    try {
+      const { cursor } = this.buildSyncCursor(db, project);
+      return { ...cursor, externalStateVerified: false };
+    } finally {
+      db.close();
+    }
+  }
+  private buildFullSnapshotFromDb(
+    db: DatabaseSync,
+    project: Project,
+  ): { snapshot: ProjectSnapshot; cursor: ProjectSyncCursor } {
+    const revisions = rows<AssetRevision>(db, "revisions");
+    const byAsset = new Map<string, AssetRevision[]>();
+    for (const r of revisions) {
+      const bucket = byAsset.get(r.assetId) || [];
+      bucket.push(r);
+      byAsset.set(r.assetId, bucket);
+    }
+    const { cursor } = this.buildSyncCursor(db, project);
+    const snapshot: ProjectSnapshot = {
+      project: { ...project, available: true },
+      assets: rows<Asset>(db, "assets").map((a) => ({
+        ...a,
+        revisions: (byAsset.get(a.id) || []).sort(
+          (a, b) => b.number - a.number,
+        ),
+      })),
+      canvases: rows<Canvas>(db, "canvases"),
+      tasks: rows<GenerationTask>(db, "tasks"),
+      runs: overlayRunHeartbeats(
+        db,
+        rows<WorkflowRun>(db, "runs").map((r) => ensureRunDag(r)),
+      ),
+      reviews: rows<ReviewDecision>(db, "reviews"),
+      exports: rows<ExportBundle>(db, "exports").map((b) => ({
+        ...b,
+        path: path.isAbsolute(b.path)
+          ? b.path
+          : path.join(project.root, b.path),
+      })),
+      sync: cursor,
+    };
+    return { snapshot, cursor };
+  }
   snapshot(projectId: string): ProjectSnapshot {
     return this.inProjectRead(projectId, (db, project) => {
       db.exec("BEGIN");
       try {
-        const revisions = rows<AssetRevision>(db, "revisions");
-        const byAsset = new Map<string, AssetRevision[]>();
-        for (const r of revisions) {
-          const bucket = byAsset.get(r.assetId) || [];
-          bucket.push(r);
-          byAsset.set(r.assetId, bucket);
-        }
-        const snapshot = {
-          project: { ...project, available: true },
-          assets: rows<Asset>(db, "assets").map((a) => ({
-            ...a,
-            revisions: (byAsset.get(a.id) || []).sort(
-              (a, b) => b.number - a.number,
-            ),
-          })),
-          canvases: rows<Canvas>(db, "canvases"),
-          tasks: rows<GenerationTask>(db, "tasks"),
-          runs: overlayRunHeartbeats(
-            db,
-            rows<WorkflowRun>(db, "runs").map((r) => ensureRunDag(r)),
-          ),
-          reviews: rows<ReviewDecision>(db, "reviews"),
-          exports: rows<ExportBundle>(db, "exports").map((b) => ({
-            ...b,
-            path: path.isAbsolute(b.path)
-              ? b.path
-              : path.join(project.root, b.path),
-          })),
-        };
+        const { snapshot } = this.buildFullSnapshotFromDb(db, project);
         db.exec("COMMIT");
         return snapshot;
       } catch (e) {
@@ -2253,6 +2655,249 @@ export class StudioCore {
         throw e;
       }
     });
+  }
+  snapshotDelta(
+    projectId: string,
+    since: {
+      changeSeq?: number;
+      liveSeq?: number;
+      syncEpoch?: string;
+      projectMetaSeq?: number;
+    } = {},
+  ): SnapshotDeltaResponse {
+    return this.inProjectRead(projectId, (db, project) => {
+      db.exec("BEGIN");
+      try {
+        const { cursor, uncommittedSeq, minDeltaSeq, minLiveSeq } =
+          this.buildSyncCursor(db, project);
+        const fullFallback = (reason: string): SnapshotDeltaResponse => {
+          const { snapshot } = this.buildFullSnapshotFromDb(db, project);
+          return {
+            mode: "full",
+            reason,
+            cursor,
+            projectMetaChanged: true,
+            snapshot,
+          };
+        };
+
+        if (
+          !since.syncEpoch ||
+          since.syncEpoch !== cursor.syncEpoch ||
+          typeof since.changeSeq !== "number" ||
+          !Number.isSafeInteger(since.changeSeq) ||
+          since.changeSeq < 0
+        ) {
+          const res = fullFallback("epoch_or_cursor_mismatch");
+          db.exec("COMMIT");
+          return res;
+        }
+        if (uncommittedSeq > 0) {
+          const res = fullFallback("uncommitted_external_write");
+          db.exec("COMMIT");
+          return res;
+        }
+        if (!this.tableExists(db, "entity_changes")) {
+          const res = fullFallback("schema_upgrade_required");
+          db.exec("COMMIT");
+          return res;
+        }
+        const sinceLive =
+          typeof since.liveSeq === "number" && Number.isSafeInteger(since.liveSeq)
+            ? since.liveSeq
+            : cursor.liveSeq;
+        if (
+          since.changeSeq > cursor.changeSeq ||
+          since.changeSeq < minDeltaSeq ||
+          sinceLive > cursor.liveSeq ||
+          sinceLive < minLiveSeq
+        ) {
+          const res = fullFallback("cursor_out_of_range");
+          db.exec("COMMIT");
+          return res;
+        }
+
+        const projectMetaChanged =
+          cursor.projectMetaSeq >
+          (typeof since.projectMetaSeq === "number"
+            ? since.projectMetaSeq
+            : since.changeSeq);
+
+        if (
+          since.changeSeq === cursor.changeSeq &&
+          sinceLive === cursor.liveSeq &&
+          !projectMetaChanged
+        ) {
+          db.exec("COMMIT");
+          return {
+            mode: "noop",
+            cursor,
+            projectMetaChanged: false,
+          };
+        }
+
+        const touched = {
+          assets: new Set<string>(),
+          canvases: new Set<string>(),
+          tasks: new Set<string>(),
+          runs: new Set<string>(),
+          reviews: new Set<string>(),
+          exports: new Set<string>(),
+        };
+
+        if (since.changeSeq < cursor.changeSeq) {
+          const changeRows = db
+            .prepare(
+              "SELECT entity_type, entity_id FROM entity_changes WHERE change_seq > ? AND change_seq <= ?",
+            )
+            .all(since.changeSeq, cursor.changeSeq) as Array<{
+            entity_type: string;
+            entity_id: string;
+          }>;
+          for (const row of changeRows) {
+            if (row.entity_type === "assets" || row.entity_type === "revisions") {
+              touched.assets.add(row.entity_id);
+            } else if (row.entity_type === "canvases") {
+              touched.canvases.add(row.entity_id);
+            } else if (row.entity_type === "tasks") {
+              touched.tasks.add(row.entity_id);
+            } else if (
+              row.entity_type === "runs" ||
+              row.entity_type === "heartbeat"
+            ) {
+              touched.runs.add(row.entity_id);
+            } else if (row.entity_type === "reviews") {
+              touched.reviews.add(row.entity_id);
+            } else if (row.entity_type === "exports") {
+              touched.exports.add(row.entity_id);
+            }
+          }
+        }
+
+        if (sinceLive < cursor.liveSeq && this.tableExists(db, "live_change_runs")) {
+          const liveRows = db
+            .prepare(
+              "SELECT DISTINCT run_id FROM live_change_runs WHERE live_seq > ? AND live_seq <= ?",
+            )
+            .all(sinceLive, cursor.liveSeq) as Array<{ run_id: string }>;
+          for (const row of liveRows) {
+            touched.runs.add(row.run_id);
+          }
+        }
+
+        const loadEntities = <T extends { id: string }>(
+          table: string,
+          ids: Set<string>,
+        ): { found: T[]; deleted: string[] } => {
+          if (!ids.size) return { found: [], deleted: [] };
+          const idList = [...ids];
+          const placeholders = idList.map(() => "?").join(",");
+          const rowsList = db
+            .prepare(
+              `SELECT id, data FROM ${table} WHERE id IN (${placeholders}) ORDER BY rowid`,
+            )
+            .all(...idList) as Array<{ id: string; data: string }>;
+          const foundMap = new Map(
+            rowsList.map((r) => [r.id, JSON.parse(r.data) as T]),
+          );
+          const found: T[] = [];
+          const deleted: string[] = [];
+          for (const r of rowsList) {
+            found.push(foundMap.get(r.id)!);
+          }
+          for (const id of idList) {
+            if (!foundMap.has(id)) deleted.push(id);
+          }
+          return { found, deleted };
+        };
+
+        const assetDelta = loadEntities<Asset>("assets", touched.assets);
+        let upsertedAssets = assetDelta.found;
+        if (upsertedAssets.length) {
+          const assetIds = upsertedAssets.map((a) => a.id);
+          const placeholders = assetIds.map(() => "?").join(",");
+          const revRows = db
+            .prepare(
+              `SELECT data FROM revisions WHERE json_extract(data, '$.assetId') IN (${placeholders})`,
+            )
+            .all(...assetIds) as Array<{ data: string }>;
+          const byAsset = new Map<string, AssetRevision[]>();
+          for (const row of revRows) {
+            const rev = JSON.parse(row.data) as AssetRevision;
+            const list = byAsset.get(rev.assetId) || [];
+            list.push(rev);
+            byAsset.set(rev.assetId, list);
+          }
+          upsertedAssets = upsertedAssets.map((a) => ({
+            ...a,
+            revisions: (byAsset.get(a.id) || []).sort(
+              (x, y) => y.number - x.number,
+            ),
+          }));
+        }
+
+        const canvasDelta = loadEntities<Canvas>("canvases", touched.canvases);
+        const taskDelta = loadEntities<GenerationTask>("tasks", touched.tasks);
+        const runDelta = loadEntities<WorkflowRun>("runs", touched.runs);
+        const upsertedRuns = overlayRunHeartbeats(
+          db,
+          runDelta.found.map((r) => ensureRunDag(r)),
+        );
+        const reviewDelta = loadEntities<ReviewDecision>(
+          "reviews",
+          touched.reviews,
+        );
+        const exportDelta = loadEntities<ExportBundle>(
+          "exports",
+          touched.exports,
+        );
+        const upsertedExports = exportDelta.found.map((b) => ({
+          ...b,
+          path: path.isAbsolute(b.path)
+            ? b.path
+            : path.join(project.root, b.path),
+        }));
+
+        db.exec("COMMIT");
+        return {
+          mode: "delta",
+          cursor,
+          projectMetaChanged,
+          ...(projectMetaChanged
+            ? { project: { ...project, available: true } }
+            : {}),
+          upserts: {
+            assets: upsertedAssets,
+            canvases: canvasDelta.found,
+            tasks: taskDelta.found,
+            runs: upsertedRuns,
+            reviews: reviewDelta.found,
+            exports: upsertedExports,
+          },
+          deletes: {
+            assets: assetDelta.deleted,
+            canvases: canvasDelta.deleted,
+            tasks: taskDelta.deleted,
+            runs: runDelta.deleted,
+            reviews: reviewDelta.deleted,
+            exports: exportDelta.deleted,
+          },
+        };
+      } catch (e) {
+        db.exec("ROLLBACK");
+        throw e;
+      }
+    });
+  }
+  getProjectWorkDir(projectId: string): string {
+    const project = get<Project>(this.registry, "projects", projectId);
+    if (!existsSync(project.root)) fail("项目目录丢失，请重新定位目录", 409);
+    if (!hasProjectStore(project.root))
+      fail("项目数据库丢失，请重新定位原项目", 409);
+    return safeDir(
+      project.root,
+      path.join(project.root, ".game-studio", "work"),
+    );
   }
   private commitRevision(
     db: DatabaseSync,
@@ -2416,11 +3061,22 @@ export class StudioCore {
       const assetId = old?.id || uid("a");
       const revId = uid("rev");
       const canReuseExisting = options.sourceRef !== "画布文档编辑";
-      const matchedPaths = classified.map((f) =>
-        canReuseExisting
-          ? findExistingProjectFile(p.root, f.name, f.bytes.length, f.sha256)
-          : undefined,
-      );
+      const matchedPaths = canReuseExisting
+        ? this.dedupIndex.matchBatch(
+            p.root,
+            classified.map((f) => ({
+              name: f.name,
+              sizeBytes: f.bytes.length,
+              sha256: f.sha256,
+            })),
+            {
+              isWithinRoot,
+              toRelativePath,
+              failFn: fail,
+              telemetry: this.ioTelemetry(),
+            },
+          )
+        : classified.map(() => undefined);
       const needsWrite = matchedPaths.some((m) => !m);
       const store = needsWrite
         ? safeDir(p.root, path.join(p.root, ".game-studio", "assets", assetId))
@@ -2471,6 +3127,143 @@ export class StudioCore {
       }
     });
   }
+  importStagedFiles(
+    projectId: string,
+    stagedFiles: StagedImportFile[],
+    options: Parameters<StudioCore["importFiles"]>[2] = {},
+  ): AssetRevision {
+    if (!stagedFiles.length || stagedFiles.length > MAX_IMPORT_FILES)
+      fail("每次提交 1 至 12 个文件");
+    let totalBytes = 0;
+    const classified = stagedFiles.map((f) => {
+      if (!existsSync(f.tempPath)) fail("上传暂存文件丢失，请重试", 400);
+      const st = statSync(f.tempPath);
+      if (!st.isFile() || st.size === 0) fail("不能导入空文件");
+      if (st.size !== f.sizeBytes) fail("上传暂存文件长度不一致，请重试", 400);
+      totalBytes += st.size;
+      if (totalBytes > MAX_IMPORT_COLLECTION_BYTES)
+        fail("文件集超过 200 MB");
+      const name = path.basename(f.name.replaceAll("\\", "/")).normalize("NFC");
+      if (
+        !name ||
+        name.length > 220 ||
+        name.startsWith(".") ||
+        /[\x00-\x1f]/.test(name)
+      )
+        fail("文件名无效");
+      const identified = identifyFilePath(name, f.tempPath, st.size, fail);
+      return {
+        ...f,
+        name,
+        sizeBytes: st.size,
+        ...identified,
+      };
+    });
+    if (
+      new Set(classified.map((f) => f.name.toLowerCase())).size !==
+      classified.length
+    )
+      fail("文件集中有重复文件名");
+    return this.inProject(projectId, (db, p) => {
+      const old = options.assetId
+        ? get<Asset>(db, "assets", options.assetId)
+        : undefined;
+      const assetId = old?.id || uid("a");
+      const revId = uid("rev");
+      const canReuseExisting = options.sourceRef !== "画布文档编辑";
+      const matchedPaths = canReuseExisting
+        ? this.dedupIndex.matchBatch(
+            p.root,
+            classified.map((f) => ({
+              name: f.name,
+              sizeBytes: f.sizeBytes,
+              sha256: f.sha256,
+            })),
+            {
+              isWithinRoot,
+              toRelativePath,
+              failFn: fail,
+              telemetry: this.ioTelemetry(),
+            },
+          )
+        : classified.map(() => undefined);
+      const needsWrite = matchedPaths.some((m) => !m);
+      const store = needsWrite
+        ? safeDir(p.root, path.join(p.root, ".game-studio", "assets", assetId))
+        : "";
+      const stage = needsWrite
+        ? safeDir(p.root, path.join(p.root, ".game-studio", "work", revId))
+        : "";
+      const target = needsWrite ? path.join(store, revId) : "";
+      let movedTarget = false;
+      try {
+        const recordFiles: AssetFile[] = classified.map((f, index) => {
+          const existingRel = matchedPaths[index];
+          if (existingRel) {
+            return {
+              name: f.name,
+              relativePath: existingRel,
+              sizeBytes: f.sizeBytes,
+              sha256: f.sha256,
+              mime: f.mime,
+              role: f.role,
+            };
+          }
+          const destFile = path.join(stage, f.name);
+          try {
+            renameSync(f.tempPath, destFile);
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException)?.code === "EXDEV") {
+              copyFileStreamingVerified(
+                f.tempPath,
+                destFile,
+                f.sha256,
+                f.sizeBytes,
+                fail,
+              );
+              try {
+                unlinkSync(f.tempPath);
+              } catch {}
+            } else {
+              throw err;
+            }
+          }
+          return {
+            name: f.name,
+            relativePath: path
+              .relative(p.root, path.join(target, f.name))
+              .replaceAll("\\", "/"),
+            sizeBytes: f.sizeBytes,
+            sha256: f.sha256,
+            mime: f.mime,
+            role: f.role,
+          };
+        });
+        if (needsWrite) {
+          renameSync(stage, target);
+          movedTarget = true;
+        }
+        return this.commitRevision(
+          db,
+          p,
+          assetId,
+          revId,
+          old,
+          classified,
+          recordFiles,
+          options,
+        );
+      } catch (e) {
+        if (stage) rmSync(stage, { recursive: true, force: true });
+        if (movedTarget && target) {
+          try {
+            rmSync(target, { recursive: true, force: true });
+          } catch {}
+        }
+        throw e;
+      }
+    });
+  }
   importPaths(
     projectId: string,
     fileRefs: string[],
@@ -2478,10 +3271,12 @@ export class StudioCore {
       allowExternalCopy?: boolean;
     } = {},
   ) {
-    if (!fileRefs.length || fileRefs.length > 12)
+    if (!fileRefs.length || fileRefs.length > MAX_IMPORT_FILES)
       fail("每次提交 1 至 12 个文件");
     return this.inProject(projectId, (db, p) => {
-      const resolvedItems = fileRefs.map((file) => {
+      // Phase 1: Resolve paths & enforce collection size limit BEFORE reading bytes.
+      let totalSize = 0;
+      const prechecked = fileRefs.map((file) => {
         const candidate = path.resolve(p.root, file);
         let source: string;
         let isExternal = false;
@@ -2497,13 +3292,12 @@ export class StudioCore {
         } else {
           source = within(p.root, candidate);
         }
-        if (
-          !statSync(source).isFile() ||
-          statSync(source).size > 200 * 1024 * 1024
-        )
+        const st = statSync(source);
+        if (!st.isFile() || st.size > MAX_IMPORT_COLLECTION_BYTES)
           fail("文件太大或不是普通文件");
-        const bytes = readFileSync(source);
-        if (bytes.length === 0) fail("不能导入空文件");
+        if (st.size === 0) fail("不能导入空文件");
+        totalSize += st.size;
+        if (totalSize > MAX_IMPORT_COLLECTION_BYTES) fail("文件集超过 200 MB");
         const name = path.basename(source).normalize("NFC");
         if (
           !name ||
@@ -2512,33 +3306,71 @@ export class StudioCore {
           /[\x00-\x1f]/.test(name)
         )
           fail("文件名无效");
-        return {
-          source,
-          isExternal,
-          name,
-          bytes,
-          sha256: createHash("sha256").update(bytes).digest("hex"),
-          ...identify(name, bytes),
-        };
+        return { source, isExternal, name, sizeBytes: st.size };
       });
       if (
-        resolvedItems.reduce((n, f) => n + f.bytes.length, 0) >
-        200 * 1024 * 1024
-      )
-        fail("文件集超过 200 MB");
-      if (
-        new Set(resolvedItems.map((f) => f.name.toLowerCase())).size !==
-        resolvedItems.length
+        new Set(prechecked.map((f) => f.name.toLowerCase())).size !==
+        prechecked.length
       )
         fail("文件集中有重复文件名");
+
+      // Phase 2: Stream-hash and identify format without loading full files into RAM.
+      const resolvedItems = prechecked.map((item) => {
+        const hashed = streamHashFile(item.source, { failFn: fail });
+        if (hashed.sizeBytes === 0) fail("不能导入空文件");
+        const identified = identifyFilePath(
+          item.name,
+          item.source,
+          hashed.sizeBytes,
+          fail,
+        );
+        return {
+          ...item,
+          sizeBytes: hashed.sizeBytes,
+          sha256: hashed.sha256,
+          ...identified,
+        };
+      });
+
       const old = options.assetId
         ? get<Asset>(db, "assets", options.assetId)
         : undefined;
       const assetId = old?.id || uid("a");
       const revId = uid("rev");
-      const externalStore = resolvedItems.map((f) =>
+
+      // Phase 3: Batch-once directory walk for all external files in this batch.
+      const externalIndices: number[] = [];
+      const externalBatch: Array<{
+        name: string;
+        sizeBytes: number;
+        sha256: string;
+      }> = [];
+      resolvedItems.forEach((f, idx) => {
+        if (f.isExternal) {
+          externalIndices.push(idx);
+          externalBatch.push({
+            name: f.name,
+            sizeBytes: f.sizeBytes,
+            sha256: f.sha256,
+          });
+        }
+      });
+      const externalMatches = externalBatch.length
+        ? this.dedupIndex.matchBatch(p.root, externalBatch, {
+            isWithinRoot,
+            toRelativePath,
+            failFn: fail,
+            telemetry: this.ioTelemetry(),
+          })
+        : [];
+      const externalMatchByIdx = new Map<number, string | undefined>();
+      externalIndices.forEach((origIdx, k) => {
+        externalMatchByIdx.set(origIdx, externalMatches[k]);
+      });
+
+      const externalStore = resolvedItems.map((f, idx) =>
         f.isExternal
-          ? findExistingProjectFile(p.root, f.name, f.bytes.length, f.sha256)
+          ? externalMatchByIdx.get(idx)
           : toRelativePath(p.root, f.source),
       );
       const needsWrite = externalStore.some((rel) => !rel);
@@ -2549,6 +3381,7 @@ export class StudioCore {
         ? safeDir(p.root, path.join(p.root, ".game-studio", "work", revId))
         : "";
       const target = needsWrite ? path.join(store, revId) : "";
+      let movedTarget = false;
       try {
         const recordFiles: AssetFile[] = resolvedItems.map((f, index) => {
           const existingRel = externalStore[index];
@@ -2556,25 +3389,34 @@ export class StudioCore {
             return {
               name: f.name,
               relativePath: existingRel,
-              sizeBytes: f.bytes.length,
+              sizeBytes: f.sizeBytes,
               sha256: f.sha256,
               mime: f.mime,
               role: f.role,
             };
           }
-          writeFileSync(path.join(stage, f.name), f.bytes, { flag: "wx" });
+          copyFileStreamingVerified(
+            f.source,
+            path.join(stage, f.name),
+            f.sha256,
+            f.sizeBytes,
+            fail,
+          );
           return {
             name: f.name,
             relativePath: path
               .relative(p.root, path.join(target, f.name))
               .replaceAll("\\", "/"),
-            sizeBytes: f.bytes.length,
+            sizeBytes: f.sizeBytes,
             sha256: f.sha256,
             mime: f.mime,
             role: f.role,
           };
         });
-        if (needsWrite) renameSync(stage, target);
+        if (needsWrite) {
+          renameSync(stage, target);
+          movedTarget = true;
+        }
         return this.commitRevision(
           db,
           p,
@@ -2592,9 +3434,444 @@ export class StudioCore {
         );
       } catch (e) {
         if (stage) rmSync(stage, { recursive: true, force: true });
+        if (movedTarget && target) {
+          try {
+            rmSync(target, { recursive: true, force: true });
+          } catch {}
+        }
         throw e;
       }
     });
+  }
+  /**
+   * A1 Batch Commit Phase 1 (runs OUTSIDE SQLite write lock):
+   * Stream-validates, deduplicates (single walk across entire batch), and stages
+   * multiple asset revisions under a recoverable staging manifest.
+   */
+  prepareBatchImport(
+    projectId: string,
+    entries: BatchImportEntry[],
+    ownerToken = uid("batch"),
+  ): PreparedBatchImport {
+    if (!entries.length) {
+      fail("批量导入条目不能为空", 400);
+    }
+    const { project, oldAssets } = this.inProjectRead(projectId, (db, p) => {
+      const map = new Map<string, Asset>();
+      for (const entry of entries) {
+        if (entry.assetId && !map.has(entry.assetId)) {
+          map.set(entry.assetId, get<Asset>(db, "assets", entry.assetId));
+        }
+      }
+      return { project: p, oldAssets: map };
+    });
+
+    const batchId = uid("batch");
+    const workDir = safeDir(
+      project.root,
+      path.join(project.root, ".game-studio", "work"),
+    );
+    const batchDir = safeDir(project.root, path.join(workDir, batchId));
+    const manifestPath = path.join(batchDir, "manifest.json");
+    const movedTargets: string[] = [];
+    const cleanup = () => {
+      for (const moved of movedTargets) {
+        try {
+          rmSync(moved, { recursive: true, force: true });
+        } catch {}
+      }
+      movedTargets.length = 0;
+      try {
+        rmSync(batchDir, { recursive: true, force: true });
+      } catch {}
+    };
+
+    try {
+      type ResolvedFileSpec = {
+        name: string;
+        sizeBytes: number;
+        sha256: string;
+        kind: AssetKind;
+        mime: string;
+        role: AssetFile["role"];
+        sourcePath?: string;
+        bytes?: Buffer;
+        isExternal: boolean;
+        insideRel?: string;
+      };
+
+      const entrySpecs: Array<{
+        entry: BatchImportEntry;
+        oldAsset?: Asset;
+        assetId: string;
+        revId: string;
+        files: ResolvedFileSpec[];
+      }> = [];
+
+      const dedupRequests: Array<{
+        entryIndex: number;
+        fileIndex: number;
+        name: string;
+        sizeBytes: number;
+        sha256: string;
+      }> = [];
+
+      for (let eIdx = 0; eIdx < entries.length; eIdx++) {
+        const entry = entries[eIdx];
+        const hasPaths = Boolean(entry.filePaths?.length);
+        const hasBuffers = Boolean(entry.files?.length);
+        if (hasPaths === hasBuffers) {
+          fail("每个批量导入条目必须且只能提供 files 或 filePaths 之一", 400);
+        }
+        const resolvedFiles: ResolvedFileSpec[] = [];
+        let entryTotal = 0;
+
+        if (hasPaths) {
+          const refs = entry.filePaths!;
+          if (refs.length > MAX_IMPORT_FILES) fail("每次提交 1 至 12 个文件");
+          for (let fIdx = 0; fIdx < refs.length; fIdx++) {
+            const file = refs[fIdx];
+            const candidate = path.resolve(project.root, file);
+            let source: string;
+            let isExternal = false;
+            if (entry.allowExternalCopy && path.isAbsolute(file)) {
+              if (!existsSync(candidate)) fail("文件不存在", 404);
+              const inside = isWithinRoot(project.root, candidate);
+              if (inside) {
+                source = inside;
+              } else {
+                source = realpathSync(candidate);
+                isExternal = true;
+              }
+            } else {
+              source = within(project.root, candidate);
+            }
+            const st = statSync(source);
+            if (!st.isFile() || st.size > MAX_IMPORT_COLLECTION_BYTES)
+              fail("文件太大或不是普通文件");
+            if (st.size === 0) fail("不能导入空文件");
+            entryTotal += st.size;
+            if (entryTotal > MAX_IMPORT_COLLECTION_BYTES)
+              fail("文件集超过 200 MB");
+            const rawName = entry.fileNames?.[fIdx] || path.basename(source);
+            const name = path
+              .basename(rawName.replaceAll("\\", "/"))
+              .normalize("NFC");
+            if (
+              !name ||
+              name.length > 220 ||
+              name.startsWith(".") ||
+              /[\x00-\x1f]/.test(name)
+            )
+              fail("文件名无效");
+            const hashed = streamHashFile(source, { failFn: fail });
+            const identified = identifyFilePath(
+              name,
+              source,
+              hashed.sizeBytes,
+              fail,
+            );
+            resolvedFiles.push({
+              name,
+              sizeBytes: hashed.sizeBytes,
+              sha256: hashed.sha256,
+              ...identified,
+              sourcePath: source,
+              isExternal,
+              insideRel: isExternal
+                ? undefined
+                : toRelativePath(project.root, source),
+            });
+            if (isExternal) {
+              dedupRequests.push({
+                entryIndex: eIdx,
+                fileIndex: fIdx,
+                name,
+                sizeBytes: hashed.sizeBytes,
+                sha256: hashed.sha256,
+              });
+            }
+          }
+        } else {
+          const files = entry.files!;
+          if (files.length > MAX_IMPORT_FILES) fail("每次提交 1 至 12 个文件");
+          for (let fIdx = 0; fIdx < files.length; fIdx++) {
+            const f = files[fIdx];
+            if (f.bytes.length === 0) fail("不能导入空文件");
+            entryTotal += f.bytes.length;
+            if (entryTotal > MAX_IMPORT_COLLECTION_BYTES)
+              fail("文件集超过 200 MB");
+            const name = path
+              .basename(f.name.replaceAll("\\", "/"))
+              .normalize("NFC");
+            if (
+              !name ||
+              name.length > 220 ||
+              name.startsWith(".") ||
+              /[\x00-\x1f]/.test(name)
+            )
+              fail("文件名无效");
+            const sha256 = createHash("sha256").update(f.bytes).digest("hex");
+            const identified = identify(name, f.bytes);
+            resolvedFiles.push({
+              name,
+              sizeBytes: f.bytes.length,
+              sha256,
+              ...identified,
+              bytes: f.bytes,
+              isExternal: true,
+            });
+            if (entry.sourceRef !== "画布文档编辑") {
+              dedupRequests.push({
+                entryIndex: eIdx,
+                fileIndex: fIdx,
+                name,
+                sizeBytes: f.bytes.length,
+                sha256,
+              });
+            }
+          }
+        }
+
+        if (
+          new Set(resolvedFiles.map((f) => f.name.toLowerCase())).size !==
+          resolvedFiles.length
+        )
+          fail("文件集中有重复文件名");
+
+        const oldAsset = entry.assetId
+          ? oldAssets.get(entry.assetId)
+          : undefined;
+        const assetId = oldAsset?.id || uid("a");
+        const revId = uid("rev");
+        entrySpecs.push({
+          entry,
+          oldAsset,
+          assetId,
+          revId,
+          files: resolvedFiles,
+        });
+      }
+
+      // Single directory walk across ALL entries in this batch!
+      const dedupMatches = dedupRequests.length
+        ? this.dedupIndex.matchBatch(
+            project.root,
+            dedupRequests.map((r) => ({
+              name: r.name,
+              sizeBytes: r.sizeBytes,
+              sha256: r.sha256,
+            })),
+            {
+              isWithinRoot,
+              toRelativePath,
+              failFn: fail,
+              telemetry: this.ioTelemetry(),
+            },
+          )
+        : [];
+      const dedupMap = new Map<string, string | undefined>();
+      dedupRequests.forEach((req, idx) => {
+        dedupMap.set(`${req.entryIndex}:${req.fileIndex}`, dedupMatches[idx]);
+      });
+
+      const items: PreparedBatchImportItem[] = [];
+      for (let eIdx = 0; eIdx < entrySpecs.length; eIdx++) {
+        const spec = entrySpecs[eIdx];
+        const matchedRels = spec.files.map((f, fIdx) =>
+          f.insideRel ?? dedupMap.get(`${eIdx}:${fIdx}`),
+        );
+        const needsWrite = matchedRels.some((rel) => !rel);
+        const stagedDir = needsWrite
+          ? safeDir(project.root, path.join(batchDir, spec.revId))
+          : "";
+        const targetDir = needsWrite
+          ? path.join(
+              project.root,
+              ".game-studio",
+              "assets",
+              spec.assetId,
+              spec.revId,
+            )
+          : "";
+
+        const recordFiles: AssetFile[] = spec.files.map((f, fIdx) => {
+          const existingRel = matchedRels[fIdx];
+          if (existingRel) {
+            return {
+              name: f.name,
+              relativePath: existingRel,
+              sizeBytes: f.sizeBytes,
+              sha256: f.sha256,
+              mime: f.mime,
+              role: f.role,
+            };
+          }
+          const destFile = path.join(stagedDir, f.name);
+          if (f.sourcePath) {
+            copyFileStreamingVerified(
+              f.sourcePath,
+              destFile,
+              f.sha256,
+              f.sizeBytes,
+              fail,
+            );
+          } else {
+            writeFileSync(destFile, f.bytes!, { flag: "wx" });
+          }
+          return {
+            name: f.name,
+            relativePath: path
+              .relative(project.root, path.join(targetDir, f.name))
+              .replaceAll("\\", "/"),
+            sizeBytes: f.sizeBytes,
+            sha256: f.sha256,
+            mime: f.mime,
+            role: f.role,
+          };
+        });
+
+        items.push({
+          assetId: spec.assetId,
+          revId: spec.revId,
+          oldAsset: spec.oldAsset,
+          classified: spec.files.map((f) => ({
+            name: f.name,
+            kind: f.kind,
+            mime: f.mime,
+            role: f.role,
+            sizeBytes: f.sizeBytes,
+            sha256: f.sha256,
+          })),
+          recordFiles,
+          needsWrite,
+          stagedDir,
+          targetDir,
+          options: {
+            name: spec.entry.name,
+            assetId: spec.entry.assetId,
+            parentRevisionIds: spec.entry.parentRevisionIds,
+            runId: spec.entry.runId,
+            sourceRef:
+              spec.entry.sourceRef ||
+              recordFiles.map((f) => f.relativePath).join(", "),
+          },
+        });
+      }
+
+      // Write recoverable staging manifest linking staged files to this ownerToken/batchId
+      writeFileSync(
+        manifestPath,
+        json({
+          schemaVersion: 1,
+          batchId,
+          projectId,
+          ownerToken,
+          pid: process.pid,
+          createdAt: now(),
+          entries: items.map((item) => ({
+            assetId: item.assetId,
+            revId: item.revId,
+            needsWrite: item.needsWrite,
+            stagedDir: item.stagedDir,
+            targetDir: item.targetDir,
+            files: item.recordFiles.map((f) => ({
+              name: f.name,
+              relativePath: f.relativePath,
+              sha256: f.sha256,
+              sizeBytes: f.sizeBytes,
+            })),
+          })),
+        }),
+        { flag: "wx" },
+      );
+
+      return {
+        batchId,
+        projectId,
+        projectRoot: project.root,
+        ownerToken,
+        batchDir,
+        manifestPath,
+        items,
+        movedTargets,
+        cleanup,
+      };
+    } catch (error) {
+      cleanup();
+      throw error;
+    }
+  }
+  /**
+   * A1 Batch Commit Phase 2 (runs INSIDE caller's single short SQLite write transaction):
+   * Atomically moves staged directories into place and registers all assets, revisions,
+   * and import events in the caller's transaction.
+   */
+  commitBatchImportInTransaction(
+    db: DatabaseSync,
+    p: Project,
+    prepared: PreparedBatchImport,
+  ): AssetRevision[] {
+    if (prepared.projectId !== p.id) {
+      fail("批量导入暂存清单项目不匹配", 409);
+    }
+    const revisions: AssetRevision[] = [];
+    for (const item of prepared.items) {
+      for (const parent of item.options.parentRevisionIds || []) {
+        get<AssetRevision>(db, "revisions", parent);
+      }
+      const old = item.options.assetId
+        ? get<Asset>(db, "assets", item.options.assetId)
+        : undefined;
+      if (old && item.oldAsset) {
+        cas(old.revision, item.oldAsset.revision);
+      }
+      if (item.needsWrite) {
+        const store = safeDir(
+          p.root,
+          path.join(p.root, ".game-studio", "assets", item.assetId),
+        );
+        const target = path.join(store, item.revId);
+        renameSync(item.stagedDir, target);
+        prepared.movedTargets.push(target);
+      }
+      const r: AssetRevision = {
+        id: item.revId,
+        assetId: item.assetId,
+        projectId: p.id,
+        number:
+          (old
+            ? get<AssetRevision>(db, "revisions", old.latestRevisionId).number
+            : 0) + 1,
+        files: item.recordFiles,
+        parentRevisionIds: item.options.parentRevisionIds || [],
+        createdByRunId: item.options.runId,
+        provenance: { sourceRef: item.options.sourceRef || "用户导入" },
+        createdAt: now(),
+      };
+      const a: Asset = {
+        id: item.assetId,
+        name: nameSchema.parse(
+          item.options.name ||
+            old?.name ||
+            path.parse(item.classified[0].name).name,
+        ),
+        kind: item.classified.some((f) => f.kind === "model")
+          ? "model"
+          : item.classified[0].kind,
+        tags: old?.tags || [],
+        archived: false,
+        revision: (old?.revision || 0) + 1,
+        latestRevisionId: item.revId,
+        createdAt: old?.createdAt || now(),
+        revisions: [],
+      };
+      put(db, "revisions", r);
+      put(db, "assets", a);
+      event(db, "asset.imported", { assetId: item.assetId, revisionId: item.revId });
+      revisions.push(r);
+    }
+    return revisions;
   }
   /** Maintenance only: relocate stored bytes without creating or replacing versions. */
   relocateAssetFiles(projectId: string, input: unknown) {
@@ -2648,12 +3925,11 @@ export class StudioCore {
             ? [entry.to]
             : [entry.from, entry.to];
         for (const relative of targets) {
-          const bytes = readFileSync(
-            within(project.root, path.join(project.root, relative)),
-          );
+          const resolved = within(project.root, path.join(project.root, relative));
+          const hashed = streamHashFile(resolved, { failFn: fail });
           if (
-            bytes.length !== entry.sizeBytes ||
-            createHash("sha256").update(bytes).digest("hex") !== entry.sha256
+            hashed.sizeBytes !== entry.sizeBytes ||
+            hashed.sha256 !== entry.sha256
           )
             fail(`历史文件内容与迁移计划不符：${relative}`, 409);
         }
@@ -3339,13 +4615,21 @@ export class StudioCore {
       for (const f of item.files || []) {
         const filename = path.join(p.root, f.relativePath);
         if (!existsSync(filename)) fail(`输入文件丢失：${f.name}`, 404);
-        const bytes = readFileSync(within(p.root, filename));
-        const sha256 = createHash("sha256").update(bytes).digest("hex");
-        if (sha256 !== f.sha256 || bytes.length !== f.sizeBytes) {
-          if (bytes.length === 0) fail("不能导入空文件");
-          const identified = identify(f.name, bytes);
-          f.sha256 = sha256;
-          f.sizeBytes = bytes.length;
+        const resolved = within(p.root, filename);
+        const hashed = streamHashFile(resolved, {
+          failFn: fail,
+          onBytesRead: this.stateHooks?.onVerifyBytesRead,
+        });
+        if (hashed.sha256 !== f.sha256 || hashed.sizeBytes !== f.sizeBytes) {
+          if (hashed.sizeBytes === 0) fail("不能导入空文件");
+          const identified = identifyFilePath(
+            f.name,
+            resolved,
+            hashed.sizeBytes,
+            fail,
+          );
+          f.sha256 = hashed.sha256;
+          f.sizeBytes = hashed.sizeBytes;
           f.mime = identified.mime;
           f.role = identified.role;
           if (revObj) {
@@ -3353,8 +4637,8 @@ export class StudioCore {
               (rf) => rf.relativePath === f.relativePath || rf.name === f.name,
             );
             if (target) {
-              target.sha256 = sha256;
-              target.sizeBytes = bytes.length;
+              target.sha256 = hashed.sha256;
+              target.sizeBytes = hashed.sizeBytes;
               target.mime = identified.mime;
               target.role = identified.role;
               revChanged = true;
@@ -3362,7 +4646,7 @@ export class StudioCore {
           }
         }
         if (item.role === "prompt" && f.mime === "text/plain") {
-          const text = bytes.toString("utf8");
+          const text = readFileSync(resolved, "utf8");
           texts.push(`### ${f.name}\n${text.slice(0, 30000)}`);
           if (text.length > 30000) item.textTruncated = true;
         }
@@ -3819,20 +5103,47 @@ export class StudioCore {
       return r;
     });
   }
-  assetFile(projectId: string, revisionId: string, index: number) {
+  assetFileVerified(projectId: string, revisionId: string, index: number): {
+    file: string;
+    metadata: AssetFile;
+    identity: FileIdentity;
+    projectRoot: string;
+  } {
     const inspected = this.inProjectRead(projectId, (db, p) => {
       const r = get<AssetRevision>(db, "revisions", revisionId);
-      const { file, metadata, changed } = this.inspectFileMetadata(p, r, index);
-      return { file, metadata, changed };
+      const { file, metadata, identity, changed } = this.inspectFileMetadata(
+        p,
+        r,
+        index,
+      );
+      return { file, metadata, identity, changed, projectRoot: p.root };
     });
     if (!inspected.changed) {
-      return { file: inspected.file, metadata: inspected.metadata };
+      return {
+        file: inspected.file,
+        metadata: inspected.metadata,
+        identity: inspected.identity,
+        projectRoot: inspected.projectRoot,
+      };
     }
     return this.inProjectTransaction(projectId, (db, p) => {
       const r = get<AssetRevision>(db, "revisions", revisionId);
-      const { file, metadata } = this.refreshFileMetadata(db, p, r, index);
-      return { file, metadata };
+      const { file, metadata, identity } = this.refreshFileMetadata(
+        db,
+        p,
+        r,
+        index,
+      );
+      return { file, metadata, identity, projectRoot: p.root };
     });
+  }
+  assetFile(projectId: string, revisionId: string, index: number) {
+    const { file, metadata } = this.assetFileVerified(
+      projectId,
+      revisionId,
+      index,
+    );
+    return { file, metadata };
   }
   exportBundle(input: unknown) {
     const a = z
@@ -3844,10 +5155,266 @@ export class StudioCore {
         idempotencyKey: z.string().min(8).max(160),
       })
       .parse(input);
-    return this.inProjectTransaction(a.projectId, (db, p) => {
-      const key = `export:${a.idempotencyKey}`;
+    const key = `export:${a.idempotencyKey}`;
+
+    const validateRunForExport = (
+      db: DatabaseSync,
+      run: WorkflowRun | undefined,
+    ) => {
+      const isMonsterRun = Boolean(
+        run && resolveWorkflowTemplateId(run) === "monster_vnext",
+      );
+      const deliveryIndex = run
+        ? (() => {
+            const idx = run.steps.findIndex((s) => s.key === "delivery");
+            return idx >= 0 ? idx : run.steps.length - 1;
+          })()
+        : -1;
+      const runReviews = run
+        ? rows<ReviewDecision>(db, "reviews").filter((d) => d.runId === run.id)
+        : [];
+      if (run) {
+        cas(run.revision, z.number().int().parse(a.expectedRevision));
+        const deliveryStep = run.steps[deliveryIndex];
+        if (isMonsterRun) {
+          const gateNode = run.dag?.find(
+            (n) => n.key === "monster_delivery_gate",
+          );
+          const sortedReq = [...new Set(a.revisionIds)].sort();
+          const expectedIds = [
+            ...new Set(
+              gateNode?.inputRevisionIds?.length
+                ? gateNode.inputRevisionIds
+                : deliveryStep?.inputRevisionIds || [],
+            ),
+          ].sort();
+          if (
+            !deliveryStep ||
+            !gateNode ||
+            (run.status !== "succeeded" && run.status !== "active")
+          ) {
+            fail("Monster vNext 交付运行状态无效，禁止导出", 409);
+          }
+          if (json(sortedReq) !== json(expectedIds) || sortedReq.length === 0) {
+            fail(
+              `导出版本必须与当前 Gate 2 交付版本完全一致（requested=${sortedReq.join(",") || "none"}, expected=${expectedIds.join(",") || "none"}）`,
+              409,
+            );
+          }
+          const matchingAccept = runReviews
+            .slice()
+            .reverse()
+            .find(
+              (r) =>
+                r.stepKey === "delivery" &&
+                r.scope === "final" &&
+                r.decision === "accept" &&
+                json([...new Set(r.inputRevisionIds)].sort()) === json(sortedReq),
+            );
+          if (
+            gateNode.status !== "succeeded" ||
+            gateNode.stale ||
+            !matchingAccept
+          ) {
+            fail(
+              "Monster vNext 正式导出前必须先通过 Gate 2 人工验收（禁止在 awaiting_review 未审批或版本变更后导出）",
+              409,
+            );
+          }
+        } else {
+          const readyStatuses =
+            deliveryStep?.mode === "review"
+              ? ["awaiting_review", "awaiting_manual"]
+              : ["awaiting_manual"];
+          if (
+            !deliveryStep ||
+            run.status !== "active" ||
+            !readyStatuses.includes(deliveryStep.status) ||
+            json(a.revisionIds) !== json(deliveryStep.inputRevisionIds)
+          )
+            fail("导出版本必须与已审核的交接输入一致", 409);
+        }
+      }
+      return { isMonsterRun, deliveryIndex, runReviews };
+    };
+
+    // Phase 1 (Read-only pre-check + outside write lock preparation):
+    // Stream-verify all files, enforce Gate 2, and stage immutable manifest outside SQLite write lock.
+    const prep = this.inProjectRead(a.projectId, (db, p) => {
       const prev = db
         .prepare("SELECT data FROM operations WHERE id=?")
+        .get(key) as { data: string } | undefined;
+      if (prev) {
+        const op = JSON.parse(prev.data);
+        if (
+          json(op.revisionIds) !== json(a.revisionIds) ||
+          op.runId !== a.runId
+        )
+          fail("幂等键已用于不同导出", 409);
+        const existing = get<ExportBundle>(db, "exports", op.bundleId);
+        return {
+          existing: {
+            ...existing,
+            path: path.isAbsolute(existing.path)
+              ? existing.path
+              : path.join(p.root, existing.path),
+          },
+        };
+      }
+      const run = a.runId ? get<WorkflowRun>(db, "runs", a.runId) : undefined;
+      const { isMonsterRun, runReviews } = validateRunForExport(db, run);
+      const revisions = a.revisionIds.map((id) =>
+        get<AssetRevision>(db, "revisions", id),
+      );
+      return {
+        existing: undefined as ExportBundle | undefined,
+        project: p,
+        run,
+        isMonsterRun,
+        runReviews,
+        revisions,
+      };
+    });
+    if (prep.existing) return prep.existing;
+
+    const p = prep.project!;
+    const run = prep.run;
+    const isMonsterRun = prep.isMonsterRun!;
+    const runReviews = prep.runReviews!;
+    const revisions = prep.revisions!;
+    const id = uid("export");
+    const base = safeDir(
+      p.root,
+      path.join(p.root, ".game-studio", "exports"),
+    );
+    const stage = safeDir(
+      p.root,
+      path.join(p.root, ".game-studio", "work", id),
+    );
+    const dest = path.join(base, id);
+    let movedDest = false;
+    try {
+      const verifiedFiles: Array<{
+        revisionId: string;
+        index: number;
+        file: string;
+        identity: FileIdentity;
+        metadata: AssetFile;
+        changed: boolean;
+      }> = [];
+      const records = revisions.map((r) => ({
+        ...r,
+        files: r.files.map((_f, index) => {
+          const res = this.inspectFileMetadata(p, r, index);
+          verifiedFiles.push({
+            revisionId: r.id,
+            index,
+            file: res.file,
+            identity: res.identity,
+            metadata: { ...res.metadata },
+            changed: res.changed,
+          });
+          return { ...res.metadata, bundlePath: res.metadata.relativePath };
+        }),
+      }));
+
+      if (isMonsterRun && run) {
+        const monster = run.dagState?.monster;
+        const bakedRevId = monster?.bakedGlbRevisionId;
+        if (!bakedRevId || !a.revisionIds.includes(bakedRevId)) {
+          fail(
+            `Monster vNext 导出列表必须包含当前最新烘焙 GLB（expected=${bakedRevId || "missing"}）`,
+            409,
+          );
+        }
+        let checkedGlbCount = 0;
+        for (const rev of revisions) {
+          const hasAnyGlb = rev.files.some((f) =>
+            f.name.toLowerCase().endsWith(".glb"),
+          );
+          if (!hasAnyGlb) continue;
+          const picked = selectSingleGlbFileFromRevision(
+            rev.files,
+            `Monster 导出版本 ${rev.id}`,
+          );
+          if (picked.error || picked.index < 0) {
+            fail(
+              `Monster vNext Gate 2 硬阻断：${picked.error || "GLB 文件选择失败"}`,
+              400,
+            );
+          }
+          checkedGlbCount++;
+          const verified = verifiedFiles.find(
+            (v) => v.revisionId === rev.id && v.index === picked.index,
+          );
+          const glbPath =
+            verified?.file ??
+            this.inspectFileMetadata(p, rev, picked.index).file;
+          const glbInfo = inspectGlbDeformableFile(glbPath);
+          const gateErrors = validateMonsterGate10Summary(
+            monster?.gate10Summary,
+            {
+              archetype: monster?.archetype,
+              actualGlbSha256: glbInfo.sha256,
+              hasDeformableGlbMesh: glbInfo.hasDeformableSkin,
+              hasAnimationData: glbInfo.hasAnimationData,
+              hasBakedGlbRevision: true,
+            },
+          );
+          if (gateErrors.length > 0) {
+            fail(
+              `Monster vNext Gate 2 硬阻断（revision=${rev.id}）：${gateErrors.join("；")}`,
+              400,
+            );
+          }
+        }
+        if (checkedGlbCount !== 1) {
+          fail(
+            `Monster vNext 正式导出要求恰好 1 份 GLB 文件（实际=${checkedGlbCount}）`,
+            400,
+          );
+        }
+      }
+
+      const visual = run ? ("passed" as const) : ("not_verified" as const);
+      const portableBundle: ExportBundle = {
+        id,
+        runId: run?.id,
+        revisionIds: a.revisionIds,
+        path: path.relative(p.root, dest).replaceAll("\\", "/"),
+        createdAt: now(),
+        validation: { technical: "passed", engine: "not_verified", visual },
+      };
+      const bundle: ExportBundle = {
+        ...portableBundle,
+        path: dest,
+      };
+      const manifestPath = path.join(stage, "manifest.json");
+      writeFileSync(
+        manifestPath,
+        json({
+          schemaVersion: 1,
+          exportScope: run
+            ? "accepted_workflow_delivery"
+            : "raw_download_not_verified",
+          bundle: portableBundle,
+          projectId: p.id,
+          engine: p.engine,
+          technicalScope:
+            "文件完整性与导入格式结构；未检查网格预算、骨架或 Blend 可编辑性",
+          engineEvidence: [],
+          visualScope: run
+            ? "用户已记录变形审核；不是自动视觉或引擎测试"
+            : "未记录视觉审核",
+          assets: records,
+          reviews: runReviews,
+        }),
+      );
+
+      // Phase 2 (Short write transaction): re-verify idempotency, run CAS/Gate 2, and file identities.
+      return this.inProjectTransaction(a.projectId, (db, liveProject) => {
+        const prev = db
+          .prepare("SELECT data FROM operations WHERE id=?")
           .get(key) as { data: string } | undefined;
         if (prev) {
           const op = JSON.parse(prev.data);
@@ -3857,186 +5424,70 @@ export class StudioCore {
           )
             fail("幂等键已用于不同导出", 409);
           const existing = get<ExportBundle>(db, "exports", op.bundleId);
+          rmSync(stage, { recursive: true, force: true });
           return {
             ...existing,
             path: path.isAbsolute(existing.path)
               ? existing.path
-              : path.join(p.root, existing.path),
+              : path.join(liveProject.root, existing.path),
           };
         }
-        const run = a.runId ? get<WorkflowRun>(db, "runs", a.runId) : undefined;
-        const isMonsterRun = Boolean(
-          run && resolveWorkflowTemplateId(run) === "monster_vnext",
-        );
-        const deliveryIndex = run
-          ? (() => {
-              const idx = run.steps.findIndex((s) => s.key === "delivery");
-              return idx >= 0 ? idx : run.steps.length - 1;
-            })()
-          : -1;
-        const runReviews = run
-          ? rows<ReviewDecision>(db, "reviews").filter((d) => d.runId === run.id)
-          : [];
-        if (run) {
-          cas(run.revision, z.number().int().parse(a.expectedRevision));
-          const deliveryStep = run.steps[deliveryIndex];
-          if (isMonsterRun) {
-            const gateNode = run.dag?.find(
-              (n) => n.key === "monster_delivery_gate",
-            );
-            const sortedReq = [...new Set(a.revisionIds)].sort();
-            const expectedIds = [
-              ...new Set(
-                gateNode?.inputRevisionIds?.length
-                  ? gateNode.inputRevisionIds
-                  : deliveryStep?.inputRevisionIds || [],
-              ),
-            ].sort();
-            if (
-              !deliveryStep ||
-              !gateNode ||
-              (run.status !== "succeeded" && run.status !== "active")
-            ) {
-              fail("Monster vNext 交付运行状态无效，禁止导出", 409);
-            }
-            if (json(sortedReq) !== json(expectedIds) || sortedReq.length === 0) {
-              fail(
-                `导出版本必须与当前 Gate 2 交付版本完全一致（requested=${sortedReq.join(",") || "none"}, expected=${expectedIds.join(",") || "none"}）`,
-                409,
-              );
-            }
-            const matchingAccept = runReviews
-              .slice()
-              .reverse()
-              .find(
-                (r) =>
-                  r.stepKey === "delivery" &&
-                  r.scope === "final" &&
-                  r.decision === "accept" &&
-                  json([...new Set(r.inputRevisionIds)].sort()) === json(sortedReq),
-              );
-            if (
-              gateNode.status !== "succeeded" ||
-              gateNode.stale ||
-              !matchingAccept
-            ) {
-              fail(
-                "Monster vNext 正式导出前必须先通过 Gate 2 人工验收（禁止在 awaiting_review 未审批或版本变更后导出）",
-                409,
-              );
-            }
-          } else {
-            const readyStatuses =
-              deliveryStep?.mode === "review"
-                ? ["awaiting_review", "awaiting_manual"]
-                : ["awaiting_manual"];
-            if (
-              !deliveryStep ||
-              run.status !== "active" ||
-              !readyStatuses.includes(deliveryStep.status) ||
-              json(a.revisionIds) !== json(deliveryStep.inputRevisionIds)
-            )
-              fail("导出版本必须与已审核的交接输入一致", 409);
-          }
-        }
-        const revisions = a.revisionIds.map((id) =>
-          get<AssetRevision>(db, "revisions", id),
-        );
-        const id = uid("export");
-        const base = safeDir(
-          p.root,
-          path.join(p.root, ".game-studio", "exports"),
-        );
-        const stage = safeDir(
-          p.root,
-          path.join(p.root, ".game-studio", "work", id),
-        );
-        const dest = path.join(base, id);
-        const records = revisions.map((r) => ({
-          ...r,
-          files: r.files.map((_f, index) => {
-            const { metadata } = this.refreshFileMetadata(db, p, r, index);
-            return { ...metadata, bundlePath: metadata.relativePath };
-          }),
-        }));
-        if (isMonsterRun && run) {
-          const monster = run.dagState?.monster;
-          const bakedRevId = monster?.bakedGlbRevisionId;
+        const liveRun = a.runId
+          ? get<WorkflowRun>(db, "runs", a.runId)
+          : undefined;
+        const { isMonsterRun: liveMonster, deliveryIndex } =
+          validateRunForExport(db, liveRun);
+        if (liveMonster && liveRun) {
+          const bakedRevId = liveRun.dagState?.monster?.bakedGlbRevisionId;
           if (!bakedRevId || !a.revisionIds.includes(bakedRevId)) {
             fail(
               `Monster vNext 导出列表必须包含当前最新烘焙 GLB（expected=${bakedRevId || "missing"}）`,
               409,
             );
           }
-          let checkedGlbCount = 0;
-          for (const rev of revisions) {
-            const hasAnyGlb = rev.files.some((f) =>
-              f.name.toLowerCase().endsWith(".glb"),
-            );
-            if (!hasAnyGlb) continue;
-            const picked = selectSingleGlbFileFromRevision(
-              rev.files,
-              `Monster 导出版本 ${rev.id}`,
-            );
-            if (picked.error || picked.index < 0) {
-              fail(`Monster vNext Gate 2 硬阻断：${picked.error || "GLB 文件选择失败"}`, 400);
-            }
-            checkedGlbCount++;
-            const fileMeta = this.refreshFileMetadata(db, p, rev, picked.index);
-            const glbInfo = inspectGlbDeformableFile(fileMeta.file);
-            const gateErrors = validateMonsterGate10Summary(monster?.gate10Summary, {
-              archetype: monster?.archetype,
-              actualGlbSha256: glbInfo.sha256,
-              hasDeformableGlbMesh: glbInfo.hasDeformableSkin,
-              hasAnimationData: glbInfo.hasAnimationData,
-              hasBakedGlbRevision: true,
-            });
-            if (gateErrors.length > 0) {
-              fail(
-                `Monster vNext Gate 2 硬阻断（revision=${rev.id}）：${gateErrors.join("；")}`,
-                400,
-              );
-            }
+        }
+        // Re-verify all verified files' identities and apply any refreshed metadata.
+        const revCache = new Map<string, AssetRevision>();
+        const dirtyRevs = new Set<string>();
+        for (const vf of verifiedFiles) {
+          let currentId: FileIdentity;
+          try {
+            currentId = statFileIdentity(vf.file);
+          } catch {
+            fail("导出期间源文件丢失，请重试", 409);
           }
-          if (checkedGlbCount !== 1) {
-            fail(
-              `Monster vNext 正式导出要求恰好 1 份 GLB 文件（实际=${checkedGlbCount}）`,
-              400,
-            );
+          if (!sameFileIdentity(currentId, vf.identity)) {
+            fail("导出期间源文件发生变化，请重试", 409);
+          }
+          let rev = revCache.get(vf.revisionId);
+          if (!rev) {
+            rev = get<AssetRevision>(db, "revisions", vf.revisionId);
+            revCache.set(vf.revisionId, rev);
+          }
+          const rf = rev.files[vf.index];
+          if (
+            !rf ||
+            rf.relativePath !== vf.metadata.relativePath
+          ) {
+            fail("导出期间资源版本记录发生变化，请重试", 409);
+          }
+          if (
+            vf.changed ||
+            rf.sha256 !== vf.metadata.sha256 ||
+            rf.sizeBytes !== vf.metadata.sizeBytes
+          ) {
+            rf.sha256 = vf.metadata.sha256;
+            rf.sizeBytes = vf.metadata.sizeBytes;
+            rf.mime = vf.metadata.mime;
+            rf.role = vf.metadata.role;
+            dirtyRevs.add(vf.revisionId);
           }
         }
-        const visual = run ? ("passed" as const) : ("not_verified" as const);
-        const portableBundle: ExportBundle = {
-          id,
-          runId: run?.id,
-          revisionIds: a.revisionIds,
-          path: path.relative(p.root, dest).replaceAll("\\", "/"),
-          createdAt: now(),
-          validation: { technical: "passed", engine: "not_verified", visual },
-        };
-        const bundle: ExportBundle = {
-          ...portableBundle,
-          path: dest,
-        };
-        writeFileSync(
-          path.join(stage, "manifest.json"),
-          json({
-            schemaVersion: 1,
-            exportScope: run ? "accepted_workflow_delivery" : "raw_download_not_verified",
-            bundle: portableBundle,
-            projectId: p.id,
-            engine: p.engine,
-            technicalScope:
-              "文件完整性与导入格式结构；未检查网格预算、骨架或 Blend 可编辑性",
-            engineEvidence: [],
-            visualScope: run
-              ? "用户已记录变形审核；不是自动视觉或引擎测试"
-              : "未记录视觉审核",
-            assets: records,
-            reviews: runReviews,
-          }),
-        );
+        for (const revId of dirtyRevs) {
+          put(db, "revisions", revCache.get(revId)!);
+        }
         renameSync(stage, dest);
+        movedDest = true;
         put(db, "exports", portableBundle);
         put(db, "operations", {
           id: key,
@@ -4045,114 +5496,613 @@ export class StudioCore {
           runId: a.runId,
         });
         if (
-          run &&
-          !isMonsterRun &&
+          liveRun &&
+          !liveMonster &&
           deliveryIndex >= 0 &&
-          run.steps[deliveryIndex]
+          liveRun.steps[deliveryIndex]
         ) {
-          run.steps[deliveryIndex].status = "succeeded";
-          run.steps[deliveryIndex].outputRevisionIds = a.revisionIds;
-          run.steps[deliveryIndex].stale = false;
-          this.advance(run, deliveryIndex);
-          ensureRunDag(run, true);
-          put(db, "runs", run);
+          liveRun.steps[deliveryIndex].status = "succeeded";
+          liveRun.steps[deliveryIndex].outputRevisionIds = a.revisionIds;
+          liveRun.steps[deliveryIndex].stale = false;
+          this.advance(liveRun, deliveryIndex);
+          ensureRunDag(liveRun, true);
+          put(db, "runs", liveRun);
         }
         event(db, "bundle.exported", { bundleId: id });
         return bundle;
       });
+    } catch (error) {
+      if (!movedDest) {
+        try {
+          rmSync(stage, { recursive: true, force: true });
+        } catch {}
+      }
+      throw error;
+    }
+  }
+  projectProjection(
+    projectId: string,
+    options: ProjectProjectionOptions = {},
+  ) {
+    if (!options.sections?.length && !options.canvasId && options.includeRevisions === undefined && !options.taskSummaryOnly) {
+      return this.snapshot(projectId);
+    }
+    const requested = new Set(
+      options.sections?.length ? options.sections : ["header", "canvas"],
+    );
+    if (requested.has("history")) {
+      requested.add("runs");
+      requested.add("reviews");
+      requested.add("exports");
+    }
+    return this.inProjectRead(projectId, (db, project) => {
+      db.exec("BEGIN");
+      try {
+        const { cursor } = this.buildSyncCursor(db, project);
+        const result: Record<string, unknown> = {
+          project: { ...project, available: true },
+          sync: cursor,
+          projection: {
+            sections: [...requested],
+            ...(options.canvasId ? { canvasId: options.canvasId } : {}),
+            ...(options.includeRevisions !== undefined
+              ? { includeRevisions: options.includeRevisions }
+              : {}),
+            ...(options.taskSummaryOnly ? { taskSummaryOnly: true } : {}),
+          },
+        };
+
+        if (requested.has("header")) {
+          const canvasMeta = db
+            .prepare(
+              "SELECT id, json_extract(data,'$.name') AS name, json_extract(data,'$.archived') AS archived, json_extract(data,'$.graphRevision') AS graphRevision, json_extract(data,'$.layoutRevision') AS layoutRevision, json_array_length(data,'$.nodes') AS nodeCount, json_extract(data,'$.updatedAt') AS updatedAt FROM canvases ORDER BY rowid",
+            )
+            .all() as Array<{
+            id: string;
+            name: string;
+            archived: number;
+            graphRevision: number;
+            layoutRevision: number;
+            nodeCount: number;
+            updatedAt: string;
+          }>;
+          const countOf = (table: string) =>
+            Number(
+              (
+                db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as {
+                  n: number;
+                }
+              ).n,
+            );
+          result.canvasHeaders = canvasMeta.map((c) => ({
+            id: c.id,
+            name: c.name,
+            archived: Boolean(c.archived),
+            graphRevision: Number(c.graphRevision ?? 0),
+            layoutRevision: Number(c.layoutRevision ?? 0),
+            nodeCount: Number(c.nodeCount ?? 0),
+            updatedAt: c.updatedAt,
+          }));
+          result.counts = {
+            assets: countOf("assets"),
+            canvases: canvasMeta.length,
+            tasks: countOf("tasks"),
+            runs: countOf("runs"),
+            reviews: countOf("reviews"),
+            exports: countOf("exports"),
+          };
+        }
+
+        if (requested.has("canvas")) {
+          if (options.canvasId) {
+            const canvas = get<Canvas>(db, "canvases", options.canvasId);
+            result.canvases = [canvas];
+          } else {
+            result.canvases = rows<Canvas>(db, "canvases");
+          }
+        }
+
+        if (requested.has("assets")) {
+          const assetRows = rows<Asset>(db, "assets");
+          if (options.includeRevisions === false) {
+            const counts = new Map<string, number>();
+            const countRows = db
+              .prepare(
+                "SELECT json_extract(data, '$.assetId') AS assetId, COUNT(*) AS cnt FROM revisions GROUP BY assetId",
+              )
+              .all() as Array<{ assetId: string; cnt: number }>;
+            for (const row of countRows) {
+              if (row.assetId) counts.set(row.assetId, Number(row.cnt));
+            }
+            result.assets = assetRows.map(({ revisions: _ignored, ...a }) => ({
+              ...a,
+              versionCount: counts.get(a.id) ?? 0,
+            }));
+          } else {
+            const revisions = rows<AssetRevision>(db, "revisions");
+            const byAsset = new Map<string, AssetRevision[]>();
+            for (const r of revisions) {
+              const bucket = byAsset.get(r.assetId) || [];
+              bucket.push(r);
+              byAsset.set(r.assetId, bucket);
+            }
+            result.assets = assetRows.map((a) => ({
+              ...a,
+              revisions: (byAsset.get(a.id) || []).sort(
+                (x, y) => y.number - x.number,
+              ),
+            }));
+          }
+        }
+
+        if (requested.has("tasks")) {
+          const allTasks = rows<GenerationTask>(db, "tasks");
+          result.tasks = options.taskSummaryOnly
+            ? allTasks.map(
+                ({
+                  id,
+                  projectId: pid,
+                  canvasId,
+                  nodeId,
+                  kind,
+                  name,
+                  status,
+                  revision,
+                  outputRevisionId,
+                  error,
+                  summary,
+                  createdAt,
+                  updatedAt,
+                }) => ({
+                  id,
+                  projectId: pid,
+                  canvasId,
+                  nodeId,
+                  kind,
+                  name,
+                  status,
+                  revision,
+                  ...(outputRevisionId ? { outputRevisionId } : {}),
+                  ...(error ? { error } : {}),
+                  ...(summary ? { summary } : {}),
+                  createdAt,
+                  updatedAt,
+                }),
+              )
+            : allTasks;
+        }
+
+        if (requested.has("runs")) {
+          result.runs = overlayRunHeartbeats(
+            db,
+            rows<WorkflowRun>(db, "runs").map((r) => ensureRunDag(r)),
+          );
+        }
+
+        if (requested.has("reviews")) {
+          result.reviews = rows<ReviewDecision>(db, "reviews");
+        }
+
+        if (requested.has("exports")) {
+          result.exports = rows<ExportBundle>(db, "exports").map((b) => ({
+            ...b,
+            path: path.isAbsolute(b.path)
+              ? b.path
+              : path.join(project.root, b.path),
+          }));
+        }
+
+        db.exec("COMMIT");
+        return result;
+      } catch (e) {
+        db.exec("ROLLBACK");
+        throw e;
+      }
+    });
+  }
+  searchAssets(
+    projectId: string,
+    params: {
+      query: string;
+      kind?: string;
+      cursor: number;
+      limit: number;
+    },
+  ) {
+    return this.inProjectRead(projectId, (db) => {
+      db.exec("BEGIN");
+      try {
+        const needle = params.query.toLowerCase();
+        const allAssets = rows<Asset>(db, "assets");
+        const matched = allAssets.filter(
+          (x) =>
+            !x.archived &&
+            (!params.kind || x.kind === params.kind) &&
+            `${x.name} ${x.tags.join(" ")}`.toLowerCase().includes(needle),
+        );
+        const page = matched.slice(params.cursor, params.cursor + params.limit);
+        const counts = new Map<string, number>();
+        if (page.length > 0) {
+          const ids = page.map((a) => a.id);
+          const placeholders = ids.map(() => "?").join(",");
+          const countRows = db
+            .prepare(
+              `SELECT json_extract(data, '$.assetId') AS assetId, COUNT(*) AS cnt FROM revisions WHERE json_extract(data, '$.assetId') IN (${placeholders}) GROUP BY assetId`,
+            )
+            .all(...ids) as Array<{ assetId: string; cnt: number }>;
+          for (const row of countRows) {
+            if (row.assetId) counts.set(row.assetId, Number(row.cnt));
+          }
+        }
+        db.exec("COMMIT");
+        return {
+          assets: page.map(({ revisions: _ignored, ...x }) => ({
+            ...x,
+            versionCount: counts.get(x.id) ?? 0,
+          })),
+          cursor:
+            params.cursor + params.limit < matched.length
+              ? params.cursor + params.limit
+              : null,
+          total: matched.length,
+        };
+      } catch (e) {
+        db.exec("ROLLBACK");
+        throw e;
+      }
+    });
+  }
+  inspectAsset(projectId: string, assetId: string) {
+    return this.inProjectRead(projectId, (db) => {
+      db.exec("BEGIN");
+      try {
+        const rawAsset = db
+          .prepare("SELECT data FROM assets WHERE id=?")
+          .get(assetId) as { data: string } | undefined;
+        if (!rawAsset) fail("资源不存在", 404);
+        const baseAsset = JSON.parse(rawAsset.data) as Asset;
+        const revRows = db
+          .prepare(
+            "SELECT data FROM revisions WHERE json_extract(data, '$.assetId')=?",
+          )
+          .all(assetId) as Array<{ data: string }>;
+        const revisions = revRows
+          .map((r) => JSON.parse(r.data) as AssetRevision)
+          .sort((a, b) => b.number - a.number);
+        const asset: Asset = { ...baseAsset, revisions };
+        const canvases = rows<Canvas>(db, "canvases");
+        const references = canvases.flatMap((c) =>
+          c.nodes
+            .filter((n) => n.data.assetId === assetId)
+            .map((n) => ({
+              canvasId: c.id,
+              canvasName: c.name,
+              nodeId: n.id,
+              revisionId: n.data.revisionId,
+            })),
+        );
+        db.exec("COMMIT");
+        return { asset, references };
+      } catch (e) {
+        db.exec("ROLLBACK");
+        throw e;
+      }
+    });
+  }
+  openCanvas(projectId: string, canvasId: string): Canvas {
+    return this.inProjectRead(projectId, (db) => {
+      const row = db
+        .prepare("SELECT data FROM canvases WHERE id=?")
+        .get(canvasId) as { data: string } | undefined;
+      if (!row) fail("画布不存在", 404);
+      return JSON.parse(row.data) as Canvas;
+    });
+  }
+  getWorkflowRunWithReviews(projectId: string, runId: string) {
+    return this.inProjectRead(projectId, (db) => {
+      db.exec("BEGIN");
+      try {
+        const row = db
+          .prepare("SELECT data FROM runs WHERE id=?")
+          .get(runId) as { data: string } | undefined;
+        if (!row) fail("运行不存在", 404);
+        const [run] = overlayRunHeartbeats(db, [
+          ensureRunDag(JSON.parse(row.data) as WorkflowRun),
+        ]);
+        const reviews = (
+          db
+            .prepare(
+              "SELECT data FROM reviews WHERE json_extract(data, '$.runId')=? ORDER BY rowid",
+            )
+            .all(runId) as Array<{ data: string }>
+        ).map((r) => JSON.parse(r.data) as ReviewDecision);
+        db.exec("COMMIT");
+        return { run, reviews };
+      } catch (e) {
+        db.exec("ROLLBACK");
+        throw e;
+      }
+    });
+  }
+  private loadTargetedAssetsForCanvasNodes(
+    db: DatabaseSync,
+    c: Canvas,
+    nodeIds: string[],
+  ): Asset[] {
+    const nodeMap = new Map(c.nodes.map((n) => [n.id, n]));
+    const incoming = new Map<string, string[]>();
+    for (const edge of c.edges) {
+      const list = incoming.get(edge.target) || [];
+      list.push(edge.source);
+      incoming.set(edge.target, list);
+    }
+    const visited = new Set<string>();
+    const revIds = new Set<string>();
+    const assetIds = new Set<string>();
+    const walk = (id: string) => {
+      if (visited.has(id)) return;
+      visited.add(id);
+      const node = nodeMap.get(id);
+      if (!node) return;
+      for (const src of incoming.get(id) || []) walk(src);
+      if (node.type === "asset") {
+        if (node.data.revisionId) revIds.add(node.data.revisionId);
+        if (node.data.assetId) assetIds.add(node.data.assetId);
+      } else if (node.type === "workflow") {
+        const inst = c.instances.find((i) => i.id === node.data.instanceId);
+        if (inst) {
+          for (const rid of inst.inputRevisionIds) revIds.add(rid);
+        }
+      }
+    };
+    for (const id of nodeIds) walk(id);
+    if (!revIds.size && !assetIds.size) return [];
+
+    const revs: AssetRevision[] = [];
+    if (revIds.size) {
+      const list = [...revIds];
+      const placeholders = list.map(() => "?").join(",");
+      const revRows = db
+        .prepare(`SELECT data FROM revisions WHERE id IN (${placeholders})`)
+        .all(...list) as Array<{ data: string }>;
+      for (const r of revRows) {
+        const rev = JSON.parse(r.data) as AssetRevision;
+        revs.push(rev);
+        assetIds.add(rev.assetId);
+      }
+    }
+    if (!assetIds.size) return [];
+    const assetIdList = [...assetIds];
+    const assetPlaceholders = assetIdList.map(() => "?").join(",");
+    const assets = (
+      db
+        .prepare(
+          `SELECT data FROM assets WHERE id IN (${assetPlaceholders}) ORDER BY rowid`,
+        )
+        .all(...assetIdList) as Array<{ data: string }>
+    ).map((r) => JSON.parse(r.data) as Asset);
+
+    const byAsset = new Map<string, AssetRevision[]>();
+    for (const rev of revs) {
+      const bucket = byAsset.get(rev.assetId) || [];
+      bucket.push(rev);
+      byAsset.set(rev.assetId, bucket);
+    }
+    return assets.map((a) => ({
+      ...a,
+      revisions: (byAsset.get(a.id) || []).sort((x, y) => y.number - x.number),
+    }));
   }
   context(projectId: string, canvasId: string, nodeIds: string[]) {
-    let s = this.snapshot(projectId);
-    const c = s.canvases.find((c) => c.id === canvasId);
-    if (!c) fail("画布不存在", 404);
-    const nodes = c!.nodes.filter((n) => nodeIds.includes(n.id));
-    if (nodes.length !== new Set(nodeIds).size) fail("选择集中有不存在的节点");
-    const resolved = this.resolveInputs(c!, nodeIds, s.assets);
-    const { frozen: inputSnapshot, mutated } = this.inProjectRead(
-      projectId,
-      (db, p) => {
-        const before = getTotalChanges(db);
-        const snap = this.freezeInputs(resolved, p, undefined);
-        const needsPersist = snap.items.some((item) => {
-          if (!item.revisionId || !item.files?.length) return false;
+    const initial = this.inProjectRead(projectId, (db, p) => {
+      db.exec("BEGIN");
+      try {
+        const canvasRow = db
+          .prepare("SELECT data FROM canvases WHERE id=?")
+          .get(canvasId) as { data: string } | undefined;
+        if (!canvasRow) fail("画布不存在", 404);
+        const c = JSON.parse(canvasRow.data) as Canvas;
+        const nodes = c.nodes.filter((n) => nodeIds.includes(n.id));
+        if (nodes.length !== new Set(nodeIds).size)
+          fail("选择集中有不存在的节点");
+        const targetedAssets = this.loadTargetedAssetsForCanvasNodes(
+          db,
+          c,
+          nodeIds,
+        );
+        const resolved = this.resolveInputs(c, nodeIds, targetedAssets);
+        const frozen = this.freezeInputs(resolved, p, undefined);
+        let mutated = false;
+        for (const item of frozen.items) {
+          if (!item.revisionId || !item.files?.length) continue;
           const row = db
             .prepare("SELECT data FROM revisions WHERE id=?")
             .get(item.revisionId) as { data: string } | undefined;
-          if (!row) return false;
+          if (!row) continue;
           const rev = JSON.parse(row.data) as AssetRevision;
-          return item.files.some((f) => {
-            const rf = rev.files.find(
-              (x) => x.relativePath === f.relativePath || x.name === f.name,
-            );
-            return rf && (rf.sha256 !== f.sha256 || rf.sizeBytes !== f.sizeBytes);
-          });
-        });
-        void before;
-        return { frozen: snap, mutated: needsPersist };
-      },
-    );
-    if (mutated) {
-      this.inProjectTransaction(projectId, (db, p) => {
-        this.freezeInputs(resolved, p, db);
+          if (
+            item.files.some((f) => {
+              const rf = rev.files.find(
+                (x) => x.relativePath === f.relativePath || x.name === f.name,
+              );
+              return (
+                rf && (rf.sha256 !== f.sha256 || rf.sizeBytes !== f.sizeBytes)
+              );
+            })
+          ) {
+            mutated = true;
+            break;
+          }
+        }
+        const instanceIds = [
+          ...new Set(
+            nodes
+              .map((n) => n.data.instanceId)
+              .filter((x): x is string => Boolean(x)),
+          ),
+        ];
+        let matchedRuns: WorkflowRun[] = [];
+        if (instanceIds.length > 0) {
+          const placeholders = instanceIds.map(() => "?").join(",");
+          const runRows = db
+            .prepare(
+              `SELECT data FROM runs WHERE json_extract(data, '$.instanceId') IN (${placeholders}) ORDER BY rowid`,
+            )
+            .all(...instanceIds) as Array<{ data: string }>;
+          matchedRuns = overlayRunHeartbeats(
+            db,
+            runRows.map((r) => ensureRunDag(JSON.parse(r.data) as WorkflowRun)),
+          );
+        }
+        db.exec("COMMIT");
+        return {
+          project: p,
+          canvas: c,
+          nodes,
+          targetedAssets,
+          resolved,
+          inputSnapshot: frozen,
+          mutated,
+          runs: matchedRuns,
+        };
+      } catch (e) {
+        db.exec("ROLLBACK");
+        throw e;
+      }
+    });
+
+    let revisionsList: AssetRevision[];
+    let projectMeta = initial.project;
+    if (initial.mutated) {
+      const updated = this.inProjectTransaction(projectId, (db, p) => {
+        this.freezeInputs(initial.resolved, p, db);
+        const revIds = initial.inputSnapshot.revisionIds;
+        if (!revIds.length) return { project: p, revisions: [] as AssetRevision[] };
+        const placeholders = revIds.map(() => "?").join(",");
+        const revRows = db
+          .prepare(`SELECT data FROM revisions WHERE id IN (${placeholders})`)
+          .all(...revIds) as Array<{ data: string }>;
+        const revById = new Map(
+          revRows.map((r) => {
+            const parsed = JSON.parse(r.data) as AssetRevision;
+            return [parsed.id, parsed] as const;
+          }),
+        );
+        const ordered = initial.targetedAssets
+          .flatMap((a) => a.revisions)
+          .filter((r) => initial.inputSnapshot.revisionIds.includes(r.id))
+          .map((r) => revById.get(r.id) ?? r);
+        return { project: p, revisions: ordered };
       });
-      s = this.snapshot(projectId);
+      projectMeta = updated.project;
+      revisionsList = updated.revisions;
+    } else {
+      revisionsList = initial.targetedAssets
+        .flatMap((a) => a.revisions)
+        .filter((r) => initial.inputSnapshot.revisionIds.includes(r.id));
     }
+
     return {
       schemaVersion: 1,
       project: {
-        id: s.project.id,
-        name: s.project.name,
-        engine: s.project.engine,
-        root: s.project.root,
+        id: projectMeta.id,
+        name: projectMeta.name,
+        engine: projectMeta.engine,
+        root: projectMeta.root,
       },
-      canvas: { id: c!.id, name: c!.name, graphRevision: c!.graphRevision },
-      selection: nodes.map((n) => ({ nodeId: n.id, ...n.data })),
-      inputSnapshot,
-      revisions: s.assets
-        .flatMap((a) => a.revisions)
-        .filter((r) => inputSnapshot.revisionIds.includes(r.id))
-        .map((r) => ({
-          id: r.id,
-          assetId: r.assetId,
-          files: r.files.map((f) => ({
-            name: f.name,
-            relativePath: f.relativePath,
-            fileRef: path.join(s.project.root, f.relativePath),
-            sha256: f.sha256,
-            mime: f.mime,
-            sizeBytes: f.sizeBytes,
-          })),
+      canvas: {
+        id: initial.canvas.id,
+        name: initial.canvas.name,
+        graphRevision: initial.canvas.graphRevision,
+      },
+      selection: initial.nodes.map((n) => ({ nodeId: n.id, ...n.data })),
+      inputSnapshot: initial.inputSnapshot,
+      revisions: revisionsList.map((r) => ({
+        id: r.id,
+        assetId: r.assetId,
+        files: r.files.map((f) => ({
+          name: f.name,
+          relativePath: f.relativePath,
+          fileRef: path.join(projectMeta.root, f.relativePath),
+          sha256: f.sha256,
+          mime: f.mime,
+          sizeBytes: f.sizeBytes,
         })),
-      runs: s.runs.filter((r) =>
-        nodes.some((n) => n.data.instanceId === r.instanceId),
-      ),
+      })),
+      runs: initial.runs,
     };
   }
   runInputs(projectId: string, run: WorkflowRun) {
-    const s = this.snapshot(projectId);
     const next = run.steps.find((step) => step.status.startsWith("awaiting_"));
-    const filesFor = (ids: string[]) =>
-      s.assets.flatMap((asset) =>
-        asset.revisions
-          .filter((r) => ids.includes(r.id))
-          .flatMap((r) =>
-            r.files.map((f, fileIndex) => ({
-              ...f,
-              assetId: asset.id,
-              assetName: asset.name,
-              revisionId: r.id,
-              version: r.number,
-              fileIndex,
-              fileRef: path.join(s.project.root, f.relativePath),
-            })),
-          ),
-      );
-    return {
-      projectRoot: s.project.root,
-      prompt: run.inputSnapshot?.prompt || "",
-      notes: run.inputSnapshot?.items.filter((i) => i.type === "note") || [],
-      referenceFiles: filesFor(run.inputRevisionIds),
-      stepInputFiles: filesFor(next?.inputRevisionIds || []),
-    };
+    const neededRevIds = [
+      ...new Set([
+        ...(run.inputRevisionIds || []),
+        ...(next?.inputRevisionIds || []),
+      ]),
+    ];
+    return this.inProjectRead(projectId, (db, p) => {
+      db.exec("BEGIN");
+      try {
+        let orderedAssets: Asset[] = [];
+        if (neededRevIds.length > 0) {
+          const placeholders = neededRevIds.map(() => "?").join(",");
+          const revRows = db
+            .prepare(`SELECT data FROM revisions WHERE id IN (${placeholders})`)
+            .all(...neededRevIds) as Array<{ data: string }>;
+          const revs = revRows.map((r) => JSON.parse(r.data) as AssetRevision);
+          const assetIds = [...new Set(revs.map((r) => r.assetId))];
+          if (assetIds.length > 0) {
+            const aPlaceholders = assetIds.map(() => "?").join(",");
+            const assets = (
+              db
+                .prepare(
+                  `SELECT data FROM assets WHERE id IN (${aPlaceholders}) ORDER BY rowid`,
+                )
+                .all(...assetIds) as Array<{ data: string }>
+            ).map((r) => JSON.parse(r.data) as Asset);
+            const byAsset = new Map<string, AssetRevision[]>();
+            for (const rev of revs) {
+              const bucket = byAsset.get(rev.assetId) || [];
+              bucket.push(rev);
+              byAsset.set(rev.assetId, bucket);
+            }
+            orderedAssets = assets.map((a) => ({
+              ...a,
+              revisions: (byAsset.get(a.id) || []).sort(
+                (x, y) => y.number - x.number,
+              ),
+            }));
+          }
+        }
+        db.exec("COMMIT");
+        const filesFor = (ids: string[]) =>
+          orderedAssets.flatMap((asset) =>
+            asset.revisions
+              .filter((r) => ids.includes(r.id))
+              .flatMap((r) =>
+                r.files.map((f, fileIndex) => ({
+                  ...f,
+                  assetId: asset.id,
+                  assetName: asset.name,
+                  revisionId: r.id,
+                  version: r.number,
+                  fileIndex,
+                  fileRef: path.join(p.root, f.relativePath),
+                })),
+              ),
+          );
+        return {
+          projectRoot: p.root,
+          prompt: run.inputSnapshot?.prompt || "",
+          notes:
+            run.inputSnapshot?.items.filter((i) => i.type === "note") || [],
+          referenceFiles: filesFor(run.inputRevisionIds),
+          stepInputFiles: filesFor(next?.inputRevisionIds || []),
+        };
+      } catch (e) {
+        db.exec("ROLLBACK");
+        throw e;
+      }
+    });
   }
 }

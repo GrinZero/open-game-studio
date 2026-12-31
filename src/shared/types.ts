@@ -3,6 +3,7 @@ import type {
   CharacterTemplateId,
   CharacterWorkflowState,
 } from "./character-dag.js";
+import type { ProjectSyncCursor } from "./snapshot-sync.js";
 export type Engine = "godot" | "unity" | "unreal" | "other";
 export interface ProjectCover {
   revisionId: string;
@@ -201,6 +202,7 @@ export interface ProjectSnapshot {
   runs: WorkflowRun[];
   reviews: ReviewDecision[];
   exports: ExportBundle[];
+  sync?: ProjectSyncCursor;
 }
 export const phaseLabels = [
   "角色目标",
