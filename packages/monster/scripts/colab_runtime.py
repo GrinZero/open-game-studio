@@ -206,6 +206,14 @@ def _inspect_worker_runtime(drive_root: Path) -> dict[str, Any]:
         info["worker_capabilities"] = dict(getattr(live_server, "WORKER_CAPABILITIES", {}) or {})
         info["idle_timeout_sec"] = int(getattr(guard, "idle_timeout_sec", info["idle_timeout_sec"]))
         info["online"] = not bool(getattr(guard, "stopped", False))
+        sched = getattr(live_server, "SCHEDULER", None)
+        if sched is not None and hasattr(sched, "queue_state"):
+            try:
+                qs = sched.queue_state()
+                info["queue_depth"] = qs.get("queue_depth")
+                info["max_queue_size"] = qs.get("max_queue_size")
+            except Exception:
+                pass
         return info
 
     reg_path = drive_root / "runtime" / "endpoint_registry.json"
@@ -456,6 +464,14 @@ def render_progress_html(
         meta_pills.append(f'<span class="meta-pill"><strong>任务 ID：</strong><code>{html.escape(jid_val)}</code></span>')
     if jtype_val:
         meta_pills.append(f'<span class="meta-pill"><strong>类型：</strong>{html.escape(jtype_val)}</span>')
+    q_pos = data.get("queue_position")
+    q_depth = data.get("queue_depth")
+    q_max = data.get("max_queue_size")
+    if status == "queued" and q_pos is not None:
+        q_txt = f"第 {q_pos} 位"
+        if q_depth is not None and q_max is not None:
+            q_txt += f"（队列 {q_depth}/{q_max}）"
+        meta_pills.append(f'<span class="meta-pill"><strong>排队位置：</strong>{html.escape(q_txt)}</span>')
     meta_pills.append(f'<span class="meta-pill"><strong>阶段：</strong><code>{html.escape(stage)}</code></span>')
     meta_pills.append(f'<span class="meta-pill worker-pill">{html.escape(worker_pill_text)} · {html.escape(idle_policy_text)}</span>')
     meta_strip_html = f'<div class="meta-strip">{"".join(meta_pills)}</div>'

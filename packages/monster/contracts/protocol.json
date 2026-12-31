@@ -57,5 +57,12 @@
       "animations_bundle_zip"
     ]
   },
-  "orientation_contract": "monster-reviewed-orientation-v1"
+  "orientation_contract": "monster-reviewed-orientation-v1",
+  "optional_capabilities": {
+    "bounded_job_queue": "Single-scheduler bounded queue with strict GPU concurrency 1 and explicit queue_full (429) rejection",
+    "queue_position_reporting": "Exposes live 1-based queue_position and queue_state on submit, poll, heartbeat, and progress responses",
+    "idempotency_fingerprint_check": "Persists canonical normalized_params, payload_digest, and input_fingerprint; rejects same composite key with different inputs as 409 conflict",
+    "incremental_jobs_index": "Appends incremental jobs_index.jsonl deltas with threshold/periodic compaction to jobs_index.json without scanning historical job directories",
+    "active_jobs_index": "Maintains an independent active_jobs index so heartbeat reports all active jobs without full sorting or top-5 truncation"
+  }
 }

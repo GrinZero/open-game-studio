@@ -7,6 +7,7 @@ and a single-instance background-refreshing timestamped GPU telemetry sampler.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -18,6 +19,28 @@ from typing import Any, Iterable
 from zoneinfo import ZoneInfo
 
 PROGRESS_SCHEMA_VERSION = 2
+PROTOCOL_VERSION = 1
+JOB_TASK_VERSION = "monster-job-v2"
+
+TRANSIENT_PAYLOAD_KEYS = frozenset({
+    "idempotency_key",
+    "request_id",
+    "client_intent_id",
+    "trace_id",
+    "submitted_at",
+    "client_timestamp",
+})
+SENSITIVE_KEY_MARKERS = (
+    "token",
+    "password",
+    "passwd",
+    "secret",
+    "authorization",
+    "cookie",
+    "credential",
+    "api_key",
+    "apikey",
+)
 
 TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
 ACTIVE_STATUSES = frozenset({"queued", "running", "cancelling"})
@@ -325,7 +348,20 @@ def validate_job_record(
     if payload_raw is not None and not isinstance(payload_raw, dict):
         errors.append(f"invalid_field:payload:expected_dict_got_{type(payload_raw).__name__}")
 
-    for str_field in ("stage", "stage_display", "detail", "eta_str", "worker_boot_id"):
+    norm_params_raw = rec.get("normalized_params")
+    if norm_params_raw is not None and not isinstance(norm_params_raw, dict):
+        errors.append(f"invalid_field:normalized_params:expected_dict_got_{type(norm_params_raw).__name__}")
+
+    for str_field in (
+        "stage",
+        "stage_display",
+        "detail",
+        "eta_str",
+        "worker_boot_id",
+        "input_fingerprint",
+        "payload_digest",
+        "task_version",
+    ):
         sv = rec.get(str_field)
         if sv is not None and not isinstance(sv, str):
             errors.append(f"invalid_field:{str_field}:expected_str_got_{type(sv).__name__}")
@@ -1392,6 +1428,13 @@ def resolve_progress_snapshot(
         "cancel_note": task_data.get("cancel_note"),
         "started_at": task_data.get("started_at"),
         "finished_at": task_data.get("finished_at"),
+        "queue_position": task_data.get("queue_position"),
+        "queue_depth": task_data.get("queue_depth") if task_data.get("queue_depth") is not None else winfo.get("queue_depth"),
+        "max_queue_size": task_data.get("max_queue_size") if task_data.get("max_queue_size") is not None else winfo.get("max_queue_size"),
+        "input_fingerprint": task_data.get("input_fingerprint"),
+        "payload_digest": task_data.get("payload_digest"),
+        "protocol_version": task_data.get("protocol_version") or PROTOCOL_VERSION,
+        "task_version": task_data.get("task_version"),
         "gpu": gpu,
         "telemetry_age_sec": gpu.get("telemetry_age_sec"),
         "sync_lag_sec": sync_lag_sec,
@@ -1407,3 +1450,184 @@ def resolve_progress_snapshot(
         "warnings": warns,
         "diagnostics": diags,
     }
+
+
+def _is_sensitive_key(key: str) -> bool:
+    low = str(key or "").strip().lower()
+    return any(marker in low for marker in SENSITIVE_KEY_MARKERS)
+
+
+def sanitize_for_summary(value: Any, *, max_str: int = 512, depth: int = 0) -> Any:
+    """Recursively produces a deterministic, credential-free, JSON-serializable summary."""
+    if depth > 8:
+        return "<max_depth>"
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return value if len(value) <= max_str else (value[:max_str] + f"...[len={len(value)}]")
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, dict):
+        cleaned: dict[str, Any] = {}
+        for k in sorted(value.keys(), key=lambda item: str(item)):
+            ks = str(k)
+            if _is_sensitive_key(ks):
+                cleaned[ks] = "<redacted>"
+            else:
+                cleaned[ks] = sanitize_for_summary(value[k], max_str=max_str, depth=depth + 1)
+        return cleaned
+    if isinstance(value, (list, tuple)):
+        return [sanitize_for_summary(v, max_str=max_str, depth=depth + 1) for v in value]
+    if isinstance(value, (set, frozenset)):
+        items = [sanitize_for_summary(v, max_str=max_str, depth=depth + 1) for v in value]
+        return sorted(items, key=lambda x: json.dumps(x, sort_keys=True, ensure_ascii=False))
+    return str(value)[:max_str]
+
+
+def normalize_job_payload(
+    job_type: str,
+    monster_id: str,
+    payload: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Canonicalizes semantic job parameters while stripping transient request/idempotency metadata (A5/A6)."""
+    norm_type = str(job_type or "").strip()
+    raw = dict(payload or {})
+    semantic: dict[str, Any] = {}
+    for k, v in raw.items():
+        ks = str(k).strip()
+        if not ks or ks in TRANSIENT_PAYLOAD_KEYS:
+            continue
+        if _is_sensitive_key(ks):
+            continue
+        if v is None:
+            continue
+        semantic[ks] = v
+
+    # Apply canonical type coercion for well-known job parameters without fabricating absent optional keys.
+    if norm_type == "rig_candidates":
+        if "run_auto_audit" in semantic:
+            semantic["run_auto_audit"] = bool(semantic["run_auto_audit"])
+        if "input_glb_file" in semantic:
+            semantic["input_glb_file"] = str(semantic["input_glb_file"]).strip()
+    elif norm_type == "train_monster_probe":
+        if "num_samples" in semantic:
+            semantic["num_samples"] = _safe_int(semantic["num_samples"], 5000)
+        if "epochs" in semantic:
+            semantic["epochs"] = _safe_int(semantic["epochs"], 15)
+        if "auto_shutdown_after" in semantic:
+            semantic["auto_shutdown_after"] = bool(semantic["auto_shutdown_after"])
+        if "custom_blend_file" in semantic:
+            semantic["custom_blend_file"] = str(semantic["custom_blend_file"]).strip()
+    elif norm_type == "reexam_only":
+        if "rerender_exam" in semantic:
+            semantic["rerender_exam"] = bool(semantic["rerender_exam"])
+        if "auto_shutdown_after" in semantic:
+            semantic["auto_shutdown_after"] = bool(semantic["auto_shutdown_after"])
+    elif norm_type == "generate_actions_batch":
+        if "actions_csv" in semantic:
+            parts = [p.strip() for p in str(semantic["actions_csv"]).split(",") if p.strip()]
+            semantic["actions_csv"] = ",".join(parts)
+        if "bake_glb_on_cloud" in semantic:
+            semantic["bake_glb_on_cloud"] = bool(semantic["bake_glb_on_cloud"])
+        if "auto_shutdown_after" in semantic:
+            semantic["auto_shutdown_after"] = bool(semantic["auto_shutdown_after"])
+
+    return sanitize_for_summary(semantic)
+
+
+def compute_job_fingerprint(
+    job_type: str,
+    monster_id: str,
+    payload: dict[str, Any] | None,
+    *,
+    protocol_version: int = PROTOCOL_VERSION,
+    task_version: str = JOB_TASK_VERSION,
+    explicit_input_fingerprint: str | None = None,
+) -> dict[str, Any]:
+    """Computes deterministic normalized params, payload digest, and input_fingerprint (A5/A6)."""
+    norm_type = str(job_type or "").strip()
+    norm_mid = str(monster_id or "").strip()
+    norm_params = normalize_job_payload(norm_type, norm_mid, payload)
+    canonical_payload_json = json.dumps(
+        {
+            "job_type": norm_type,
+            "monster_id": norm_mid,
+            "params": norm_params,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    payload_digest = "sha256:" + hashlib.sha256(canonical_payload_json.encode("utf-8")).hexdigest()
+
+    explicit_fp = str(
+        explicit_input_fingerprint
+        or (payload.get("input_fingerprint") if isinstance(payload, dict) else "")
+        or ""
+    ).strip()
+    fp_envelope = json.dumps(
+        {
+            "protocol_version": int(protocol_version),
+            "task_version": str(task_version),
+            "job_type": norm_type,
+            "monster_id": norm_mid,
+            "payload_digest": payload_digest,
+            "explicit_input_fingerprint": explicit_fp or None,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    input_fingerprint = "sha256:" + hashlib.sha256(fp_envelope.encode("utf-8")).hexdigest()
+    return {
+        "normalized_params": norm_params,
+        "payload_digest": payload_digest,
+        "input_fingerprint": input_fingerprint,
+        "protocol_version": int(protocol_version),
+        "task_version": str(task_version),
+    }
+
+
+def check_idempotency_fingerprint_match(
+    existing_rec: dict[str, Any],
+    requested_fp: dict[str, Any],
+) -> tuple[bool, str | None]:
+    """Verifies whether a duplicate idempotency submission carries identical normalized parameters & fingerprint."""
+    ex_fp = str(existing_rec.get("input_fingerprint") or "").strip()
+    ex_digest = str(existing_rec.get("payload_digest") or "").strip()
+    req_fp = str(requested_fp.get("input_fingerprint") or "").strip()
+    req_digest = str(requested_fp.get("payload_digest") or "").strip()
+
+    if ex_fp:
+        if ex_fp != req_fp:
+            return False, "input_fingerprint_mismatch"
+        if ex_digest and req_digest and ex_digest != req_digest:
+            return False, "payload_digest_mismatch"
+        ex_proto = existing_rec.get("protocol_version")
+        req_proto = requested_fp.get("protocol_version")
+        if ex_proto is not None and req_proto is not None and int(ex_proto) != int(req_proto):
+            return False, "protocol_version_mismatch"
+        ex_tv = str(existing_rec.get("task_version") or "").strip()
+        req_tv = str(requested_fp.get("task_version") or "").strip()
+        if ex_tv and req_tv and ex_tv != req_tv:
+            return False, "task_version_mismatch"
+        return True, None
+
+    if isinstance(existing_rec.get("payload"), dict):
+        derived = compute_job_fingerprint(
+            str(existing_rec.get("job_type") or ""),
+            str(existing_rec.get("monster_id") or ""),
+            existing_rec["payload"],
+            protocol_version=_safe_int(existing_rec.get("protocol_version"), PROTOCOL_VERSION),
+            task_version=str(existing_rec.get("task_version") or JOB_TASK_VERSION),
+        )
+        if derived["input_fingerprint"] != req_fp or derived["payload_digest"] != req_digest:
+            return False, "derived_payload_fingerprint_mismatch"
+        return True, None
+
+    # Truly legacy pre-A5 record missing both input_fingerprint and payload:
+    # allow backward-compatible dedupe ONLY when requested semantic params are empty.
+    req_params = requested_fp.get("normalized_params")
+    if isinstance(req_params, dict) and not req_params:
+        return True, "legacy_record_without_fingerprint"
+    return False, "legacy_record_missing_fingerprint"
