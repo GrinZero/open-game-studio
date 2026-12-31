@@ -55,10 +55,20 @@ export interface CharacterAgentLease {
   agentName: string;
   attemptId?: string;
   leaseGeneration?: number;
+  claimedInputStamp?: string;
   claimedAt: string;
   expiresAt: string;
   progress: number;
   message: string;
+}
+
+export interface CharacterQuarantinedAttempt {
+  attemptId?: string;
+  leaseGeneration?: number;
+  pid?: number;
+  workDir: string;
+  reason: string;
+  quarantinedAt: string;
 }
 
 export interface CharacterDagNode {
@@ -81,6 +91,7 @@ export interface CharacterDagNode {
   lease?: CharacterAgentLease;
   leaseGeneration?: number;
   lastAttemptId?: string;
+  quarantinedAttempt?: CharacterQuarantinedAttempt;
   metrics?: Record<string, string | number | boolean>;
   updatedAt: string;
 }

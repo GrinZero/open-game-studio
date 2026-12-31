@@ -217,6 +217,16 @@ function saveRun(
   );
 }
 
+function isPidAlive(pid: number | undefined): boolean {
+  if (!pid || !Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: any) {
+    return err?.code === "EPERM";
+  }
+}
+
 function validateNodeLeaseOrThrow(
   node: CharacterDagNode,
   opts: {
@@ -226,25 +236,39 @@ function validateNodeLeaseOrThrow(
     action: "progress" | "fail" | "submit";
   },
 ) {
+  const nowMs = Date.now();
+  const lease = node.lease;
   const hasExplicitAttempt =
     opts.attemptId !== undefined || opts.leaseGeneration !== undefined;
+
+  const assertLeaseNotExpired = (activeLease: NonNullable<CharacterDagNode["lease"]>) => {
+    const expiresAtMs = Date.parse(activeLease.expiresAt);
+    if (!Number.isFinite(expiresAtMs) || nowMs >= expiresAtMs) {
+      throw new StudioError(
+        409,
+        `节点 ${node.key} 租约已自然过期（expiresAt=${activeLease.expiresAt}），拒绝迟到 ${opts.action}`,
+      );
+    }
+  };
+
   if (hasExplicitAttempt) {
-    if (node.status !== "running" || !node.lease) {
+    if (node.status !== "running" || !lease) {
       throw new StudioError(
         409,
         `节点 ${node.key} 已不在有效租约执行状态（当前 status=${node.status}），拒绝迟到 ${opts.action}`,
       );
     }
+    assertLeaseNotExpired(lease);
     if (
       opts.attemptId !== undefined &&
-      node.lease.attemptId !== opts.attemptId
+      lease.attemptId !== opts.attemptId
     ) {
       throw new StudioError(
         409,
-        `租约尝试不匹配（node=${node.key}，当前 attempt=${node.lease.attemptId || "none"}，请求=${opts.attemptId}），拒绝迟到 ${opts.action}`,
+        `租约尝试不匹配（node=${node.key}，当前 attempt=${lease.attemptId || "none"}，请求=${opts.attemptId}），拒绝迟到 ${opts.action}`,
       );
     }
-    const currentGen = node.lease.leaseGeneration ?? node.leaseGeneration;
+    const currentGen = lease.leaseGeneration ?? node.leaseGeneration;
     if (
       opts.leaseGeneration !== undefined &&
       currentGen !== opts.leaseGeneration
@@ -254,47 +278,45 @@ function validateNodeLeaseOrThrow(
         `租约代次已过期（node=${node.key}，当前代次=${currentGen ?? "none"}，请求=${opts.leaseGeneration}），拒绝迟到 ${opts.action}`,
       );
     }
-    if (opts.agentId && node.lease.agentId !== opts.agentId) {
+    if (opts.agentId && lease.agentId !== opts.agentId) {
       throw new StudioError(
         409,
-        `租约归属不匹配（node=${node.key}，持有者=${node.lease.agentId}，请求=${opts.agentId}）`,
+        `租约归属不匹配（node=${node.key}，持有者=${lease.agentId}，请求=${opts.agentId}）`,
       );
     }
     return;
   }
 
-  // Legacy compatibility path when caller omits attemptId / leaseGeneration
-  const activeOtherOwner = Boolean(
-    opts.agentId &&
-      node.lease &&
-      node.lease.agentId !== opts.agentId &&
-      Date.parse(node.lease.expiresAt) > Date.now(),
-  );
-  if (opts.action === "progress") {
-    if (node.status !== "running") {
+  // Strict separation: a token-bearing lease MUST NEVER accept tokenless mutations.
+  if (lease && (lease.attemptId !== undefined || lease.leaseGeneration !== undefined)) {
+    throw new StudioError(
+      409,
+      `节点 ${node.key} 持有带令牌租约（attempt=${lease.attemptId || "unknown"}，代次=${lease.leaseGeneration ?? "unknown"}），拒绝无令牌 ${opts.action} 请求`,
+    );
+  }
+
+  // Legacy compatibility ONLY for genuinely tokenless legacy leases (pre-A1) or unclaimed direct submits.
+  if (lease) {
+    assertLeaseNotExpired(lease);
+    if (opts.agentId && lease.agentId !== opts.agentId) {
       throw new StudioError(
         409,
-        `节点 ${node.key} 未处于执行中（status=${node.status}），无法上报进度`,
+        `租约归属不匹配（node=${node.key}，持有者=${lease.agentId}，请求=${opts.agentId}）`,
       );
     }
-    if (activeOtherOwner) {
-      throw new StudioError(409, "租约归属不匹配，无法上报进度");
+  }
+  if (opts.action === "progress") {
+    if (node.status !== "running" || !lease) {
+      throw new StudioError(
+        409,
+        `节点 ${node.key} 未处于有效租约执行中（status=${node.status}），无法上报进度`,
+      );
     }
   } else if (opts.action === "fail") {
     if (node.status === "succeeded") {
       throw new StudioError(
         409,
         `节点 ${node.key} 已完成，拒绝迟到失败覆盖`,
-      );
-    }
-    if (activeOtherOwner) {
-      throw new StudioError(409, "租约归属不匹配，无法覆盖其他 Agent 的执行");
-    }
-  } else if (opts.action === "submit") {
-    if (node.status === "running" && activeOtherOwner) {
-      throw new StudioError(
-        409,
-        `租约归属不匹配（node=${node.key}，持有者=${node.lease?.agentId}），无法提交`,
       );
     }
   }
@@ -557,6 +579,8 @@ export interface LocalMonsterRuntimeInfo {
   monsterPythonSource?: string;
   blenderPython?: string;
   blenderPythonSource?: string;
+  blenderVersion?: string;
+  pythonVersion?: string;
   searched: {
     sopScript: string[];
     monsterPython: string[];
@@ -575,19 +599,72 @@ function isExecutableFile(candidate: string | undefined): candidate is string {
   }
 }
 
-function isVerifiedBlenderPythonEnv(pythonBin: string): boolean {
-  if (!isExecutableFile(pythonBin)) return false;
-  // Pure read-only verification: check standard venv/lib layout without spawning or creating venvs.
-  const envRoot = path.dirname(path.dirname(pythonBin));
-  const libDir = path.join(envRoot, "lib");
-  if (!existsSync(libDir)) return true; // Explicit custom python binary outside venv layout
+interface VerifiedBlenderProbe {
+  ok: boolean;
+  pythonVersion?: string;
+  bpyVersion?: string;
+  reason?: string;
+}
+const blenderProbeCache = new Map<string, VerifiedBlenderProbe>();
+
+function verifyBlenderPythonExecutable(pythonBin: string): VerifiedBlenderProbe {
+  if (!isExecutableFile(pythonBin)) {
+    return { ok: false, reason: `文件不存在或不可执行：${pythonBin}` };
+  }
+  let cacheKey: string;
   try {
-    for (const entry of readdirSync(libDir)) {
-      const sitePkg = path.join(libDir, entry, "site-packages");
-      if (existsSync(path.join(sitePkg, "bpy"))) return true;
+    const st = statSync(pythonBin);
+    cacheKey = `${realpathSync(pythonBin)}:${st.mtimeMs}:${st.size}`;
+  } catch {
+    return { ok: false, reason: `无法读取文件信息：${pythonBin}` };
+  }
+  const cached = blenderProbeCache.get(cacheKey);
+  if (cached) return cached;
+
+  try {
+    const out = execFileSync(
+      pythonBin,
+      [
+        "-c",
+        "import json, sys, bpy; print(json.dumps({'python': sys.version.split()[0], 'bpy': str(getattr(getattr(bpy, 'app', None), 'version_string', '') or '')}))",
+      ],
+      {
+        encoding: "utf8",
+        timeout: 5000,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
+      },
+    ).trim();
+    const lastLine = out.split(/\r?\n/).filter(Boolean).at(-1) || "";
+    const parsed = JSON.parse(lastLine) as { python?: unknown; bpy?: unknown };
+    if (
+      typeof parsed.python === "string" &&
+      parsed.python.length > 0 &&
+      typeof parsed.bpy === "string" &&
+      parsed.bpy.length > 0
+    ) {
+      const result: VerifiedBlenderProbe = {
+        ok: true,
+        pythonVersion: parsed.python,
+        bpyVersion: parsed.bpy,
+      };
+      blenderProbeCache.set(cacheKey, result);
+      return result;
     }
-  } catch {}
-  return existsSync(path.join(envRoot, "pyvenv.cfg"));
+    const result: VerifiedBlenderProbe = {
+      ok: false,
+      reason: `未检测到有效的 Python/bpy 版本输出：${pythonBin}`,
+    };
+    blenderProbeCache.set(cacheKey, result);
+    return result;
+  } catch (error) {
+    const result: VerifiedBlenderProbe = {
+      ok: false,
+      reason: `无法在该解释器导入 bpy（${error instanceof Error ? error.message : String(error)}）`,
+    };
+    blenderProbeCache.set(cacheKey, result);
+    return result;
+  }
 }
 
 export function inspectLocalMonsterRuntime(options?: {
@@ -599,10 +676,16 @@ export function inspectLocalMonsterRuntime(options?: {
   const moduleDir = path.dirname(fileURLToPath(import.meta.url));
   const repoRoot = options?.repoRoot ?? path.resolve(moduleDir, "../..");
 
-  // D1 order: 1) explicit config -> 2) current package env -> 3) verified registered runtime.
-  // Never implicitly cross-checkout or auto-create venvs during lookup.
+  // D1 order: 1) explicit config (invalid path fails loudly!) -> 2) current package env -> 3) verified registered runtime.
+  // Pure read-only: never implicitly cross-checkout or auto-create venvs during lookup.
   const sopEntries: Array<{ path: string; source: string }> = [];
   if (env.MONSTER_SOP_SCRIPT) {
+    if (!existsSync(env.MONSTER_SOP_SCRIPT)) {
+      throw new StudioError(
+        400,
+        `显式配置的 MONSTER_SOP_SCRIPT 不存在：${env.MONSTER_SOP_SCRIPT}`,
+      );
+    }
     sopEntries.push({
       path: env.MONSTER_SOP_SCRIPT,
       source: "env:MONSTER_SOP_SCRIPT",
@@ -620,6 +703,12 @@ export function inspectLocalMonsterRuntime(options?: {
 
   const pyEntries: Array<{ path: string; source: string }> = [];
   if (env.MONSTER_PYTHON) {
+    if (!isExecutableFile(env.MONSTER_PYTHON)) {
+      throw new StudioError(
+        400,
+        `显式配置的 MONSTER_PYTHON 不存在或不可执行：${env.MONSTER_PYTHON}`,
+      );
+    }
     pyEntries.push({ path: env.MONSTER_PYTHON, source: "env:MONSTER_PYTHON" });
   }
   pyEntries.push(
@@ -634,17 +723,51 @@ export function inspectLocalMonsterRuntime(options?: {
   );
   const chosenPy = pyEntries.find((entry) => isExecutableFile(entry.path));
 
-  const bpEntries: Array<{ path: string; source: string; verified?: boolean }> = [];
-  if (env.MONSTER_BLENDER_PYTHON) {
-    bpEntries.push({
-      path: env.MONSTER_BLENDER_PYTHON,
-      source: "env:MONSTER_BLENDER_PYTHON",
-    });
+  // Align explicit Blender Python env vars with packages/monster/worker/blender_runtime.py (MONSTER_BPY_PYTHON / MONSTER_BPY_ROOT).
+  const explicitBpVars: Array<[string, string | undefined]> = [
+    ["MONSTER_BPY_PYTHON", env.MONSTER_BPY_PYTHON],
+    ["MONSTER_BLENDER_PYTHON", env.MONSTER_BLENDER_PYTHON],
+    ["BLENDER_PYTHON", env.BLENDER_PYTHON],
+  ];
+  const bpEntries: Array<{ path: string; source: string; explicit?: boolean }> = [];
+  for (const [varName, value] of explicitBpVars) {
+    if (value !== undefined && value !== "") {
+      const probe = verifyBlenderPythonExecutable(value);
+      if (!probe.ok) {
+        throw new StudioError(
+          400,
+          `显式配置的 ${varName} 无效（${value}）：${probe.reason}`,
+        );
+      }
+      bpEntries.push({ path: value, source: `env:${varName}`, explicit: true });
+    }
   }
-  if (env.BLENDER_PYTHON) {
+  if (env.MONSTER_BPY_ROOT) {
+    const rootCandidates = [
+      path.join(env.MONSTER_BPY_ROOT, "venv", "bin", "python"),
+      path.join(env.MONSTER_BPY_ROOT, "venv", "Scripts", "python.exe"),
+      path.join(env.MONSTER_BPY_ROOT, "bin", "python"),
+    ];
+    let verifiedPath: string | undefined;
+    let lastReason = "未找到可用的 Blender Python";
+    for (const candidate of rootCandidates) {
+      const probe = verifyBlenderPythonExecutable(candidate);
+      if (probe.ok) {
+        verifiedPath = candidate;
+        break;
+      }
+      lastReason = probe.reason || lastReason;
+    }
+    if (!verifiedPath) {
+      throw new StudioError(
+        400,
+        `显式配置的 MONSTER_BPY_ROOT 无效（${env.MONSTER_BPY_ROOT}）：${lastReason}`,
+      );
+    }
     bpEntries.push({
-      path: env.BLENDER_PYTHON,
-      source: "env:BLENDER_PYTHON",
+      path: verifiedPath,
+      source: "env:MONSTER_BPY_ROOT",
+      explicit: true,
     });
   }
   bpEntries.push(
@@ -671,17 +794,22 @@ export function inspectLocalMonsterRuntime(options?: {
           bpEntries.push({
             path: path.join(localBase, name, "bin", "python"),
             source: `registered-runtime:${name}`,
-            verified: true,
           });
         }
       }
     } catch {}
   }
-  const chosenBp = bpEntries.find((entry) =>
-    entry.verified
-      ? isVerifiedBlenderPythonEnv(entry.path)
-      : isExecutableFile(entry.path),
-  );
+
+  let chosenBp: { path: string; source: string } | undefined;
+  let chosenProbe: VerifiedBlenderProbe | undefined;
+  for (const entry of bpEntries) {
+    const probe = verifyBlenderPythonExecutable(entry.path);
+    if (probe.ok) {
+      chosenBp = entry;
+      chosenProbe = probe;
+      break;
+    }
+  }
 
   return {
     sopScript: chosenSop.path,
@@ -690,6 +818,8 @@ export function inspectLocalMonsterRuntime(options?: {
     monsterPythonSource: chosenPy?.source,
     blenderPython: chosenBp?.path,
     blenderPythonSource: chosenBp?.source,
+    blenderVersion: chosenProbe?.bpyVersion,
+    pythonVersion: chosenProbe?.pythonVersion,
     searched: {
       sopScript: sopEntries.map((e) => e.path),
       monsterPython: pyEntries.map((e) => e.path),
@@ -1421,6 +1551,12 @@ export function claimDagNode(core: StudioCore, input: unknown): WorkflowRun {
   return core.inProjectTransaction(a.projectId, (db) => {
     const run = loadRunFromDb(db, a.runId);
     const prevRevision = run.revision;
+    if (run.status !== "active") {
+      throw new StudioError(
+        409,
+        `角色运行状态为 ${run.status}，非活跃运行禁止认领节点 ${a.nodeKey}`,
+      );
+    }
     if (a.expectedRevision !== undefined && run.revision !== a.expectedRevision) {
       throw new StudioError(
         409,
@@ -1436,6 +1572,13 @@ export function claimDagNode(core: StudioCore, input: unknown): WorkflowRun {
         `人工审核门禁关卡 ${a.nodeKey} 禁止认领，请通过 decide-gate 决策`,
       );
     }
+    if (node.quarantinedAttempt) {
+      const q = node.quarantinedAttempt;
+      throw new StudioError(
+        409,
+        `节点 ${a.nodeKey} 上次执行（attempt=${q.attemptId || "unknown"}，pid=${q.pid ?? "unknown"}）停止未确认，节点与目录 ${q.workDir} 已隔离，禁止重复认领`,
+      );
+    }
 
     const byKey = new Map((run.dag || []).map((n) => [n.key, n]));
     const unmetDeps = getUnmetDagDependencies(node, byKey).map((d) => d.key);
@@ -1449,12 +1592,13 @@ export function claimDagNode(core: StudioCore, input: unknown): WorkflowRun {
     if (
       node.status === "running" &&
       node.lease &&
-      node.lease.agentId !== a.agentId &&
       Date.parse(node.lease.expiresAt) > Date.now()
     ) {
       throw new StudioError(
         409,
-        `该节点已被 Agent ${node.lease.agentName} (${node.lease.agentId}) 认领，租约至 ${node.lease.expiresAt}`,
+        node.lease.agentId === a.agentId
+          ? `该节点已由同一 Agent ${node.lease.agentName} (${node.lease.agentId}) 持有活跃租约（attempt=${node.lease.attemptId || "legacy"}），禁止重复认领并开启新代次`
+          : `该节点已被 Agent ${node.lease.agentName} (${node.lease.agentId}) 认领，租约至 ${node.lease.expiresAt}`,
       );
     }
 
@@ -1471,6 +1615,7 @@ export function claimDagNode(core: StudioCore, input: unknown): WorkflowRun {
       agentName: a.agentName,
       attemptId,
       leaseGeneration: nextGeneration,
+      claimedInputStamp: node.inputStamp,
       claimedAt,
       expiresAt,
       progress: 10,
@@ -1501,9 +1646,16 @@ export function reportDagNodeProgress(
     })
     .parse(input);
 
-  // Heartbeat & progress are decoupled from main run.revision and portable state.json.
+  // Heartbeat & progress are decoupled from main run.revision and portable state.json,
+  // while bumping local liveSeq so SSE/MCP live-sync refreshes UI immediately.
   return core.inProjectHeartbeat(a.projectId, (db) => {
     const run = loadRunFromDb(db, a.runId);
+    if (run.status !== "active") {
+      throw new StudioError(
+        409,
+        `角色运行状态为 ${run.status}，非活跃运行拒绝上报节点进度`,
+      );
+    }
     const node = run.dag?.find((n) => n.key === a.nodeKey);
     if (!node) throw new StudioError(404, `DAG 节点不存在：${a.nodeKey}`);
     validateNodeLeaseOrThrow(node, {
@@ -1537,6 +1689,9 @@ export function reportDagNodeProgress(
       ...(hb.leaseGeneration !== undefined
         ? { leaseGeneration: hb.leaseGeneration }
         : {}),
+      ...(node.lease?.claimedInputStamp !== undefined
+        ? { claimedInputStamp: node.lease.claimedInputStamp }
+        : {}),
       claimedAt: hb.claimedAt,
       expiresAt: hb.expiresAt,
       progress: hb.progress,
@@ -1563,6 +1718,12 @@ export function failDagNode(core: StudioCore, input: unknown): WorkflowRun {
   return core.inProjectTransaction(a.projectId, (db) => {
     const run = loadRunFromDb(db, a.runId);
     const prevRevision = run.revision;
+    if (run.status !== "active") {
+      throw new StudioError(
+        409,
+        `角色运行状态为 ${run.status}，非活跃运行拒绝写入失败状态`,
+      );
+    }
     if (a.expectedRevision !== undefined && run.revision !== a.expectedRevision) {
       throw new StudioError(
         409,
@@ -1582,6 +1743,40 @@ export function failDagNode(core: StudioCore, input: unknown): WorkflowRun {
     if (a.attemptId) node.lastAttemptId = a.attemptId;
     delete node.lease;
     clearNodeHeartbeat(db, run.id, node.key);
+    node.updatedAt = now();
+    run.revision = prevRevision + 1;
+    return updateRunRowWithCas(db, run, prevRevision);
+  });
+}
+
+export function quarantineDagNode(
+  core: StudioCore,
+  input: {
+    projectId: string;
+    runId: string;
+    nodeKey: string;
+    agentId?: string;
+    attemptId?: string;
+    leaseGeneration?: number;
+    pid?: number;
+    workDir: string;
+    reason: string;
+  },
+): WorkflowRun {
+  return core.inProjectTransaction(input.projectId, (db) => {
+    const run = loadRunFromDb(db, input.runId);
+    const prevRevision = run.revision;
+    const node = run.dag?.find((n) => n.key === input.nodeKey);
+    if (!node) throw new StudioError(404, `DAG 节点不存在：${input.nodeKey}`);
+    node.quarantinedAttempt = {
+      attemptId: input.attemptId,
+      leaseGeneration: input.leaseGeneration,
+      pid: input.pid,
+      workDir: input.workDir,
+      reason: input.reason,
+      quarantinedAt: now(),
+    };
+    node.note = `已隔离（进程停止未确认）：${input.reason}`;
     node.updatedAt = now();
     run.revision = prevRevision + 1;
     return updateRunRowWithCas(db, run, prevRevision);
@@ -1613,8 +1808,14 @@ export function submitDagNodeOutput(
 
   const submittedRevs = [...a.revisionIds];
   if (a.fileRefs.length > 0) {
-    // Pre-validate lease & node before importing external fileRefs outside the runs write lock.
+    // Pre-validate run status, lease & node before importing external fileRefs outside the runs write lock.
     const preRun = getRunOrFail(core, a.projectId, a.runId);
+    if (preRun.status === "cancelled") {
+      throw new StudioError(
+        409,
+        `角色运行状态为 ${preRun.status}，禁止提交节点产物`,
+      );
+    }
     recomputeCharacterDag(preRun);
     const preNode = preRun.dag?.find((n) => n.key === a.nodeKey);
     if (!preNode) throw new StudioError(404, `DAG 节点不存在：${a.nodeKey}`);
@@ -1644,6 +1845,12 @@ export function submitDagNodeOutput(
   return core.inProjectTransaction(a.projectId, (db, project) => {
     const run = loadRunFromDb(db, a.runId);
     const prevRevision = run.revision;
+    if (run.status === "cancelled") {
+      throw new StudioError(
+        409,
+        `角色运行状态为 ${run.status}，禁止提交节点 ${a.nodeKey} 产物`,
+      );
+    }
     recomputeCharacterDag(run);
     const targetNode = run.dag?.find((n) => n.key === a.nodeKey);
     if (!targetNode) throw new StudioError(404, `DAG 节点不存在：${a.nodeKey}`);
@@ -1659,12 +1866,23 @@ export function submitDagNodeOutput(
       agentId: a.agentId,
       action: "submit",
     });
+    const byKeyPre = new Map((run.dag || []).map((n) => [n.key, n]));
+    const unmetDeps = getUnmetDagDependencies(targetNode, byKeyPre).map(
+      (d) => d.key,
+    );
     if (a.expectedRevision !== undefined && run.revision !== a.expectedRevision) {
+      const claimedStamp = targetNode.lease?.claimedInputStamp;
+      const inputsUnchanged =
+        claimedStamp !== undefined && targetNode.inputStamp === claimedStamp;
       const canMergeParallelSibling = Boolean(
-        a.attemptId &&
+        run.status === "active" &&
+          a.attemptId &&
           targetNode.parallelGroup &&
           targetNode.status === "running" &&
-          targetNode.lease?.attemptId === a.attemptId,
+          !targetNode.stale &&
+          targetNode.lease?.attemptId === a.attemptId &&
+          inputsUnchanged &&
+          unmetDeps.length === 0,
       );
       if (!canMergeParallelSibling) {
         throw new StudioError(
@@ -1674,17 +1892,11 @@ export function submitDagNodeOutput(
       }
     }
     const templateIdForSubmit = resolveWorkflowTemplateId(run);
-    if (templateIdForSubmit === "monster_vnext") {
-      const byKeyPre = new Map((run.dag || []).map((n) => [n.key, n]));
-      const unmet = getUnmetDagDependencies(targetNode, byKeyPre).map(
-        (d) => d.key,
+    if (templateIdForSubmit === "monster_vnext" && unmetDeps.length > 0) {
+      throw new StudioError(
+        409,
+        `Monster vNext 节点 ${a.nodeKey} 前置依赖未满足：${unmetDeps.join(", ")}`,
       );
-      if (unmet.length > 0) {
-        throw new StudioError(
-          409,
-          `Monster vNext 节点 ${a.nodeKey} 前置依赖未满足：${unmet.join(", ")}`,
-        );
-      }
     }
 
     const state = run.dagState!;
@@ -2320,6 +2532,13 @@ export function decideDagGate(core: StudioCore, input: unknown): WorkflowRun {
     .parse(input);
 
   const run = getRunOrFail(core, a.projectId, a.runId);
+  const initialRevision = a.expectedRevision ?? run.revision;
+  if (run.status === "cancelled") {
+    throw new StudioError(
+      409,
+      `角色运行状态为 ${run.status}，禁止审核门禁操作`,
+    );
+  }
   if (a.expectedRevision !== undefined && run.revision !== a.expectedRevision) {
     throw new StudioError(
       409,
@@ -2332,6 +2551,8 @@ export function decideDagGate(core: StudioCore, input: unknown): WorkflowRun {
   if (node.mode !== "review") {
     throw new StudioError(400, `节点 ${a.nodeKey} 不是审核门禁关卡`);
   }
+  const reviewedInputStamp = node.inputStamp;
+  const reviewedInputsJson = JSON.stringify(node.inputRevisionIds);
   if (a.decision === "request_changes" && !a.comment.trim()) {
     throw new StudioError(400, "打回返修必须填写具体修改意见");
   }
@@ -2438,8 +2659,35 @@ export function decideDagGate(core: StudioCore, input: unknown): WorkflowRun {
     }
   }
   recomputeCharacterDag(run);
-  run.revision++;
-  return saveRun(core, a.projectId, run, review);
+  run.revision = initialRevision + 1;
+  return core.inProjectTransaction(a.projectId, (db) => {
+    const fresh = loadRunFromDb(db, a.runId);
+    if (fresh.revision !== initialRevision) {
+      throw new StudioError(
+        409,
+        `版本冲突：审核期间角色运行已变更为版本 ${fresh.revision}（期望 ${initialRevision}），请刷新核对后重新审核`,
+      );
+    }
+    if (fresh.status === "cancelled") {
+      throw new StudioError(
+        409,
+        `角色运行状态已变为 ${fresh.status}，中止审核提交`,
+      );
+    }
+    recomputeCharacterDag(fresh);
+    const freshNode = fresh.dag?.find((n) => n.key === a.nodeKey);
+    if (
+      !freshNode ||
+      freshNode.inputStamp !== reviewedInputStamp ||
+      JSON.stringify(freshNode.inputRevisionIds) !== reviewedInputsJson
+    ) {
+      throw new StudioError(
+        409,
+        "审核门禁输入版本在确认期间发生变化，请刷新并重新核对候选产物",
+      );
+    }
+    return updateRunRowWithCas(db, run, initialRevision, review);
+  });
 }
 
 export function selectDagCandidate(
@@ -2555,6 +2803,7 @@ export function editCharacterViewSlot(
     .parse(input);
 
   const run = getRunOrFail(core, a.projectId, a.runId);
+  const initialRevision = a.expectedRevision ?? run.revision;
   if (a.expectedRevision !== undefined && run.revision !== a.expectedRevision)
     throw new StudioError(409, "角色已更新，请刷新后重新选择原画");
   const slotKey = a.slotKey as MultiviewSlotKey;
@@ -2604,97 +2853,123 @@ export function editCharacterViewSlot(
     relPath = rev?.files[0]?.relativePath;
   }
 
-  const freshRun = getRunOrFail(core, a.projectId, a.runId);
-  const targetSlot = freshRun.dagState!.views[slotKey];
-  targetSlot.revisionId = revId;
-  targetSlot.fileIndex = 0;
-  targetSlot.relativePath = relPath;
-  if (a.editPrompt) targetSlot.editPrompt = a.editPrompt;
-  targetSlot.updatedAt = now();
-
-  const parentNodeKey =
-    slot.group === "head"
-      ? "head_multiview"
-      : slot.group === "body"
-        ? "body_multiview"
-        : slot.group === "balance"
-          ? "balance_three_views"
-          : "source_illustration";
-  const dagNode = freshRun.dag?.find((n) => n.key === parentNodeKey);
-  if (slotKey === "original" && dagNode && revId) {
-    if (slot.revisionId === revId) return run;
-    const oldSourceId = slot.revisionId;
-    const replaceSource = (ids: string[]) => [
-      revId,
-      ...ids.filter((id) => id !== oldSourceId && id !== revId),
-    ];
-    freshRun.inputRevisionIds = replaceSource(freshRun.inputRevisionIds);
-    const sourceAsset = core
-      .snapshot(a.projectId)
-      .assets.find((asset) =>
-        asset.revisions.some((revision) => revision.id === revId),
-      )!;
-    const sourceRevision = sourceAsset.revisions.find(
+  let sourceAssetInfo:
+    | { asset: Asset; revision: AssetRevision }
+    | undefined;
+  if (slotKey === "original" && revId) {
+    const snap = core.snapshot(a.projectId);
+    const sourceAsset = snap.assets.find((asset) =>
+      asset.revisions.some((revision) => revision.id === revId),
+    );
+    const sourceRevision = sourceAsset?.revisions.find(
       (revision) => revision.id === revId,
-    )!;
-    if (freshRun.inputSnapshot) {
-      freshRun.inputSnapshot.revisionIds = replaceSource(
-        freshRun.inputSnapshot.revisionIds,
+    );
+    if (sourceAsset && sourceRevision) {
+      sourceAssetInfo = { asset: sourceAsset, revision: sourceRevision };
+    }
+  }
+
+  return core.inProjectTransaction(a.projectId, (db) => {
+    const freshRun = loadRunFromDb(db, a.runId);
+    if (freshRun.revision !== initialRevision) {
+      throw new StudioError(
+        409,
+        `版本冲突：角色运行已被并发更新（当前 ${freshRun.revision}，期望 ${initialRevision}），请刷新后重试`,
       );
-      freshRun.inputSnapshot.items = [
-        ...freshRun.inputSnapshot.items.filter(
-          (item) => !oldSourceId || item.revisionId !== oldSourceId,
-        ),
-        {
-          title: sourceAsset.name,
-          type: "asset",
-          role: "reference",
-          assetId: sourceAsset.id,
-          revisionId: revId,
-          version: sourceRevision.number,
-          kind: "image",
-          files: sourceRevision.files,
-        },
+    }
+    if (
+      slotKey === "original" &&
+      freshRun.dag?.some((node) => node.status === "running")
+    ) {
+      throw new StudioError(409, "请等待当前角色制作结束后再更换原画");
+    }
+    const targetSlot = freshRun.dagState!.views[slotKey];
+    const oldSourceId = targetSlot.revisionId;
+    if (slotKey === "original" && revId && oldSourceId === revId) {
+      return freshRun;
+    }
+    targetSlot.revisionId = revId;
+    targetSlot.fileIndex = 0;
+    targetSlot.relativePath = relPath;
+    if (a.editPrompt) targetSlot.editPrompt = a.editPrompt;
+    targetSlot.updatedAt = now();
+
+    const parentNodeKey =
+      slot.group === "head"
+        ? "head_multiview"
+        : slot.group === "body"
+          ? "body_multiview"
+          : slot.group === "balance"
+            ? "balance_three_views"
+            : "source_illustration";
+    const dagNode = freshRun.dag?.find((n) => n.key === parentNodeKey);
+    if (slotKey === "original" && dagNode && revId) {
+      const replaceSource = (ids: string[]) => [
+        revId!,
+        ...ids.filter((id) => id !== oldSourceId && id !== revId),
+      ];
+      freshRun.inputRevisionIds = replaceSource(freshRun.inputRevisionIds);
+      if (freshRun.inputSnapshot && sourceAssetInfo) {
+        freshRun.inputSnapshot.revisionIds = replaceSource(
+          freshRun.inputSnapshot.revisionIds,
+        );
+        freshRun.inputSnapshot.items = [
+          ...freshRun.inputSnapshot.items.filter(
+            (item) => !oldSourceId || item.revisionId !== oldSourceId,
+          ),
+          {
+            title: sourceAssetInfo.asset.name,
+            type: "asset",
+            role: "reference",
+            assetId: sourceAssetInfo.asset.id,
+            revisionId: revId,
+            version: sourceAssetInfo.revision.number,
+            kind: "image",
+            files: sourceAssetInfo.revision.files,
+          },
+        ];
+      }
+      const previousState = freshRun.dagState!;
+      freshRun.dagState = createInitialCharacterWorkflowState(
+        previousState.characterName,
+        previousState.stylePrompt,
+        revId,
+        relPath,
+      );
+      freshRun.dagState.vrmDelivery.meta = previousState.vrmDelivery.meta;
+      freshRun.dagState.placement.targetHeightMeters =
+        previousState.placement.targetHeightMeters;
+      freshRun.dagState.placement.showHorizontalGuides =
+        previousState.placement.showHorizontalGuides;
+      dagNode.inputRevisionIds = replaceSource(dagNode.inputRevisionIds);
+      dagNode.outputRevisionIds = replaceSource(dagNode.outputRevisionIds);
+      dagNode.status = "succeeded";
+      dagNode.stale = false;
+      dagNode.note = "已采用用户选择的角色原画";
+      delete dagNode.lease;
+      clearNodeHeartbeat(db, freshRun.id, dagNode.key);
+      // Keep immutable assets, but require all dependent work and gates to rerun.
+      for (const node of freshRun.dag || []) {
+        if (node === dagNode) continue;
+        node.stale =
+          node.outputRevisionIds.length > 0 || node.status === "succeeded";
+        node.status = "pending";
+        delete node.lease;
+        clearNodeHeartbeat(db, freshRun.id, node.key);
+      }
+      freshRun.status = "active";
+      recomputeCharacterDag(freshRun);
+      dagNode.completedInputStamp = dagNode.inputStamp;
+    } else if (dagNode && revId && !dagNode.outputRevisionIds.includes(revId)) {
+      dagNode.outputRevisionIds = [
+        revId,
+        ...dagNode.outputRevisionIds.slice(0, 7),
       ];
     }
-    const previousState = freshRun.dagState!;
-    freshRun.dagState = createInitialCharacterWorkflowState(
-      previousState.characterName,
-      previousState.stylePrompt,
-      revId,
-      relPath,
-    );
-    freshRun.dagState.vrmDelivery.meta = previousState.vrmDelivery.meta;
-    freshRun.dagState.placement.targetHeightMeters =
-      previousState.placement.targetHeightMeters;
-    freshRun.dagState.placement.showHorizontalGuides =
-      previousState.placement.showHorizontalGuides;
-    dagNode.inputRevisionIds = replaceSource(dagNode.inputRevisionIds);
-    dagNode.outputRevisionIds = replaceSource(dagNode.outputRevisionIds);
-    dagNode.status = "succeeded";
-    dagNode.stale = false;
-    dagNode.note = "已采用用户选择的角色原画";
-    delete dagNode.lease;
-    // Keep immutable assets, but require all dependent work and gates to rerun.
-    for (const node of freshRun.dag || []) {
-      if (node === dagNode) continue;
-      node.stale =
-        node.outputRevisionIds.length > 0 || node.status === "succeeded";
-      node.status = "pending";
-      delete node.lease;
-    }
-    freshRun.status = "active";
     recomputeCharacterDag(freshRun);
-    dagNode.completedInputStamp = dagNode.inputStamp;
-  } else if (dagNode && revId && !dagNode.outputRevisionIds.includes(revId)) {
-    dagNode.outputRevisionIds = [
-      revId,
-      ...dagNode.outputRevisionIds.slice(0, 7),
-    ];
-  }
-  recomputeCharacterDag(freshRun);
-  freshRun.revision++;
-  return saveRun(core, a.projectId, freshRun);
+    freshRun.revision = initialRevision + 1;
+    return updateRunRowWithCas(db, freshRun, initialRevision);
+  });
 }
 
 export function updateDagPlacement(
@@ -3067,6 +3342,7 @@ export function updateMonsterConfig(
 
 export interface LocalChildProcessResult {
   exitCode: number | null;
+  pid?: number;
   stderrTail: string;
   timedOut: boolean;
   stopConfirmed: boolean;
@@ -3088,6 +3364,7 @@ export async function runLocalChildProcess(options: {
     let settled = false;
     let stderr = "";
     let timedOutFlag = false;
+    let childPid: number | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let killGraceTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -3105,7 +3382,7 @@ export async function runLocalChildProcess(options: {
     const finish = (
       code: number | null,
       errMsg?: string,
-      stopConfirmed = true,
+      stopConfirmed = false,
     ) => {
       if (settled) return;
       settled = true;
@@ -3113,6 +3390,7 @@ export async function runLocalChildProcess(options: {
       dagWorkers.delete(options.workerKey);
       resolve({
         exitCode: code,
+        pid: childPid,
         stderrTail: stderr.slice(-2000),
         timedOut: timedOutFlag,
         stopConfirmed,
@@ -3127,22 +3405,30 @@ export async function runLocalChildProcess(options: {
         stdio: ["ignore", "ignore", "pipe"],
       });
     } catch (e) {
+      // Synchronous spawn failure guarantees no child process was started.
       finish(null, e instanceof Error ? e.message : String(e), true);
       return;
     }
 
+    childPid = child.pid;
     dagWorkers.set(options.workerKey, child);
     timer = setTimeout(() => {
       timer = undefined;
       timedOutFlag = true;
+      let killErrored = false;
       try {
-        child.kill("SIGKILL");
-      } catch {}
+        const sent = child.kill("SIGKILL");
+        if (sent === false) killErrored = true;
+      } catch (killErr: any) {
+        if (killErr?.code !== "ESRCH") {
+          killErrored = true;
+        }
+      }
       killGraceTimer = setTimeout(() => {
         killGraceTimer = undefined;
         finish(
           null,
-          `本地执行超时（>${options.timeoutMs}ms）且进程停止未确认（pid=${child.pid ?? "unknown"}）`,
+          `本地执行超时（>${options.timeoutMs}ms）且进程停止未确认（pid=${childPid ?? "unknown"}${killErrored ? ", kill失败" : ""}）`,
           false,
         );
       }, killGraceMs);
@@ -3152,7 +3438,14 @@ export async function runLocalChildProcess(options: {
       stderr = (stderr + chunk.toString("utf8")).slice(-4000);
     });
     child.once("error", (err) => {
-      finish(null, err.message, true);
+      // Only confirmed stopped on error if the process never started (pid === undefined).
+      if (childPid === undefined) {
+        finish(null, err.message, true);
+        return;
+      }
+      if (!timedOutFlag) {
+        finish(null, err.message, !isPidAlive(childPid));
+      }
     });
     child.once("close", (code) => {
       if (timedOutFlag) {
@@ -3184,15 +3477,6 @@ async function runLocalMonsterSkinAsync(
     );
   }
   const srcFile = core.assetFile(projectId, monster0.sourceModelRevisionId, 0).file;
-  const workDir = path.resolve(
-    core.snapshot(projectId).project.root,
-    "scratch",
-    "work",
-    runId,
-    "vnext",
-  );
-  mkdirSync(workDir, { recursive: true });
-  const outReportPath = path.join(workDir, "gate1_rig_report.json");
   const forwardRaw = monster0.topologySpec?.forwardAxis;
   const forwardAxis =
     forwardRaw === "+Y" || forwardRaw === "-Y" ? forwardRaw : "auto";
@@ -3211,6 +3495,18 @@ async function runLocalMonsterSkinAsync(
   const attemptId = claimedLease?.attemptId;
   const leaseGeneration = claimedLease?.leaseGeneration;
 
+  // Isolate working directory per attemptId so no two runs/retries collide on files.
+  const workDir = path.resolve(
+    core.snapshot(projectId).project.root,
+    "scratch",
+    "work",
+    runId,
+    "vnext",
+    attemptId || "attempt",
+  );
+  mkdirSync(workDir, { recursive: true });
+  const outReportPath = path.join(workDir, "gate1_rig_report.json");
+
   const args = [
     runtime.sopScript,
     "skin",
@@ -3226,13 +3522,31 @@ async function runLocalMonsterSkinAsync(
     "--in-process",
   ];
 
-  const { exitCode, stderrTail, timedOut, spawnErr } =
+  const { exitCode, pid, stderrTail, timedOut, stopConfirmed, spawnErr } =
     await runLocalChildProcess({
-      workerKey: `${runId}:${nodeKey}`,
+      workerKey: `${runId}:${nodeKey}:${attemptId || "legacy"}`,
       command: runtime.blenderPython!,
       args,
       timeoutMs,
     });
+
+  if (!stopConfirmed) {
+    const errMsg =
+      spawnErr ||
+      `本地执行超时且进程停止未确认（pid=${pid ?? "unknown"}），已隔离节点与目录 ${workDir}`;
+    quarantineDagNode(core, {
+      projectId,
+      runId,
+      nodeKey,
+      agentId: "local-monster-runner",
+      attemptId,
+      leaseGeneration,
+      pid,
+      workDir,
+      reason: errMsg,
+    });
+    throw new StudioError(500, errMsg);
+  }
 
   if (spawnErr || timedOut || (exitCode !== 0 && exitCode !== 2)) {
     const errMsg =
@@ -3404,10 +3718,20 @@ export function advanceCharacterDagNodeSync(core: StudioCore, input: unknown): W
       runId: z.string().min(1).max(100),
       nodeKey: z.string().min(1).max(100),
       executor: z.enum(["local", "codex"]).default("local"),
+      expectedRevision: z.number().int().optional(),
     })
     .parse(input);
 
   const run = getRunOrFail(core, a.projectId, a.runId);
+  if (run.status !== "active") {
+    throw new StudioError(409, `角色运行状态为 ${run.status}，无法推进节点`);
+  }
+  if (a.expectedRevision !== undefined && run.revision !== a.expectedRevision) {
+    throw new StudioError(
+      409,
+      `版本冲突：当前版本 ${run.revision}，请求版本 ${a.expectedRevision}`,
+    );
+  }
   const node = run.dag?.find((n) => n.key === a.nodeKey);
   if (!node) throw new StudioError(404, `DAG 节点不存在：${a.nodeKey}`);
 
@@ -3420,14 +3744,10 @@ export function advanceCharacterDagNodeSync(core: StudioCore, input: unknown): W
   }
 
   if (node.mode === "review") {
-    return decideDagGate(core, {
-      projectId: a.projectId,
-      runId: a.runId,
-      nodeKey: a.nodeKey,
-      decision: "accept",
-      comment: "工作台快捷审核通过",
-      actor: "user",
-    });
+    throw new StudioError(
+      409,
+      `节点 ${node.key}（${node.title}）为人工审核门禁关卡，禁止通过 advance_dag_node 自动批准；请通过显式审核决策（decide-gate）确认`,
+    );
   }
 
   if (a.executor === "codex" && generationCapabilities().available) {
@@ -3445,10 +3765,20 @@ export async function advanceDagNode(core: StudioCore, input: unknown): Promise<
       runId: z.string().min(1).max(100),
       nodeKey: z.string().min(1).max(100),
       executor: z.enum(["local", "codex"]).default("local"),
+      expectedRevision: z.number().int().optional(),
     })
     .parse(input);
 
   const run = getRunOrFail(core, a.projectId, a.runId);
+  if (run.status !== "active") {
+    throw new StudioError(409, `角色运行状态为 ${run.status}，无法推进节点`);
+  }
+  if (a.expectedRevision !== undefined && run.revision !== a.expectedRevision) {
+    throw new StudioError(
+      409,
+      `版本冲突：当前版本 ${run.revision}，请求版本 ${a.expectedRevision}`,
+    );
+  }
   const node = run.dag?.find((n) => n.key === a.nodeKey);
   if (!node) throw new StudioError(404, `DAG 节点不存在：${a.nodeKey}`);
 
@@ -3465,14 +3795,10 @@ export async function advanceDagNode(core: StudioCore, input: unknown): Promise<
     throw new StudioError(400, "请先选择或上传静态怪物 .glb 模型");
 
   if (node.mode === "review") {
-    return decideDagGate(core, {
-      projectId: a.projectId,
-      runId: a.runId,
-      nodeKey: a.nodeKey,
-      decision: "accept",
-      comment: "工作台快捷审核通过",
-      actor: "user",
-    });
+    throw new StudioError(
+      409,
+      `节点 ${node.key}（${node.title}）为人工审核门禁关卡，禁止通过 advance_dag_node 自动批准；请通过显式审核决策（decide-gate）确认`,
+    );
   }
 
   if (a.executor === "codex" && generationCapabilities().available) {
@@ -3856,6 +4182,10 @@ function dispatchDagNodeToCodex(
     agentName: "Codex Local Runner",
     leaseSeconds: 600,
   });
+  const lease = claimed.dag?.find((n) => n.key === node.key)?.lease;
+  const attemptId = lease?.attemptId;
+  const leaseGeneration = lease?.leaseGeneration;
+  const workerKey = `${run.id}:${node.key}:${attemptId || "legacy"}`;
   const snap = core.snapshot(projectId);
   const outDir = path.join(
     snap.project.root,
@@ -3863,6 +4193,7 @@ function dispatchDagNodeToCodex(
     "character-dag",
     run.id,
     node.key,
+    attemptId || "attempt",
   );
   mkdirSync(outDir, { recursive: true });
   const schemaPath = path.join(outDir, "result-schema.json");
@@ -3885,6 +4216,23 @@ function dispatchDagNodeToCodex(
 任务说明: ${node.description}
 输出目录: ${outDir}
 请将生成的真实产物保存到输出目录并返回 JSON: {"fileRefs":["绝对路径"],"summary":"执行摘要"}。`;
+
+  const safeFailLease = (errMsg: string) => {
+    try {
+      failDagNode(core, {
+        projectId,
+        runId: run.id,
+        nodeKey: node.key,
+        agentId: "codex-local",
+        attemptId,
+        leaseGeneration,
+        error: errMsg,
+      });
+    } catch (err) {
+      // Stale/expired callback after lease supersession or run cancellation must only log, never crash.
+      console.error("character-dag codex callback ignored", err);
+    }
+  };
 
   const log = openSync(path.join(outDir, "worker.log"), "a");
   try {
@@ -3915,14 +4263,14 @@ function dispatchDagNodeToCodex(
       },
     );
     closeSync(log);
-    dagWorkers.set(`${run.id}:${node.key}`, child);
+    dagWorkers.set(workerKey, child);
     let settled = false;
     const isMonster = resolveWorkflowTemplateId(run) === "monster_vnext";
     const failOnce = (errMsg: string) => {
       if (settled) return;
       settled = true;
-      dagWorkers.delete(`${run.id}:${node.key}`);
-      failDagNode(core, { projectId, runId: run.id, nodeKey: node.key, error: errMsg });
+      dagWorkers.delete(workerKey);
+      safeFailLease(errMsg);
     };
     child.stdin?.on("error", () => {});
     child.stdin?.end(prompt);
@@ -3932,7 +4280,7 @@ function dispatchDagNodeToCodex(
     child.once("close", (code) => {
       if (settled) return;
       settled = true;
-      dagWorkers.delete(`${run.id}:${node.key}`);
+      dagWorkers.delete(workerKey);
       try {
         if (code === 0 && existsSync(resultPath)) {
           const parsed = JSON.parse(readFileSync(resultPath, "utf8"));
@@ -3960,32 +4308,28 @@ function dispatchDagNodeToCodex(
             projectId,
             runId: run.id,
             nodeKey: node.key,
+            agentId: "codex-local",
+            attemptId,
+            leaseGeneration,
             fileRefs,
             note: String(parsed.summary || "Codex 执行完成"),
             payload: extraPayload,
           });
         } else if (isMonster) {
-          failDagNode(core, {
-            projectId,
-            runId: run.id,
-            nodeKey: node.key,
-            error: `Codex 执行未完成（code=${code}），Monster vNext 禁止自动伪造本地占位结果`,
-          });
+          safeFailLease(
+            `Codex 执行未完成（code=${code}），Monster vNext 禁止自动伪造本地占位结果`,
+          );
         } else {
-          advanceCharacterDagNodeSync(core, {
-            projectId,
-            runId: run.id,
-            nodeKey: node.key,
-            executor: "local",
-          });
+          safeFailLease(
+            `Codex 执行未完成（code=${code}），原租约已结束`,
+          );
         }
       } catch (e) {
-        failDagNode(core, {
-          projectId,
-          runId: run.id,
-          nodeKey: node.key,
-          error: e instanceof Error ? e.message : String(e),
-        });
+        if (e instanceof StudioError && e.status === 409) {
+          console.error("character-dag codex stale submit ignored", e.message);
+          return;
+        }
+        safeFailLease(e instanceof Error ? e.message : String(e));
       }
     });
   } catch (e) {
@@ -3994,6 +4338,9 @@ function dispatchDagNodeToCodex(
       projectId,
       runId: run.id,
       nodeKey: node.key,
+      agentId: "codex-local",
+      attemptId,
+      leaseGeneration,
       error: e instanceof Error ? e.message : String(e),
     });
   }
@@ -4528,6 +4875,12 @@ export function skipDagNode(core: StudioCore, input: unknown): WorkflowRun {
   return core.inProjectTransaction(a.projectId, (db) => {
     const run = loadRunFromDb(db, a.runId);
     const prevRevision = run.revision;
+    if (run.status !== "active") {
+      throw new StudioError(
+        409,
+        `角色运行状态为 ${run.status}，非活跃运行禁止跳过节点`,
+      );
+    }
     if (a.expectedRevision !== undefined && run.revision !== a.expectedRevision) {
       throw new StudioError(
         409,

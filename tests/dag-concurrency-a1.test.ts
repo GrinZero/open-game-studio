@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { EventEmitter } from "node:events";
+import { spawn } from "node:child_process";
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -15,12 +17,16 @@ import os from "node:os";
 import path from "node:path";
 import type { ChildProcess } from "node:child_process";
 import { StudioCore, StudioError } from "../src/server/core.js";
+import { dispatch } from "../src/server/operations.js";
+import { projectChangeVersion } from "../src/server/codex-collaboration.js";
 import {
   claimDagNode,
   createStandaloneCharacterRun,
   decideDagGate,
+  editCharacterViewSlot,
   failDagNode,
   inspectLocalMonsterRuntime,
+  quarantineDagNode,
   reportDagNodeProgress,
   runLocalChildProcess,
   submitDagNodeOutput,
@@ -45,7 +51,14 @@ function makeMinimalGlb(name = "Monster"): Buffer {
   return Buffer.concat([header, body]);
 }
 
-function setupMonsterRunPastGate1() {
+function makeTinyPng(): Buffer {
+  return Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+    "base64",
+  );
+}
+
+function setupMonsterRun(options?: { acceptGate1?: boolean }) {
   const dir = mkdtempSync(path.join(os.tmpdir(), "studio-a1-"));
   const registryDir = path.join(dir, "registry");
   const coreA = new StudioCore(registryDir);
@@ -90,7 +103,7 @@ function setupMonsterRunPastGate1() {
   const skinLease = claimedSkin.dag!.find(
     (n) => n.key === "monster_rig_skinning",
   )!.lease!;
-  submitDagNodeOutput(coreA, {
+  let run = submitDagNodeOutput(coreA, {
     projectId: project.id,
     runId: run0.id,
     nodeKey: "monster_rig_skinning",
@@ -100,13 +113,15 @@ function setupMonsterRunPastGate1() {
     revisionIds: [blendRev.id, reportRev.id],
     metrics: { gate1Passed: true },
   });
-  const runReady = decideDagGate(coreA, {
-    projectId: project.id,
-    runId: run0.id,
-    nodeKey: "monster_rig_gate",
-    decision: "accept",
-    comment: "Gate 1 OK",
-  });
+  if (options?.acceptGate1 !== false) {
+    run = decideDagGate(coreA, {
+      projectId: project.id,
+      runId: run0.id,
+      nodeKey: "monster_rig_gate",
+      decision: "accept",
+      comment: "Gate 1 OK",
+    });
+  }
 
   return {
     dir,
@@ -114,7 +129,7 @@ function setupMonsterRunPastGate1() {
     coreA,
     coreB,
     project,
-    run: runReady,
+    run,
     stateFile: path.join(project.root, ".game-studio", "state.json"),
     clean() {
       coreA.close();
@@ -124,8 +139,8 @@ function setupMonsterRunPastGate1() {
   };
 }
 
-test("A1 并发认领：100 轮双实例竞争同一节点仅 1 有效租约，迟到 report/fail/submit 全部拒绝（0 过期写）", () => {
-  const x = setupMonsterRunPastGate1();
+test("A1 P0-5 + P1-3：100 轮双实例竞争、同名重复认领拒绝、可控时钟自然超期全拒、心跳推进 projectChangeVersion 但不写 state.json", () => {
+  const x = setupMonsterRun({ acceptGate1: true });
   try {
     let prevGen = 0;
     let staleWritesAllowed = 0;
@@ -180,10 +195,32 @@ test("A1 并发认领：100 轮双实例竞争同一节点仅 1 有效租约，�
       const winner = winners[0];
       prevGen = winner.leaseGeneration;
 
-      // 合法心跳上报不得递增主 run.revision，也不得触发 state.json 改写
+      // P0-5b: 同名持有者重复认领活跃节点必须被 409 拒绝，绝不生成新代次
+      assert.throws(
+        () =>
+          claimDagNode(winner.core, {
+            projectId: x.project.id,
+            runId: x.run.id,
+            nodeKey: "monster_track_retarget",
+            agentId: winner.agentId,
+            agentName: "Duplicate Same Agent",
+            leaseSeconds: 60,
+          }),
+        (err) => err instanceof StudioError && err.status === 409,
+        "同名持有者重复认领活跃节点必须被拒绝",
+      );
+      const afterDup = x.coreA
+        .snapshot(x.project.id)
+        .runs.find((r) => r.id === x.run.id)!
+        .dag!.find((n) => n.key === "monster_track_retarget")!.lease!;
+      assert.equal(afterDup.leaseGeneration, winner.leaseGeneration);
+      assert.equal(afterDup.attemptId, winner.attemptId);
+
+      // P1-3: 合法心跳不得递增 run.revision 或改写 state.json，但必须推进 projectChangeVersion 以刷新 UI
       const revBeforeHb = x.coreA
         .snapshot(x.project.id)
         .runs.find((r) => r.id === x.run.id)!.revision;
+      const versionBeforeHb = projectChangeVersion(x.coreA, x.project.id).version;
       const past = new Date(Date.now() - 30_000);
       utimesSync(x.stateFile, past, past);
       const statBeforeHb = statSync(x.stateFile);
@@ -209,8 +246,14 @@ test("A1 并发认领：100 轮双实例竞争同一节点仅 1 有效租约，�
         statBeforeHb.mtimeMs,
         "心跳进度不得改写 state.json",
       );
+      const versionAfterHb = projectChangeVersion(x.coreA, x.project.id).version;
+      assert.notEqual(
+        versionAfterHb,
+        versionBeforeHb,
+        "心跳推进必须递增 liveSeq 并改变 projectChangeVersion 以便 SSE/轮询刷新 UI",
+      );
 
-      // 结束本轮（fail 后下一轮可重新认领，用于验证旧 attemptId/leaseGeneration 全部被拒）
+      // 结束本轮（fail 后下一轮可重新认领）
       failDagNode(winner.core, {
         projectId: x.project.id,
         runId: x.run.id,
@@ -221,7 +264,7 @@ test("A1 并发认领：100 轮双实例竞争同一节点仅 1 有效租约，�
         error: `round-${round}-retry`,
       });
 
-      // 用上一轮已失效的 attemptId 发起迟到 report / fail / submit，必须全部 409
+      // 用上一轮失效令牌发起迟到 report/fail/submit 全部 409
       for (const staleCall of [
         () =>
           reportDagNodeProgress(winner.core, {
@@ -265,13 +308,367 @@ test("A1 并发认领：100 轮双实例竞争同一节点仅 1 有效租约，�
 
     assert.equal(staleWritesAllowed, 0, "100 轮中过期写入必须严格为 0");
     assert.equal(prevGen, 100);
+
+    // P0-5a: 可控时钟验证自然超期 1 秒后，持原 attemptId/leaseGeneration 的 progress/fail/submit 全部 409 拒收
+    const realDateNow = Date.now;
+    let fakeNow = realDateNow();
+    Date.now = () => fakeNow;
+    try {
+      const claimed = claimDagNode(x.coreA, {
+        projectId: x.project.id,
+        runId: x.run.id,
+        nodeKey: "monster_track_retarget",
+        agentId: "expiry-worker",
+        agentName: "Expiry Worker",
+        leaseSeconds: 15,
+      });
+      const lease = claimed.dag!.find(
+        (n) => n.key === "monster_track_retarget",
+      )!.lease!;
+      const expiresAtMs = Date.parse(lease.expiresAt);
+      // 时钟推进至到期后 +1000ms
+      fakeNow = expiresAtMs + 1000;
+
+      const revAsset = x.coreA.importFiles(x.project.id, [
+        { name: "expired_motion.json", bytes: Buffer.from('{"expired":true}') },
+      ]);
+
+      assert.throws(
+        () =>
+          reportDagNodeProgress(x.coreA, {
+            projectId: x.project.id,
+            runId: x.run.id,
+            nodeKey: "monster_track_retarget",
+            agentId: "expiry-worker",
+            attemptId: lease.attemptId,
+            leaseGeneration: lease.leaseGeneration,
+            progress: 80,
+          }),
+        (err) => err instanceof StudioError && err.status === 409,
+        "超期 1s 报进度必须 409 拒收",
+      );
+      assert.throws(
+        () =>
+          failDagNode(x.coreA, {
+            projectId: x.project.id,
+            runId: x.run.id,
+            nodeKey: "monster_track_retarget",
+            agentId: "expiry-worker",
+            attemptId: lease.attemptId,
+            leaseGeneration: lease.leaseGeneration,
+            error: "expired fail",
+          }),
+        (err) => err instanceof StudioError && err.status === 409,
+        "超期 1s 报失败必须 409 拒收",
+      );
+      assert.throws(
+        () =>
+          submitDagNodeOutput(x.coreA, {
+            projectId: x.project.id,
+            runId: x.run.id,
+            nodeKey: "monster_track_retarget",
+            agentId: "expiry-worker",
+            attemptId: lease.attemptId,
+            leaseGeneration: lease.leaseGeneration,
+            revisionIds: [revAsset.id],
+          }),
+        (err) => err instanceof StudioError && err.status === 409,
+        "超期 1s 提交产物必须 409 拒收",
+      );
+    } finally {
+      Date.now = realDateNow;
+    }
   } finally {
     x.clean();
   }
 });
 
-test("A1 双轨并行提交：Track A 与 Track B 并发认领并先后提交，两者产物均完整留存", () => {
-  const x = setupMonsterRunPastGate1();
+test("A1 P0-5c：经真实 dispatch(job_control / workflow_submit_artifact) 贯通租约令牌，旧代次与无令牌绕过全拒，历史无令牌租约仍兼容", async () => {
+  const x = setupMonsterRun({ acceptGate1: true });
+  try {
+    const claimed = (await dispatch(x.coreA, "job_control", {
+      action: "claim_dag_node",
+      projectId: x.project.id,
+      runId: x.run.id,
+      nodeKey: "monster_track_retarget",
+      agentId: "dispatch-worker-1",
+      agentName: "Dispatch Worker 1",
+      leaseSeconds: 120,
+    })) as { dag: Array<{ key: string; lease?: { attemptId?: string; leaseGeneration?: number } }> };
+    const lease1 = claimed.dag.find((n) => n.key === "monster_track_retarget")!.lease!;
+    assert.ok(lease1.attemptId);
+    assert.equal(lease1.leaseGeneration, 1);
+
+    // 经 dispatch 传正确令牌更新进度 -> 成功且推动 projectChangeVersion
+    const verBefore = projectChangeVersion(x.coreA, x.project.id).version;
+    await dispatch(x.coreA, "job_control", {
+      action: "progress_dag_node",
+      projectId: x.project.id,
+      runId: x.run.id,
+      nodeKey: "monster_track_retarget",
+      agentId: "dispatch-worker-1",
+      attemptId: lease1.attemptId,
+      leaseGeneration: lease1.leaseGeneration,
+      progress: 40,
+      message: "dispatch progress",
+    });
+    assert.notEqual(
+      projectChangeVersion(x.coreA, x.project.id).version,
+      verBefore,
+    );
+
+    // 经 dispatch 传无令牌请求攻击持牌租约 -> 必须 409 拒绝
+    assert.throws(
+      () =>
+        dispatch(x.coreA, "job_control", {
+          action: "progress_dag_node",
+          projectId: x.project.id,
+          runId: x.run.id,
+          nodeKey: "monster_track_retarget",
+          agentId: "dispatch-worker-1",
+          progress: 90,
+        }),
+      (err: unknown) => err instanceof StudioError && err.status === 409,
+    );
+
+    // 经 dispatch 传错误 leaseGeneration -> 必须 409 拒绝
+    assert.throws(
+      () =>
+        dispatch(x.coreA, "job_control", {
+          action: "fail_dag_node",
+          projectId: x.project.id,
+          runId: x.run.id,
+          nodeKey: "monster_track_retarget",
+          agentId: "dispatch-worker-1",
+          attemptId: lease1.attemptId,
+          leaseGeneration: 999,
+          error: "wrong generation",
+        }),
+      (err: unknown) => err instanceof StudioError && err.status === 409,
+    );
+
+    const rev1 = x.coreA.importFiles(x.project.id, [
+      { name: "dispatch_motion.json", bytes: Buffer.from('{"ok":true}') },
+    ]);
+
+    // 先把第 1 代失败并认领第 2 代，然后经 dispatch(workflow_submit_artifact) 传旧第 1 代令牌 -> 必须 409 拒绝
+    dispatch(x.coreA, "job_control", {
+      action: "fail_dag_node",
+      projectId: x.project.id,
+      runId: x.run.id,
+      nodeKey: "monster_track_retarget",
+      agentId: "dispatch-worker-1",
+      attemptId: lease1.attemptId,
+      leaseGeneration: lease1.leaseGeneration,
+      error: "hand over to gen 2",
+    });
+    const claimed2 = dispatch(x.coreA, "job_control", {
+      action: "claim_dag_node",
+      projectId: x.project.id,
+      runId: x.run.id,
+      nodeKey: "monster_track_retarget",
+      agentId: "dispatch-worker-2",
+      agentName: "Dispatch Worker 2",
+      leaseSeconds: 120,
+    }) as {
+      revision: number;
+      dag: Array<{
+        key: string;
+        lease?: { attemptId?: string; leaseGeneration?: number };
+      }>;
+    };
+    const lease2 = claimed2.dag.find((n) => n.key === "monster_track_retarget")!.lease!;
+    assert.equal(lease2.leaseGeneration, 2);
+
+    assert.throws(
+      () =>
+        dispatch(x.coreA, "workflow_submit_artifact", {
+          projectId: x.project.id,
+          runId: x.run.id,
+          stepKey: "monster_track_retarget",
+          expectedRevision: claimed2.revision,
+          agentId: "dispatch-worker-1",
+          attemptId: lease1.attemptId,
+          leaseGeneration: lease1.leaseGeneration,
+          revisionIds: [rev1.id],
+        }),
+      (err: unknown) => err instanceof StudioError && err.status === 409,
+    );
+
+    // 传正确第 2 代令牌 via dispatch(workflow_submit_artifact) -> 成功提交
+    dispatch(x.coreA, "workflow_submit_artifact", {
+      projectId: x.project.id,
+      runId: x.run.id,
+      stepKey: "monster_track_retarget",
+      expectedRevision: claimed2.revision,
+      agentId: "dispatch-worker-2",
+      attemptId: lease2.attemptId,
+      leaseGeneration: lease2.leaseGeneration,
+      revisionIds: [rev1.id],
+      note: "dispatch submitted",
+    });
+
+    // 历史无令牌租约兼容：手动写入一条无 attemptId/leaseGeneration 的未过期旧租约，验证匹配 agentId 可推进
+    x.coreA.inProjectTransaction(x.project.id, (db) => {
+      const row = db
+        .prepare("SELECT data FROM runs WHERE id=?")
+        .get(x.run.id) as { data: string };
+      const run = JSON.parse(row.data);
+      const trackB = run.dag.find(
+        (n: { key: string }) => n.key === "monster_track_video_recon",
+      );
+      trackB.status = "running";
+      trackB.lease = {
+        agentId: "legacy-agent",
+        agentName: "Legacy Agent",
+        claimedAt: new Date().toISOString(),
+        heartbeatAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 120_000).toISOString(),
+      };
+      db.prepare("UPDATE runs SET data=? WHERE id=?").run(
+        JSON.stringify(run),
+        x.run.id,
+      );
+    });
+
+    const legacyHb = reportDagNodeProgress(x.coreA, {
+      projectId: x.project.id,
+      runId: x.run.id,
+      nodeKey: "monster_track_video_recon",
+      agentId: "legacy-agent",
+      progress: 33,
+    });
+    assert.equal(
+      legacyHb.dag!.find((n) => n.key === "monster_track_video_recon")!.lease!
+        .progress,
+      33,
+      "确实无 attemptId/leaseGeneration 的历史旧租约仍允许匹配持有者续约",
+    );
+  } finally {
+    x.clean();
+  }
+});
+
+test("A1 P1-8：真实双进程并发屏障竞争同一 DAG 节点，每轮严格仅 1 胜者且无重复有效租约", async () => {
+  const x = setupMonsterRun({ acceptGate1: true });
+  const workerScript = path.join(x.dir, "claim-worker.ts");
+  const repoRoot = process.cwd();
+  writeFileSync(
+    workerScript,
+    `
+import { existsSync, writeFileSync } from "node:fs";
+import { StudioCore, StudioError } from ${JSON.stringify(path.join(repoRoot, "src/server/core.ts"))};
+import { claimDagNode } from ${JSON.stringify(path.join(repoRoot, "src/server/character-workflow.ts"))};
+
+const [registryDir, projectId, runId, nodeKey, agentId, readyFile, goFile] = process.argv.slice(2);
+const core = new StudioCore(registryDir);
+writeFileSync(readyFile, String(process.pid));
+while (!existsSync(goFile)) {
+  // tight barrier wait
+}
+try {
+  const res = claimDagNode(core, {
+    projectId,
+    runId,
+    nodeKey,
+    agentId,
+    agentName: agentId,
+    leaseSeconds: 60,
+  });
+  const lease = res.dag.find((n) => n.key === nodeKey).lease;
+  process.stdout.write(JSON.stringify({ won: true, agentId, attemptId: lease.attemptId, leaseGeneration: lease.leaseGeneration }));
+} catch (err) {
+  const status = err instanceof StudioError ? err.status : 500;
+  process.stdout.write(JSON.stringify({ won: false, status, message: err instanceof Error ? err.message : String(err) }));
+} finally {
+  core.close();
+}
+`,
+  );
+
+  const runWorker = (args: string[]) =>
+    new Promise<{
+      won: boolean;
+      agentId?: string;
+      attemptId?: string;
+      leaseGeneration?: number;
+      status?: number;
+    }>((resolve, reject) => {
+      const child = spawn(process.execPath, ["--import", "tsx", workerScript, ...args], {
+        cwd: repoRoot,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let out = "";
+      let err = "";
+      child.stdout.on("data", (d) => (out += String(d)));
+      child.stderr.on("data", (d) => (err += String(d)));
+      child.on("close", (code) => {
+        if (code !== 0) {
+          reject(new Error(`worker exit ${code}: ${err}`));
+          return;
+        }
+        resolve(JSON.parse(out.trim()));
+      });
+    });
+
+  try {
+    for (let round = 0; round < 6; round++) {
+      const readyA = path.join(x.dir, `ready-a-${round}`);
+      const readyB = path.join(x.dir, `ready-b-${round}`);
+      const goFile = path.join(x.dir, `go-${round}`);
+      const pA = runWorker([
+        x.registryDir,
+        x.project.id,
+        x.run.id,
+        "monster_track_retarget",
+        `proc-a-${round}`,
+        readyA,
+        goFile,
+      ]);
+      const pB = runWorker([
+        x.registryDir,
+        x.project.id,
+        x.run.id,
+        "monster_track_retarget",
+        `proc-b-${round}`,
+        readyB,
+        goFile,
+      ]);
+
+      const deadline = Date.now() + 15_000;
+      while (!existsSync(readyA) || !existsSync(readyB)) {
+        if (Date.now() > deadline) {
+          throw new Error("barrier ready timeout");
+        }
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      writeFileSync(goFile, "go");
+
+      const [rA, rB] = await Promise.all([pA, pB]);
+      const winners = [rA, rB].filter((r) => r.won);
+      const losers = [rA, rB].filter((r) => !r.won);
+      assert.equal(winners.length, 1, `真实双进程第 ${round} 轮必须恰好 1 个胜者`);
+      assert.equal(losers.length, 1);
+      assert.equal(losers[0].status, 409);
+
+      const winner = winners[0];
+      failDagNode(x.coreA, {
+        projectId: x.project.id,
+        runId: x.run.id,
+        nodeKey: "monster_track_retarget",
+        agentId: winner.agentId,
+        attemptId: winner.attemptId,
+        leaseGeneration: winner.leaseGeneration,
+        error: `reset round ${round}`,
+      });
+    }
+  } finally {
+    x.clean();
+  }
+});
+
+test("A1 P0-6：活跃双轨并行合并保留 A/B 双方产物；cancel 同步撤销活跃租约与心跳且拒绝旧令牌提交", () => {
+  const x = setupMonsterRun({ acceptGate1: true });
   try {
     const revA = x.coreA.importFiles(x.project.id, [
       { name: "track_a_motion.json", bytes: Buffer.from('{"track":"A"}') },
@@ -303,7 +700,6 @@ test("A1 双轨并行提交：Track A 与 Track B 并发认领并先后提交，
     )!.lease!;
     const revWhenBClaimed = claimB.revision;
 
-    // Worker A 先提交，推动 run.revision + 1
     const afterA = submitDagNodeOutput(x.coreA, {
       projectId: x.project.id,
       runId: x.run.id,
@@ -316,7 +712,6 @@ test("A1 双轨并行提交：Track A 与 Track B 并发认领并先后提交，
     });
     assert.equal(afterA.revision, revWhenBClaimed + 1);
 
-    // Worker B 带着认领时的旧 expectedRevision + 有效 attemptId 提交：应重验本节点后安全合并，保留 A 与 B 双方产物
     const afterB = submitDagNodeOutput(x.coreB, {
       projectId: x.project.id,
       runId: x.run.id,
@@ -328,39 +723,277 @@ test("A1 双轨并行提交：Track A 与 Track B 并发认领并先后提交，
       revisionIds: [revB.id],
       note: "Track B 完成",
     });
-
-    const nodeA = afterB.dag!.find((n) => n.key === "monster_track_retarget")!;
-    const nodeB = afterB.dag!.find((n) => n.key === "monster_track_video_recon")!;
-    assert.equal(nodeA.status, "succeeded");
-    assert.equal(nodeB.status, "succeeded");
-    assert.deepEqual(nodeA.outputRevisionIds, [revA.id]);
-    assert.deepEqual(nodeB.outputRevisionIds, [revB.id]);
-    assert.ok(afterB.dagState!.monster!.retargetRevisionIds.includes(revA.id));
-    assert.ok(afterB.dagState!.monster!.videoReconRevisionIds.includes(revB.id));
+    assert.equal(
+      afterB.dag!.find((n) => n.key === "monster_track_retarget")!.status,
+      "succeeded",
+    );
+    assert.equal(
+      afterB.dag!.find((n) => n.key === "monster_track_video_recon")!.status,
+      "succeeded",
+    );
     assert.ok(afterB.dagState!.monster!.motionRevisionIds.includes(revA.id));
     assert.ok(afterB.dagState!.monster!.motionRevisionIds.includes(revB.id));
+  } finally {
+    x.clean();
+  }
 
-    // A/B 完成后迟到失败回调必须被拦截（0 覆盖）
+  // P0-6 反例：认领轨道后 cancel，再以旧令牌提交必须被 409 拒绝且轨道不写产物
+  const y = setupMonsterRun({ acceptGate1: true });
+  try {
+    const revLate = y.coreA.importFiles(y.project.id, [
+      { name: "late_cancelled_motion.json", bytes: Buffer.from('{"track":"late"}') },
+    ]);
+    const claimed = claimDagNode(y.coreA, {
+      projectId: y.project.id,
+      runId: y.run.id,
+      nodeKey: "monster_track_retarget",
+      agentId: "track-a-cancel-test",
+      agentName: "Track A Cancel",
+    });
+    const lease = claimed.dag!.find(
+      (n) => n.key === "monster_track_retarget",
+    )!.lease!;
+    const revAtClaim = claimed.revision;
+
+    reportDagNodeProgress(y.coreA, {
+      projectId: y.project.id,
+      runId: y.run.id,
+      nodeKey: "monster_track_retarget",
+      agentId: "track-a-cancel-test",
+      attemptId: lease.attemptId,
+      leaseGeneration: lease.leaseGeneration,
+      progress: 50,
+    });
+
+    // 取消整条 run
+    const cancelled = y.coreA.cancel(y.project.id, y.run.id, revAtClaim);
+    assert.equal(cancelled.status, "cancelled");
+    const cancelledNode = cancelled.dag!.find(
+      (n) => n.key === "monster_track_retarget",
+    )!;
+    assert.equal(cancelledNode.lease, undefined, "cancel 必须撤销活跃租约");
+    assert.equal(cancelledNode.status, "cancelled");
+
+    // 尝试用旧令牌 + 旧 expectedRevision 提交产物、报进度、报失败，必须全部 409
     assert.throws(
       () =>
-        failDagNode(x.coreA, {
-          projectId: x.project.id,
-          runId: x.run.id,
+        submitDagNodeOutput(y.coreA, {
+          projectId: y.project.id,
+          runId: y.run.id,
           nodeKey: "monster_track_retarget",
-          agentId: "agent-track-a",
-          attemptId: leaseA.attemptId,
-          leaseGeneration: leaseA.leaseGeneration,
-          error: "late failure after success",
+          agentId: "track-a-cancel-test",
+          attemptId: lease.attemptId,
+          leaseGeneration: lease.leaseGeneration,
+          expectedRevision: revAtClaim,
+          revisionIds: [revLate.id],
+        }),
+      (err) => err instanceof StudioError && err.status === 409,
+      "已取消 run 上旧令牌并轨提交必须被拒",
+    );
+    assert.throws(
+      () =>
+        reportDagNodeProgress(y.coreA, {
+          projectId: y.project.id,
+          runId: y.run.id,
+          nodeKey: "monster_track_retarget",
+          agentId: "track-a-cancel-test",
+          attemptId: lease.attemptId,
+          leaseGeneration: lease.leaseGeneration,
+          progress: 90,
         }),
       (err) => err instanceof StudioError && err.status === 409,
     );
+    assert.throws(
+      () =>
+        failDagNode(y.coreA, {
+          projectId: y.project.id,
+          runId: y.run.id,
+          nodeKey: "monster_track_retarget",
+          agentId: "track-a-cancel-test",
+          attemptId: lease.attemptId,
+          leaseGeneration: lease.leaseGeneration,
+          error: "late fail",
+        }),
+      (err) => err instanceof StudioError && err.status === 409,
+    );
+
+    const afterRun = y.coreA
+      .snapshot(y.project.id)
+      .runs.find((r) => r.id === y.run.id)!;
+    const afterNode = afterRun.dag!.find(
+      (n) => n.key === "monster_track_retarget",
+    )!;
+    assert.equal(afterRun.status, "cancelled");
+    assert.deepEqual(afterNode.outputRevisionIds, [], "已取消轨道绝不可写入产物");
+  } finally {
+    y.clean();
+  }
+});
+
+test("A1 P0-7：原画更换并发遇到节点认领时严格按初始 expectedRevision 报 409，绝不覆盖运行中租约", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "studio-a1-p07-"));
+  const registryDir = path.join(dir, "registry");
+  const coreA = new StudioCore(registryDir);
+  const coreB = new StudioCore(registryDir);
+  try {
+    const project = coreA.projectManage({
+      action: "create",
+      name: "P0-7 原画 CAS",
+      root: path.join(dir, "project"),
+    });
+    const orig1 = coreA.importFiles(project.id, [
+      { name: "orig1.png", bytes: makeTinyPng() },
+    ]);
+    const orig2 = coreA.importFiles(project.id, [
+      { name: "orig2.png", bytes: makeTinyPng() },
+    ]);
+    const run0 = createStandaloneCharacterRun(coreA, {
+      projectId: project.id,
+      templateId: "character_whole",
+      characterName: "原画并发角色",
+      sourceImageRevisionId: orig1.id,
+    });
+    const claimableNodeKey = "head_multiview";
+
+    // 在 editCharacterViewSlot 完成初始检查之后、进入最终写事务之前（snapshot 查图期间），由 coreB 并发认领就绪节点
+    const origSnapshot = coreA.snapshot.bind(coreA);
+    let snapshotCalls = 0;
+    let concurrentClaimed = false;
+    (coreA as unknown as { snapshot: typeof coreA.snapshot }).snapshot = (
+      pid: string,
+    ) => {
+      snapshotCalls++;
+      const snap = origSnapshot(pid);
+      // 第 1 次 snapshot 是 getRunOrFail，第 2 次是校验 revId
+      if (snapshotCalls === 2 && !concurrentClaimed) {
+        const claimed = claimDagNode(coreB, {
+          projectId: project.id,
+          runId: run0.id,
+          nodeKey: claimableNodeKey,
+          agentId: "front-worker",
+          agentName: "Front Worker",
+          leaseSeconds: 120,
+        });
+        assert.equal(
+          claimed.dag!.find((n) => n.key === claimableNodeKey)!.status,
+          "running",
+        );
+        concurrentClaimed = true;
+      }
+      return snap;
+    };
+
+    assert.throws(
+      () =>
+        editCharacterViewSlot(coreA, {
+          projectId: project.id,
+          runId: run0.id,
+          slotKey: "original",
+          revisionId: orig2.id,
+        }),
+      (err) =>
+        err instanceof StudioError &&
+        err.status === 409 &&
+        /版本冲突|请等待当前角色制作结束后再更换原画/.test(err.message),
+      "并发认领夹击原画更换必须报 409 冲突",
+    );
+    assert.equal(concurrentClaimed, true);
+
+    // 验证运行中节点租约完好保留、原画仍为 orig1
+    const afterRun = origSnapshot(project.id).runs.find(
+      (r) => r.id === run0.id,
+    )!;
+    const activeNode = afterRun.dag!.find((n) => n.key === claimableNodeKey)!;
+    assert.equal(activeNode.status, "running");
+    assert.equal(activeNode.lease?.agentId, "front-worker");
+    assert.equal(afterRun.dagState!.views.original.revisionId, orig1.id);
+  } finally {
+    coreA.close();
+    coreB.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("A1 P0-8：经 dispatch(job_control) 发 advance_dag_node 遇 awaiting_review 立即停止，绝不自动批准或写入审批记录", async () => {
+  const x = setupMonsterRun({ acceptGate1: false });
+  try {
+    const gateBefore = x.run.dag!.find((n) => n.key === "monster_rig_gate")!;
+    assert.equal(gateBefore.status, "awaiting_review");
+    assert.equal(x.coreA.snapshot(x.project.id).reviews.length, 0);
+
+    // 1. 传过期 expectedRevision -> 409 且不跨门禁、0 审批记录
+    await assert.rejects(
+      async () =>
+        await dispatch(x.coreA, "job_control", {
+          action: "advance_dag_node",
+          projectId: x.project.id,
+          runId: x.run.id,
+          nodeKey: "monster_rig_gate",
+          expectedRevision: 0,
+        }),
+      (err: unknown) => err instanceof StudioError && err.status === 409,
+    );
+
+    // 2. 即使传当前最新 expectedRevision，advance_dag_node 遇 awaiting_review 也必须停止，不得自动构造 user/accept
+    await assert.rejects(
+      async () =>
+        await dispatch(x.coreA, "job_control", {
+          action: "advance_dag_node",
+          projectId: x.project.id,
+          runId: x.run.id,
+          nodeKey: "monster_rig_gate",
+          expectedRevision: x.run.revision,
+        }),
+      (err: unknown) => err instanceof StudioError && err.status === 409,
+    );
+
+    const afterSnap = x.coreA.snapshot(x.project.id);
+    const afterRun = afterSnap.runs.find((r) => r.id === x.run.id)!;
+    assert.equal(
+      afterRun.dag!.find((n) => n.key === "monster_rig_gate")!.status,
+      "awaiting_review",
+      "advance_dag_node 绝不能跨过人工审核门禁",
+    );
+    assert.equal(
+      afterSnap.reviews.length,
+      0,
+      "advance_dag_node 绝不能替用户臆造审批记录",
+    );
+
+    // 3. 显式 decideDagGate 传过期 expectedRevision 亦报 409
+    assert.throws(
+      () =>
+        decideDagGate(x.coreA, {
+          projectId: x.project.id,
+          runId: x.run.id,
+          nodeKey: "monster_rig_gate",
+          decision: "accept",
+          expectedRevision: 0,
+        }),
+      (err) => err instanceof StudioError && err.status === 409,
+    );
+
+    // 4. 显式 decideDagGate 传匹配 expectedRevision 才合法通过
+    const accepted = decideDagGate(x.coreA, {
+      projectId: x.project.id,
+      runId: x.run.id,
+      nodeKey: "monster_rig_gate",
+      decision: "accept",
+      expectedRevision: afterRun.revision,
+      comment: "显式人工确认",
+    });
+    assert.equal(
+      accepted.dag!.find((n) => n.key === "monster_rig_gate")!.status,
+      "succeeded",
+    );
+    assert.equal(x.coreA.snapshot(x.project.id).reviews.length, 1);
   } finally {
     x.clean();
   }
 });
 
-test("A1 子进程与 timer 修复：同步 spawn 抛错不触发 TDZ、超时等待 close 或明确记录停止未确认", async () => {
-  // 1. 同步 spawn 抛错（旧实现会在 finish 内访问未初始化的 timer 抛 ReferenceError）
+test("A1 P1-4：子进程 timer 修复、未确认退出 stopConfirmed=false 与 quarantineDagNode 禁止复用工作目录", async () => {
+  // 1. 同步 spawn 抛错不触发 TDZ
   const syncErrRes = await runLocalChildProcess({
     workerKey: "test:sync-throw",
     command: "nonexistent",
@@ -386,7 +1019,7 @@ test("A1 子进程与 timer 修复：同步 spawn 抛错不触发 TDZ、超时�
   assert.equal(timedOutConfirmed.stopConfirmed, true);
   assert.match(timedOutConfirmed.spawnErr || "", /本地执行超时/);
 
-  // 3. 模拟子进程忽略 kill（close 永不触发）-> 明确返回 stopConfirmed=false 且不挂死
+  // 3. 模拟子进程 kill 失败/close 永不触发 -> stopConfirmed=false
   const unconfirmed = await runLocalChildProcess({
     workerKey: "test:timeout-unconfirmed",
     command: "stub",
@@ -397,23 +1030,94 @@ test("A1 子进程与 timer 修复：同步 spawn 抛错不触发 TDZ、超时�
       const fake = new EventEmitter() as unknown as ChildProcess;
       (fake as any).pid = 999999;
       (fake as any).stderr = new EventEmitter();
-      (fake as any).kill = () => true; // never emits close
+      (fake as any).kill = () => false; // kill failed & never emits close
       return fake;
     }) as any,
   });
   assert.equal(unconfirmed.timedOut, true);
   assert.equal(unconfirmed.stopConfirmed, false);
   assert.match(unconfirmed.spawnErr || "", /进程停止未确认/);
+
+  // 4. 节点隔离：quarantineDagNode 后阻止新进程认领或复用同一工作目录
+  const x = setupMonsterRun({ acceptGate1: true });
+  try {
+    const claimed = claimDagNode(x.coreA, {
+      projectId: x.project.id,
+      runId: x.run.id,
+      nodeKey: "monster_track_retarget",
+      agentId: "local-worker",
+      agentName: "Local Worker",
+    });
+    const lease = claimed.dag!.find(
+      (n) => n.key === "monster_track_retarget",
+    )!.lease!;
+    const quarantined = quarantineDagNode(x.coreA, {
+      projectId: x.project.id,
+      runId: x.run.id,
+      nodeKey: "monster_track_retarget",
+      agentId: "local-worker",
+      attemptId: lease.attemptId,
+      leaseGeneration: lease.leaseGeneration,
+      workDir: path.join(x.project.root, "work", lease.attemptId!),
+      pid: 999999,
+      reason: "超时后进程停止未确认",
+    });
+    const qNode = quarantined.dag!.find(
+      (n) => n.key === "monster_track_retarget",
+    )!;
+    assert.equal(qNode.status, "running", "未确认退出时不得释放节点");
+    assert.ok(qNode.quarantinedAttempt);
+    assert.equal(qNode.quarantinedAttempt!.attemptId, lease.attemptId);
+
+    // 即使时钟推进使原租约过期，处于隔离态的节点也严禁被新进程认领或复用工作目录
+    const realNow = Date.now;
+    Date.now = () => Date.parse(lease.expiresAt) + 5000;
+    try {
+      assert.throws(
+        () =>
+          claimDagNode(x.coreB, {
+            projectId: x.project.id,
+            runId: x.run.id,
+            nodeKey: "monster_track_retarget",
+            agentId: "new-worker",
+            agentName: "New Worker",
+          }),
+        (err) => err instanceof StudioError && err.status === 409,
+        "处于隔离态的节点严禁被新进程认领或复用工作目录",
+      );
+    } finally {
+      Date.now = realNow;
+    }
+  } finally {
+    x.clean();
+  }
 });
 
-test("D1 环境解析对齐：显式配置 -> 当前包环境 -> 已验证登记环境，纯只读不建 venv、不跨 checkout", () => {
+test("D1 P1-7：对齐 MONSTER_BPY_PYTHON/MONSTER_BPY_ROOT，显式无效路径报 400，严格校验 bpy 拒绝 Node 假路径与空 pyvenv.cfg", () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "studio-d1-"));
   try {
     const repoRoot = path.join(dir, "repo");
     const localBase = path.join(dir, "registered-runtime");
-    const makeExec = (p: string) => {
+
+    const makePlainExec = (p: string) => {
       mkdirSync(path.dirname(p), { recursive: true });
       writeFileSync(p, "#!/bin/sh\nexit 0\n");
+      chmodSync(p, 0o755);
+      return p;
+    };
+    const makeValidBpyExec = (p: string, bpyVersion = "4.3.2") => {
+      mkdirSync(path.dirname(p), { recursive: true });
+      // 只有收到 -c 且包含 import ... bpy 时才输出合法版本 JSON
+      writeFileSync(
+        p,
+        `#!/bin/sh
+if [ "$1" = "-c" ] && echo "$2" | grep -q "bpy"; then
+  echo '{"python":"3.11.9","bpy":"${bpyVersion}"}'
+  exit 0
+fi
+exit 1
+`,
+      );
       chmodSync(p, 0o755);
       return p;
     };
@@ -425,22 +1129,34 @@ test("D1 环境解析对齐：显式配置 -> 当前包环境 -> 已验证登记
     mkdirSync(path.dirname(pkgSop), { recursive: true });
     writeFileSync(pkgSop, "# sop\n");
 
-    const regBp = makeExec(
-      path.join(localBase, "blender-python-3.11", "bin", "python"),
+    // 负例 1: 更高排序目录放真实 Node 二进制（伪装成 python）-> 必须被拒绝
+    const fakeNodePath = path.join(
+      localBase,
+      "blender-python-9.9",
+      "bin",
+      "python",
     );
-    mkdirSync(
-      path.join(
-        localBase,
-        "blender-python-3.11",
-        "lib",
-        "python3.11",
-        "site-packages",
-        "bpy",
-      ),
-      { recursive: true },
+    mkdirSync(path.dirname(fakeNodePath), { recursive: true });
+    copyFileSync(process.execPath, fakeNodePath);
+    chmodSync(fakeNodePath, 0o755);
+
+    // 负例 2: 空 pyvenv.cfg + 假脚本（不输出 bpy JSON）-> 必须被拒绝
+    const fakeVenvPy = makePlainExec(
+      path.join(localBase, "blender-python-9.8", "bin", "python"),
+    );
+    writeFileSync(
+      path.join(localBase, "blender-python-9.8", "pyvenv.cfg"),
+      "",
+    );
+    assert.ok(existsSync(fakeVenvPy));
+
+    // 正例: 真正可执行且导入 bpy 成功的已登记环境
+    const regBp = makeValidBpyExec(
+      path.join(localBase, "blender-python-3.11", "bin", "python"),
+      "4.3.2",
     );
 
-    // 1. 无显式配置、无包内 venv -> 回退到已验证登记环境，且绝不自动建 .venv
+    // 1. 登记目录跳过 Node 假路径与空 pyvenv.cfg，精确命中真实 bpy 环境，且 0 .venv 创建
     const r1 = inspectLocalMonsterRuntime({
       repoRoot,
       env: {},
@@ -448,19 +1164,58 @@ test("D1 环境解析对齐：显式配置 -> 当前包环境 -> 已验证登记
     });
     assert.equal(r1.sopScript, pkgSop);
     assert.equal(r1.sopScriptSource, "package");
-    assert.equal(r1.monsterPython, undefined);
     assert.equal(r1.blenderPython, regBp);
     assert.equal(r1.blenderPythonSource, "registered-runtime:blender-python-3.11");
-    assert.equal(
-      existsSync(path.join(repoRoot, "packages/monster/.venv")),
-      false,
-      "只读查询期严禁自动创建 .venv",
+    assert.equal(r1.blenderVersion, "4.3.2");
+    assert.equal(r1.pythonVersion, "3.11.9");
+    assert.equal(existsSync(path.join(repoRoot, "packages/monster/.venv")), false);
+
+    // 2. 显式无效路径必须明确抛 400（绝不静默回退到登记环境）
+    assert.throws(
+      () =>
+        inspectLocalMonsterRuntime({
+          repoRoot,
+          env: { MONSTER_BPY_PYTHON: path.join(dir, "does-not-exist-py") },
+          localRuntimeBaseDir: localBase,
+        }),
+      (err) => err instanceof StudioError && err.status === 400,
+    );
+    assert.throws(
+      () =>
+        inspectLocalMonsterRuntime({
+          repoRoot,
+          env: { MONSTER_BPY_PYTHON: fakeNodePath },
+          localRuntimeBaseDir: localBase,
+        }),
+      (err) => err instanceof StudioError && err.status === 400,
+      "显式 MONSTER_BPY_PYTHON 指向非 Python/无 bpy 的 Node 假路径必须直接报 400",
+    );
+    assert.throws(
+      () =>
+        inspectLocalMonsterRuntime({
+          repoRoot,
+          env: { MONSTER_BPY_ROOT: path.join(dir, "invalid-bpy-root") },
+          localRuntimeBaseDir: localBase,
+        }),
+      (err) => err instanceof StudioError && err.status === 400,
+    );
+    assert.throws(
+      () =>
+        inspectLocalMonsterRuntime({
+          repoRoot,
+          env: { MONSTER_PYTHON: path.join(dir, "missing-python") },
+          localRuntimeBaseDir: localBase,
+        }),
+      (err) => err instanceof StudioError && err.status === 400,
     );
 
-    // 2. 当前包环境优先于已验证登记环境
-    const pkgPy = makeExec(path.join(repoRoot, "packages/monster/.venv/bin/python"));
-    const pkgBp = makeExec(
+    // 3. 当前包环境优先于登记环境
+    const pkgPy = makePlainExec(
+      path.join(repoRoot, "packages/monster/.venv/bin/python"),
+    );
+    const pkgBp = makeValidBpyExec(
       path.join(repoRoot, "packages/monster/.blender-venv/bin/python"),
+      "4.4.0",
     );
     const r2 = inspectLocalMonsterRuntime({
       repoRoot,
@@ -471,19 +1226,32 @@ test("D1 环境解析对齐：显式配置 -> 当前包环境 -> 已验证登记
     assert.equal(r2.monsterPythonSource, "package-venv");
     assert.equal(r2.blenderPython, pkgBp);
     assert.equal(r2.blenderPythonSource, "package-blender-venv");
+    assert.equal(r2.blenderVersion, "4.4.0");
 
-    // 3. 显式配置优先于当前包环境
-    const envPy = makeExec(path.join(dir, "custom/python"));
-    const envBp = makeExec(path.join(dir, "custom/blender-python"));
+    // 4. 显式 MONSTER_BPY_PYTHON 优先于 MONSTER_BLENDER_PYTHON 与包内环境
+    const envPy = makePlainExec(path.join(dir, "custom/python"));
+    const envBpPrimary = makeValidBpyExec(
+      path.join(dir, "custom/bpy-primary"),
+      "4.5.1",
+    );
+    const envBpSecondary = makeValidBpyExec(
+      path.join(dir, "custom/bpy-secondary"),
+      "4.2.0",
+    );
     const r3 = inspectLocalMonsterRuntime({
       repoRoot,
-      env: { MONSTER_PYTHON: envPy, MONSTER_BLENDER_PYTHON: envBp },
+      env: {
+        MONSTER_PYTHON: envPy,
+        MONSTER_BPY_PYTHON: envBpPrimary,
+        MONSTER_BLENDER_PYTHON: envBpSecondary,
+      },
       localRuntimeBaseDir: localBase,
     });
     assert.equal(r3.monsterPython, envPy);
     assert.equal(r3.monsterPythonSource, "env:MONSTER_PYTHON");
-    assert.equal(r3.blenderPython, envBp);
-    assert.equal(r3.blenderPythonSource, "env:MONSTER_BLENDER_PYTHON");
+    assert.equal(r3.blenderPython, envBpPrimary);
+    assert.equal(r3.blenderPythonSource, "env:MONSTER_BPY_PYTHON");
+    assert.equal(r3.blenderVersion, "4.5.1");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

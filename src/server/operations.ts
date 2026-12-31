@@ -19,6 +19,7 @@ import {
 } from "../shared/character-dag.js";
 import {
   claimDagNode,
+  failDagNode,
   reportDagNodeProgress,
   submitDagNodeOutput,
   advanceDagNode,
@@ -263,6 +264,9 @@ export const tools = {
       stepKey: id,
       revisionIds: z.array(id),
       expectedRevision: z.number().int(),
+      agentId: z.string().min(1).max(120).optional(),
+      attemptId: z.string().min(1).max(120).optional(),
+      leaseGeneration: z.number().int().positive().optional(),
       note: z.string().max(4000).optional(),
       metrics: z
         .record(z.union([z.string(), z.number(), z.boolean()]))
@@ -272,7 +276,7 @@ export const tools = {
   },
   job_control: {
     description:
-      "取消本地运行、从明确阶段建立局部重跑，或执行角色工作流 DAG 的认领(claim)/进度(progress)/推进(advance)/候选切换(select_candidate)/导入(import_charakit)。",
+      "取消本地运行、从明确阶段建立局部重跑，或执行角色工作流 DAG 的认领(claim)/进度(progress)/失败(fail)/推进(advance)/候选切换(select_candidate)/导入(import_charakit)。",
     schema: z.object({
       projectId: id,
       runId: id,
@@ -281,6 +285,7 @@ export const tools = {
         "rerun",
         "claim_dag_node",
         "progress_dag_node",
+        "fail_dag_node",
         "advance_dag_node",
         "auto_advance_dag",
         "select_candidate",
@@ -293,8 +298,14 @@ export const tools = {
       nodeKey: z.string().optional(),
       agentId: z.string().optional(),
       agentName: z.string().optional(),
+      attemptId: z.string().min(1).max(120).optional(),
+      leaseGeneration: z.number().int().positive().optional(),
+      leaseSeconds: z.number().int().min(15).max(3600).optional(),
+      extendLeaseSeconds: z.number().int().min(15).max(3600).optional(),
       progress: z.number().optional(),
       message: z.string().optional(),
+      error: z.string().max(2000).optional(),
+      executor: z.enum(["local", "codex"]).optional(),
       source: z.enum(["head", "body"]).optional(),
       candidateId: z.string().optional(),
       archivePath: z.string().optional(),
@@ -495,6 +506,9 @@ export function dispatch(
           nodeKey: a.stepKey,
           revisionIds: a.revisionIds,
           expectedRevision: a.expectedRevision,
+          agentId: a.agentId,
+          attemptId: a.attemptId,
+          leaseGeneration: a.leaseGeneration,
           note: a.note,
           metrics: a.metrics,
           payload: a.payload,
@@ -513,6 +527,7 @@ export function dispatch(
       if (a.action === "claim_dag_node") return claimDagNode(core, a);
       if (a.action === "progress_dag_node")
         return reportDagNodeProgress(core, a);
+      if (a.action === "fail_dag_node") return failDagNode(core, a);
       if (a.action === "advance_dag_node") {
         const snap = core.snapshot(a.projectId);
         const target = snap.runs.find((r) => r.id === a.runId);

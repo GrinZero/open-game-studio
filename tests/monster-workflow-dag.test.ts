@@ -407,13 +407,16 @@ test("Monster vNext 全生命周期：单轨 skipped 实际可认领、清理旧
     assert.ok(claimable.nodes.some((n) => n.node.key === "monster_spatiotemporal_solve"));
 
     // Actually claim solve!
-    claimDagNode(x.core, {
+    const claimedSolve = claimDagNode(x.core, {
       projectId: x.project.id,
       runId: run0.id,
       nodeKey: "monster_spatiotemporal_solve",
       agentId: "solver-worker",
       agentName: "Solver",
     });
+    const solveLease = claimedSolve.dag!.find(
+      (n) => n.key === "monster_spatiotemporal_solve",
+    )!.lease!;
 
     // Empty submission on Monster output node MUST be rejected
     assert.throws(
@@ -422,6 +425,9 @@ test("Monster vNext 全生命周期：单轨 skipped 实际可认领、清理旧
           projectId: x.project.id,
           runId: run0.id,
           nodeKey: "monster_spatiotemporal_solve",
+          agentId: "solver-worker",
+          attemptId: solveLease.attemptId,
+          leaseGeneration: solveLease.leaseGeneration,
           revisionIds: [],
         }),
       /禁止空提交/,
@@ -432,6 +438,9 @@ test("Monster vNext 全生命周期：单轨 skipped 实际可认领、清理旧
       projectId: x.project.id,
       runId: run0.id,
       nodeKey: "monster_spatiotemporal_solve",
+      agentId: "solver-worker",
+      attemptId: solveLease.attemptId,
+      leaseGeneration: solveLease.leaseGeneration,
       revisionIds: [solvedGlb.id],
     });
     const bakedGlb = x.importGlb("lava_beast_baked_clean.glb", "valid_skinned");

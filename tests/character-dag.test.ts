@@ -94,11 +94,14 @@ test("角色工作流 DAG 支持并行多视图认领、租约互斥、自动推
     );
 
     // Agent A reports progress
+    const headLease = headNode.lease!;
     const progressed = reportDagNodeProgress(x.core, {
       projectId: x.p.id,
       runId: run1.id,
       nodeKey: "head_multiview",
       agentId: "agent-alpha",
+      attemptId: headLease.attemptId,
+      leaseGeneration: headLease.leaseGeneration,
       progress: 65,
       message: "已生成前/左/右三张正交头部视图",
     });
@@ -118,6 +121,9 @@ test("角色工作流 DAG 支持并行多视图认领、租约互斥、自动推
       projectId: x.p.id,
       runId: run1.id,
       nodeKey: "head_multiview",
+      agentId: "agent-alpha",
+      attemptId: headLease.attemptId,
+      leaseGeneration: headLease.leaseGeneration,
       note: "头部四视图完成",
     });
     const toGate1 = await autoAdvanceToNextGate(x.core, {
