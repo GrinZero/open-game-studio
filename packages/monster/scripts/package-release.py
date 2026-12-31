@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import hashlib
 import io
 import json
 import tarfile
@@ -22,24 +23,55 @@ SOURCE_DIRS = {
 
 
 def source_files(root=ROOT):
+    root = Path(root).resolve()
     files = [root / name for name in ("package.json", "README.md", "LICENSE", "LICENSING.md", "THIRD_PARTY.md")]
     for directory, suffixes in SOURCE_DIRS.items():
-        files.extend(p for p in (root / directory).rglob("*")
+        base = root / directory
+        if not base.exists():
+            continue
+        files.extend(p for p in base.rglob("*")
                      if p.is_file() and p.suffix in suffixes and "__pycache__" not in p.parts)
-    if any(p.is_symlink() or not p.is_relative_to(root) for p in files):
+    if any(not p.exists() or p.is_symlink() or not p.is_relative_to(root) for p in files):
         raise ValueError("Release sources must be regular files inside the package")
-    return sorted(files)
+    return sorted(files, key=lambda p: p.relative_to(root).as_posix())
+
+
+def compute_contents_digest(contents: dict[str, bytes]) -> tuple[str, dict[str, str]]:
+    file_hashes = {
+        name: hashlib.sha256(data).hexdigest()
+        for name, data in sorted(contents.items())
+    }
+    outer = hashlib.sha256()
+    for name in sorted(file_hashes):
+        outer.update(f"{name}\0{file_hashes[name]}\n".encode("utf-8"))
+    return outer.hexdigest(), file_hashes
 
 
 def build_release(output, root=ROOT):
+    root = Path(root).resolve()
     contents = {p.relative_to(root).as_posix(): p.read_bytes() for p in source_files(root)}
     file_count = len(contents)
     version = json.loads(contents["package.json"])["version"]
-    release_id = f"monster-{version}"
+    protocol = json.loads(contents["contracts/protocol.json"])
+    source_digest, file_hashes = compute_contents_digest(contents)
+    source_short_hash = source_digest[:12]
+    release_id = f"monster-{version}-{source_short_hash}"
+    protocol_digest = file_hashes["contracts/protocol.json"]
+    notebook_digest = file_hashes["notebooks/colab.ipynb"]
+
     manifest = {
+        "schema_version": 1,
         "release_id": release_id,
+        "release_mode": "release-archive",
         "package_version": version,
-        "protocol_version": json.loads(contents["contracts/protocol.json"])["protocol_version"],
+        "protocol_version": protocol["protocol_version"],
+        "orientation_contract": protocol["orientation_contract"],
+        "source_digest": source_digest,
+        "source_short_hash": source_short_hash,
+        "protocol_digest": protocol_digest,
+        "notebook_digest": notebook_digest,
+        "file_count": file_count,
+        "files": file_hashes,
     }
     contents["release-manifest.json"] = (json.dumps(manifest, indent=2) + "\n").encode()
     output = Path(output).resolve()
@@ -51,15 +83,34 @@ def build_release(output, root=ROOT):
                 info = tarfile.TarInfo("monster/" + name)
                 info.size, info.mtime, info.mode = len(data), 0, 0o644
                 tar.addfile(info, io.BytesIO(data))
+    archive_sha256 = hashlib.sha256(archive.read_bytes()).hexdigest()
     notebook = json.loads(contents["notebooks/colab.ipynb"])
     for cell in notebook["cells"]:
-        cell["source"] = [line.replace('RELEASE_ARCHIVE = ""',
-            f'RELEASE_ARCHIVE = "/content/drive/MyDrive/MonsterStudio/releases/{archive.name}"')
-            for line in cell["source"]]
+        cell["source"] = [
+            line.replace(
+                'RELEASE_ARCHIVE = ""',
+                f'RELEASE_ARCHIVE = "/content/drive/MyDrive/MonsterStudio/releases/{archive.name}"',
+            ).replace(
+                'EXPECTED_RELEASE_ID = ""',
+                f'EXPECTED_RELEASE_ID = "{release_id}"',
+            )
+            for line in cell["source"]
+        ]
     notebook_path = output / f"{release_id}.ipynb"
     notebook_path.write_text(json.dumps(notebook, ensure_ascii=False, indent=2) + "\n")
-    return {"release_id": release_id, "archive": str(archive),
-            "notebook": str(notebook_path), "file_count": file_count}
+    return {
+        "release_id": release_id,
+        "package_version": version,
+        "protocol_version": protocol["protocol_version"],
+        "source_digest": source_digest,
+        "source_short_hash": source_short_hash,
+        "protocol_digest": protocol_digest,
+        "notebook_digest": notebook_digest,
+        "archive": str(archive),
+        "archive_sha256": archive_sha256,
+        "notebook": str(notebook_path),
+        "file_count": file_count,
+    }
 
 
 if __name__ == "__main__":

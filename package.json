@@ -18,7 +18,7 @@
     "monster:call": "npm run call --workspace=@open-game-studio/monster --",
     "monster:sop": "npm run sop --workspace=@open-game-studio/monster --",
     "monster:eval": "npm run eval --workspace=@open-game-studio/monster --",
-    "build": "node scripts/export-package-skills.mjs && node scripts/write-build-version.mjs && tsc --noEmit && vite build && node scripts/build-mcp-ui.mjs && node scripts/check-distribution.mjs",
+    "build": "node scripts/export-package-skills.mjs && node scripts/write-build-version.mjs && tsc --noEmit && vite build && node scripts/build-mcp-ui.mjs && node scripts/write-release-manifest.mjs && node scripts/check-distribution.mjs",
     "check:distribution": "node scripts/check-distribution.mjs",
     "start": "tsx src/server/http.ts --production",
     "mcp": "tsx src/server/mcp.ts",
