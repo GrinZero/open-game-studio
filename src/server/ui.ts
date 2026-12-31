@@ -52,10 +52,12 @@ export async function uiRequest(
   const deltaRoute = route.match(/^\/api\/projects\/([\w-]+)\/delta$/);
   if (method === "GET" && deltaRoute) {
     const parseOptInt = (key: string) => {
+      if (!queryParams.has(key)) return undefined;
       const v = queryParams.get(key);
       if (v === null || v === "") return undefined;
+      if (!/^\d+$/.test(v)) return -1;
       const n = Number(v);
-      return Number.isSafeInteger(n) && n >= 0 ? n : undefined;
+      return Number.isSafeInteger(n) && n >= 0 ? n : -1;
     };
     return core.snapshotDelta(deltaRoute[1], {
       changeSeq: parseOptInt("changeSeq"),

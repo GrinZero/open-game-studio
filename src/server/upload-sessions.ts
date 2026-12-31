@@ -8,16 +8,19 @@ import {
   writeSync,
 } from "node:fs";
 import path from "node:path";
+import { streamHashFile, type FileIdentity } from "./file-streaming.js";
 
 export const MAX_IMPORT_COLLECTION_BYTES = 200 * 1024 * 1024;
 export const MAX_IMPORT_FILES = 12;
 export const MAX_UPLOAD_CHUNK_BYTES = 1024 * 1024; // 1 MiB hard cap per chunk
+const MAX_UPLOAD_CHUNK_BASE64_LEN = Math.ceil(MAX_UPLOAD_CHUNK_BYTES / 3) * 4 + 4;
 
 export interface StagedImportFile {
   name: string;
   tempPath: string;
   sizeBytes: number;
   sha256: string;
+  identity?: FileIdentity;
 }
 
 interface SessionFileState {
@@ -50,20 +53,39 @@ export class BoundedUploadSessionManager {
   private maxSessions: number;
   private idleTimeoutMs: number;
   private ttlMs: number;
+  private sweepIntervalMs: number;
   private clock: () => number;
+  private sweepTimer: ReturnType<typeof setInterval> | undefined;
 
   constructor(
     options: {
       maxSessions?: number;
       idleTimeoutMs?: number;
       ttlMs?: number;
+      sweepIntervalMs?: number;
       now?: () => number;
     } = {},
   ) {
     this.maxSessions = options.maxSessions ?? 8;
     this.idleTimeoutMs = options.idleTimeoutMs ?? 60_000;
     this.ttlMs = options.ttlMs ?? 5 * 60_000;
+    this.sweepIntervalMs = options.sweepIntervalMs ?? 15_000;
     this.clock = options.now ?? (() => Date.now());
+  }
+
+  private ensureSweepTimer() {
+    if (this.sweepTimer || this.sessions.size === 0) return;
+    this.sweepTimer = setInterval(() => {
+      this.pruneExpired();
+    }, this.sweepIntervalMs);
+    this.sweepTimer.unref();
+  }
+
+  private maybeStopSweepTimer() {
+    if (this.sessions.size === 0 && this.sweepTimer) {
+      clearInterval(this.sweepTimer);
+      this.sweepTimer = undefined;
+    }
   }
 
   activeCount(): number {
@@ -74,7 +96,7 @@ export class BoundedUploadSessionManager {
   pruneExpired(): number {
     const now = this.clock();
     let pruned = 0;
-    for (const [id, session] of this.sessions) {
+    for (const [id, session] of [...this.sessions.entries()]) {
       if (
         now >= session.expiresAt ||
         now - session.lastAccessedAt >= this.idleTimeoutMs
@@ -83,6 +105,7 @@ export class BoundedUploadSessionManager {
         pruned++;
       }
     }
+    this.maybeStopSweepTimer();
     return pruned;
   }
 
@@ -91,6 +114,7 @@ export class BoundedUploadSessionManager {
     try {
       rmSync(session.stageRoot, { recursive: true, force: true });
     } catch {}
+    this.maybeStopSweepTimer();
   }
 
   create(params: {
@@ -164,6 +188,7 @@ export class BoundedUploadSessionManager {
       expiresAt: now + this.ttlMs,
     };
     this.sessions.set(sessionId, session);
+    this.ensureSweepTimer();
     return {
       sessionId,
       chunkSize: 512 * 1024,
@@ -188,6 +213,11 @@ export class BoundedUploadSessionManager {
     if (!target) {
       this.destroySession(session.sessionId, session);
       params.failFn("上传文件索引无效", 400);
+    }
+    // Enforce Base64 encoded length cap BEFORE regex scan or Buffer allocation.
+    if (params.base64.length > MAX_UPLOAD_CHUNK_BASE64_LEN) {
+      this.destroySession(session.sessionId, session);
+      params.failFn("上传分片大小无效", 400);
     }
     if (
       !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(
@@ -268,22 +298,45 @@ export class BoundedUploadSessionManager {
       }
     }
     this.sessions.delete(session.sessionId);
-    const stagedFiles: StagedImportFile[] = session.files.map((f) => ({
-      name: f.name,
-      tempPath: f.tempPath,
-      sizeBytes: f.receivedBytes,
-      sha256: f.hash.digest("hex"),
-    }));
+    this.maybeStopSweepTimer();
     const stageRoot = session.stageRoot;
-    return {
-      stagedFiles,
-      options: session.options,
-      cleanup: () => {
-        try {
-          rmSync(stageRoot, { recursive: true, force: true });
-        } catch {}
-      },
+    const cleanup = () => {
+      try {
+        rmSync(stageRoot, { recursive: true, force: true });
+      } catch {}
     };
+    try {
+      // P1 #6: Re-verify every staged .part file identity & SHA-256 on disk before commit.
+      const stagedFiles: StagedImportFile[] = session.files.map((f) => {
+        const expectedSha = f.hash.digest("hex");
+        const verified = streamHashFile(f.tempPath, { failFn: params.failFn });
+        if (
+          verified.sizeBytes !== f.receivedBytes ||
+          verified.sha256 !== expectedSha
+        ) {
+          params.failFn(
+            "上传暂存文件在提交前发生变化，请重新上传",
+            409,
+            "UPLOAD_STAGED_TAMPERED",
+          );
+        }
+        return {
+          name: f.name,
+          tempPath: f.tempPath,
+          sizeBytes: verified.sizeBytes,
+          sha256: verified.sha256,
+          identity: verified.identity,
+        };
+      });
+      return {
+        stagedFiles,
+        options: session.options,
+        cleanup,
+      };
+    } catch (error) {
+      cleanup();
+      throw error;
+    }
   }
 
   abort(projectId: string, sessionId: string): boolean {

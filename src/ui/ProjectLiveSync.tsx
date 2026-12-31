@@ -14,10 +14,11 @@ export function ProjectLiveSync({
 }) {
   const refreshRef = useRef(refresh);
   const pausedRef = useRef(paused);
-  const initialVersionRef = useRef(initialVersion);
+  // Tracks the ACTUAL applied snapshot version in App.tsx (never advanced optimistically on SSE receipt).
+  const appliedVersionRef = useRef(initialVersion);
   refreshRef.current = refresh;
   pausedRef.current = paused;
-  initialVersionRef.current = initialVersion;
+  appliedVersionRef.current = initialVersion;
   const [status, setStatus] = useState<"connecting" | "live" | "reconnecting">(
     "connecting",
   );
@@ -27,22 +28,33 @@ export function ProjectLiveSync({
     let checking = false;
     let pending = false;
     let pendingVerifyExternal = false;
-    let version: string | undefined = initialVersionRef.current;
+    let targetVersion: string | undefined = appliedVersionRef.current;
     let lastPollAt = 0;
     const abort = new AbortController();
 
     const isHidden = () =>
       typeof document !== "undefined" && document.visibilityState === "hidden";
 
+    const needsSync = () =>
+      pending ||
+      Boolean(targetVersion && targetVersion !== appliedVersionRef.current);
+
     async function flush() {
-      if (closed || loading || !pending || pausedRef.current) return;
+      if (closed || loading || !needsSync() || pausedRef.current) return;
       loading = true;
       pending = false;
       const verifyExternal = pendingVerifyExternal;
       pendingVerifyExternal = false;
       try {
         await refreshRef.current({ verifyExternal });
-        if (!closed) setStatus("live");
+        if (!closed) {
+          // If a newer request superseded or failed before applying targetVersion,
+          // keep pending so the next tick retries cleanly.
+          if (targetVersion && targetVersion !== appliedVersionRef.current) {
+            pending = true;
+          }
+          setStatus("live");
+        }
       } catch {
         if (!closed) {
           pending = true;
@@ -64,15 +76,14 @@ export function ProjectLiveSync({
           const parsed = JSON.parse(event.data) as { version?: string };
           nextVersion = parsed.version;
         } catch {}
-        if (
-          nextVersion &&
-          (version === nextVersion || initialVersionRef.current === nextVersion)
-        ) {
-          version = nextVersion;
-          setStatus("live");
-          return;
+        if (nextVersion) {
+          targetVersion = nextVersion;
+          if (appliedVersionRef.current === nextVersion) {
+            pending = false;
+            setStatus("live");
+            return;
+          }
         }
-        if (nextVersion) version = nextVersion;
         pending = true;
         if (!isHidden()) {
           void flush();
@@ -94,12 +105,12 @@ export function ProjectLiveSync({
           { signal: abort.signal },
         );
         if (closed) return;
-        if (version !== next.version) {
-          version = next.version;
-          if (initialVersionRef.current !== next.version) {
-            pending = true;
-            if (forceVerifyExternal) pendingVerifyExternal = true;
-          }
+        targetVersion = next.version;
+        if (appliedVersionRef.current !== next.version) {
+          pending = true;
+          if (forceVerifyExternal) pendingVerifyExternal = true;
+        } else {
+          pending = false;
         }
         setStatus("live");
       } catch {
@@ -124,12 +135,7 @@ export function ProjectLiveSync({
 
     function onVisibilityChange() {
       if (closed || isHidden()) return;
-      if (isEmbeddedApp()) {
-        void checkVersion(true).then(() => flush());
-      } else {
-        // Re-verify external state on foreground resume in HTTP mode as well.
-        void checkVersion(true).then(() => flush());
-      }
+      void checkVersion(true).then(() => flush());
     }
 
     if (typeof document !== "undefined") {

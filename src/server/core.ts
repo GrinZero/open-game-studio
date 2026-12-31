@@ -65,7 +65,9 @@ import {
   sameFileIdentity,
   serializeFileIdentity,
   statFileIdentity,
+  streamHashAndOptionalText,
   streamHashFile,
+  type DedupMatch,
   type FileIdentity,
   type StreamingIoTelemetry,
 } from "./file-streaming.js";
@@ -565,7 +567,9 @@ function withProjectExportLock<T>(root: string, fn: () => T): T {
 const ENTITY_CHANGE_TRIGGERS_SQL = `
 CREATE TABLE IF NOT EXISTS entity_changes(seq INTEGER PRIMARY KEY AUTOINCREMENT,entity_type TEXT NOT NULL,entity_id TEXT NOT NULL,op TEXT NOT NULL,change_seq INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_entity_changes_change_seq ON entity_changes(change_seq);
+CREATE TABLE IF NOT EXISTS change_commits(change_seq INTEGER PRIMARY KEY,expected_rows INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS live_change_runs(live_seq INTEGER NOT NULL,run_id TEXT NOT NULL,PRIMARY KEY(live_seq,run_id));
+CREATE TABLE IF NOT EXISTS live_commits(live_seq INTEGER PRIMARY KEY,expected_rows INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_revisions_asset_id ON revisions(json_extract(data, '$.assetId'));
 CREATE TRIGGER IF NOT EXISTS trg_ec_assets_ins AFTER INSERT ON assets BEGIN INSERT INTO entity_changes(entity_type,entity_id,op,change_seq) VALUES ('assets',NEW.id,'upsert',0); END;
 CREATE TRIGGER IF NOT EXISTS trg_ec_assets_upd AFTER UPDATE ON assets BEGIN INSERT INTO entity_changes(entity_type,entity_id,op,change_seq) VALUES ('assets',NEW.id,'upsert',0); END;
@@ -604,18 +608,19 @@ function ensureProjectSchema(
   db: DatabaseSync,
   options: { allowWrite?: boolean } = { allowWrite: true },
 ) {
+  // P1 #3: Pure read entries MUST NOT execute DDL (CREATE TABLE/INDEX/TRIGGER) on legacy DBs.
+  if (!options.allowWrite) {
+    return;
+  }
   const existing = new Set(
     (
       db
         .prepare(
-          "SELECT name FROM sqlite_master WHERE name IN ('tasks', 'dag_node_heartbeats', 'idx_tasks_status', 'entity_changes', 'live_change_runs', 'idx_revisions_asset_id', 'trg_ec_assets_ins', 'trg_ec_hb_ins')",
+          "SELECT name FROM sqlite_master WHERE name IN ('tasks', 'dag_node_heartbeats', 'idx_tasks_status', 'entity_changes', 'change_commits', 'live_change_runs', 'live_commits', 'idx_revisions_asset_id', 'trg_ec_assets_ins', 'trg_ec_hb_ins')",
         )
         .all() as { name: string }[]
     ).map((r) => r.name),
   );
-  if (!options.allowWrite) {
-    return;
-  }
   if (!existing.has("tasks")) {
     db.exec(
       "CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,data TEXT NOT NULL)",
@@ -631,14 +636,22 @@ function ensureProjectSchema(
       "CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(json_extract(data, '$.status'))",
     );
   }
-  if (
+  const needsSyncMigration =
     !existing.has("entity_changes") ||
+    !existing.has("change_commits") ||
     !existing.has("live_change_runs") ||
+    !existing.has("live_commits") ||
     !existing.has("idx_revisions_asset_id") ||
     !existing.has("trg_ec_assets_ins") ||
-    !existing.has("trg_ec_hb_ins")
-  ) {
+    !existing.has("trg_ec_hb_ins");
+  if (needsSyncMigration) {
     db.exec(ENTITY_CHANGE_TRIGGERS_SQL);
+    // Rotate syncEpoch on schema migration so any client with pre-migration cursor cleanly resyncs full snapshot.
+    setMeta(db, "syncEpoch", uid("ep"));
+    const curSeq = getMetaInt(db, "changeSeq");
+    const curLive = getMetaInt(db, "liveSeq");
+    setMeta(db, "minDeltaSeq", String(curSeq));
+    setMeta(db, "minLiveSeq", String(curLive));
   }
 }
 export interface DagNodeHeartbeatRecord {
@@ -904,6 +917,7 @@ function identify(
         fail("GLB 数据块长度无效");
       if (first) {
         if (type !== 0x4e4f534a) fail("GLB 缺少 JSON 数据块");
+        if (len > 32 * 1024 * 1024) fail("GLB JSON 数据块超过 32 MB 解析上限");
         try {
           const doc = JSON.parse(
             bytes
@@ -981,6 +995,7 @@ function identify(
     if (bytes.includes(0)) fail("文档包含二进制内容");
     new TextDecoder("utf-8", { fatal: true }).decode(bytes);
     if (ext === ".json") {
+      if (bytes.length > 32 * 1024 * 1024) fail("JSON 文档超过 32 MB 解析上限");
       try {
         JSON.parse(bytes.toString());
       } catch {
@@ -1066,6 +1081,18 @@ export interface PreparedBatchImportItem {
     sha256: string;
   }>;
   recordFiles: AssetFile[];
+  fileCommitSpecs: Array<{
+    name: string;
+    sizeBytes: number;
+    sha256: string;
+    mime: string;
+    role: AssetFile["role"];
+    dedupMatch?: DedupMatch;
+    insideRel?: string;
+    sourcePath?: string;
+    bytes?: Buffer;
+    stagedInBatch: boolean;
+  }>;
   needsWrite: boolean;
   stagedDir: string;
   targetDir: string;
@@ -1229,17 +1256,38 @@ export class StudioCore {
     setMeta(db, "changeSeq", String(nextSeq));
     setMeta(db, "pendingExportSeq", String(nextSeq));
     if (this.tableExists(db, "entity_changes")) {
+      // P1 #2: Never drop unarchived heartbeat rows left by rolling-upgrade / legacy writers.
+      // Promote them to 'runs' so incremental delta includes those runs cleanly!
       db.prepare(
-        "DELETE FROM entity_changes WHERE entity_type='heartbeat' AND change_seq=0",
-      ).run();
+        "UPDATE entity_changes SET entity_type='runs', change_seq=? WHERE entity_type='heartbeat' AND change_seq=0",
+      ).run(nextSeq);
       db.prepare(
         "UPDATE entity_changes SET change_seq=? WHERE change_seq=0",
       ).run(nextSeq);
+      if (this.tableExists(db, "change_commits")) {
+        const expectedRows = Number(
+          (
+            db
+              .prepare(
+                "SELECT COUNT(*) AS n FROM entity_changes WHERE change_seq=?",
+              )
+              .get(nextSeq) as { n: number }
+          ).n,
+        );
+        db.prepare(
+          "INSERT OR REPLACE INTO change_commits(change_seq, expected_rows) VALUES (?, ?)",
+        ).run(nextSeq, expectedRows);
+      }
       const minKept = Math.max(0, nextSeq - DELTA_HISTORY_WINDOW);
       if (minKept > getMetaInt(db, "minDeltaSeq")) {
         db.prepare(
           "DELETE FROM entity_changes WHERE change_seq > 0 AND change_seq < ?",
         ).run(minKept);
+        if (this.tableExists(db, "change_commits")) {
+          db.prepare("DELETE FROM change_commits WHERE change_seq < ?").run(
+            minKept,
+          );
+        }
         setMeta(db, "minDeltaSeq", String(minKept));
       }
     }
@@ -1398,8 +1446,14 @@ export class StudioCore {
         if (this.tableExists(db, "entity_changes")) {
           db.exec("DELETE FROM entity_changes");
         }
+        if (this.tableExists(db, "change_commits")) {
+          db.exec("DELETE FROM change_commits");
+        }
         if (this.tableExists(db, "live_change_runs")) {
           db.exec("DELETE FROM live_change_runs");
+        }
+        if (this.tableExists(db, "live_commits")) {
+          db.exec("DELETE FROM live_commits");
         }
         return;
       }
@@ -1494,8 +1548,14 @@ export class StudioCore {
       if (this.tableExists(db, "entity_changes")) {
         db.exec("DELETE FROM entity_changes");
       }
+      if (this.tableExists(db, "change_commits")) {
+        db.exec("DELETE FROM change_commits");
+      }
       if (this.tableExists(db, "live_change_runs")) {
         db.exec("DELETE FROM live_change_runs");
+      }
+      if (this.tableExists(db, "live_commits")) {
+        db.exec("DELETE FROM live_commits");
       }
     });
 
@@ -2146,7 +2206,10 @@ export class StudioCore {
     const d = openDb(file, this.stateHooks?.onDbSql);
     try {
       if (!hadDb) createProjectTables(d);
-      else ensureProjectSchema(d);
+      else
+        ensureProjectSchema(d, {
+          allowWrite: Boolean(options.allowRepairExport),
+        });
       const synced = this.reconcileStateOnOpen(d, p.root, p, options);
       if (synced) p = synced;
       const stateFile = path.join(p.root, ".game-studio", "state.json");
@@ -2185,7 +2248,7 @@ export class StudioCore {
   inProjectTransaction<T>(
     id: string,
     fn: (db: DatabaseSync, p: Project) => T,
-    options: { forceCommit?: boolean } = {},
+    options: { forceCommit?: boolean; onCommitted?: () => void } = {},
   ): T {
     // Write entries first confirm any matching renamed snapshot (or repair pending export)
     // BEFORE mutating business tables so a prior confirm-crash never locks out future writes.
@@ -2210,6 +2273,8 @@ export class StudioCore {
         }
         return value;
       });
+      // Explicitly notify caller that SQLite COMMIT has succeeded BEFORE portable state export!
+      options.onCommitted?.();
       if (committedSeq !== undefined) {
         this.exportProjectState(db, project, committedSeq);
       } else {
@@ -2256,6 +2321,11 @@ export class StudioCore {
           for (const row of touched) {
             ins.run(nextLiveSeq, row.entity_id);
           }
+          if (this.tableExists(db, "live_commits")) {
+            db.prepare(
+              "INSERT OR REPLACE INTO live_commits(live_seq, expected_rows) VALUES (?, ?)",
+            ).run(nextLiveSeq, touched.length);
+          }
           db.prepare(
             "DELETE FROM entity_changes WHERE entity_type='heartbeat' AND change_seq=0",
           ).run();
@@ -2264,6 +2334,11 @@ export class StudioCore {
             db.prepare("DELETE FROM live_change_runs WHERE live_seq < ?").run(
               minKeptLive,
             );
+            if (this.tableExists(db, "live_commits")) {
+              db.prepare("DELETE FROM live_commits WHERE live_seq < ?").run(
+                minKeptLive,
+              );
+            }
             setMeta(db, "minLiveSeq", String(minKeptLive));
           }
         }
@@ -2273,7 +2348,11 @@ export class StudioCore {
       db.close();
     }
   }
-  inProject<T>(id: string, fn: (db: DatabaseSync, p: Project) => T): T {
+  inProject<T>(
+    id: string,
+    fn: (db: DatabaseSync, p: Project) => T,
+    options: { onCommitted?: () => void } = {},
+  ): T {
     // Write entries first confirm any matching renamed snapshot (or repair pending export)
     // BEFORE mutating business tables so a prior confirm-crash never locks out future writes.
     const { db, project } = this.openProjectDb(id, {
@@ -2288,11 +2367,13 @@ export class StudioCore {
       const afterSeq = getMetaInt(db, "changeSeq");
       const afterChanges = getTotalChanges(db);
       if (afterSeq > beforeSeq) {
+        options.onCommitted?.();
         this.exportProjectState(db, project, afterSeq);
       } else if (afterChanges > beforeChanges) {
         const seq = transaction(db, () =>
           this.recordProjectCommit(db, project, beforeProjectMeta),
         );
+        options.onCommitted?.();
         this.exportProjectState(db, project, seq);
       }
       return result;
@@ -2429,6 +2510,17 @@ export class StudioCore {
         p.id,
         (db, project) => {
           setMeta(db, "projectMeta", json(buildProjectMeta(project)));
+          // P1 #1: Relocating project.root changes root-derived fields (e.g. exports[].path).
+          // Rotate syncEpoch so incremental clients cleanly fall back to a fresh full snapshot.
+          if (a.action === "relocate") {
+            setMeta(db, "syncEpoch", uid("ep"));
+            if (this.tableExists(db, "entity_changes")) {
+              db.exec("DELETE FROM entity_changes");
+            }
+            if (this.tableExists(db, "change_commits")) {
+              db.exec("DELETE FROM change_commits");
+            }
+          }
         },
         { forceCommit: true },
       );
@@ -2606,10 +2698,73 @@ export class StudioCore {
       db.close();
     }
   }
+  private resolveProjectInTransaction(
+    db: DatabaseSync,
+    fallback: Project,
+  ): Project {
+    const raw = getMeta(db, "projectMeta");
+    let portable: Record<string, any> | undefined;
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") portable = parsed;
+      } catch {}
+    }
+    if (!portable) {
+      return { ...fallback, available: true };
+    }
+    const merged: Project = {
+      ...fallback,
+      name:
+        typeof portable.name === "string" && portable.name.trim()
+          ? portable.name
+          : fallback.name,
+      engine:
+        portable.engine === "godot" ||
+        portable.engine === "unity" ||
+        portable.engine === "unreal" ||
+        portable.engine === "other"
+          ? portable.engine
+          : fallback.engine,
+      collection:
+        typeof portable.collection === "string"
+          ? portable.collection
+          : fallback.collection,
+      archived:
+        typeof portable.archived === "boolean"
+          ? portable.archived
+          : fallback.archived,
+      createdAt:
+        typeof portable.createdAt === "string" && portable.createdAt
+          ? portable.createdAt
+          : fallback.createdAt,
+      updatedAt:
+        typeof portable.updatedAt === "string" && portable.updatedAt
+          ? portable.updatedAt
+          : fallback.updatedAt,
+      id: fallback.id,
+      root: fallback.root,
+      available: true,
+    };
+    if (portable.cover === null || portable.cover === undefined) {
+      delete merged.cover;
+    } else if (
+      typeof portable.cover === "object" &&
+      typeof portable.cover.revisionId === "string" &&
+      typeof portable.cover.fileIndex === "number"
+    ) {
+      merged.cover = {
+        revisionId: portable.cover.revisionId,
+        fileIndex: portable.cover.fileIndex,
+      };
+    }
+    return merged;
+  }
   private buildFullSnapshotFromDb(
     db: DatabaseSync,
     project: Project,
   ): { snapshot: ProjectSnapshot; cursor: ProjectSyncCursor } {
+    const txProject = this.resolveProjectInTransaction(db, project);
     const revisions = rows<AssetRevision>(db, "revisions");
     const byAsset = new Map<string, AssetRevision[]>();
     for (const r of revisions) {
@@ -2617,9 +2772,12 @@ export class StudioCore {
       bucket.push(r);
       byAsset.set(r.assetId, bucket);
     }
-    const { cursor } = this.buildSyncCursor(db, project);
+    const { cursor } = this.buildSyncCursor(db, txProject);
+    const tasks = this.tableExists(db, "tasks")
+      ? rows<GenerationTask>(db, "tasks")
+      : [];
     const snapshot: ProjectSnapshot = {
-      project: { ...project, available: true },
+      project: txProject,
       assets: rows<Asset>(db, "assets").map((a) => ({
         ...a,
         revisions: (byAsset.get(a.id) || []).sort(
@@ -2627,7 +2785,7 @@ export class StudioCore {
         ),
       })),
       canvases: rows<Canvas>(db, "canvases"),
-      tasks: rows<GenerationTask>(db, "tasks"),
+      tasks,
       runs: overlayRunHeartbeats(
         db,
         rows<WorkflowRun>(db, "runs").map((r) => ensureRunDag(r)),
@@ -2637,7 +2795,7 @@ export class StudioCore {
         ...b,
         path: path.isAbsolute(b.path)
           ? b.path
-          : path.join(project.root, b.path),
+          : path.join(txProject.root, b.path),
       })),
       sync: cursor,
     };
@@ -2668,10 +2826,11 @@ export class StudioCore {
     return this.inProjectRead(projectId, (db, project) => {
       db.exec("BEGIN");
       try {
+        const txProject = this.resolveProjectInTransaction(db, project);
         const { cursor, uncommittedSeq, minDeltaSeq, minLiveSeq } =
-          this.buildSyncCursor(db, project);
+          this.buildSyncCursor(db, txProject);
         const fullFallback = (reason: string): SnapshotDeltaResponse => {
-          const { snapshot } = this.buildFullSnapshotFromDb(db, project);
+          const { snapshot } = this.buildFullSnapshotFromDb(db, txProject);
           return {
             mode: "full",
             reason,
@@ -2681,12 +2840,20 @@ export class StudioCore {
           };
         };
 
+        // P1 #2: Require explicit valid changeSeq, liveSeq, and syncEpoch.
         if (
           !since.syncEpoch ||
           since.syncEpoch !== cursor.syncEpoch ||
           typeof since.changeSeq !== "number" ||
           !Number.isSafeInteger(since.changeSeq) ||
-          since.changeSeq < 0
+          since.changeSeq < 0 ||
+          typeof since.liveSeq !== "number" ||
+          !Number.isSafeInteger(since.liveSeq) ||
+          since.liveSeq < 0 ||
+          (since.projectMetaSeq !== undefined &&
+            (typeof since.projectMetaSeq !== "number" ||
+              !Number.isSafeInteger(since.projectMetaSeq) ||
+              since.projectMetaSeq < 0))
         ) {
           const res = fullFallback("epoch_or_cursor_mismatch");
           db.exec("COMMIT");
@@ -2697,15 +2864,16 @@ export class StudioCore {
           db.exec("COMMIT");
           return res;
         }
-        if (!this.tableExists(db, "entity_changes")) {
+        if (
+          !this.tableExists(db, "entity_changes") ||
+          !this.tableExists(db, "change_commits") ||
+          !this.tableExists(db, "live_commits")
+        ) {
           const res = fullFallback("schema_upgrade_required");
           db.exec("COMMIT");
           return res;
         }
-        const sinceLive =
-          typeof since.liveSeq === "number" && Number.isSafeInteger(since.liveSeq)
-            ? since.liveSeq
-            : cursor.liveSeq;
+        const sinceLive = since.liveSeq;
         if (
           since.changeSeq > cursor.changeSeq ||
           since.changeSeq < minDeltaSeq ||
@@ -2719,7 +2887,7 @@ export class StudioCore {
 
         const projectMetaChanged =
           cursor.projectMetaSeq >
-          (typeof since.projectMetaSeq === "number"
+          (since.projectMetaSeq !== undefined
             ? since.projectMetaSeq
             : since.changeSeq);
 
@@ -2746,6 +2914,16 @@ export class StudioCore {
         };
 
         if (since.changeSeq < cursor.changeSeq) {
+          // P1 #2: Verify EVERY intermediate change_seq in (since.changeSeq, cursor.changeSeq]
+          // has a commit record AND its expected row count matches actual entity_changes rows!
+          const commitSummary = db
+            .prepare(
+              "SELECT COUNT(*) AS commitCount, COALESCE(SUM(expected_rows), 0) AS totalExpected FROM change_commits WHERE change_seq > ? AND change_seq <= ?",
+            )
+            .get(since.changeSeq, cursor.changeSeq) as {
+            commitCount: number;
+            totalExpected: number;
+          };
           const changeRows = db
             .prepare(
               "SELECT entity_type, entity_id FROM entity_changes WHERE change_seq > ? AND change_seq <= ?",
@@ -2754,6 +2932,15 @@ export class StudioCore {
             entity_type: string;
             entity_id: string;
           }>;
+          const expectedCommitCount = cursor.changeSeq - since.changeSeq;
+          if (
+            Number(commitSummary.commitCount) !== expectedCommitCount ||
+            Number(commitSummary.totalExpected) !== changeRows.length
+          ) {
+            const res = fullFallback("delta_log_incomplete");
+            db.exec("COMMIT");
+            return res;
+          }
           for (const row of changeRows) {
             if (row.entity_type === "assets" || row.entity_type === "revisions") {
               touched.assets.add(row.entity_id);
@@ -2774,12 +2961,34 @@ export class StudioCore {
           }
         }
 
-        if (sinceLive < cursor.liveSeq && this.tableExists(db, "live_change_runs")) {
+        if (sinceLive < cursor.liveSeq) {
+          if (!this.tableExists(db, "live_change_runs")) {
+            const res = fullFallback("live_log_incomplete");
+            db.exec("COMMIT");
+            return res;
+          }
+          const liveSummary = db
+            .prepare(
+              "SELECT COUNT(*) AS commitCount, COALESCE(SUM(expected_rows), 0) AS totalExpected FROM live_commits WHERE live_seq > ? AND live_seq <= ?",
+            )
+            .get(sinceLive, cursor.liveSeq) as {
+            commitCount: number;
+            totalExpected: number;
+          };
           const liveRows = db
             .prepare(
-              "SELECT DISTINCT run_id FROM live_change_runs WHERE live_seq > ? AND live_seq <= ?",
+              "SELECT run_id FROM live_change_runs WHERE live_seq > ? AND live_seq <= ?",
             )
             .all(sinceLive, cursor.liveSeq) as Array<{ run_id: string }>;
+          const expectedLiveCommits = cursor.liveSeq - sinceLive;
+          if (
+            Number(liveSummary.commitCount) !== expectedLiveCommits ||
+            Number(liveSummary.totalExpected) !== liveRows.length
+          ) {
+            const res = fullFallback("live_log_incomplete");
+            db.exec("COMMIT");
+            return res;
+          }
           for (const row of liveRows) {
             touched.runs.add(row.run_id);
           }
@@ -2790,6 +2999,9 @@ export class StudioCore {
           ids: Set<string>,
         ): { found: T[]; deleted: string[] } => {
           if (!ids.size) return { found: [], deleted: [] };
+          if (!this.tableExists(db, table)) {
+            return { found: [], deleted: [...ids] };
+          }
           const idList = [...ids];
           const placeholders = idList.map(() => "?").join(",");
           const rowsList = db
@@ -2855,7 +3067,7 @@ export class StudioCore {
           ...b,
           path: path.isAbsolute(b.path)
             ? b.path
-            : path.join(project.root, b.path),
+            : path.join(txProject.root, b.path),
         }));
 
         db.exec("COMMIT");
@@ -2863,9 +3075,7 @@ export class StudioCore {
           mode: "delta",
           cursor,
           projectMetaChanged,
-          ...(projectMetaChanged
-            ? { project: { ...project, available: true } }
-            : {}),
+          ...(projectMetaChanged ? { project: txProject } : {}),
           upserts: {
             assets: upsertedAssets,
             canvases: canvasDelta.found,
@@ -3007,6 +3217,50 @@ export class StudioCore {
       return r;
     });
   }
+  private getCommittedStudioPaths(db: DatabaseSync): Set<string> {
+    const committed = new Set<string>();
+    const revRows = db
+      .prepare("SELECT data FROM revisions")
+      .all() as Array<{ data: string }>;
+    for (const row of revRows) {
+      try {
+        const rev = JSON.parse(row.data) as AssetRevision;
+        for (const f of rev.files || []) {
+          if (f.relativePath && f.relativePath.startsWith(".game-studio/")) {
+            committed.add(f.relativePath);
+          }
+        }
+      } catch {}
+    }
+    return committed;
+  }
+  private verifyDedupMatchLive(
+    projectRoot: string,
+    match: DedupMatch,
+    expectedSha256: string,
+    expectedSizeBytes: number,
+    committedStudioPaths: ReadonlySet<string>,
+  ): boolean {
+    if (match.insideStudio && !committedStudioPaths.has(match.relativePath)) {
+      return false;
+    }
+    const candidate = path.join(projectRoot, match.relativePath);
+    const resolved = isWithinRoot(projectRoot, candidate);
+    if (!resolved || resolved !== match.resolvedPath) return false;
+    try {
+      const liveId = statFileIdentity(resolved);
+      if (Number(liveId.size) !== expectedSizeBytes) return false;
+      if (sameFileIdentity(liveId, match.identity)) return true;
+      // Identity changed (e.g. rewritten) — re-verify actual bytes before trusting
+      const rehashed = streamHashFile(resolved, { failFn: fail });
+      return (
+        rehashed.sizeBytes === expectedSizeBytes &&
+        rehashed.sha256 === expectedSha256
+      );
+    } catch {
+      return false;
+    }
+  }
   importFiles(
     projectId: string,
     files: ImportFile[],
@@ -3054,78 +3308,123 @@ export class StudioCore {
       new Set(classified.map((f) => f.name.toLowerCase())).size !== files.length
     )
       fail("文件集中有重复文件名");
-    return this.inProject(projectId, (db, p) => {
-      const old = options.assetId
-        ? get<Asset>(db, "assets", options.assetId)
-        : undefined;
-      const assetId = old?.id || uid("a");
-      const revId = uid("rev");
-      const canReuseExisting = options.sourceRef !== "画布文档编辑";
-      const matchedPaths = canReuseExisting
-        ? this.dedupIndex.matchBatch(
-            p.root,
-            classified.map((f) => ({
-              name: f.name,
-              sizeBytes: f.bytes.length,
-              sha256: f.sha256,
-            })),
-            {
-              isWithinRoot,
-              toRelativePath,
-              failFn: fail,
-              telemetry: this.ioTelemetry(),
-            },
-          )
-        : classified.map(() => undefined);
-      const needsWrite = matchedPaths.some((m) => !m);
-      const store = needsWrite
-        ? safeDir(p.root, path.join(p.root, ".game-studio", "assets", assetId))
-        : "";
-      const stage = needsWrite
-        ? safeDir(p.root, path.join(p.root, ".game-studio", "work", revId))
-        : "";
-      const target = needsWrite ? path.join(store, revId) : "";
-      try {
-        const recordFiles: AssetFile[] = classified.map((f, index) => {
-          const existingRel = matchedPaths[index];
-          if (existingRel) {
+    let stage = "";
+    let target = "";
+    let movedTarget = false;
+    let dbCommitted = false;
+    try {
+      return this.inProject(
+        projectId,
+        (db, p) => {
+          const old = options.assetId
+            ? get<Asset>(db, "assets", options.assetId)
+            : undefined;
+          const assetId = old?.id || uid("a");
+          const revId = uid("rev");
+          const canReuseExisting = options.sourceRef !== "画布文档编辑";
+          const committedStudioPaths = canReuseExisting
+            ? this.getCommittedStudioPaths(db)
+            : new Set<string>();
+          const matchedEntries = canReuseExisting
+            ? this.dedupIndex.matchBatch(
+                p.root,
+                classified.map((f) => ({
+                  name: f.name,
+                  sizeBytes: f.bytes.length,
+                  sha256: f.sha256,
+                })),
+                {
+                  isWithinRoot,
+                  toRelativePath,
+                  failFn: fail,
+                  committedStudioPaths,
+                  telemetry: this.ioTelemetry(),
+                },
+              )
+            : classified.map(() => undefined);
+          const verifiedRelPaths = matchedEntries.map((m, idx) =>
+            m &&
+            this.verifyDedupMatchLive(
+              p.root,
+              m,
+              classified[idx].sha256,
+              classified[idx].bytes.length,
+              committedStudioPaths,
+            )
+              ? m.relativePath
+              : undefined,
+          );
+          const needsWrite = verifiedRelPaths.some((m) => !m);
+          const store = needsWrite
+            ? safeDir(
+                p.root,
+                path.join(p.root, ".game-studio", "assets", assetId),
+              )
+            : "";
+          stage = needsWrite
+            ? safeDir(p.root, path.join(p.root, ".game-studio", "work", revId))
+            : "";
+          target = needsWrite ? path.join(store, revId) : "";
+          const recordFiles: AssetFile[] = classified.map((f, index) => {
+            const existingRel = verifiedRelPaths[index];
+            if (existingRel) {
+              return {
+                name: f.name,
+                relativePath: existingRel,
+                sizeBytes: f.bytes.length,
+                sha256: f.sha256,
+                mime: f.mime,
+                role: f.role,
+              };
+            }
+            writeFileSync(path.join(stage, f.name), f.bytes, { flag: "wx" });
             return {
               name: f.name,
-              relativePath: existingRel,
+              relativePath: path
+                .relative(p.root, path.join(target, f.name))
+                .replaceAll("\\", "/"),
               sizeBytes: f.bytes.length,
               sha256: f.sha256,
               mime: f.mime,
               role: f.role,
             };
+          });
+          if (needsWrite) {
+            renameSync(stage, target);
+            movedTarget = true;
           }
-          writeFileSync(path.join(stage, f.name), f.bytes, { flag: "wx" });
-          return {
-            name: f.name,
-            relativePath: path
-              .relative(p.root, path.join(target, f.name))
-              .replaceAll("\\", "/"),
-            sizeBytes: f.bytes.length,
-            sha256: f.sha256,
-            mime: f.mime,
-            role: f.role,
-          };
-        });
-        if (needsWrite) renameSync(stage, target);
-        return this.commitRevision(
-          db,
-          p,
-          assetId,
-          revId,
-          old,
-          classified,
-          recordFiles,
-          options,
-        );
-      } catch (e) {
-        if (stage) rmSync(stage, { recursive: true, force: true });
-        /* Published but unregistered directories are retained for recovery. */ throw e;
+          const rev = this.commitRevision(
+            db,
+            p,
+            assetId,
+            revId,
+            old,
+            classified,
+            recordFiles,
+            options,
+          );
+          dbCommitted = true;
+          return rev;
+        },
+        {
+          onCommitted: () => {
+            dbCommitted = true;
+          },
+        },
+      );
+    } catch (e) {
+      if (stage) {
+        try {
+          rmSync(stage, { recursive: true, force: true });
+        } catch {}
       }
-    });
+      if (!dbCommitted && movedTarget && target) {
+        try {
+          rmSync(target, { recursive: true, force: true });
+        } catch {}
+      }
+      throw e;
+    }
   }
   importStagedFiles(
     projectId: string,
@@ -3137,10 +3436,14 @@ export class StudioCore {
     let totalBytes = 0;
     const classified = stagedFiles.map((f) => {
       if (!existsSync(f.tempPath)) fail("上传暂存文件丢失，请重试", 400);
-      const st = statSync(f.tempPath);
-      if (!st.isFile() || st.size === 0) fail("不能导入空文件");
-      if (st.size !== f.sizeBytes) fail("上传暂存文件长度不一致，请重试", 400);
-      totalBytes += st.size;
+      // P1 #6: Always stream-verify staged .part file SHA-256 & identity before committing (both same-volume & cross-volume).
+      const verified = streamHashFile(f.tempPath, { failFn: fail });
+      if (verified.sizeBytes === 0) fail("不能导入空文件");
+      if (verified.sizeBytes !== f.sizeBytes)
+        fail("上传暂存文件长度不一致，请重试", 409, "UPLOAD_STAGED_TAMPERED");
+      if (f.sha256 && verified.sha256 !== f.sha256)
+        fail("上传暂存文件摘要校验失败，请重新上传", 409, "UPLOAD_STAGED_TAMPERED");
+      totalBytes += verified.sizeBytes;
       if (totalBytes > MAX_IMPORT_COLLECTION_BYTES)
         fail("文件集超过 200 MB");
       const name = path.basename(f.name.replaceAll("\\", "/")).normalize("NFC");
@@ -3151,11 +3454,18 @@ export class StudioCore {
         /[\x00-\x1f]/.test(name)
       )
         fail("文件名无效");
-      const identified = identifyFilePath(name, f.tempPath, st.size, fail);
+      const identified = identifyFilePath(
+        name,
+        f.tempPath,
+        verified.sizeBytes,
+        fail,
+      );
       return {
         ...f,
         name,
-        sizeBytes: st.size,
+        sizeBytes: verified.sizeBytes,
+        sha256: verified.sha256,
+        identity: verified.identity,
         ...identified,
       };
     });
@@ -3164,105 +3474,149 @@ export class StudioCore {
       classified.length
     )
       fail("文件集中有重复文件名");
-    return this.inProject(projectId, (db, p) => {
-      const old = options.assetId
-        ? get<Asset>(db, "assets", options.assetId)
-        : undefined;
-      const assetId = old?.id || uid("a");
-      const revId = uid("rev");
-      const canReuseExisting = options.sourceRef !== "画布文档编辑";
-      const matchedPaths = canReuseExisting
-        ? this.dedupIndex.matchBatch(
-            p.root,
-            classified.map((f) => ({
-              name: f.name,
-              sizeBytes: f.sizeBytes,
-              sha256: f.sha256,
-            })),
-            {
-              isWithinRoot,
-              toRelativePath,
-              failFn: fail,
-              telemetry: this.ioTelemetry(),
-            },
-          )
-        : classified.map(() => undefined);
-      const needsWrite = matchedPaths.some((m) => !m);
-      const store = needsWrite
-        ? safeDir(p.root, path.join(p.root, ".game-studio", "assets", assetId))
-        : "";
-      const stage = needsWrite
-        ? safeDir(p.root, path.join(p.root, ".game-studio", "work", revId))
-        : "";
-      const target = needsWrite ? path.join(store, revId) : "";
-      let movedTarget = false;
-      try {
-        const recordFiles: AssetFile[] = classified.map((f, index) => {
-          const existingRel = matchedPaths[index];
-          if (existingRel) {
+    let stage = "";
+    let target = "";
+    let movedTarget = false;
+    let dbCommitted = false;
+    try {
+      return this.inProject(
+        projectId,
+        (db, p) => {
+          const old = options.assetId
+            ? get<Asset>(db, "assets", options.assetId)
+            : undefined;
+          const assetId = old?.id || uid("a");
+          const revId = uid("rev");
+          const canReuseExisting = options.sourceRef !== "画布文档编辑";
+          const committedStudioPaths = canReuseExisting
+            ? this.getCommittedStudioPaths(db)
+            : new Set<string>();
+          const matchedEntries = canReuseExisting
+            ? this.dedupIndex.matchBatch(
+                p.root,
+                classified.map((f) => ({
+                  name: f.name,
+                  sizeBytes: f.sizeBytes,
+                  sha256: f.sha256,
+                })),
+                {
+                  isWithinRoot,
+                  toRelativePath,
+                  failFn: fail,
+                  committedStudioPaths,
+                  telemetry: this.ioTelemetry(),
+                },
+              )
+            : classified.map(() => undefined);
+          const verifiedRelPaths = matchedEntries.map((m, idx) =>
+            m &&
+            this.verifyDedupMatchLive(
+              p.root,
+              m,
+              classified[idx].sha256,
+              classified[idx].sizeBytes,
+              committedStudioPaths,
+            )
+              ? m.relativePath
+              : undefined,
+          );
+          const needsWrite = verifiedRelPaths.some((m) => !m);
+          const store = needsWrite
+            ? safeDir(
+                p.root,
+                path.join(p.root, ".game-studio", "assets", assetId),
+              )
+            : "";
+          stage = needsWrite
+            ? safeDir(p.root, path.join(p.root, ".game-studio", "work", revId))
+            : "";
+          target = needsWrite ? path.join(store, revId) : "";
+          const recordFiles: AssetFile[] = classified.map((f, index) => {
+            const existingRel = verifiedRelPaths[index];
+            if (existingRel) {
+              return {
+                name: f.name,
+                relativePath: existingRel,
+                sizeBytes: f.sizeBytes,
+                sha256: f.sha256,
+                mime: f.mime,
+                role: f.role,
+              };
+            }
+            const destFile = path.join(stage, f.name);
+            // Re-verify .part identity immediately before moving so no last-moment tamper slips through.
+            if (!sameFileIdentity(statFileIdentity(f.tempPath), f.identity)) {
+              fail(
+                "上传暂存文件在提交前发生变化，请重新上传",
+                409,
+                "UPLOAD_STAGED_TAMPERED",
+              );
+            }
+            try {
+              renameSync(f.tempPath, destFile);
+            } catch (err) {
+              if ((err as NodeJS.ErrnoException)?.code === "EXDEV") {
+                copyFileStreamingVerified(
+                  f.tempPath,
+                  destFile,
+                  f.sha256,
+                  f.sizeBytes,
+                  fail,
+                );
+                try {
+                  unlinkSync(f.tempPath);
+                } catch {}
+              } else {
+                throw err;
+              }
+            }
             return {
               name: f.name,
-              relativePath: existingRel,
+              relativePath: path
+                .relative(p.root, path.join(target, f.name))
+                .replaceAll("\\", "/"),
               sizeBytes: f.sizeBytes,
               sha256: f.sha256,
               mime: f.mime,
               role: f.role,
             };
+          });
+          if (needsWrite) {
+            renameSync(stage, target);
+            movedTarget = true;
           }
-          const destFile = path.join(stage, f.name);
-          try {
-            renameSync(f.tempPath, destFile);
-          } catch (err) {
-            if ((err as NodeJS.ErrnoException)?.code === "EXDEV") {
-              copyFileStreamingVerified(
-                f.tempPath,
-                destFile,
-                f.sha256,
-                f.sizeBytes,
-                fail,
-              );
-              try {
-                unlinkSync(f.tempPath);
-              } catch {}
-            } else {
-              throw err;
-            }
-          }
-          return {
-            name: f.name,
-            relativePath: path
-              .relative(p.root, path.join(target, f.name))
-              .replaceAll("\\", "/"),
-            sizeBytes: f.sizeBytes,
-            sha256: f.sha256,
-            mime: f.mime,
-            role: f.role,
-          };
-        });
-        if (needsWrite) {
-          renameSync(stage, target);
-          movedTarget = true;
-        }
-        return this.commitRevision(
-          db,
-          p,
-          assetId,
-          revId,
-          old,
-          classified,
-          recordFiles,
-          options,
-        );
-      } catch (e) {
-        if (stage) rmSync(stage, { recursive: true, force: true });
-        if (movedTarget && target) {
-          try {
-            rmSync(target, { recursive: true, force: true });
-          } catch {}
-        }
-        throw e;
+          const rev = this.commitRevision(
+            db,
+            p,
+            assetId,
+            revId,
+            old,
+            classified,
+            recordFiles,
+            options,
+          );
+          dbCommitted = true;
+          return rev;
+        },
+        {
+          onCommitted: () => {
+            dbCommitted = true;
+          },
+        },
+      );
+    } catch (e) {
+      if (stage) {
+        try {
+          rmSync(stage, { recursive: true, force: true });
+        } catch {}
       }
-    });
+      if (!dbCommitted && movedTarget && target) {
+        try {
+          rmSync(target, { recursive: true, force: true });
+        } catch {}
+      }
+      throw e;
+    }
   }
   importPaths(
     projectId: string,
@@ -3273,180 +3627,217 @@ export class StudioCore {
   ) {
     if (!fileRefs.length || fileRefs.length > MAX_IMPORT_FILES)
       fail("每次提交 1 至 12 个文件");
-    return this.inProject(projectId, (db, p) => {
-      // Phase 1: Resolve paths & enforce collection size limit BEFORE reading bytes.
-      let totalSize = 0;
-      const prechecked = fileRefs.map((file) => {
-        const candidate = path.resolve(p.root, file);
-        let source: string;
-        let isExternal = false;
-        if (options.allowExternalCopy && path.isAbsolute(file)) {
-          if (!existsSync(candidate)) fail("文件不存在", 404);
-          const inside = isWithinRoot(p.root, candidate);
-          if (inside) {
-            source = inside;
-          } else {
-            source = realpathSync(candidate);
-            isExternal = true;
-          }
-        } else {
-          source = within(p.root, candidate);
-        }
-        const st = statSync(source);
-        if (!st.isFile() || st.size > MAX_IMPORT_COLLECTION_BYTES)
-          fail("文件太大或不是普通文件");
-        if (st.size === 0) fail("不能导入空文件");
-        totalSize += st.size;
-        if (totalSize > MAX_IMPORT_COLLECTION_BYTES) fail("文件集超过 200 MB");
-        const name = path.basename(source).normalize("NFC");
-        if (
-          !name ||
-          name.length > 220 ||
-          name.startsWith(".") ||
-          /[\x00-\x1f]/.test(name)
-        )
-          fail("文件名无效");
-        return { source, isExternal, name, sizeBytes: st.size };
-      });
-      if (
-        new Set(prechecked.map((f) => f.name.toLowerCase())).size !==
-        prechecked.length
-      )
-        fail("文件集中有重复文件名");
-
-      // Phase 2: Stream-hash and identify format without loading full files into RAM.
-      const resolvedItems = prechecked.map((item) => {
-        const hashed = streamHashFile(item.source, { failFn: fail });
-        if (hashed.sizeBytes === 0) fail("不能导入空文件");
-        const identified = identifyFilePath(
-          item.name,
-          item.source,
-          hashed.sizeBytes,
-          fail,
-        );
-        return {
-          ...item,
-          sizeBytes: hashed.sizeBytes,
-          sha256: hashed.sha256,
-          ...identified,
-        };
-      });
-
-      const old = options.assetId
-        ? get<Asset>(db, "assets", options.assetId)
-        : undefined;
-      const assetId = old?.id || uid("a");
-      const revId = uid("rev");
-
-      // Phase 3: Batch-once directory walk for all external files in this batch.
-      const externalIndices: number[] = [];
-      const externalBatch: Array<{
-        name: string;
-        sizeBytes: number;
-        sha256: string;
-      }> = [];
-      resolvedItems.forEach((f, idx) => {
-        if (f.isExternal) {
-          externalIndices.push(idx);
-          externalBatch.push({
-            name: f.name,
-            sizeBytes: f.sizeBytes,
-            sha256: f.sha256,
+    let stage = "";
+    let target = "";
+    let movedTarget = false;
+    let dbCommitted = false;
+    try {
+      return this.inProject(
+        projectId,
+        (db, p) => {
+          // Phase 1: Resolve paths & enforce collection size limit BEFORE reading bytes.
+          let totalSize = 0;
+          const prechecked = fileRefs.map((file) => {
+            const candidate = path.resolve(p.root, file);
+            let source: string;
+            let isExternal = false;
+            if (options.allowExternalCopy && path.isAbsolute(file)) {
+              if (!existsSync(candidate)) fail("文件不存在", 404);
+              const inside = isWithinRoot(p.root, candidate);
+              if (inside) {
+                source = inside;
+              } else {
+                source = realpathSync(candidate);
+                isExternal = true;
+              }
+            } else {
+              source = within(p.root, candidate);
+            }
+            const st = statSync(source);
+            if (!st.isFile() || st.size > MAX_IMPORT_COLLECTION_BYTES)
+              fail("文件太大或不是普通文件");
+            if (st.size === 0) fail("不能导入空文件");
+            totalSize += st.size;
+            if (totalSize > MAX_IMPORT_COLLECTION_BYTES)
+              fail("文件集超过 200 MB");
+            const name = path.basename(source).normalize("NFC");
+            if (
+              !name ||
+              name.length > 220 ||
+              name.startsWith(".") ||
+              /[\x00-\x1f]/.test(name)
+            )
+              fail("文件名无效");
+            return { source, isExternal, name, sizeBytes: st.size };
           });
-        }
-      });
-      const externalMatches = externalBatch.length
-        ? this.dedupIndex.matchBatch(p.root, externalBatch, {
-            isWithinRoot,
-            toRelativePath,
-            failFn: fail,
-            telemetry: this.ioTelemetry(),
-          })
-        : [];
-      const externalMatchByIdx = new Map<number, string | undefined>();
-      externalIndices.forEach((origIdx, k) => {
-        externalMatchByIdx.set(origIdx, externalMatches[k]);
-      });
+          if (
+            new Set(prechecked.map((f) => f.name.toLowerCase())).size !==
+            prechecked.length
+          )
+            fail("文件集中有重复文件名");
 
-      const externalStore = resolvedItems.map((f, idx) =>
-        f.isExternal
-          ? externalMatchByIdx.get(idx)
-          : toRelativePath(p.root, f.source),
-      );
-      const needsWrite = externalStore.some((rel) => !rel);
-      const store = needsWrite
-        ? safeDir(p.root, path.join(p.root, ".game-studio", "assets", assetId))
-        : "";
-      const stage = needsWrite
-        ? safeDir(p.root, path.join(p.root, ".game-studio", "work", revId))
-        : "";
-      const target = needsWrite ? path.join(store, revId) : "";
-      let movedTarget = false;
-      try {
-        const recordFiles: AssetFile[] = resolvedItems.map((f, index) => {
-          const existingRel = externalStore[index];
-          if (existingRel) {
+          // Phase 2: Stream-hash and identify format without loading full files into RAM.
+          const resolvedItems = prechecked.map((item) => {
+            const hashed = streamHashFile(item.source, { failFn: fail });
+            if (hashed.sizeBytes === 0) fail("不能导入空文件");
+            const identified = identifyFilePath(
+              item.name,
+              item.source,
+              hashed.sizeBytes,
+              fail,
+            );
+            return {
+              ...item,
+              sizeBytes: hashed.sizeBytes,
+              sha256: hashed.sha256,
+              ...identified,
+            };
+          });
+
+          const old = options.assetId
+            ? get<Asset>(db, "assets", options.assetId)
+            : undefined;
+          const assetId = old?.id || uid("a");
+          const revId = uid("rev");
+
+          // Phase 3: Batch-once directory walk for all external files, strictly filtering uncommitted studio paths.
+          const externalIndices: number[] = [];
+          const externalBatch: Array<{
+            name: string;
+            sizeBytes: number;
+            sha256: string;
+          }> = [];
+          resolvedItems.forEach((f, idx) => {
+            if (f.isExternal) {
+              externalIndices.push(idx);
+              externalBatch.push({
+                name: f.name,
+                sizeBytes: f.sizeBytes,
+                sha256: f.sha256,
+              });
+            }
+          });
+          const committedStudioPaths = externalBatch.length
+            ? this.getCommittedStudioPaths(db)
+            : new Set<string>();
+          const externalMatches = externalBatch.length
+            ? this.dedupIndex.matchBatch(p.root, externalBatch, {
+                isWithinRoot,
+                toRelativePath,
+                failFn: fail,
+                committedStudioPaths,
+                telemetry: this.ioTelemetry(),
+              })
+            : [];
+          const externalMatchByIdx = new Map<number, DedupMatch | undefined>();
+          externalIndices.forEach((origIdx, k) => {
+            externalMatchByIdx.set(origIdx, externalMatches[k]);
+          });
+
+          const externalStore = resolvedItems.map((f, idx) => {
+            if (!f.isExternal) return toRelativePath(p.root, f.source);
+            const m = externalMatchByIdx.get(idx);
+            if (
+              m &&
+              this.verifyDedupMatchLive(
+                p.root,
+                m,
+                f.sha256,
+                f.sizeBytes,
+                committedStudioPaths,
+              )
+            ) {
+              return m.relativePath;
+            }
+            return undefined;
+          });
+          const needsWrite = externalStore.some((rel) => !rel);
+          const store = needsWrite
+            ? safeDir(
+                p.root,
+                path.join(p.root, ".game-studio", "assets", assetId),
+              )
+            : "";
+          stage = needsWrite
+            ? safeDir(p.root, path.join(p.root, ".game-studio", "work", revId))
+            : "";
+          target = needsWrite ? path.join(store, revId) : "";
+          const recordFiles: AssetFile[] = resolvedItems.map((f, index) => {
+            const existingRel = externalStore[index];
+            if (existingRel) {
+              return {
+                name: f.name,
+                relativePath: existingRel,
+                sizeBytes: f.sizeBytes,
+                sha256: f.sha256,
+                mime: f.mime,
+                role: f.role,
+              };
+            }
+            copyFileStreamingVerified(
+              f.source,
+              path.join(stage, f.name),
+              f.sha256,
+              f.sizeBytes,
+              fail,
+            );
             return {
               name: f.name,
-              relativePath: existingRel,
+              relativePath: path
+                .relative(p.root, path.join(target, f.name))
+                .replaceAll("\\", "/"),
               sizeBytes: f.sizeBytes,
               sha256: f.sha256,
               mime: f.mime,
               role: f.role,
             };
+          });
+          if (needsWrite) {
+            renameSync(stage, target);
+            movedTarget = true;
           }
-          copyFileStreamingVerified(
-            f.source,
-            path.join(stage, f.name),
-            f.sha256,
-            f.sizeBytes,
-            fail,
+          const rev = this.commitRevision(
+            db,
+            p,
+            assetId,
+            revId,
+            old,
+            resolvedItems,
+            recordFiles,
+            {
+              ...options,
+              sourceRef:
+                options.sourceRef ||
+                recordFiles.map((f) => f.relativePath).join(", "),
+            },
           );
-          return {
-            name: f.name,
-            relativePath: path
-              .relative(p.root, path.join(target, f.name))
-              .replaceAll("\\", "/"),
-            sizeBytes: f.sizeBytes,
-            sha256: f.sha256,
-            mime: f.mime,
-            role: f.role,
-          };
-        });
-        if (needsWrite) {
-          renameSync(stage, target);
-          movedTarget = true;
-        }
-        return this.commitRevision(
-          db,
-          p,
-          assetId,
-          revId,
-          old,
-          resolvedItems,
-          recordFiles,
-          {
-            ...options,
-            sourceRef:
-              options.sourceRef ||
-              recordFiles.map((f) => f.relativePath).join(", "),
+          dbCommitted = true;
+          return rev;
+        },
+        {
+          onCommitted: () => {
+            dbCommitted = true;
           },
-        );
-      } catch (e) {
-        if (stage) rmSync(stage, { recursive: true, force: true });
-        if (movedTarget && target) {
-          try {
-            rmSync(target, { recursive: true, force: true });
-          } catch {}
-        }
-        throw e;
+        },
+      );
+    } catch (e) {
+      if (stage) {
+        try {
+          rmSync(stage, { recursive: true, force: true });
+        } catch {}
       }
-    });
+      if (!dbCommitted && movedTarget && target) {
+        try {
+          rmSync(target, { recursive: true, force: true });
+        } catch {}
+      }
+      throw e;
+    }
   }
   /**
    * A1 Batch Commit Phase 1 (runs OUTSIDE SQLite write lock):
-   * Stream-validates, deduplicates (single walk across entire batch), and stages
-   * multiple asset revisions under a recoverable staging manifest.
+   * Stream-validates, deduplicates (single walk across entire batch, ONLY matching committed
+   * studio files), and stages multiple asset revisions under a recoverable staging manifest.
    */
   prepareBatchImport(
     projectId: string,
@@ -3456,15 +3847,19 @@ export class StudioCore {
     if (!entries.length) {
       fail("批量导入条目不能为空", 400);
     }
-    const { project, oldAssets } = this.inProjectRead(projectId, (db, p) => {
-      const map = new Map<string, Asset>();
-      for (const entry of entries) {
-        if (entry.assetId && !map.has(entry.assetId)) {
-          map.set(entry.assetId, get<Asset>(db, "assets", entry.assetId));
+    const { project, oldAssets, committedStudioPaths } = this.inProjectRead(
+      projectId,
+      (db, p) => {
+        const map = new Map<string, Asset>();
+        for (const entry of entries) {
+          if (entry.assetId && !map.has(entry.assetId)) {
+            map.set(entry.assetId, get<Asset>(db, "assets", entry.assetId));
+          }
         }
-      }
-      return { project: p, oldAssets: map };
-    });
+        const committed = this.getCommittedStudioPaths(db);
+        return { project: p, oldAssets: map, committedStudioPaths: committed };
+      },
+    );
 
     const batchId = uid("batch");
     const workDir = safeDir(
@@ -3653,7 +4048,7 @@ export class StudioCore {
         });
       }
 
-      // Single directory walk across ALL entries in this batch!
+      // Single directory walk across ALL entries in this batch — strictly excluding uncommitted studio dirs!
       const dedupMatches = dedupRequests.length
         ? this.dedupIndex.matchBatch(
             project.root,
@@ -3666,11 +4061,12 @@ export class StudioCore {
               isWithinRoot,
               toRelativePath,
               failFn: fail,
+              committedStudioPaths,
               telemetry: this.ioTelemetry(),
             },
           )
         : [];
-      const dedupMap = new Map<string, string | undefined>();
+      const dedupMap = new Map<string, DedupMatch | undefined>();
       dedupRequests.forEach((req, idx) => {
         dedupMap.set(`${req.entryIndex}:${req.fileIndex}`, dedupMatches[idx]);
       });
@@ -3678,26 +4074,43 @@ export class StudioCore {
       const items: PreparedBatchImportItem[] = [];
       for (let eIdx = 0; eIdx < entrySpecs.length; eIdx++) {
         const spec = entrySpecs[eIdx];
-        const matchedRels = spec.files.map((f, fIdx) =>
-          f.insideRel ?? dedupMap.get(`${eIdx}:${fIdx}`),
+        const matchedItems = spec.files.map((f, fIdx) => ({
+          insideRel: f.insideRel,
+          dedupMatch: f.insideRel
+            ? undefined
+            : dedupMap.get(`${eIdx}:${fIdx}`),
+        }));
+        const needsWrite = matchedItems.some(
+          (m) => !m.insideRel && !m.dedupMatch,
         );
-        const needsWrite = matchedRels.some((rel) => !rel);
         const stagedDir = needsWrite
           ? safeDir(project.root, path.join(batchDir, spec.revId))
           : "";
-        const targetDir = needsWrite
-          ? path.join(
-              project.root,
-              ".game-studio",
-              "assets",
-              spec.assetId,
-              spec.revId,
-            )
-          : "";
+        const targetDir = path.join(
+          project.root,
+          ".game-studio",
+          "assets",
+          spec.assetId,
+          spec.revId,
+        );
 
+        const fileCommitSpecs: PreparedBatchImportItem["fileCommitSpecs"] = [];
         const recordFiles: AssetFile[] = spec.files.map((f, fIdx) => {
-          const existingRel = matchedRels[fIdx];
+          const m = matchedItems[fIdx];
+          const existingRel = m.insideRel ?? m.dedupMatch?.relativePath;
           if (existingRel) {
+            fileCommitSpecs.push({
+              name: f.name,
+              sizeBytes: f.sizeBytes,
+              sha256: f.sha256,
+              mime: f.mime,
+              role: f.role,
+              dedupMatch: m.dedupMatch,
+              insideRel: m.insideRel,
+              sourcePath: f.sourcePath,
+              bytes: f.bytes,
+              stagedInBatch: false,
+            });
             return {
               name: f.name,
               relativePath: existingRel,
@@ -3719,6 +4132,16 @@ export class StudioCore {
           } else {
             writeFileSync(destFile, f.bytes!, { flag: "wx" });
           }
+          fileCommitSpecs.push({
+            name: f.name,
+            sizeBytes: f.sizeBytes,
+            sha256: f.sha256,
+            mime: f.mime,
+            role: f.role,
+            sourcePath: f.sourcePath,
+            bytes: f.bytes,
+            stagedInBatch: true,
+          });
           return {
             name: f.name,
             relativePath: path
@@ -3744,6 +4167,7 @@ export class StudioCore {
             sha256: f.sha256,
           })),
           recordFiles,
+          fileCommitSpecs,
           needsWrite,
           stagedDir,
           targetDir,
@@ -3804,8 +4228,9 @@ export class StudioCore {
   }
   /**
    * A1 Batch Commit Phase 2 (runs INSIDE caller's single short SQLite write transaction):
-   * Atomically moves staged directories into place and registers all assets, revisions,
-   * and import events in the caller's transaction.
+   * Re-verifies every dedup match's ownership & file identity under write lock (falling back
+   * to staging own copy if a matched file vanished or changed), atomically moves staged
+   * directories into place, and registers all assets, revisions, and import events.
    */
   commitBatchImportInTransaction(
     db: DatabaseSync,
@@ -3815,6 +4240,7 @@ export class StudioCore {
     if (prepared.projectId !== p.id) {
       fail("批量导入暂存清单项目不匹配", 409);
     }
+    const committedStudioPaths = this.getCommittedStudioPaths(db);
     const revisions: AssetRevision[] = [];
     for (const item of prepared.items) {
       for (const parent of item.options.parentRevisionIds || []) {
@@ -3826,13 +4252,85 @@ export class StudioCore {
       if (old && item.oldAsset) {
         cas(old.revision, item.oldAsset.revision);
       }
-      if (item.needsWrite) {
+
+      // P0 #2: Re-verify all dedup-matched files under the write lock before registering!
+      let stagedDir = item.stagedDir;
+      let needsWrite = item.needsWrite;
+      const finalRecordFiles: AssetFile[] = [];
+      for (let idx = 0; idx < item.fileCommitSpecs.length; idx++) {
+        const spec = item.fileCommitSpecs[idx];
+        const origRecord = item.recordFiles[idx];
+        if (spec.stagedInBatch) {
+          finalRecordFiles.push(origRecord);
+          continue;
+        }
+        if (spec.insideRel) {
+          const full = path.join(p.root, spec.insideRel);
+          const resolved = isWithinRoot(p.root, full);
+          if (!resolved || !existsSync(resolved)) {
+            fail(`批量提交期间项目内源文件已消失：${spec.insideRel}`, 409);
+          }
+          finalRecordFiles.push(origRecord);
+          continue;
+        }
+        if (
+          spec.dedupMatch &&
+          this.verifyDedupMatchLive(
+            p.root,
+            spec.dedupMatch,
+            spec.sha256,
+            spec.sizeBytes,
+            committedStudioPaths,
+          )
+        ) {
+          finalRecordFiles.push(origRecord);
+          continue;
+        }
+        // Dedup target disappeared or changed between prepare & commit -> materialize own copy!
+        if (!stagedDir) {
+          stagedDir = safeDir(
+            p.root,
+            path.join(prepared.batchDir, item.revId),
+          );
+        }
+        needsWrite = true;
+        const destFile = path.join(stagedDir, spec.name);
+        if (spec.bytes) {
+          writeFileSync(destFile, spec.bytes, { flag: "wx" });
+        } else if (spec.sourcePath && existsSync(spec.sourcePath)) {
+          copyFileStreamingVerified(
+            spec.sourcePath,
+            destFile,
+            spec.sha256,
+            spec.sizeBytes,
+            fail,
+          );
+        } else {
+          fail(
+            `查重复用目标在提交前已变化且无法回退拷贝：${spec.name}`,
+            409,
+            "DEDUP_TARGET_CHANGED",
+          );
+        }
+        finalRecordFiles.push({
+          name: spec.name,
+          relativePath: path
+            .relative(p.root, path.join(item.targetDir, spec.name))
+            .replaceAll("\\", "/"),
+          sizeBytes: spec.sizeBytes,
+          sha256: spec.sha256,
+          mime: spec.mime,
+          role: spec.role,
+        });
+      }
+
+      if (needsWrite) {
         const store = safeDir(
           p.root,
           path.join(p.root, ".game-studio", "assets", item.assetId),
         );
         const target = path.join(store, item.revId);
-        renameSync(item.stagedDir, target);
+        renameSync(stagedDir, target);
         prepared.movedTargets.push(target);
       }
       const r: AssetRevision = {
@@ -3843,7 +4341,7 @@ export class StudioCore {
           (old
             ? get<AssetRevision>(db, "revisions", old.latestRevisionId).number
             : 0) + 1,
-        files: item.recordFiles,
+        files: finalRecordFiles,
         parentRevisionIds: item.options.parentRevisionIds || [],
         createdByRunId: item.options.runId,
         provenance: { sourceRef: item.options.sourceRef || "用户导入" },
@@ -3869,6 +4367,11 @@ export class StudioCore {
       put(db, "revisions", r);
       put(db, "assets", a);
       event(db, "asset.imported", { assetId: item.assetId, revisionId: item.revId });
+      for (const f of finalRecordFiles) {
+        if (f.relativePath.startsWith(".game-studio/")) {
+          committedStudioPaths.add(f.relativePath);
+        }
+      }
       revisions.push(r);
     }
     return revisions;
@@ -4195,6 +4698,9 @@ export class StudioCore {
     tasks: GenerationTask[];
   } {
     return this.inProjectRead(projectId, (db, project) => {
+      if (!this.tableExists(db, "tasks")) {
+        return { project, tasks: [] };
+      }
       const tasks = (
         db
           .prepare(
@@ -4616,10 +5122,17 @@ export class StudioCore {
         const filename = path.join(p.root, f.relativePath);
         if (!existsSync(filename)) fail(`输入文件丢失：${f.name}`, 404);
         const resolved = within(p.root, filename);
-        const hashed = streamHashFile(resolved, {
+        // P1 #4: Read SHA-256 and optional prompt text from the SAME open fd with identity verification.
+        const captureText = item.role === "prompt" && f.mime === "text/plain";
+        const hashed = streamHashAndOptionalText(resolved, {
+          captureText,
+          maxTextChars: 30000,
           failFn: fail,
           onBytesRead: this.stateHooks?.onVerifyBytesRead,
         });
+        let effectiveMime = f.mime;
+        let promptText = hashed.text;
+        let promptTruncated = hashed.textTruncated;
         if (hashed.sha256 !== f.sha256 || hashed.sizeBytes !== f.sizeBytes) {
           if (hashed.sizeBytes === 0) fail("不能导入空文件");
           const identified = identifyFilePath(
@@ -4628,10 +5141,26 @@ export class StudioCore {
             hashed.sizeBytes,
             fail,
           );
+          if (!sameFileIdentity(statFileIdentity(resolved), hashed.identity)) {
+            fail("输入文件在冻结校验期间发生变化，请重试", 409, "INPUT_CHANGED_DURING_FREEZE");
+          }
           f.sha256 = hashed.sha256;
           f.sizeBytes = hashed.sizeBytes;
           f.mime = identified.mime;
           f.role = identified.role;
+          effectiveMime = identified.mime;
+          if (item.role === "prompt" && effectiveMime === "text/plain" && !captureText) {
+            const reRead = streamHashAndOptionalText(resolved, {
+              captureText: true,
+              maxTextChars: 30000,
+              failFn: fail,
+            });
+            if (!sameFileIdentity(reRead.identity, hashed.identity)) {
+              fail("输入文件在冻结校验期间发生变化，请重试", 409, "INPUT_CHANGED_DURING_FREEZE");
+            }
+            promptText = reRead.text;
+            promptTruncated = reRead.textTruncated;
+          }
           if (revObj) {
             const target = revObj.files.find(
               (rf) => rf.relativePath === f.relativePath || rf.name === f.name,
@@ -4645,10 +5174,9 @@ export class StudioCore {
             }
           }
         }
-        if (item.role === "prompt" && f.mime === "text/plain") {
-          const text = readFileSync(resolved, "utf8");
-          texts.push(`### ${f.name}\n${text.slice(0, 30000)}`);
-          if (text.length > 30000) item.textTruncated = true;
+        if (item.role === "prompt" && effectiveMime === "text/plain") {
+          texts.push(`### ${f.name}\n${promptText ?? ""}`);
+          if (promptTruncated) item.textTruncated = true;
         }
       }
       if (db && revObj && revChanged) {
@@ -5116,7 +5644,13 @@ export class StudioCore {
         r,
         index,
       );
-      return { file, metadata, identity, changed, projectRoot: p.root };
+      return {
+        file,
+        metadata: { ...metadata },
+        identity,
+        changed,
+        projectRoot: p.root,
+      };
     });
     if (!inspected.changed) {
       return {
@@ -5126,8 +5660,44 @@ export class StudioCore {
         projectRoot: inspected.projectRoot,
       };
     }
+    // P1 #5: Reuse the already-verified Phase 1 streaming hash if the file identity & revision
+    // path did not change before acquiring the write lock, avoiding a second 200 MiB full read!
     return this.inProjectTransaction(projectId, (db, p) => {
       const r = get<AssetRevision>(db, "revisions", revisionId);
+      const f = r.files[index];
+      if (!f) fail("文件不存在", 404);
+      const candidate = path.join(p.root, f.relativePath);
+      const resolved = existsSync(candidate) ? within(p.root, candidate) : "";
+      if (
+        resolved &&
+        resolved === inspected.file &&
+        f.relativePath === inspected.metadata.relativePath &&
+        f.name === inspected.metadata.name
+      ) {
+        try {
+          const liveIdentity = statFileIdentity(resolved);
+          if (sameFileIdentity(liveIdentity, inspected.identity)) {
+            if (
+              f.sha256 !== inspected.metadata.sha256 ||
+              f.sizeBytes !== inspected.metadata.sizeBytes ||
+              f.mime !== inspected.metadata.mime ||
+              f.role !== inspected.metadata.role
+            ) {
+              f.sha256 = inspected.metadata.sha256;
+              f.sizeBytes = inspected.metadata.sizeBytes;
+              f.mime = inspected.metadata.mime;
+              f.role = inspected.metadata.role;
+              put(db, "revisions", r);
+            }
+            return {
+              file: resolved,
+              metadata: { ...f },
+              identity: liveIdentity,
+              projectRoot: p.root,
+            };
+          }
+        } catch {}
+      }
       const { file, metadata, identity } = this.refreshFileMetadata(
         db,
         p,
@@ -5293,6 +5863,7 @@ export class StudioCore {
     );
     const dest = path.join(base, id);
     let movedDest = false;
+    let dbCommitted = false;
     try {
       const verifiedFiles: Array<{
         revisionId: string;
@@ -5412,109 +5983,120 @@ export class StudioCore {
       );
 
       // Phase 2 (Short write transaction): re-verify idempotency, run CAS/Gate 2, and file identities.
-      return this.inProjectTransaction(a.projectId, (db, liveProject) => {
-        const prev = db
-          .prepare("SELECT data FROM operations WHERE id=?")
-          .get(key) as { data: string } | undefined;
-        if (prev) {
-          const op = JSON.parse(prev.data);
+      // Preserves baseline manifest-reference semantics (bundlePath -> relativePath) while ensuring
+      // zero orphan exports/ directories on pre-COMMIT rollback via explicit onCommitted signal.
+      return this.inProjectTransaction(
+        a.projectId,
+        (db, liveProject) => {
+          const prev = db
+            .prepare("SELECT data FROM operations WHERE id=?")
+            .get(key) as { data: string } | undefined;
+          if (prev) {
+            const op = JSON.parse(prev.data);
+            if (
+              json(op.revisionIds) !== json(a.revisionIds) ||
+              op.runId !== a.runId
+            )
+              fail("幂等键已用于不同导出", 409);
+            const existing = get<ExportBundle>(db, "exports", op.bundleId);
+            rmSync(stage, { recursive: true, force: true });
+            return {
+              ...existing,
+              path: path.isAbsolute(existing.path)
+                ? existing.path
+                : path.join(liveProject.root, existing.path),
+            };
+          }
+          const liveRun = a.runId
+            ? get<WorkflowRun>(db, "runs", a.runId)
+            : undefined;
+          const { isMonsterRun: liveMonster, deliveryIndex } =
+            validateRunForExport(db, liveRun);
+          if (liveMonster && liveRun) {
+            const bakedRevId = liveRun.dagState?.monster?.bakedGlbRevisionId;
+            if (!bakedRevId || !a.revisionIds.includes(bakedRevId)) {
+              fail(
+                `Monster vNext 导出列表必须包含当前最新烘焙 GLB（expected=${bakedRevId || "missing"}）`,
+                409,
+              );
+            }
+          }
+          // Re-verify all verified files' identities and apply any refreshed metadata.
+          const revCache = new Map<string, AssetRevision>();
+          const dirtyRevs = new Set<string>();
+          for (const vf of verifiedFiles) {
+            let currentId: FileIdentity;
+            try {
+              currentId = statFileIdentity(vf.file);
+            } catch {
+              fail("导出期间源文件丢失，请重试", 409);
+            }
+            if (!sameFileIdentity(currentId, vf.identity)) {
+              fail("导出期间源文件发生变化，请重试", 409);
+            }
+            let rev = revCache.get(vf.revisionId);
+            if (!rev) {
+              rev = get<AssetRevision>(db, "revisions", vf.revisionId);
+              revCache.set(vf.revisionId, rev);
+            }
+            const rf = rev.files[vf.index];
+            if (!rf || rf.relativePath !== vf.metadata.relativePath) {
+              fail("导出期间资源版本记录发生变化，请重试", 409);
+            }
+            if (
+              vf.changed ||
+              rf.sha256 !== vf.metadata.sha256 ||
+              rf.sizeBytes !== vf.metadata.sizeBytes
+            ) {
+              rf.sha256 = vf.metadata.sha256;
+              rf.sizeBytes = vf.metadata.sizeBytes;
+              rf.mime = vf.metadata.mime;
+              rf.role = vf.metadata.role;
+              dirtyRevs.add(vf.revisionId);
+            }
+          }
+          for (const revId of dirtyRevs) {
+            put(db, "revisions", revCache.get(revId)!);
+          }
+          renameSync(stage, dest);
+          movedDest = true;
+          put(db, "exports", portableBundle);
+          put(db, "operations", {
+            id: key,
+            bundleId: id,
+            revisionIds: a.revisionIds,
+            runId: a.runId,
+          });
           if (
-            json(op.revisionIds) !== json(a.revisionIds) ||
-            op.runId !== a.runId
-          )
-            fail("幂等键已用于不同导出", 409);
-          const existing = get<ExportBundle>(db, "exports", op.bundleId);
-          rmSync(stage, { recursive: true, force: true });
-          return {
-            ...existing,
-            path: path.isAbsolute(existing.path)
-              ? existing.path
-              : path.join(liveProject.root, existing.path),
-          };
-        }
-        const liveRun = a.runId
-          ? get<WorkflowRun>(db, "runs", a.runId)
-          : undefined;
-        const { isMonsterRun: liveMonster, deliveryIndex } =
-          validateRunForExport(db, liveRun);
-        if (liveMonster && liveRun) {
-          const bakedRevId = liveRun.dagState?.monster?.bakedGlbRevisionId;
-          if (!bakedRevId || !a.revisionIds.includes(bakedRevId)) {
-            fail(
-              `Monster vNext 导出列表必须包含当前最新烘焙 GLB（expected=${bakedRevId || "missing"}）`,
-              409,
-            );
-          }
-        }
-        // Re-verify all verified files' identities and apply any refreshed metadata.
-        const revCache = new Map<string, AssetRevision>();
-        const dirtyRevs = new Set<string>();
-        for (const vf of verifiedFiles) {
-          let currentId: FileIdentity;
-          try {
-            currentId = statFileIdentity(vf.file);
-          } catch {
-            fail("导出期间源文件丢失，请重试", 409);
-          }
-          if (!sameFileIdentity(currentId, vf.identity)) {
-            fail("导出期间源文件发生变化，请重试", 409);
-          }
-          let rev = revCache.get(vf.revisionId);
-          if (!rev) {
-            rev = get<AssetRevision>(db, "revisions", vf.revisionId);
-            revCache.set(vf.revisionId, rev);
-          }
-          const rf = rev.files[vf.index];
-          if (
-            !rf ||
-            rf.relativePath !== vf.metadata.relativePath
+            liveRun &&
+            !liveMonster &&
+            deliveryIndex >= 0 &&
+            liveRun.steps[deliveryIndex]
           ) {
-            fail("导出期间资源版本记录发生变化，请重试", 409);
+            liveRun.steps[deliveryIndex].status = "succeeded";
+            liveRun.steps[deliveryIndex].outputRevisionIds = a.revisionIds;
+            liveRun.steps[deliveryIndex].stale = false;
+            this.advance(liveRun, deliveryIndex);
+            ensureRunDag(liveRun, true);
+            put(db, "runs", liveRun);
           }
-          if (
-            vf.changed ||
-            rf.sha256 !== vf.metadata.sha256 ||
-            rf.sizeBytes !== vf.metadata.sizeBytes
-          ) {
-            rf.sha256 = vf.metadata.sha256;
-            rf.sizeBytes = vf.metadata.sizeBytes;
-            rf.mime = vf.metadata.mime;
-            rf.role = vf.metadata.role;
-            dirtyRevs.add(vf.revisionId);
-          }
-        }
-        for (const revId of dirtyRevs) {
-          put(db, "revisions", revCache.get(revId)!);
-        }
-        renameSync(stage, dest);
-        movedDest = true;
-        put(db, "exports", portableBundle);
-        put(db, "operations", {
-          id: key,
-          bundleId: id,
-          revisionIds: a.revisionIds,
-          runId: a.runId,
-        });
-        if (
-          liveRun &&
-          !liveMonster &&
-          deliveryIndex >= 0 &&
-          liveRun.steps[deliveryIndex]
-        ) {
-          liveRun.steps[deliveryIndex].status = "succeeded";
-          liveRun.steps[deliveryIndex].outputRevisionIds = a.revisionIds;
-          liveRun.steps[deliveryIndex].stale = false;
-          this.advance(liveRun, deliveryIndex);
-          ensureRunDag(liveRun, true);
-          put(db, "runs", liveRun);
-        }
-        event(db, "bundle.exported", { bundleId: id });
-        return bundle;
-      });
+          event(db, "bundle.exported", { bundleId: id });
+          return bundle;
+        },
+        {
+          onCommitted: () => {
+            dbCommitted = true;
+          },
+        },
+      );
     } catch (error) {
-      if (!movedDest) {
+      // P1 #7: Only preserve `dest` once SQLite COMMIT has explicitly succeeded!
+      try {
+        rmSync(stage, { recursive: true, force: true });
+      } catch {}
+      if (!dbCommitted && movedDest) {
         try {
-          rmSync(stage, { recursive: true, force: true });
+          rmSync(dest, { recursive: true, force: true });
         } catch {}
       }
       throw error;
@@ -5538,9 +6120,10 @@ export class StudioCore {
     return this.inProjectRead(projectId, (db, project) => {
       db.exec("BEGIN");
       try {
-        const { cursor } = this.buildSyncCursor(db, project);
+        const txProject = this.resolveProjectInTransaction(db, project);
+        const { cursor } = this.buildSyncCursor(db, txProject);
         const result: Record<string, unknown> = {
-          project: { ...project, available: true },
+          project: txProject,
           sync: cursor,
           projection: {
             sections: [...requested],
@@ -5567,13 +6150,15 @@ export class StudioCore {
             updatedAt: string;
           }>;
           const countOf = (table: string) =>
-            Number(
-              (
-                db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as {
-                  n: number;
-                }
-              ).n,
-            );
+            this.tableExists(db, table)
+              ? Number(
+                  (
+                    db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as {
+                      n: number;
+                    }
+                  ).n,
+                )
+              : 0;
           result.canvasHeaders = canvasMeta.map((c) => ({
             id: c.id,
             name: c.name,
@@ -5636,7 +6221,9 @@ export class StudioCore {
         }
 
         if (requested.has("tasks")) {
-          const allTasks = rows<GenerationTask>(db, "tasks");
+          const allTasks = this.tableExists(db, "tasks")
+            ? rows<GenerationTask>(db, "tasks")
+            : [];
           result.tasks = options.taskSummaryOnly
             ? allTasks.map(
                 ({
@@ -5972,12 +6559,39 @@ export class StudioCore {
     });
 
     let revisionsList: AssetRevision[];
+    let finalInputSnapshot = initial.inputSnapshot;
     let projectMeta = initial.project;
     if (initial.mutated) {
+      // P1 #4: Return the FINAL freezeInputs snapshot together with the exact revisions written
+      // in the same transaction so prompt, inputSnapshot SHA, and revisions SHA never diverge!
       const updated = this.inProjectTransaction(projectId, (db, p) => {
-        this.freezeInputs(initial.resolved, p, db);
-        const revIds = initial.inputSnapshot.revisionIds;
-        if (!revIds.length) return { project: p, revisions: [] as AssetRevision[] };
+        const liveCanvasRow = db
+          .prepare("SELECT data FROM canvases WHERE id=?")
+          .get(canvasId) as { data: string } | undefined;
+        if (!liveCanvasRow) fail("画布不存在", 404);
+        const liveCanvas = JSON.parse(liveCanvasRow.data) as Canvas;
+        if (liveCanvas.graphRevision !== initial.canvas.graphRevision) {
+          fail("画布在获取交接上下文期间已更新，请重试", 409);
+        }
+        const liveTargetedAssets = this.loadTargetedAssetsForCanvasNodes(
+          db,
+          liveCanvas,
+          nodeIds,
+        );
+        const liveResolved = this.resolveInputs(
+          liveCanvas,
+          nodeIds,
+          liveTargetedAssets,
+        );
+        const frozen = this.freezeInputs(liveResolved, p, db);
+        const revIds = frozen.revisionIds;
+        if (!revIds.length) {
+          return {
+            project: this.resolveProjectInTransaction(db, p),
+            inputSnapshot: frozen,
+            revisions: [] as AssetRevision[],
+          };
+        }
         const placeholders = revIds.map(() => "?").join(",");
         const revRows = db
           .prepare(`SELECT data FROM revisions WHERE id IN (${placeholders})`)
@@ -5988,13 +6602,18 @@ export class StudioCore {
             return [parsed.id, parsed] as const;
           }),
         );
-        const ordered = initial.targetedAssets
+        const ordered = liveTargetedAssets
           .flatMap((a) => a.revisions)
-          .filter((r) => initial.inputSnapshot.revisionIds.includes(r.id))
+          .filter((r) => frozen.revisionIds.includes(r.id))
           .map((r) => revById.get(r.id) ?? r);
-        return { project: p, revisions: ordered };
+        return {
+          project: this.resolveProjectInTransaction(db, p),
+          inputSnapshot: frozen,
+          revisions: ordered,
+        };
       });
       projectMeta = updated.project;
+      finalInputSnapshot = updated.inputSnapshot;
       revisionsList = updated.revisions;
     } else {
       revisionsList = initial.targetedAssets
@@ -6016,7 +6635,7 @@ export class StudioCore {
         graphRevision: initial.canvas.graphRevision,
       },
       selection: initial.nodes.map((n) => ({ nodeId: n.id, ...n.data })),
-      inputSnapshot: initial.inputSnapshot,
+      inputSnapshot: finalInputSnapshot,
       revisions: revisionsList.map((r) => ({
         id: r.id,
         assetId: r.assetId,

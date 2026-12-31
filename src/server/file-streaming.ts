@@ -35,6 +35,18 @@ export interface StreamHashResult {
   bytesRead: number;
 }
 
+export interface StreamHashTextResult extends StreamHashResult {
+  text?: string;
+  textTruncated?: boolean;
+}
+
+export interface DedupMatch {
+  relativePath: string;
+  resolvedPath: string;
+  identity: FileIdentity;
+  insideStudio: boolean;
+}
+
 export interface StreamingIoTelemetry {
   onVerifyBytesRead?: (bytes: number, filePath: string) => void;
   onChunkBytesRead?: (bytes: number, filePath: string) => void;
@@ -145,6 +157,79 @@ export function streamHashFile(
       sizeBytes,
       identity: beforeId,
       bytesRead: totalRead,
+    };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function streamHashAndOptionalText(
+  filePath: string,
+  options: {
+    captureText: boolean;
+    maxTextChars?: number;
+    onBytesRead?: (bytes: number, filePath: string) => void;
+    failFn: (message: string, status?: number, code?: string) => never;
+    noFollow?: boolean;
+  },
+): StreamHashTextResult {
+  const flags = options.noFollow ? openFlagsReadNoFollow() : fsConstants.O_RDONLY;
+  const fd = openSync(filePath, flags);
+  try {
+    const before = fstatSync(fd, { bigint: true });
+    if (!before.isFile()) {
+      options.failFn("资源文件无效", 404);
+    }
+    const beforeId = captureFileIdentityFromStat(before);
+    const sizeBytes = Number(before.size);
+    const hash = createHash("sha256");
+    const buf = Buffer.allocUnsafe(Math.min(STREAM_CHUNK_SIZE, Math.max(1, sizeBytes)));
+    const maxChars = options.maxTextChars ?? 30000;
+    const decoder = options.captureText ? new TextDecoder("utf-8") : undefined;
+    let text = "";
+    let textTruncated = false;
+    let totalRead = 0;
+    while (true) {
+      const n = readSync(fd, buf, 0, buf.length, null);
+      if (n <= 0) break;
+      const chunk = n === buf.length ? buf : buf.subarray(0, n);
+      hash.update(chunk);
+      totalRead += n;
+      options.onBytesRead?.(n, filePath);
+      if (decoder && !textTruncated) {
+        const piece = decoder.decode(chunk, { stream: true });
+        if (text.length + piece.length > maxChars) {
+          text += piece.slice(0, maxChars - text.length);
+          textTruncated = true;
+        } else {
+          text += piece;
+        }
+      }
+    }
+    if (decoder && !textTruncated) {
+      const tail = decoder.decode();
+      if (text.length + tail.length > maxChars) {
+        text += tail.slice(0, maxChars - text.length);
+        textTruncated = true;
+      } else {
+        text += tail;
+      }
+    }
+    const after = fstatSync(fd, { bigint: true });
+    const afterId = captureFileIdentityFromStat(after);
+    if (!sameFileIdentity(beforeId, afterId) || totalRead !== sizeBytes) {
+      options.failFn(
+        "文件在校验读取期间发生变化，请重试",
+        409,
+        "TRANSFER_SOURCE_CHANGED",
+      );
+    }
+    return {
+      sha256: hash.digest("hex"),
+      sizeBytes,
+      identity: beforeId,
+      bytesRead: totalRead,
+      ...(options.captureText ? { text, textTruncated } : {}),
     };
   } finally {
     closeSync(fd);
@@ -486,11 +571,15 @@ export class ProjectFileDedupIndex {
     candidate: ScannedCandidate,
     failFn: (message: string, status?: number, code?: string) => never,
     telemetry?: StreamingIoTelemetry,
-  ): string | undefined {
+  ): { sha256: string; fromWarmCache: boolean; identity: FileIdentity } | undefined {
     const cached = this.warmHashes.get(candidate.resolved);
     if (cached && sameFileIdentity(cached.identity, candidate.identity)) {
       telemetry?.onDedupHashRead?.(candidate.resolved, true);
-      return cached.sha256;
+      return {
+        sha256: cached.sha256,
+        fromWarmCache: true,
+        identity: cached.identity,
+      };
     }
     try {
       const hashed = streamHashFile(candidate.resolved, {
@@ -508,8 +597,36 @@ export class ProjectFileDedupIndex {
         sha256: hashed.sha256,
       });
       telemetry?.onDedupHashRead?.(candidate.resolved, false);
-      return hashed.sha256;
+      return {
+        sha256: hashed.sha256,
+        fromWarmCache: false,
+        identity: hashed.identity,
+      };
     } catch {
+      return undefined;
+    }
+  }
+
+  private verifyWarmMatchFresh(
+    candidate: ScannedCandidate,
+    expectedSha256: string,
+    failFn: (message: string, status?: number, code?: string) => never,
+  ): FileIdentity | undefined {
+    try {
+      const fresh = streamHashFile(candidate.resolved, { failFn });
+      this.warmHashes.set(candidate.resolved, {
+        identity: fresh.identity,
+        sha256: fresh.sha256,
+      });
+      if (
+        fresh.sha256 !== expectedSha256 ||
+        fresh.sizeBytes !== Number(candidate.identity.size)
+      ) {
+        return undefined;
+      }
+      return fresh.identity;
+    } catch {
+      this.warmHashes.delete(candidate.resolved);
       return undefined;
     }
   }
@@ -519,7 +636,7 @@ export class ProjectFileDedupIndex {
    * preserving the exact precedence semantics of findExistingProjectFile:
    * 1. Exact lowercase filename match outside .game-studio
    * 2. First same-extension match outside .game-studio
-   * 3. First exact lowercase filename match inside .game-studio
+   * 3. First exact lowercase filename match inside .game-studio (ONLY if committed in revisions!)
    */
   matchBatch(
     root: string,
@@ -528,9 +645,10 @@ export class ProjectFileDedupIndex {
       isWithinRoot: (root: string, file: string) => string | undefined;
       toRelativePath: (root: string, file: string) => string;
       failFn: (message: string, status?: number, code?: string) => never;
+      committedStudioPaths?: ReadonlySet<string>;
       telemetry?: StreamingIoTelemetry;
     },
-  ): Array<string | undefined> {
+  ): Array<DedupMatch | undefined> {
     if (!items.length) return [];
     const neededSizes = new Set<number>(items.map((item) => item.sizeBytes));
     const candidatesBySize = new Map<number, ScannedCandidate[]>();
@@ -571,6 +689,15 @@ export class ProjectFileDedupIndex {
         } else if (st.isFile()) {
           const sizeNum = Number(st.size);
           if (!neededSizes.has(sizeNum)) continue;
+          const rel = options.toRelativePath(realRoot, resolved);
+          // P0 #2: Never reuse an uncommitted file inside .game-studio/ from another in-flight transaction.
+          if (
+            insideStudio &&
+            (!options.committedStudioPaths ||
+              !options.committedStudioPaths.has(rel))
+          ) {
+            continue;
+          }
           let list = candidatesBySize.get(sizeNum);
           if (!list) {
             list = [];
@@ -579,7 +706,7 @@ export class ProjectFileDedupIndex {
           if (list.length >= MAX_CANDIDATES_PER_LOOKUP) continue;
           list.push({
             resolved,
-            rel: options.toRelativePath(realRoot, resolved),
+            rel,
             nameLower: entry.name.toLowerCase(),
             extLower: path.extname(entry.name).toLowerCase(),
             insideStudio,
@@ -596,25 +723,45 @@ export class ProjectFileDedupIndex {
       if (!candidates?.length) return undefined;
       const targetName = item.name.toLowerCase();
       const targetExt = path.extname(item.name).toLowerCase();
-      let projectMatch: string | undefined;
-      let studioMatch: string | undefined;
+      let projectMatch: DedupMatch | undefined;
+      let studioMatch: DedupMatch | undefined;
 
       for (const cand of candidates) {
-        const hash = this.getOrComputeSha(
+        const res = this.getOrComputeSha(
           cand,
           options.failFn,
           options.telemetry,
         );
-        if (hash !== item.sha256) continue;
+        if (!res || res.sha256 !== item.sha256) continue;
         const sameName = cand.nameLower === targetName;
-        if (!cand.insideStudio) {
-          if (sameName) return cand.rel;
-          if (!projectMatch && cand.extLower === targetExt) {
-            projectMatch = cand.rel;
-          }
-        } else if (sameName && !studioMatch) {
-          studioMatch = cand.rel;
+        const eligibleExact = !cand.insideStudio && sameName;
+        const eligibleProject =
+          !cand.insideStudio &&
+          !projectMatch &&
+          cand.extLower === targetExt;
+        const eligibleStudio = cand.insideStudio && sameName && !studioMatch;
+        if (!eligibleExact && !eligibleProject && !eligibleStudio) continue;
+
+        let confirmedIdentity: FileIdentity | undefined = res.identity;
+        if (res.fromWarmCache) {
+          // Verify winning warm-cache match against disk bytes so same-size / same-tick overwrites never drift.
+          confirmedIdentity = this.verifyWarmMatchFresh(
+            cand,
+            item.sha256,
+            options.failFn,
+          );
+          if (!confirmedIdentity) continue;
         }
+
+        const match: DedupMatch = {
+          relativePath: cand.rel,
+          resolvedPath: cand.resolved,
+          identity: confirmedIdentity,
+          insideStudio: cand.insideStudio,
+        };
+        if (eligibleExact) return match;
+        if (eligibleProject) projectMatch = match;
+        else if (eligibleStudio) studioMatch = match;
       }
       return projectMatch || studioMatch;
     });

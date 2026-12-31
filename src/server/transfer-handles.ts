@@ -82,7 +82,9 @@ export class AssetTransferManager {
   };
 
   constructor(options: TransferManagerOptions = {}) {
-    this.ttlMs = options.ttlMs ?? 60_000;
+    // Bounded 5-minute absolute cap lets active slow 200 MiB bridges (~64s at 160ms/chunk)
+    // complete in one pass while idle abandoned handles still expire in 30s.
+    this.ttlMs = options.ttlMs ?? 5 * 60_000;
     this.idleTimeoutMs = options.idleTimeoutMs ?? 30_000;
     this.maxHandles = options.maxHandles ?? 32;
     this.maxConcurrentReads = options.maxConcurrentReads ?? 16;

@@ -1888,6 +1888,18 @@ export function submitDagNodeOutput(
       agentId: a.agentId,
       action: "submit",
     });
+    // P0 #3: Unconditionally verify claimedInputStamp on ANY lease carrying it,
+    // even when caller omits expectedRevision (prevents binding old outputs to new upstream inputs!).
+    const preClaimedStamp = preNode.lease?.claimedInputStamp;
+    if (
+      preClaimedStamp !== undefined &&
+      (preNode.inputStamp !== preClaimedStamp || preNode.stale)
+    ) {
+      throw new StudioError(
+        409,
+        `节点 ${a.nodeKey} 的上游输入已在认领后发生变化（claimed=${preClaimedStamp}，current=${preNode.inputStamp ?? "none"}），拒绝将旧输入产物绑定到新输入`,
+      );
+    }
     const byKeyPreCheck = new Map((preRun.dag || []).map((n) => [n.key, n]));
     const preUnmetDeps = getUnmetDagDependencies(preNode, byKeyPreCheck).map(
       (d) => d.key,
@@ -1896,9 +1908,8 @@ export function submitDagNodeOutput(
       a.expectedRevision !== undefined &&
       preRun.revision !== a.expectedRevision
     ) {
-      const claimedStamp = preNode.lease?.claimedInputStamp;
       const inputsUnchanged =
-        claimedStamp !== undefined && preNode.inputStamp === claimedStamp;
+        preClaimedStamp !== undefined && preNode.inputStamp === preClaimedStamp;
       const canMergeParallelSibling = Boolean(
         preRun.status === "active" &&
           a.attemptId &&
@@ -1944,56 +1955,69 @@ export function submitDagNodeOutput(
   }
 
   let committedRun: WorkflowRun;
+  let dbCommitted = false;
   try {
-    committedRun = core.inProjectTransaction(a.projectId, (db, project) => {
-      const run = loadRunFromDb(db, a.runId);
-      const prevRevision = run.revision;
-      if (run.status === "cancelled") {
-        throw new StudioError(
-          409,
-          `角色运行状态为 ${run.status}，禁止提交节点 ${a.nodeKey} 产物`,
-        );
-      }
-      recomputeCharacterDag(run);
-      const targetNode = run.dag?.find((n) => n.key === a.nodeKey);
-      if (!targetNode) throw new StudioError(404, `DAG 节点不存在：${a.nodeKey}`);
-      if (targetNode.mode === "review") {
-        throw new StudioError(
-          400,
-          `人工审核门禁关卡 ${a.nodeKey} 禁止通过 submit 接口跳过，请使用 decide-gate 决策`,
-        );
-      }
-      validateNodeLeaseOrThrow(targetNode, {
-        attemptId: a.attemptId,
-        leaseGeneration: a.leaseGeneration,
-        agentId: a.agentId,
-        action: "submit",
-      });
-      const byKeyPre = new Map((run.dag || []).map((n) => [n.key, n]));
-      const unmetDeps = getUnmetDagDependencies(targetNode, byKeyPre).map(
-        (d) => d.key,
-      );
-      if (a.expectedRevision !== undefined && run.revision !== a.expectedRevision) {
-        const claimedStamp = targetNode.lease?.claimedInputStamp;
-        const inputsUnchanged =
-          claimedStamp !== undefined && targetNode.inputStamp === claimedStamp;
-        const canMergeParallelSibling = Boolean(
-          run.status === "active" &&
-            a.attemptId &&
-            targetNode.parallelGroup &&
-            targetNode.status === "running" &&
-            !targetNode.stale &&
-            targetNode.lease?.attemptId === a.attemptId &&
-            inputsUnchanged &&
-            unmetDeps.length === 0,
-        );
-        if (!canMergeParallelSibling) {
+    committedRun = core.inProjectTransaction(
+      a.projectId,
+      (db, project) => {
+        const run = loadRunFromDb(db, a.runId);
+        const prevRevision = run.revision;
+        if (run.status === "cancelled") {
           throw new StudioError(
             409,
-            `版本冲突：当前版本 ${run.revision}，请求版本 ${a.expectedRevision}`,
+            `角色运行状态为 ${run.status}，禁止提交节点 ${a.nodeKey} 产物`,
           );
         }
-      }
+        recomputeCharacterDag(run);
+        const targetNode = run.dag?.find((n) => n.key === a.nodeKey);
+        if (!targetNode) throw new StudioError(404, `DAG 节点不存在：${a.nodeKey}`);
+        if (targetNode.mode === "review") {
+          throw new StudioError(
+            400,
+            `人工审核门禁关卡 ${a.nodeKey} 禁止通过 submit 接口跳过，请使用 decide-gate 决策`,
+          );
+        }
+        validateNodeLeaseOrThrow(targetNode, {
+          attemptId: a.attemptId,
+          leaseGeneration: a.leaseGeneration,
+          agentId: a.agentId,
+          action: "submit",
+        });
+        // P0 #3: Unconditionally verify claimedInputStamp inside write transaction regardless of expectedRevision!
+        const claimedStamp = targetNode.lease?.claimedInputStamp;
+        if (
+          claimedStamp !== undefined &&
+          (targetNode.inputStamp !== claimedStamp || targetNode.stale)
+        ) {
+          throw new StudioError(
+            409,
+            `节点 ${a.nodeKey} 的上游输入已在认领后发生变化（claimed=${claimedStamp}，current=${targetNode.inputStamp ?? "none"}），拒绝将旧输入产物绑定到新输入`,
+          );
+        }
+        const byKeyPre = new Map((run.dag || []).map((n) => [n.key, n]));
+        const unmetDeps = getUnmetDagDependencies(targetNode, byKeyPre).map(
+          (d) => d.key,
+        );
+        if (a.expectedRevision !== undefined && run.revision !== a.expectedRevision) {
+          const inputsUnchanged =
+            claimedStamp !== undefined && targetNode.inputStamp === claimedStamp;
+          const canMergeParallelSibling = Boolean(
+            run.status === "active" &&
+              a.attemptId &&
+              targetNode.parallelGroup &&
+              targetNode.status === "running" &&
+              !targetNode.stale &&
+              targetNode.lease?.attemptId === a.attemptId &&
+              inputsUnchanged &&
+              unmetDeps.length === 0,
+          );
+          if (!canMergeParallelSibling) {
+            throw new StudioError(
+              409,
+              `版本冲突：当前版本 ${run.revision}，请求版本 ${a.expectedRevision}`,
+            );
+          }
+        }
       const templateIdForSubmit = resolveWorkflowTemplateId(run);
       if (templateIdForSubmit === "monster_vnext" && unmetDeps.length > 0) {
         throw new StudioError(
@@ -2506,15 +2530,26 @@ export function submitDagNodeOutput(
   recomputeCharacterDag(run);
   run.revision = prevRevision + 1;
   return updateRunRowWithCas(db, run, prevRevision);
-    });
+      },
+      {
+        onCommitted: () => {
+          dbCommitted = true;
+        },
+      },
+    );
   } catch (error) {
-    // Only reclaim this batch's own staging dir & targets on transaction failure!
-    // Never delete committed files if state.json export failed after SQLite commit.
-    if (
-      preparedBatch &&
-      !(error instanceof StudioError && error.code === "STATE_EXPORT_PENDING")
-    ) {
-      preparedBatch.cleanup();
+    // P0 #1: Rely ONLY on explicit SQLite COMMIT confirmation (never guess from error codes!).
+    // If SQLite rolled back (!dbCommitted), undo this batch's movedTargets & staging dir.
+    // Once SQLite committed (dbCommitted), NEVER delete movedTargets even if state.json export fails,
+    // while ALWAYS cleaning up the temporary batchDir!
+    if (preparedBatch) {
+      if (!dbCommitted) {
+        preparedBatch.cleanup();
+      } else {
+        try {
+          rmSync(preparedBatch.batchDir, { recursive: true, force: true });
+        } catch {}
+      }
     }
     throw error;
   }
@@ -3626,6 +3661,7 @@ async function runLocalMonsterSkinAsync(
     agentId: "local-monster-runner",
     agentName: "Local Monster vNext Runner",
     leaseSeconds,
+    expectedRevision: run0.revision,
   });
   const claimedLease = claimedRun.dag?.find((n) => n.key === nodeKey)?.lease;
   const attemptId = claimedLease?.attemptId;
@@ -3841,7 +3877,7 @@ async function runLocalMonsterSkinAsync(
     : [];
 
   // Atomic batch commit: stages all 3-5 outputs outside SQLite write lock (after
-  // lease/revision pre-check), then commits all revisions + node + evidence + events
+  // lease/revision/inputStamp pre-check), then commits all revisions + node + evidence + events
   // in ONE short SQLite transaction.
   return submitDagNodeOutput(
     core,
@@ -3852,6 +3888,7 @@ async function runLocalMonsterSkinAsync(
       agentId: "local-monster-runner",
       attemptId,
       leaseGeneration,
+      expectedRevision: claimedRun.revision,
       revisionIds: [],
       note: `本地测地重绑完成（Gate 1: ${report.passed ? "PASS" : "FAIL"}）`,
       metrics: {

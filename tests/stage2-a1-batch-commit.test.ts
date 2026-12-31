@@ -195,7 +195,7 @@ test("A1 批提交：外部 4 个 fileRefs 与本地蒙皮 5 项产物均合并�
     // Zero leftover batch staging directories
     const workDir = path.join(project.root, ".game-studio", "work");
     const leftovers = existsSync(workDir)
-      ? readdirSync(workDir).filter((n) => n.startsWith("batch-"))
+      ? readdirSync(workDir).filter((n) => n.startsWith("batch_"))
       : [];
     assert.deepEqual(leftovers, []);
   } finally {
@@ -336,7 +336,7 @@ test("A1 批提交故障原子性：过期租约/冲突版本前置拒绝、中�
 
     const workDir = path.join(project.root, ".game-studio", "work");
     const leftovers = existsSync(workDir)
-      ? readdirSync(workDir).filter((n) => n.startsWith("batch-"))
+      ? readdirSync(workDir).filter((n) => n.startsWith("batch_"))
       : [];
     assert.deepEqual(leftovers, []);
   } finally {

@@ -452,10 +452,11 @@ export function App() {
       return;
     }
     let disposed = false;
+    const reqId = ++syncRequestId.current;
     setLoading(true);
     request<ProjectSnapshot>(`/api/projects/${projectId}`)
       .then((s) => {
-        if (disposed) return;
+        if (disposed || reqId < syncRequestId.current) return;
         const intent = launchRequest();
         const target = resolveWorkbenchTarget(
           s,

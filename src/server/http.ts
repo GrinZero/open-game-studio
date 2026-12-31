@@ -112,9 +112,10 @@ app.get("/api/projects/:id/change-version", (req, res) =>
 );
 app.get("/api/projects/:id/delta", (req, res) => {
   const parseOptInt = (v: unknown) => {
-    if (typeof v !== "string" || v === "") return undefined;
+    if (v === undefined || v === "") return undefined;
+    if (typeof v !== "string" || !/^\d+$/.test(v)) return -1;
     const n = Number(v);
-    return Number.isSafeInteger(n) && n >= 0 ? n : undefined;
+    return Number.isSafeInteger(n) && n >= 0 ? n : -1;
   };
   res.json(
     core.snapshotDelta(req.params.id, {
