@@ -14,7 +14,11 @@ Covers:
 from __future__ import annotations
 
 import copy
+import os
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -540,19 +544,24 @@ class Stage3B1SharedLbsTests(unittest.TestCase):
 
     def test_end_to_end_multiview_solver_trajectory_and_iou_equivalence(self):
         self._require_b1_deps()
+        import cv2
         import torch
         import vnext_motion_solver as vms
         import vnext_zero_train_video as vz
 
-        rig, u_verts, u_tris, u_bidx, u_bw = _build_synthetic_rig_and_proxy(n_verts_grid=6)
-        T = 12
-        cam0 = _look_at_camera(np.array([1.7, -2.1, 1.3]), np.array([0.0, 0.2, 0.85]), width=72, height=72, focal=95.0)
-        cam1 = _look_at_camera(np.array([-1.7, -2.0, 1.25]), np.array([0.0, 0.2, 0.85]), width=72, height=72, focal=95.0)
+        cv2.setNumThreads(1)
+        torch.set_num_threads(1)
 
-        # Render synthetic multi-view frames from a known ground-truth motion
+        rig, u_verts, u_tris, u_bidx, u_bw = _build_synthetic_rig_and_proxy(n_verts_grid=6)
+        T = 18
+        cam0 = _look_at_camera(np.array([1.7, -2.1, 2.85]), np.array([0.0, 0.2, 0.85]), width=72, height=72, focal=95.0)
+        cam1 = _look_at_camera(np.array([-1.7, -2.0, 2.85]), np.array([0.0, 0.2, 0.85]), width=72, height=72, focal=95.0)
+
+        # Render synthetic multi-view frames with large visible motion so foreground silhouettes,
+        # optical flow (fvalid), and silhouette IoU are strictly non-zero on both views.
         t_axis = torch.linspace(0.0, 1.2, T, dtype=torch.float32)
         gt_rp = torch.zeros((T, 3), dtype=torch.float32)
-        gt_rp[:, 0] = 0.03 * torch.sin(t_axis)
+        gt_rp[:, 0] = 0.28 * torch.sin(t_axis)
         gt_jo = torch.zeros((T, rig.n_bones, 3), dtype=torch.float32)
         gt_jo[:, 2, 2] = 0.14 * torch.sin(t_axis)
         with torch.no_grad():
@@ -582,37 +591,96 @@ class Stage3B1SharedLbsTests(unittest.TestCase):
 
         proxy = {"u_verts": u_verts, "u_tris": u_tris, "u_bidx": u_bidx, "u_bw": u_bw}
 
-        # Solve with chunk_size=1 (single-frame equivalence baseline) vs chunk_size=4 and chunk_size=8
-        torch.manual_seed(0)
-        rp1, jo1, rep1 = vz.solve_zero_train_video_to_motion(
-            rig, proxy, view_specs, stage1_adam_steps=8, stage2_adam_steps=6, lbfgs_steps=0, rerasterize_stride=2, lbs_chunk_size=1
-        )
-        torch.manual_seed(0)
-        rp4, jo4, rep4 = vz.solve_zero_train_video_to_motion(
-            rig, proxy, view_specs, stage1_adam_steps=8, stage2_adam_steps=6, lbfgs_steps=0, rerasterize_stride=2, lbs_chunk_size=4
-        )
-        torch.manual_seed(0)
-        rp8, jo8, rep8 = vz.solve_zero_train_video_to_motion(
-            rig, proxy, view_specs, stage1_adam_steps=8, stage2_adam_steps=6, lbfgs_steps=0, rerasterize_stride=2, lbs_chunk_size=8
-        )
+        def _run_traced(*, use_per_view_baseline: bool = False, lbs_chunk_size: int = 8):
+            torch.manual_seed(0)
+            pre_clip_grads: list[torch.Tensor] = []
+            bundles: list[dict] = []
+            orig_clip = torch.nn.utils.clip_grad_norm_
+            orig_prep = vz.prepare_view_bundle
 
-        # T=12 -> T-1=11 -> stride=2 -> 6 sampled frames
-        self.assertEqual(rep1["rerasterize_stats"]["lbs_batch_calls"], 6)
-        self.assertEqual(rep4["rerasterize_stats"]["lbs_batch_calls"], 2)
-        self.assertEqual(rep8["rerasterize_stats"]["lbs_batch_calls"], 1)
-        self.assertEqual(rep8["rerasterize_stats"]["rasterize_calls"], 12)
+            def _track_clip(params, *args, **kwargs):
+                pre_clip_grads.append(torch.cat([p.grad.detach().flatten().clone() for p in params]))
+                return orig_clip(params, *args, **kwargs)
 
-        for label, rp_k, jo_k, rep_k in (("chunk4", rp4, jo4, rep4), ("chunk8", rp8, jo8, rep8)):
-            self.assertLessEqual(float((rp1 - rp_k).abs().max()), 1e-5, f"root diff {label}")
-            self.assertLessEqual(float((jo1 - jo_k).abs().max()), 1e-5, f"omega diff {label}")
-            self.assertAlmostEqual(rep1["mean_silhouette_iou_view0"], rep_k["mean_silhouette_iou_view0"], places=4)
-            self.assertEqual(rep1["inferred_stance_samples"], rep_k["inferred_stance_samples"])
+            def _track_prep(*args, **kwargs):
+                vw = orig_prep(*args, **kwargs)
+                bundles.append(vw)
+                return vw
 
-        m1 = vms.compute_motion_metrics(rig, rp1, jo1, is_loop=False)
+            def _baseline_rerast(rig_arg, wR_m, wt_m, views_arg, uv_arg, ut_arg, ubi_arg, ubw_arg, **kw):
+                lbs_c, rast_c = _baseline_recompute_flow_vis(
+                    rig_arg, wR_m, wt_m, views_arg, uv_arg, ut_arg, ubi_arg, ubw_arg,
+                    num_frames=int(kw["num_frames"]), stride=int(kw.get("rerasterize_stride", 4)),
+                )
+                return {"lbs_batch_calls": lbs_c, "rasterize_calls": rast_c}
+
+            patches = [
+                patch.object(torch.nn.utils, "clip_grad_norm_", _track_clip),
+                patch.object(vz, "prepare_view_bundle", _track_prep),
+            ]
+            if use_per_view_baseline:
+                patches.append(patch.object(vz, "recompute_multiview_flow_visibility", _baseline_rerast))
+
+            with patches[0], patches[1]:
+                if len(patches) == 3:
+                    with patches[2]:
+                        rp, jo, rep = vz.solve_zero_train_video_to_motion(
+                            rig, proxy, view_specs,
+                            stage1_adam_steps=4, stage2_adam_steps=4, lbfgs_steps=0,
+                            rerasterize_stride=2, lbs_chunk_size=lbs_chunk_size,
+                        )
+                else:
+                    rp, jo, rep = vz.solve_zero_train_video_to_motion(
+                        rig, proxy, view_specs,
+                        stage1_adam_steps=4, stage2_adam_steps=4, lbfgs_steps=0,
+                        rerasterize_stride=2, lbs_chunk_size=lbs_chunk_size,
+                    )
+            return rp, jo, rep, torch.stack(pre_clip_grads), bundles
+
+        rp_base, jo_base, rep_base, grads_base, bundles_base = _run_traced(use_per_view_baseline=True)
+        rp1, jo1, rep1, grads1, bundles1 = _run_traced(lbs_chunk_size=1)
+        rp4, jo4, rep4, grads4, bundles4 = _run_traced(lbs_chunk_size=4)
+        rp8, jo8, rep8, grads8, bundles8 = _run_traced(lbs_chunk_size=8)
+
+        # Strictly assert non-zero foreground, optical flow (fvalid), anchors, and silhouette IoU on BOTH views!
+        self.assertEqual(len(bundles_base), 2)
+        for vi, vw in enumerate(bundles_base):
+            fg_after_f0 = sum(int((m > 0).sum()) for m in vw["masks"][1:])
+            fvalid_sum = float(vw["fvalid"].sum().item())
+            self.assertGreater(len(vw["anchor_ids"]), 0, f"view {vi} has no anchors")
+            self.assertGreater(fg_after_f0, 0, f"view {vi} has zero foreground after frame 0")
+            self.assertGreater(fvalid_sum, 0.0, f"view {vi} has zero valid optical flow")
+
+        self.assertGreater(rep_base["mean_silhouette_iou_view0"], 0.0)
+        self.assertGreater(rep1["mean_silhouette_iou_view0"], 0.0)
+        self.assertGreater(rep4["mean_silhouette_iou_view0"], 0.0)
+        self.assertGreater(rep8["mean_silhouette_iou_view0"], 0.0)
+
+        # T=18 -> T-1=17 -> stride=2 -> 9 sampled frames
+        self.assertEqual(rep_base["rerasterize_stats"]["lbs_batch_calls"], 18)  # 2 views * 9 frames
+        self.assertEqual(rep1["rerasterize_stats"]["lbs_batch_calls"], 9)
+        self.assertEqual(rep4["rerasterize_stats"]["lbs_batch_calls"], 3)
+        self.assertEqual(rep8["rerasterize_stats"]["lbs_batch_calls"], 2)
+        self.assertEqual(rep8["rerasterize_stats"]["rasterize_calls"], 18)
+
+        for label, rp_k, jo_k, rep_k, grads_k, bundles_k in (
+            ("chunk1", rp1, jo1, rep1, grads1, bundles1),
+            ("chunk4", rp4, jo4, rep4, grads4, bundles4),
+            ("chunk8", rp8, jo8, rep8, grads8, bundles8),
+        ):
+            self.assertLessEqual(float((grads_base - grads_k).abs().max()), 1e-5, f"grad diff {label}")
+            self.assertLessEqual(float((rp_base - rp_k).abs().max()), 1e-5, f"root diff {label}")
+            self.assertLessEqual(float((jo_base - jo_k).abs().max()), 1e-5, f"omega diff {label}")
+            for vb, vk in zip(bundles_base, bundles_k):
+                self.assertEqual(float((vb["flow_vis"] - vk["flow_vis"]).abs().max()), 0.0, f"flow_vis diff {label}")
+            self.assertAlmostEqual(rep_base["mean_silhouette_iou_view0"], rep_k["mean_silhouette_iou_view0"], places=4)
+            self.assertEqual(rep_base["inferred_stance_samples"], rep_k["inferred_stance_samples"])
+
+        m_base = vms.compute_motion_metrics(rig, rp_base, jo_base, is_loop=False)
         m8 = vms.compute_motion_metrics(rig, rp8, jo8, is_loop=False)
-        self.assertAlmostEqual(m1["max_self_collision_mm"], m8["max_self_collision_mm"], places=4)
-        self.assertAlmostEqual(m1["max_anat_limit_viol_deg"], m8["max_anat_limit_viol_deg"], places=4)
-        self.assertAlmostEqual(m1["max_floor_pen_mm"], m8["max_floor_pen_mm"], places=4)
+        self.assertAlmostEqual(m_base["max_self_collision_mm"], m8["max_self_collision_mm"], places=4)
+        self.assertAlmostEqual(m_base["max_anat_limit_viol_deg"], m8["max_anat_limit_viol_deg"], places=4)
+        self.assertAlmostEqual(m_base["max_floor_pen_mm"], m8["max_floor_pen_mm"], places=4)
 
 
 # ---------------------------------------------------------------------------
@@ -1012,6 +1080,438 @@ class Stage3B2BatchedGlbMetricsTests(unittest.TestCase):
         self.assertEqual(scratch.co_allocations, 1)
         self.assertEqual(scratch.world_allocations, 1)
         self.assertAlmostEqual(res["min_body_z_all"], 0.8, places=10)
+
+    def test_short_edge_uncertainty_bounds_dynamic_empty_mesh_and_loop_snapshots(self):
+        """Verify conservative interval math on short edges, zero-AxisError dynamic empty mesh, and loop snapshots."""
+        # 1) Short-edge uncertainty interval: 0.103 mm edge at x=10 m must flag crossing 1.35 even at 1.3487
+        M_10m = np.eye(4, dtype=np.float64)
+        M_10m[0, 3] = 10.0
+        pts_short = np.array([[0.0, 0.0, 0.0], [0.000103, 0.0, 0.0], [0.0, 0.0000103, 0.0]], dtype=np.float64)
+        dp, dz = vgd.estimate_world_coord_error_bound(pts_short, M_10m)
+        self.assertGreater(dp, 1e-6)
+        self.assertGreater(dz, 0.0)
+        # Non-affine matrix must return (inf, inf) to force safe fallback
+        M_proj = M_10m.copy()
+        M_proj[3, 0] = 0.01
+        dp_inf, dz_inf = vgd.estimate_world_coord_error_bound(pts_short, M_proj)
+        self.assertTrue(np.isinf(dp_inf) and np.isinf(dz_inf))
+
+        # Check p99 interval crossing on short-edge G04 case
+        edges_tri = np.array([[0, 1], [1, 2], [2, 0]], dtype=np.int64)
+        rlen_tri = np.linalg.norm(pts_short[edges_tri[:, 0]] - pts_short[edges_tri[:, 1]], axis=1)
+        def_pts = pts_short.copy()
+        def_pts[:, 0] *= 1.3488
+        rat, delta_r = vgd.compute_edge_stretch_ratios(
+            vgd.transform_vertices_world_chunked(def_pts, M_10m),
+            edges_tri,
+            rlen_tri,
+            world_coord_err_bound=dp,
+            return_uncertainty=True,
+        )
+        summary = vgd.summarize_frame_edge_ratios([rat])
+        self.assertTrue(vgd.frame_p99_uncertainty_crosses_gate([rat], [delta_r], summary["p99"]))
+
+        # 2) Dynamic empty mesh (Mask->0 verts) on critical p99=1.35 frame: NO AxisError, NO silent pass!
+        tri = np.array([[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        tri_rlen = np.linalg.norm(tri[edges_tri[:, 0]] - tri[edges_tri[:, 1]], axis=1)
+        body_specs = [
+            {"name": "Body_A", "rest_vert_count": 3, "valid_edges": edges_tri, "valid_rest_len": tri_rlen},
+            {"name": "Body_Masked", "rest_vert_count": 3, "valid_edges": edges_tri, "valid_rest_len": tri_rlen},
+        ]
+        prop_specs = [{
+            "name": "Prop_Dynamic",
+            "anchor_bone": "Root",
+            "is_flexible": False,
+            "sample_idx": np.array([0, 1], dtype=np.int64),
+            "rest_vert_count": 2,
+            "rest_local_pts": None,
+        }]
+        eye = np.eye(4, dtype=np.float64)
+
+        def _ref_v_factory(em, mw):
+            vs = em.vertices
+            return lambda vids: np.array([_ref_transform_matrix_point(mw, vs[int(i)].co) for i in vids], dtype=np.float64)
+
+        def _dyn_frame_eval(f: int):
+            body_a_pts = tri if f == 0 else tri * 1.35
+            body_b_pts = tri if f == 0 else np.zeros((0, 3), dtype=np.float64)
+            prop_pts = np.array([[0.0, 0.0, 0.5], [0.1, 0.0, 0.5]], dtype=np.float64) if f == 0 else np.array([[0.0, 0.0, 0.5]], dtype=np.float64)
+            return (
+                [
+                    {"acquire_mesh": lambda c=body_a_pts: _MockMesh(c), "release_mesh": lambda: None, "matrix_world": eye, "ref_vertex_fn_factory": _ref_v_factory},
+                    {"acquire_mesh": lambda c=body_b_pts: _MockMesh(c), "release_mesh": lambda: None, "matrix_world": eye, "ref_vertex_fn_factory": _ref_v_factory},
+                ],
+                [
+                    {"acquire_mesh": lambda c=prop_pts: _MockMesh(c), "release_mesh": lambda: None, "matrix_world": eye},
+                ],
+                {"Root": eye},
+            )
+
+        res_dyn = vgd.evaluate_mesh_sequence_core(
+            body_specs,
+            copy.deepcopy(prop_specs),
+            _dyn_frame_eval,
+            expected_frames=2,
+            z_floor=0.0,
+            is_loop=True,
+        )
+        # Must record body empty mismatch and prop mismatch, trigger original-precision loop snapshots, and never crash!
+        kinds = {(m["kind"], m["mesh"], m["frame"], m["evaluated_vertices"]) for m in res_dyn["topology_mismatches"]}
+        self.assertIn(("body", "Body_Masked", 1, 0), kinds)
+        self.assertIn(("prop", "Prop_Dynamic", 1, 1), kinds)
+        self.assertGreaterEqual(res_dyn["boundary_recomputes"]["loop_snapshot"], 2)
+
+        verify_rec = {
+            "binary_channels": {"animations_count": 1, "non_root_translation_channels": 0, "root_translation_channels": 1, "scale_channels": 0},
+            "has_deformable_skin": True,
+            "vertices": 6,
+            "max_influences_per_vert": 4,
+            "unweighted_vertices": 0,
+            "max_weight_sum_err": 0.0,
+            "real_anim_p99_edge_stretch": round(res_dyn["peak_p99_stretch"], 4),
+            "real_anim_bad_edge_ratio": round(res_dyn["peak_bad_edge"], 6),
+            "real_mesh_max_floor_pen_mm": 0.0,
+            "prop_meshes_checked": ["Prop_Dynamic"],
+            "unanchored_prop_meshes": [],
+            "max_prop_drift_mm": 0.0,
+            "topology_mismatches": res_dyn["topology_mismatches"],
+        }
+        gates_dyn = vgd.evaluate_10_production_gates(verify_rec, is_loop=True)["gates"]
+        for gk in (
+            "G04_real_mesh_p99_edge_stretch",
+            "G05_real_mesh_bad_edge_ratio",
+            "G06_real_full_mesh_floor_penetration",
+            "G07_loop_closure_c1_contract",
+        ):
+            self.assertFalse(gates_dyn[gk]["pass"], f"{gk} must not silently pass when topology correspondence is lost")
+            self.assertEqual(gates_dyn[gk]["status"], "unknown")
+
+    def test_blender_real_glb_five_counterexamples_and_dynamic_topology(self):
+        """Run isolated Blender formal verify_reimported_glb -> evaluate_10_production_gates on all 5 boundary GLBs + dynamic probes."""
+        candidates = [
+            os.environ.get("MONSTER_BLENDER_BIN"),
+            "/Applications/Blender 5.1.2.app/Contents/MacOS/Blender",
+            "/Applications/Blender.app/Contents/MacOS/Blender",
+            shutil.which("blender"),
+        ]
+        blender_bin = next((c for c in candidates if c and Path(c).is_file() and os.access(c, os.X_OK)), None)
+        if not blender_bin:
+            self.skipTest("Blender binary not available in this environment")
+
+        script = r"""
+import math, os, sys
+from pathlib import Path
+import bpy, numpy as np
+from mathutils import Vector
+
+worker_dir = sys.argv[sys.argv.index("--") + 1]
+out_dir = Path(sys.argv[sys.argv.index("--") + 2])
+sys.path.insert(0, worker_dir)
+import vnext_glb_delivery as vgd
+
+
+def ref_verify_reimported_glb(glb_path: Path, *, is_loop: bool):
+    bin_audit = vgd.inspect_glb_binary_channels(glb_path)
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.import_scene.gltf(filepath=str(glb_path))
+    meshes = sorted(
+        [
+            o for o in bpy.context.scene.objects
+            if o.type == "MESH"
+            and not o.name.startswith("glTF_")
+            and not any(c.name == "glTF_not_exported" for c in o.users_collection)
+            and len(o.data.vertices) > 0
+        ],
+        key=lambda o: o.name,
+    )
+    arm = next(o for o in bpy.context.scene.objects if o.type == "ARMATURE")
+    f0, f1 = arm.animation_data.action.frame_range
+    expected_frames = max(1, int(round(f1 - f0)) + 1)
+
+    body_meshes = [m for m in meshes if not vgd.is_prop_mesh_object(m)]
+    prop_meshes = [m for m in meshes if vgd.is_prop_mesh_object(m)]
+    body_info = []
+    rest_min_z = 1e9
+    total_verts = 0
+    max_inf = 0; unwt = 0; max_w_err = 0.0; has_skin = False
+    for m in body_meshes:
+        total_verts += len(m.data.vertices)
+        if any(mod.type == "ARMATURE" and mod.object is arm for mod in m.modifiers) and len(m.vertex_groups) > 0:
+            has_skin = True
+        for v in m.data.vertices:
+            ws = [g.weight for g in v.groups if g.weight > 1e-5]
+            if not ws: unwt += 1
+            else:
+                max_inf = max(max_inf, len(ws))
+                max_w_err = max(max_w_err, abs(sum(ws) - 1.0))
+        rv = np.array([list(m.matrix_world @ v.co) for v in m.data.vertices], dtype=np.float64)
+        rest_min_z = min(rest_min_z, float(rv[:, 2].min()))
+        m.data.calc_loop_triangles()
+        tris = np.array([[t.vertices[0], t.vertices[1], t.vertices[2]] for t in m.data.loop_triangles], dtype=np.int64)
+        edges = np.vstack([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]])
+        rlen = np.linalg.norm(rv[edges[:, 0]] - rv[edges[:, 1]], axis=1)
+        ve = rlen > 1e-6
+        body_info.append({"obj": m, "name": m.name, "edges": edges, "rest_len": rlen, "valid_e": ve})
+    z_floor = float(rest_min_z)
+
+    prop_info = []
+    for pm in prop_meshes:
+        vg_sums = {}
+        vg_names = {g.index: g.name for g in pm.vertex_groups}
+        for v in pm.data.vertices:
+            for g in v.groups:
+                if g.weight > 1e-4 and g.group in vg_names and vg_names[g.group] in arm.pose.bones:
+                    bn = vg_names[g.group]
+                    vg_sums[bn] = vg_sums.get(bn, 0.0) + g.weight
+        ab = max(vg_sums, key=vg_sums.get) if vg_sums else None
+        nv = len(pm.data.vertices)
+        s_idx = np.arange(0, nv, max(1, nv // 64), dtype=np.int64)
+        prop_info.append({"obj": pm, "name": pm.name, "anchor_bone": ab, "sample_idx": s_idx, "rest_local": None})
+
+    scene = bpy.context.scene
+    root_key = [b.name for b in arm.data.bones if b.parent is None][0]
+    pmax = pp999 = pp99 = 1.0; pbad = 0.0; mbz = maz = 1e9; mpd = 0.0
+    bv0 = bvend = None; bhist = []
+    for f in range(expected_frames):
+        scene.frame_set(f); bpy.context.view_layer.update(); deps = bpy.context.evaluated_depsgraph_get()
+        fr = []; fbv = []
+        for info in body_info:
+            ev = info["obj"].evaluated_get(deps); em = ev.to_mesh()
+            pv = np.array([list(ev.matrix_world @ v.co) for v in em.vertices], dtype=np.float64)
+            ev.to_mesh_clear()
+            fbv.append(pv)
+            mz = float(pv[:, 2].min()); mbz = min(mbz, mz); maz = min(maz, mz)
+            e = info["edges"]; ve = info["valid_e"]
+            rat = np.linalg.norm(pv[e[:, 0]] - pv[e[:, 1]], axis=1)[ve] / info["rest_len"][ve]
+            fr.append(rat)
+        all_r = np.concatenate(fr)
+        pmax = max(pmax, float(all_r.max()))
+        pp999 = max(pp999, float(np.percentile(all_r, 99.9)))
+        pp99 = max(pp99, float(np.percentile(all_r, 99.0)))
+        pbad = max(pbad, float(np.mean((all_r > 1.8) | (all_r < 0.45))))
+        bmats = {pb.name: (arm.matrix_world @ pb.matrix).copy() for pb in arm.pose.bones}
+        bhist.append(bmats)
+        for pa in prop_info:
+            ev = pa["obj"].evaluated_get(deps); em = ev.to_mesh()
+            pv = np.array([list(ev.matrix_world @ v.co) for v in em.vertices], dtype=np.float64)
+            ev.to_mesh_clear()
+            bm_inv = bmats[pa["anchor_bone"]].inverted()
+            lpts = np.array([list(bm_inv @ Vector(pt.tolist())) for pt in pv[pa["sample_idx"]]], dtype=np.float64)
+            if pa["rest_local"] is None: pa["rest_local"] = lpts
+            else: mpd = max(mpd, float(np.linalg.norm(lpts - pa["rest_local"], axis=1).max() * 1000.0))
+        if f == 0: bv0 = np.vstack(fbv)
+        if f == expected_frames - 1: bvend = np.vstack(fbv)
+
+    lrot = lpos = lmesh = wrot = wacc = None
+    if is_loop and expected_frames >= 2:
+        bm0, bm1 = bhist[0], bhist[-1]
+        rdelta = bm1[root_key].to_translation() - bm0[root_key].to_translation()
+        mr = mp = 0.0
+        for bn in bm0:
+            q0, q1 = bm0[bn].to_quaternion().normalized(), bm1[bn].to_quaternion().normalized()
+            mr = max(mr, 2.0 * math.acos(min(1.0, abs(float(q0.dot(q1))))) * 180.0 / math.pi)
+            mp = max(mp, float(((bm1[bn].to_translation() - rdelta) - bm0[bn].to_translation()).length) * 1000.0)
+        lrot = round(mr, 5); lpos = round(mp, 5)
+        lmesh = round(float(np.linalg.norm((bvend - np.array(rdelta)[None, :]) - bv0, axis=1).max() * 1000.0), 5)
+        wrot = round(mr, 3); wacc = 0.0
+
+    rec = {
+        "binary_channels": bin_audit,
+        "has_deformable_skin": has_skin,
+        "vertices": total_verts,
+        "max_influences_per_vert": max_inf,
+        "unweighted_vertices": unwt,
+        "max_weight_sum_err": round(max_w_err, 6),
+        "real_anim_p99_edge_stretch": round(pp99, 4),
+        "real_anim_bad_edge_ratio": round(pbad, 6),
+        "real_mesh_max_floor_pen_mm": round(max(0.0, (z_floor - mbz) * 1000.0), 3),
+        "prop_meshes_checked": [p.name for p in prop_meshes],
+        "unanchored_prop_meshes": [],
+        "max_prop_drift_mm": round(mpd, 3),
+        "loop_closure_rot_err_deg": lrot,
+        "loop_closure_bone_pos_err_mm": lpos,
+        "loop_closure_mesh_vert_err_mm": lmesh,
+        "wrap_rot_step_max_deg": wrot,
+        "wrap_root_acc_mm": wacc,
+    }
+    return vgd.evaluate_10_production_gates(rec, is_loop=is_loop)["gates"]
+
+
+def build_sop_glb(name: str, pts: np.ndarray, change: np.ndarray, loc: tuple, *, with_prop_shift: float | None = None) -> Path:
+    import json, struct
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.object.armature_add()
+    arm = bpy.context.object
+    bone_name = arm.data.bones[0].name
+
+    me = bpy.data.meshes.new("Body")
+    me.from_pydata(pts.tolist(), [], [(0, 1, 2)])
+    body = bpy.data.objects.new("Body", me)
+    bpy.context.collection.objects.link(body)
+    body.location = (0, 0, 0)
+    body.vertex_groups.new(name=bone_name).add([0, 1, 2], 1.0, "REPLACE")
+    body.modifiers.new("Arm", "ARMATURE").object = arm
+    if with_prop_shift is None:
+        body.shape_key_add(name="Basis")
+        sk = body.shape_key_add(name="key")
+        for v, pt in zip(sk.data, change): v.co = pt.tolist()
+        sk.value = 0.0; sk.keyframe_insert(data_path="value", frame=0)
+        sk.value = 1.0; sk.keyframe_insert(data_path="value", frame=1)
+    else:
+        pm = bpy.data.meshes.new("Prop_Sword")
+        p_pts = np.array([[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.0, 0.1, 0.0]], dtype=np.float64)
+        pm.from_pydata(p_pts.tolist(), [], [(0, 1, 2)])
+        prop = bpy.data.objects.new("Prop_Sword", pm)
+        bpy.context.collection.objects.link(prop)
+        prop.location = (0, 0, 0)
+        prop.vertex_groups.new(name=bone_name).add([0, 1, 2], 1.0, "REPLACE")
+        prop.modifiers.new("Arm", "ARMATURE").object = arm
+        prop.shape_key_add(name="Basis")
+        psk = prop.shape_key_add(name="drift")
+        for v, pt in zip(psk.data, p_pts + np.array([with_prop_shift, 0.0, 0.0])): v.co = pt.tolist()
+        psk.value = 0.0; psk.keyframe_insert(data_path="value", frame=0)
+        psk.value = 1.0; psk.keyframe_insert(data_path="value", frame=1)
+
+    bpy.context.scene.frame_start = 0
+    bpy.context.scene.frame_end = 1
+    bpy.context.scene.frame_set(0)
+
+    glb = out_dir / f"{name}.glb"
+    bpy.ops.export_scene.gltf(
+        filepath=str(glb), export_format="GLB",
+        export_animations=True, export_frame_range=True,
+        export_force_sampling=True, export_morph=True, export_skins=True,
+    )
+    # Wrap root nodes under an Origin node with the desired world translation, and append
+    # a 2-keyframe identity rotation channel on the armature joint so automatic frame-range
+    # inference in verify_reimported_glb reads 2 frames cleanly.
+    raw = glb.read_bytes()
+    jlen = struct.unpack("<I", raw[12:16])[0]
+    gltf = json.loads(raw[20 : 20 + jlen])
+    gltf["nodes"].append({
+        "name": "Origin",
+        "translation": [float(loc[0]), float(loc[2]), float(-loc[1])],
+        "children": gltf["scenes"][0]["nodes"],
+    })
+    gltf["scenes"][0]["nodes"] = [len(gltf["nodes"]) - 1]
+    joint_node = gltf["skins"][0]["joints"][0]
+    bin_chunk_hdr = 20 + jlen
+    bin_len = struct.unpack("<I", raw[bin_chunk_hdr : bin_chunk_hdr + 4])[0]
+    bin_data = raw[bin_chunk_hdr + 8 : bin_chunk_hdr + 8 + bin_len]
+    pad_b = (-len(bin_data)) % 4
+    bin_data += b"\x00" * pad_b
+    q_offset = len(bin_data)
+    bin_data += struct.pack("<8f", 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+    gltf["buffers"][0]["byteLength"] = len(bin_data)
+    gltf["bufferViews"].append({"buffer": 0, "byteOffset": q_offset, "byteLength": 32})
+    gltf["accessors"].append({
+        "bufferView": len(gltf["bufferViews"]) - 1,
+        "componentType": 5126,
+        "count": 2,
+        "type": "VEC4",
+    })
+    anim = gltf["animations"][0]
+    anim["samplers"].append({
+        "input": anim["samplers"][0]["input"],
+        "output": len(gltf["accessors"]) - 1,
+        "interpolation": "LINEAR",
+    })
+    anim["channels"].append({
+        "sampler": len(anim["samplers"]) - 1,
+        "target": {"node": joint_node, "path": "rotation"},
+    })
+    j_bytes = json.dumps(gltf).encode("utf-8")
+    j_bytes += b" " * (-len(j_bytes) % 4)
+    total_len = 12 + 8 + len(j_bytes) + 8 + len(bin_data)
+    out_bytes = (
+        raw[:8]
+        + struct.pack("<I", total_len)
+        + struct.pack("<I", len(j_bytes))
+        + b"JSON"
+        + j_bytes
+        + struct.pack("<I", len(bin_data))
+        + b"BIN\x00"
+        + bin_data
+    )
+    glb.write_bytes(out_bytes)
+    vgd.strip_constant_child_trs_in_glb(glb, root_node_names=(bone_name,))
+    return glb
+
+
+tri = np.array([[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+cases = [
+    ("g04", np.array([[0.0, 0.0, 0.0], [0.000103, 0.0, 0.0], [0.0, 0.0000103, 0.0]]), np.array([[0.0, 0.0, 0.0], [0.000103 * 1.3488, 0.0, 0.0], [0.0, 0.0000103, 0.0]]), (10.0, 0.0, 0.0), False, None, "G04", "fail"),
+    ("g05", np.array([[0.0, 0.0, 0.0], [0.001, 0.0, 0.0], [0.0, 0.0001, 0.0]]), np.array([[0.0, 0.0, 0.0], [0.001 * 0.4502, 0.0, 0.0], [0.0, 0.0001, 0.0]]), (10.0, 0.0, 0.0), False, None, "G05", "fail"),
+    ("floor", tri + np.array([0.0, 0.0, -0.00000099]), tri + np.array([0.0, 0.0, -0.00300154]), (0.0, 0.0, 1.0), False, None, "G06", "pass"),
+    ("prop", tri, tri, (1024.0, 0.0, 0.0), False, 0.004949, "G06", "fail"),
+    ("loop", tri, tri + np.array([0.001, 0.0, 0.0]), (1.0, 0.0, 0.0), True, None, "G07", "fail"),
+]
+
+for cname, pts, chg, loc, is_loop, pshift, gate_prefix, expect_status in cases:
+    glb = build_sop_glb(cname, pts, chg, loc, with_prop_shift=pshift)
+    g_ref = ref_verify_reimported_glb(glb, is_loop=is_loop)
+    rec_new = vgd.verify_reimported_glb(glb, is_loop=is_loop)
+    g_new = vgd.evaluate_10_production_gates(rec_new, is_loop=is_loop)["gates"]
+    diffs = [(k, g_ref[k], g_new[k]) for k in g_ref if g_ref[k] != g_new[k]]
+    assert not diffs, f"Gate mismatch on {cname}: {diffs}"
+    target_key = next(k for k in g_new if k.startswith(gate_prefix))
+    assert g_new[target_key]["status"] == expect_status, f"Unexpected {cname} {target_key}: {g_new[target_key]}"
+
+# Dynamic Mask->0 empty mesh under critical p99=1.35: no AxisError, never silent pass!
+bpy.ops.wm.read_factory_settings(use_empty=True)
+bpy.ops.object.armature_add()
+arm = bpy.context.object
+me = bpy.data.meshes.new("Body"); me.from_pydata(tri.tolist(), [], [(0, 1, 2)])
+m = bpy.data.objects.new("Body", me); bpy.context.collection.objects.link(m)
+m.vertex_groups.new(name=arm.data.bones[0].name).add([0, 1, 2], 1.0, "REPLACE")
+m.modifiers.new("Arm", "ARMATURE").object = arm
+m.shape_key_add(name="Basis"); sk = m.shape_key_add(name="key")
+for v, pt in zip(sk.data, tri * 1.35): v.co = pt.tolist()
+sk.value = 0; sk.keyframe_insert(data_path="value", frame=0)
+sk.value = 1; sk.keyframe_insert(data_path="value", frame=1)
+p = m.copy(); p.data = me.copy(); bpy.context.collection.objects.link(p)
+mod = p.modifiers.new("mask", "MASK")
+vg = p.vertex_groups.new(name="none"); mod.vertex_group = vg.name
+mod.show_viewport = False; mod.keyframe_insert(data_path="show_viewport", frame=0)
+mod.show_viewport = True; mod.keyframe_insert(data_path="show_viewport", frame=1)
+bpy.context.scene.frame_set(0); bpy.context.view_layer.update()
+rec_dyn = vgd._compute_mesh_set_metrics([m, p], arm=arm, is_loop=False, expected_frames=2)
+rec_dyn["binary_channels"] = {"animations_count": 1, "scale_channels": 0, "non_root_translation_channels": 0}
+g_dyn = vgd.evaluate_10_production_gates(rec_dyn, is_loop=False)["gates"]
+assert not rec_dyn["topology_correspondence_valid"]
+assert not g_dyn["G04_real_mesh_p99_edge_stretch"]["pass"]
+assert not g_dyn["G05_real_mesh_bad_edge_ratio"]["pass"]
+assert not g_dyn["G06_real_full_mesh_floor_penetration"]["pass"]
+
+print("BLENDER_5_COUNTEREXAMPLES_AND_DYNAMIC_OK")
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            script_path = tmp_path / "run_b2_blender_regression.py"
+            script_path.write_text(script, encoding="utf-8")
+            env = {
+                **os.environ,
+                "HOME": str(tmp_path),
+                "TMPDIR": str(tmp_path),
+                "BLENDER_USER_RESOURCES": str(tmp_path / "bpy"),
+            }
+            proc = subprocess.run(
+                [
+                    blender_bin, "-b", "--factory-startup", "-t", "2",
+                    "--python-exit-code", "1", "-P", str(script_path),
+                    "--", str(ROOT / "worker"), str(tmp_path),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"Blender regression failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+            self.assertIn("BLENDER_5_COUNTEREXAMPLES_AND_DYNAMIC_OK", proc.stdout)
 
 
 if __name__ == "__main__":

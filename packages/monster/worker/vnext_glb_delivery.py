@@ -17,10 +17,13 @@ import numpy as np
 
 AUDIT_SCHEMA_VERSION = "monster-vnext-10gate-audit-v3"
 DEFAULT_VERTEX_TRANSFORM_CHUNK_SIZE = 16384
+_FLOAT32_UNIT_ROUND = float(np.finfo(np.float32).eps) * 0.5
+_WORLD_COORD_ERR_FACTOR = 8.0 * _FLOAT32_UNIT_ROUND
 _EDGE_BAD_HIGH = 1.8
 _EDGE_BAD_LOW = 0.45
 _EDGE_RATIO_BOUNDARY_TOL = 1e-4
 _P99_GATE_THRESHOLD = 1.35
+_P99_GATE_ROUND_HALF = 0.5e-4
 _P99_GATE_BOUNDARY_TOL = 1e-3
 _FLOOR_PEN_GATE_MM = 3.0
 _FLOOR_PEN_BOUNDARY_MM = 0.05
@@ -589,6 +592,7 @@ class VertexTransformBuffer:
         self.co_allocations: int = 0
         self.world_allocations: int = 0
         self.foreach_get_calls: int = 0
+        self.last_local_max_abs: np.ndarray | None = None
 
     def acquire_co_view(self, n_verts: int, dtype: Any) -> np.ndarray:
         req_len = max(0, int(n_verts)) * 3
@@ -604,6 +608,55 @@ class VertexTransformBuffer:
             self.world_buf = np.empty((n, 3), dtype=np.float64)
             self.world_allocations += 1
         return self.world_buf[:n]
+
+
+def estimate_world_coord_error_bound_from_max_abs(
+    local_max_abs: np.ndarray | None,
+    matrix_world: Any,
+    *,
+    matrix_order: str = "row_major",
+) -> tuple[float, float]:
+    """Conservative (delta_p_l2, delta_z) upper bound on |mathutils_f32(M @ v) - f64(M @ v)|.
+
+    Returns (inf, inf) when the transform is non-affine or non-finite so callers fall back
+    to original-precision evaluation instead of relying on an unsafe interval.
+    """
+    if local_max_abs is None:
+        return float("inf"), float("inf")
+    M = np.asarray(matrix_world, dtype=np.float64)
+    if M.shape != (4, 4) or not np.all(np.isfinite(M)):
+        return float("inf"), float("inf")
+    if matrix_order == "column_major":
+        M = M.T
+    is_affine = bool(M[3, 0] == 0.0 and M[3, 1] == 0.0 and M[3, 2] == 0.0 and M[3, 3] == 1.0)
+    if not is_affine:
+        return float("inf"), float("inf")
+    lmax = np.asarray(local_max_abs, dtype=np.float64)
+    if lmax.shape != (3,) or not np.all(np.isfinite(lmax)):
+        return float("inf"), float("inf")
+    abs_terms = (np.abs(M[:3, :3]) @ lmax) + np.abs(M[:3, 3])
+    delta_xyz = _WORLD_COORD_ERR_FACTOR * abs_terms + 1e-12
+    delta_p = float(np.linalg.norm(delta_xyz))
+    delta_z = float(delta_xyz[2])
+    if not (math.isfinite(delta_p) and math.isfinite(delta_z)):
+        return float("inf"), float("inf")
+    return delta_p, delta_z
+
+
+def estimate_world_coord_error_bound(
+    local_verts: np.ndarray,
+    matrix_world: Any,
+    *,
+    matrix_order: str = "row_major",
+) -> tuple[float, float]:
+    """Compute conservative (delta_p_l2, delta_z) float32-vs-float64 error bounds from local vertices."""
+    pts = np.asarray(local_verts)
+    if pts.size == 0:
+        return 0.0, 0.0
+    if pts.ndim != 2 or pts.shape[1] != 3:
+        return float("inf"), float("inf")
+    lmax = np.maximum(np.abs(pts.min(axis=0)), np.abs(pts.max(axis=0))).astype(np.float64, copy=False)
+    return estimate_world_coord_error_bound_from_max_abs(lmax, matrix_world, matrix_order=matrix_order)
 
 
 def transform_vertices_world_chunked(
@@ -677,6 +730,8 @@ def read_mesh_world_vertices(
     verts = mesh.vertices
     n = len(verts)
     if n == 0:
+        if scratch is not None:
+            scratch.last_local_max_abs = np.zeros(3, dtype=np.float64)
         return np.zeros((0, 3), dtype=np.float64)
 
     if hasattr(verts, "foreach_get"):
@@ -693,9 +748,14 @@ def read_mesh_world_vertices(
         co_flat = buf.acquire_co_view(n, use_dtype)
         verts.foreach_get("co", co_flat)
         buf.foreach_get_calls += 1
+        co_2d = co_flat.reshape(n, 3)
+        buf.last_local_max_abs = np.maximum(
+            np.abs(co_2d.min(axis=0)),
+            np.abs(co_2d.max(axis=0)),
+        ).astype(np.float64, copy=False)
         world_view = buf.acquire_world_view(n)
         world_pts = transform_vertices_world_chunked(
-            co_flat.reshape(n, 3),
+            co_2d,
             matrix_world,
             chunk_size=chunk_size,
             out=world_view,
@@ -703,6 +763,8 @@ def read_mesh_world_vertices(
         )
         return world_pts.copy() if copy_output else world_pts
 
+    if scratch is not None:
+        scratch.last_local_max_abs = None
     return np.array([list(matrix_world @ v.co) for v in verts], dtype=np.float64)
 
 
@@ -714,11 +776,14 @@ def compute_edge_stretch_ratios(
     ref_vertex_fn: Callable[[np.ndarray], np.ndarray] | None = None,
     ref_rest_len_fn: Callable[[np.ndarray], np.ndarray] | None = None,
     boundary_tol: float = _EDGE_RATIO_BOUNDARY_TOL,
-) -> np.ndarray:
-    """Compute edge length stretch ratios with varying-topology safety and boundary exact recompute."""
+    world_coord_err_bound: float | None = None,
+    return_uncertainty: bool = False,
+) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
+    """Compute edge length stretch ratios with varying-topology safety and conservative interval guard."""
     n_verts = int(len(world_verts))
     if n_verts == 0 or len(valid_edges) == 0:
-        return np.zeros(0, dtype=np.float64)
+        empty = np.zeros(0, dtype=np.float64)
+        return (empty, empty) if return_uncertainty else empty
 
     edges = valid_edges
     rest_len = valid_rest_len
@@ -726,7 +791,8 @@ def compute_edge_stretch_ratios(
     if int(edges.max()) >= n_verts:
         in_bounds = (edges[:, 0] < n_verts) & (edges[:, 1] < n_verts)
         if not np.any(in_bounds):
-            return np.zeros(0, dtype=np.float64)
+            empty = np.zeros(0, dtype=np.float64)
+            return (empty, empty) if return_uncertainty else empty
         edge_orig_idx = np.flatnonzero(in_bounds)
         edges = edges[in_bounds]
         rest_len = rest_len[in_bounds]
@@ -735,8 +801,22 @@ def compute_edge_stretch_ratios(
     plen = np.linalg.norm(diff, axis=1)
     rat = plen / rest_len
 
-    if ref_vertex_fn is not None and boundary_tol > 0.0:
-        bmask = (np.abs(rat - _EDGE_BAD_HIGH) <= boundary_tol) | (np.abs(rat - _EDGE_BAD_LOW) <= boundary_tol)
+    if world_coord_err_bound is not None:
+        if math.isfinite(world_coord_err_bound) and world_coord_err_bound >= 0.0:
+            delta_r = (2.0 * float(world_coord_err_bound)) / rest_len + 1e-12 * (1.0 + rat)
+        else:
+            delta_r = np.full(len(rat), float("inf"), dtype=np.float64)
+        eff_tol = np.maximum(delta_r, float(boundary_tol)) if boundary_tol > 0.0 else delta_r
+    else:
+        delta_r = np.full(len(rat), max(0.0, float(boundary_tol)), dtype=np.float64)
+        eff_tol = delta_r
+
+    if ref_vertex_fn is not None:
+        bmask = (
+            (~np.isfinite(eff_tol))
+            | (np.abs(rat - _EDGE_BAD_HIGH) <= eff_tol)
+            | (np.abs(rat - _EDGE_BAD_LOW) <= eff_tol)
+        )
         if np.any(bmask):
             b_pos = np.flatnonzero(bmask)
             b_edges = edges[b_pos]
@@ -750,8 +830,57 @@ def compute_edge_stretch_ratios(
             else:
                 exact_rlen = rest_len[b_pos]
             rat[b_pos] = exact_plen / exact_rlen
+            delta_r[b_pos] = 0.0
 
-    return rat
+    return (rat, delta_r) if return_uncertainty else rat
+
+
+def frame_p99_uncertainty_crosses_gate(
+    frame_ratios: list[np.ndarray],
+    frame_deltas: list[np.ndarray],
+    frame_p99: float,
+    *,
+    threshold: float = _P99_GATE_THRESHOLD,
+) -> bool:
+    """Return True if conservative per-edge ratio intervals could alter G04 p99 <= threshold."""
+    non_empty = [(r, d) for r, d in zip(frame_ratios, frame_deltas) if len(r) > 0]
+    if not non_empty:
+        return False
+
+    t_lo = float(threshold) - 1e-4
+    t_hi = float(threshold) + 1e-4
+
+    max_delta = 0.0
+    for _, d in non_empty:
+        dm = float(d.max())
+        if not math.isfinite(dm):
+            return True
+        if dm > max_delta:
+            max_delta = dm
+
+    # Fast O(1) proof when even the worst edge uncertainty cannot push p99 into [t_lo, t_hi].
+    if (frame_p99 + max_delta) < t_lo or (frame_p99 - max_delta) > t_hi:
+        return False
+
+    # Exact monotone order-statistic interval test for quantile 0.99.
+    all_r = non_empty[0][0] if len(non_empty) == 1 else np.concatenate([r for r, _ in non_empty])
+    all_d = non_empty[0][1] if len(non_empty) == 1 else np.concatenate([d for _, d in non_empty])
+    n = int(len(all_r))
+    pos = 0.99 * (n - 1)
+    k0 = int(math.floor(pos))
+    k1 = int(math.ceil(pos))
+
+    # Proven pass: fewer than (n - k1) edges can reach t_lo -> at least k1 + 1 edges strictly < t_lo.
+    n_hi_ge = int(np.count_nonzero((all_r + all_d) >= t_lo))
+    if n_hi_ge < (n - k1):
+        return False
+
+    # Proven fail: at least (n - k0) edges stay strictly > t_hi -> sorted[k0] > t_hi.
+    n_lo_gt = int(np.count_nonzero((all_r - all_d) > t_hi))
+    if n_lo_gt >= (n - k0):
+        return False
+
+    return True
 
 
 def summarize_frame_edge_ratios(frame_ratios: list[np.ndarray]) -> dict[str, float] | None:
@@ -780,6 +909,7 @@ def evaluate_mesh_sequence_core(
     *,
     expected_frames: int,
     z_floor: float,
+    is_loop: bool = False,
     chunk_size: int = DEFAULT_VERTEX_TRANSFORM_CHUNK_SIZE,
     read_dtype: Any = None,
     matrix_order: str = "row_major",
@@ -788,8 +918,10 @@ def evaluate_mesh_sequence_core(
     """Evaluate all frames and all body/prop meshes using batched foreach_get + chunked float64 transform.
 
     Preserves every frame and every mesh check, releases temporary evaluated meshes in finally blocks,
-    computes frame p99 & p99.9 in a single quantile pass, and re-evaluates gate-boundary metrics at
-    original reference precision when reference callbacks are provided.
+    computes frame p99 & p99.9 in a single quantile pass, uses conservative float32-vs-float64
+    uncertainty intervals to guarantee zero gate flips on G04/G05/G06, uses original-precision
+    endpoint snapshots on loop animations (G07), uses original-precision prop sample transforms (G06),
+    and records explicit topology correspondence losses instead of crashing or silently passing.
     """
     eval_scratch = scratch if scratch is not None else VertexTransformBuffer()
     peak_max_stretch = 1.0
@@ -808,18 +940,23 @@ def evaluate_mesh_sequence_core(
 
     body_verts_f0: np.ndarray | None = None
     body_verts_fend: np.ndarray | None = None
+    body_verts_f0_by_mesh: list[tuple[str, np.ndarray]] = []
+    body_verts_fend_by_mesh: list[tuple[str, np.ndarray]] = []
     bone_mats_hist: list[dict[str, Any]] = []
+    topology_mismatches: list[dict[str, Any]] = []
     boundary_recomputes = {
         "floor_z": 0,
         "p99_frame": 0,
         "prop_drift": 0,
+        "loop_snapshot": 0,
     }
 
     for f in range(expected_frames):
         body_handles, prop_handles, bmats = frame_evaluator(f)
         need_frame_snapshot = (f == 0) or (f == expected_frames - 1)
         frame_ratios: list[np.ndarray] = []
-        frame_body_verts: list[np.ndarray] = []
+        frame_deltas: list[np.ndarray] = []
+        frame_body_verts: list[tuple[str, np.ndarray]] = []
         frame_max_r = 1.0
         frame_max_mesh = ""
 
@@ -834,27 +971,56 @@ def evaluate_mesh_sequence_core(
                     matrix_world,
                     scratch=eval_scratch,
                     chunk_size=chunk_size,
-                    copy_output=need_frame_snapshot,
+                    copy_output=need_frame_snapshot and not is_loop,
                     read_dtype=read_dtype,
                     matrix_order=matrix_order,
                 )
-                if need_frame_snapshot:
-                    frame_body_verts.append(pv)
+                delta_p, delta_z = estimate_world_coord_error_bound_from_max_abs(
+                    eval_scratch.last_local_max_abs,
+                    matrix_world,
+                    matrix_order=matrix_order,
+                )
                 ref_vertex_fn = handle.get("ref_vertex_fn_factory")
                 ref_fn = ref_vertex_fn(em, matrix_world) if callable(ref_vertex_fn) else None
 
+                expected_v = info.get("rest_vert_count")
+                topo_lost = (expected_v is not None) and (len(pv) != int(expected_v))
+                if topo_lost:
+                    topology_mismatches.append({
+                        "kind": "body",
+                        "mesh": info["name"],
+                        "frame": int(f),
+                        "expected_vertices": int(expected_v),
+                        "evaluated_vertices": int(len(pv)),
+                    })
+
+                if need_frame_snapshot:
+                    if is_loop and ref_fn is not None and len(em.vertices) > 0:
+                        snap = np.asarray(ref_fn(np.arange(len(em.vertices), dtype=np.int64)), dtype=np.float64)
+                        boundary_recomputes["loop_snapshot"] += 1
+                    else:
+                        snap = pv.copy()
+                    frame_body_verts.append((info["name"], snap))
+
                 if len(pv):
                     mz = float(pv[:, 2].min())
-                    pen_mm = max(0.0, (z_floor - mz) * 1000.0)
-                    if ref_fn is not None and (
-                        abs(pen_mm - _FLOOR_PEN_GATE_MM) <= _FLOOR_PEN_BOUNDARY_MM
-                        or abs(mz - min_body_z_all) <= 1e-5
-                    ):
-                        cand_idx = np.flatnonzero(pv[:, 2] <= mz + 1e-4)
-                        if len(cand_idx):
-                            ref_pts = np.asarray(ref_fn(cand_idx), dtype=np.float64)
-                            mz = float(ref_pts[:, 2].min())
+                    if ref_fn is not None:
+                        if not math.isfinite(delta_z):
+                            ref_all = np.asarray(ref_fn(np.arange(len(pv), dtype=np.int64)), dtype=np.float64)
+                            mz = float(ref_all[:, 2].min())
                             boundary_recomputes["floor_z"] += 1
+                        else:
+                            z_margin_m = max(2.0 * delta_z, 1e-6)
+                            pen_mm = max(0.0, (z_floor - mz) * 1000.0)
+                            gate_margin_mm = max(_FLOOR_PEN_BOUNDARY_MM, z_margin_m * 2000.0)
+                            near_gate = abs(pen_mm - _FLOOR_PEN_GATE_MM) <= gate_margin_mm
+                            near_worst = ((z_floor - mz) > -z_margin_m) and (mz <= min_body_z_all + z_margin_m)
+                            if near_gate or near_worst:
+                                cand_idx = np.flatnonzero(pv[:, 2] <= mz + z_margin_m)
+                                if len(cand_idx) and (near_gate or len(cand_idx) <= 1024):
+                                    ref_pts = np.asarray(ref_fn(cand_idx), dtype=np.float64)
+                                    mz = float(ref_pts[:, 2].min())
+                                    boundary_recomputes["floor_z"] += 1
                     if mz < min_body_z_all:
                         min_body_z_all = mz
                         worst_floor_frame = f
@@ -863,16 +1029,19 @@ def evaluate_mesh_sequence_core(
                         min_all_z_all = mz
 
                 valid_edges = info["valid_edges"]
-                if len(valid_edges):
-                    rat = compute_edge_stretch_ratios(
+                if (not topo_lost) and len(valid_edges) and len(pv):
+                    rat, delta_r = compute_edge_stretch_ratios(
                         pv,
                         valid_edges,
                         info["valid_rest_len"],
                         ref_vertex_fn=ref_fn,
                         ref_rest_len_fn=info.get("ref_rest_len_fn"),
+                        world_coord_err_bound=delta_p,
+                        return_uncertainty=True,
                     )
                     if len(rat):
                         frame_ratios.append(rat)
+                        frame_deltas.append(delta_r)
                         mr = float(rat.max())
                         if mr > frame_max_r:
                             frame_max_r = mr
@@ -883,8 +1052,9 @@ def evaluate_mesh_sequence_core(
 
         frame_summary = summarize_frame_edge_ratios(frame_ratios)
         if frame_summary is not None:
-            # Critical G04 p99 gate boundary exact recomputation (zero boundary flip guarantee)
-            if abs(frame_summary["p99"] - _P99_GATE_THRESHOLD) <= _P99_GATE_BOUNDARY_TOL and any(
+            # Conservative interval check for G04 p99 <= 1.35 (re-evaluates exact original precision whenever
+            # the interval could cross or alter the G04 gate decision).
+            if frame_p99_uncertainty_crosses_gate(frame_ratios, frame_deltas, frame_summary["p99"]) and any(
                 callable(h.get("ref_vertex_fn_factory")) for h in body_handles
             ):
                 exact_ratios: list[np.ndarray] = []
@@ -900,8 +1070,11 @@ def evaluate_mesh_sequence_core(
                     em = acquire_mesh()
                     try:
                         n_v = len(em.vertices)
+                        expected_v = info.get("rest_vert_count")
+                        if n_v == 0 or (expected_v is not None and n_v != int(expected_v)):
+                            continue
                         ref_fn_factory = handle.get("ref_vertex_fn_factory")
-                        if callable(ref_fn_factory) and n_v > 0:
+                        if callable(ref_fn_factory):
                             ref_fn = ref_fn_factory(em, matrix_world)
                             pv_ref = np.asarray(ref_fn(np.arange(n_v, dtype=np.int64)), dtype=np.float64)
                         else:
@@ -920,8 +1093,10 @@ def evaluate_mesh_sequence_core(
                         if int(edges_e.max()) >= len(pv_ref):
                             in_b = (edges_e[:, 0] < len(pv_ref)) & (edges_e[:, 1] < len(pv_ref))
                             eids = np.flatnonzero(in_b)
-                            edges_e = edges_e[in_b]
-                            rlen_e = np.asarray(ref_rlen_fn(eids), dtype=np.float64) if callable(ref_rlen_fn) else rlen_e[in_b]
+                            if len(eids) == 0:
+                                continue
+                            edges_e = edges_e[eids]
+                            rlen_e = np.asarray(ref_rlen_fn(eids), dtype=np.float64) if callable(ref_rlen_fn) else rlen_e[eids]
                         elif callable(ref_rlen_fn):
                             rlen_e = np.asarray(ref_rlen_fn(np.arange(len(edges_e), dtype=np.int64)), dtype=np.float64)
                         if len(edges_e):
@@ -974,43 +1149,47 @@ def evaluate_mesh_sequence_core(
                     read_dtype=read_dtype,
                     matrix_order=matrix_order,
                 )
+                expected_pv = pa.get("rest_vert_count")
+                prop_topo_lost = (expected_pv is not None) and (len(pv) != int(expected_pv))
+                if prop_topo_lost:
+                    topology_mismatches.append({
+                        "kind": "prop",
+                        "mesh": pa["name"],
+                        "frame": int(f),
+                        "expected_vertices": int(expected_pv),
+                        "evaluated_vertices": int(len(pv)),
+                    })
                 if len(pv):
                     min_all_z_all = min(min_all_z_all, float(pv[:, 2].min()))
                 bn = pa["anchor_bone"]
-                if bn and bn in bmats and len(pv) and not pa["is_flexible"]:
+                if (not prop_topo_lost) and bn and bn in bmats and len(pv) and not pa["is_flexible"]:
                     bm_val = bmats[bn]
                     bm_inv = bm_val.inverted() if hasattr(bm_val, "inverted") else np.linalg.inv(np.asarray(bm_val, dtype=np.float64))
                     s_idx = pa["sample_idx"]
                     if len(s_idx) and int(s_idx[-1]) >= len(pv):
                         s_idx = s_idx[s_idx < len(pv)]
                     if len(s_idx):
-                        pts_sub = pv[s_idx]
-                        local_pts = transform_vertices_world_chunked(
-                            pts_sub,
-                            bm_inv,
-                            chunk_size=chunk_size,
-                            matrix_order=matrix_order,
-                        )
+                        ref_prop_fn = handle.get("ref_local_fn_factory")
+                        if callable(ref_prop_fn):
+                            # Direct original-precision evaluation on the <=64 deterministic prop samples
+                            # prevents large-world-offset cancellation drift (e.g. 1024 m translation).
+                            local_pts = np.asarray(ref_prop_fn(em, matrix_world, bm_inv, s_idx), dtype=np.float64)
+                            boundary_recomputes["prop_drift"] += 1
+                        else:
+                            pts_sub = pv[s_idx]
+                            local_pts = transform_vertices_world_chunked(
+                                pts_sub,
+                                bm_inv,
+                                chunk_size=chunk_size,
+                                matrix_order=matrix_order,
+                            )
                         if pa["rest_local_pts"] is None:
                             pa["rest_local_pts"] = local_pts.copy()
-                            ref_prop_fn = handle.get("ref_local_fn_factory")
-                            if callable(ref_prop_fn):
-                                pa["_rest_local_pts_ref"] = np.asarray(
-                                    ref_prop_fn(em, matrix_world, bm_inv, s_idx), dtype=np.float64
-                                )
                         else:
                             n_cmp = min(len(local_pts), len(pa["rest_local_pts"]))
                             drift_mm = float(
                                 np.linalg.norm(local_pts[:n_cmp] - pa["rest_local_pts"][:n_cmp], axis=1).max() * 1000.0
                             )
-                            ref_prop_fn = handle.get("ref_local_fn_factory")
-                            if callable(ref_prop_fn) and abs(drift_mm - _PROP_DRIFT_GATE_MM) <= _PROP_DRIFT_BOUNDARY_MM:
-                                ref_local = np.asarray(
-                                    ref_prop_fn(em, matrix_world, bm_inv, s_idx[:n_cmp]), dtype=np.float64
-                                )
-                                ref_rest = pa.get("_rest_local_pts_ref", pa["rest_local_pts"])[:n_cmp]
-                                drift_mm = float(np.linalg.norm(ref_local - ref_rest, axis=1).max() * 1000.0)
-                                boundary_recomputes["prop_drift"] += 1
                             if drift_mm > max_prop_drift_mm:
                                 max_prop_drift_mm = drift_mm
                                 worst_prop_name = pa["name"]
@@ -1019,9 +1198,19 @@ def evaluate_mesh_sequence_core(
                     release_mesh()
 
         if f == 0:
-            body_verts_f0 = np.vstack(frame_body_verts) if frame_body_verts else np.zeros((0, 3), dtype=np.float64)
+            body_verts_f0_by_mesh = frame_body_verts
+            body_verts_f0 = (
+                np.vstack([arr for _, arr in frame_body_verts if len(arr)])
+                if any(len(arr) for _, arr in frame_body_verts)
+                else np.zeros((0, 3), dtype=np.float64)
+            )
         if f == expected_frames - 1:
-            body_verts_fend = np.vstack(frame_body_verts) if frame_body_verts else np.zeros((0, 3), dtype=np.float64)
+            body_verts_fend_by_mesh = frame_body_verts
+            body_verts_fend = (
+                np.vstack([arr for _, arr in frame_body_verts if len(arr)])
+                if any(len(arr) for _, arr in frame_body_verts)
+                else np.zeros((0, 3), dtype=np.float64)
+            )
 
     if min_body_z_all > 1e8:
         min_body_z_all = z_floor
@@ -1044,7 +1233,10 @@ def evaluate_mesh_sequence_core(
         "worst_prop_name": worst_prop_name,
         "body_verts_f0": body_verts_f0,
         "body_verts_fend": body_verts_fend,
+        "body_verts_f0_by_mesh": body_verts_f0_by_mesh,
+        "body_verts_fend_by_mesh": body_verts_fend_by_mesh,
         "bone_mats_hist": bone_mats_hist,
+        "topology_mismatches": topology_mismatches,
         "foreach_get_calls": int(eval_scratch.foreach_get_calls),
         "buffer_co_allocations": int(eval_scratch.co_allocations),
         "buffer_world_allocations": int(eval_scratch.world_allocations),
@@ -1094,7 +1286,11 @@ def _compute_mesh_set_metrics(
                 max_inf = max(max_inf, len(ws))
                 max_w_err = max(max_w_err, abs(sum(ws) - 1.0))
 
-        rv = read_mesh_world_vertices(m.data, m.matrix_world, scratch=eval_scratch, copy_output=True)
+        # Freeze rest vertices, valid edge mask, rest edge lengths, and auto z_floor in exact
+        # Blender mathutils precision BEFORE stepping frames (eliminates rest-vs-frame precision
+        # skew and animated rest matrix_world drift).
+        mw_rest = m.matrix_world.copy()
+        rv = np.array([list(mw_rest @ v.co) for v in m.data.vertices], dtype=np.float64)
         if len(rv):
             rest_min_z_body = min(rest_min_z_body, float(rv[:, 2].min()))
         m.data.calc_loop_triangles()
@@ -1112,28 +1308,16 @@ def _compute_mesh_set_metrics(
             valid_edges = np.zeros((0, 2), dtype=np.int64)
             valid_rest_len = np.zeros(0, dtype=np.float64)
 
-        def _make_rest_len_ref(mesh_obj: Any, ve_arr: np.ndarray) -> Callable[[np.ndarray], np.ndarray]:
-            def _ref_rest_len(edge_ids: np.ndarray) -> np.ndarray:
-                mw_r = mesh_obj.matrix_world
-                vs_r = mesh_obj.data.vertices
-                sub_e = ve_arr[edge_ids]
-                uniq_v, inv = np.unique(sub_e, return_inverse=True)
-                pts_r = np.array([list(mw_r @ vs_r[int(vi)].co) for vi in uniq_v], dtype=np.float64)
-                inv2 = inv.reshape(-1, 2)
-                return np.linalg.norm(pts_r[inv2[:, 0]] - pts_r[inv2[:, 1]], axis=1)
-
-            return _ref_rest_len
-
         body_rest_info.append({
             "obj": m,
             "name": m.name,
             "rest_verts": rv,
+            "rest_vert_count": int(len(rv)),
             "edges": edges,
             "rest_len": rlen,
             "valid_e": ve,
             "valid_edges": valid_edges,
             "valid_rest_len": valid_rest_len,
-            "ref_rest_len_fn": _make_rest_len_ref(m, valid_edges),
         })
 
     if rest_min_z_body > 1e8:
@@ -1171,6 +1355,7 @@ def _compute_mesh_set_metrics(
             "anchor_bone": anchor_bone,
             "is_flexible": is_flex,
             "sample_idx": sample_idx,
+            "rest_vert_count": int(nv),
             "rest_local_pts": None,
         })
 
@@ -1228,6 +1413,7 @@ def _compute_mesh_set_metrics(
         _blender_frame_evaluator,
         expected_frames=expected_frames,
         z_floor=z_floor,
+        is_loop=is_loop,
         scratch=eval_scratch,
     )
     peak_max_stretch = seq["peak_max_stretch"]
@@ -1245,7 +1431,10 @@ def _compute_mesh_set_metrics(
     worst_prop_name = seq["worst_prop_name"]
     body_verts_f0 = seq["body_verts_f0"]
     body_verts_fend = seq["body_verts_fend"]
+    body_verts_f0_by_mesh = seq["body_verts_f0_by_mesh"]
+    body_verts_fend_by_mesh = seq["body_verts_fend_by_mesh"]
     bone_mats_hist = seq["bone_mats_hist"]
+    topology_mismatches = list(seq["topology_mismatches"])
 
     loop_rot_err_deg = loop_pos_err_mm = loop_mesh_err_mm = None
     wrap_rot_step_max_deg = interior_rot_step_max_deg = interior_rot_step_p95_deg = None
@@ -1265,14 +1454,26 @@ def _compute_mesh_set_metrics(
             p0 = bm0[bn].to_translation()
             p1 = bm_end[bn].to_translation() - root_delta
             max_pos = max(max_pos, float((p1 - p0).length) * 1000.0)
-        mesh_diff = (
-            float(np.linalg.norm((body_verts_fend - np.array(root_delta)[None, :]) - body_verts_f0, axis=1).max() * 1000.0)
-            if (body_verts_f0 is not None and body_verts_fend is not None and len(body_verts_f0))
-            else 0.0
+
+        loop_topo_ok = (
+            len(body_verts_f0_by_mesh) == len(body_verts_fend_by_mesh) == len(body_rest_info)
+            and all(
+                n0 == n1 == info["name"]
+                and len(v0) == len(v1) == int(info["rest_vert_count"])
+                for (n0, v0), (n1, v1), info in zip(body_verts_f0_by_mesh, body_verts_fend_by_mesh, body_rest_info)
+            )
         )
+        if loop_topo_ok:
+            mesh_diff = (
+                float(np.linalg.norm((body_verts_fend - np.array(root_delta)[None, :]) - body_verts_f0, axis=1).max() * 1000.0)
+                if (body_verts_f0 is not None and body_verts_fend is not None and len(body_verts_f0))
+                else 0.0
+            )
+            loop_mesh_err_mm = round(mesh_diff, 5)
+        else:
+            loop_mesh_err_mm = None
         loop_rot_err_deg = round(max_rot, 5)
         loop_pos_err_mm = round(max_pos, 5)
-        loop_mesh_err_mm = round(mesh_diff, 5)
 
         if max_rot < 0.5 and max_pos < 1.0 and expected_frames >= 3:
             has_appended_closure_frame = True
@@ -1350,6 +1551,8 @@ def _compute_mesh_set_metrics(
             "floor_pen_mesh": worst_floor_mesh,
             "max_stretch_mesh": worst_stretch_mesh,
         },
+        "topology_correspondence_valid": len(topology_mismatches) == 0,
+        "topology_mismatches": topology_mismatches,
     }
 
 
@@ -1507,12 +1710,44 @@ def evaluate_10_production_gates(
         and _is_finite_nonneg(verify_rec.get("max_weight_sum_err"))
         and float(verify_rec.get("max_weight_sum_err", 1.0)) < 1e-4
     )
+    topo_mismatches = list(verify_rec.get("topology_mismatches") or [])
+    body_topo_issues = [m for m in topo_mismatches if isinstance(m, dict) and m.get("kind") == "body"]
+    prop_topo_issues = [m for m in topo_mismatches if isinstance(m, dict) and m.get("kind") == "prop"]
+    body_empty_issues = [m for m in body_topo_issues if int(m.get("evaluated_vertices", -1)) == 0]
+
+    def _fmt_topo(issues: list[dict[str, Any]]) -> str:
+        tags = sorted({
+            f"{m.get('mesh', '?')}@f{m.get('frame', '?')}({m.get('expected_vertices', '?')}->{m.get('evaluated_vertices', '?')})"
+            for m in issues
+        })
+        return ",".join(tags[:4])
+
     # G04
     g04_val = float(verify_rec.get("real_anim_p99_edge_stretch", 99.0))
-    g04_ok = math.isfinite(g04_val) and g04_val <= 1.35
+    if body_topo_issues:
+        g04 = _gate_entry(
+            "unknown",
+            g04_val,
+            "<= 1.35x",
+            f"topology_correspondence_lost:{_fmt_topo(body_topo_issues)}",
+        )
+    else:
+        g04_ok = math.isfinite(g04_val) and g04_val <= 1.35
+        g04 = _gate_entry("pass" if g04_ok else "fail", g04_val, "<= 1.35x")
+
     # G05
     g05_val = float(verify_rec.get("real_anim_bad_edge_ratio", 1.0))
-    g05_ok = math.isfinite(g05_val) and g05_val <= 0.002
+    if body_topo_issues:
+        g05 = _gate_entry(
+            "unknown",
+            f"{g05_val * 100:.4f}%",
+            "<= 0.20%",
+            f"topology_correspondence_lost:{_fmt_topo(body_topo_issues)}",
+        )
+    else:
+        g05_ok = math.isfinite(g05_val) and g05_val <= 0.002
+        g05 = _gate_entry("pass" if g05_ok else "fail", f"{g05_val * 100:.4f}%", "<= 0.20%")
+
     # G06: floor penetration AND strict multi-vertex prop rigid drift & zero unanchored rigid props!
     g06_val = float(verify_rec.get("real_mesh_max_floor_pen_mm", 999.0))
     prop_drift = float(verify_rec.get("max_prop_drift_mm", 0.0) or 0.0)
@@ -1524,7 +1759,16 @@ def evaluate_10_production_gates(
         g06_parts.append(f"prop_drift={prop_drift:.2f}mm")
     if unanchored:
         g06_parts.append(f"unanchored={','.join(unanchored)}")
+    if body_empty_issues:
+        g06_parts.append(f"empty_body_mesh:{_fmt_topo(body_empty_issues)}")
+    if prop_topo_issues:
+        g06_parts.append(f"prop_topology_lost:{_fmt_topo(prop_topo_issues)}")
     g06_detail = "; ".join(g06_parts) if g06_parts else None
+    g06_thresh = "<= 3.0 mm" + (" & prop_drift<=5.0mm & anchored" if verify_rec.get("prop_meshes_checked") else "")
+    if body_empty_issues or prop_topo_issues:
+        g06 = _gate_entry("unknown", f"{g06_val} mm", g06_thresh, g06_detail)
+    else:
+        g06 = _gate_entry("pass" if g06_ok else "fail", f"{g06_val} mm", g06_thresh, g06_detail)
 
     # G07: Endpoint closure + independent wrap rotation step + independent wrap ROOT displacement/acceleration!
     if not is_loop:
@@ -1537,7 +1781,13 @@ def evaluate_10_production_gates(
         int_rot_max = verify_rec.get("interior_rot_step_max_deg")
         int_acc_p95 = verify_rec.get("interior_root_acc_p95_mm")
         if rot_err is None or mesh_err is None or wrap_rot is None or wrap_acc is None:
-            g07 = _gate_entry("unknown", "missing loop closure / wrap metrics", "close<=0.5deg&<=1.0mm, wrap_rot & wrap_root_acc required")
+            g07_detail = f"topology_correspondence_lost:{_fmt_topo(body_topo_issues)}" if body_topo_issues else None
+            g07 = _gate_entry(
+                "unknown",
+                "missing loop closure / wrap metrics",
+                "close<=0.5deg&<=1.0mm, wrap_rot & wrap_root_acc required",
+                g07_detail,
+            )
         else:
             endpoint_ok = float(mesh_err) <= 1.0 and float(rot_err) <= 0.5
             wrap_rot_limit = max(20.0, float(int_rot_max) * 1.5 + 3.0) if int_rot_max is not None else 20.0
@@ -1623,22 +1873,9 @@ def evaluate_10_production_gates(
             f"skin={has_skin}, max_inf={verify_rec.get('max_influences_per_vert')}, unwt={verify_rec.get('unweighted_vertices')}, err={verify_rec.get('max_weight_sum_err')}",
             "skin=True, <=4, unwt=0, err<1e-4",
         ),
-        "G04_real_mesh_p99_edge_stretch": _gate_entry(
-            "pass" if g04_ok else "fail",
-            g04_val,
-            "<= 1.35x",
-        ),
-        "G05_real_mesh_bad_edge_ratio": _gate_entry(
-            "pass" if g05_ok else "fail",
-            f"{g05_val * 100:.4f}%",
-            "<= 0.20%",
-        ),
-        "G06_real_full_mesh_floor_penetration": _gate_entry(
-            "pass" if g06_ok else "fail",
-            f"{g06_val} mm",
-            "<= 3.0 mm" + (" & prop_drift<=5.0mm & anchored" if verify_rec.get("prop_meshes_checked") else ""),
-            g06_detail,
-        ),
+        "G04_real_mesh_p99_edge_stretch": g04,
+        "G05_real_mesh_bad_edge_ratio": g05,
+        "G06_real_full_mesh_floor_penetration": g06,
         "G07_loop_closure_c1_contract": g07,
         "G08_full_body_self_collision": g08,
         "G09_swing_twist_anatomical_limits": g09,
