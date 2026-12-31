@@ -2718,6 +2718,143 @@ class Stage3Round2ReviewRegressions(unittest.TestCase):
                     for jid in (b["job_id"], a["job_id"]):
                         server.api_cancel_job(jid)
 
+    # ------------------------------------------------------------------
+    # R3 AB-BA Lock-Order Fix: Concurrent heartbeat + GPU scheduler takeover with queued second job MUST NOT deadlock
+    # ------------------------------------------------------------------
+    def test_r3_concurrent_heartbeat_and_scheduler_takeover_no_abba_deadlock(self):
+        import traceback
+        import types
+
+        server = _fresh_server("r3_abba_handover")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            drive = root / "drive"
+            work = root / "work"
+            written = threading.Event()
+            waiting = threading.Event()
+            go = threading.Event()
+            hb_responses: list[dict] = []
+            pipeline_calls: list[str] = []
+            post_takeover_drive_writes: list[str] = []
+            takeover_done = threading.Event()
+
+            orig_write = server.atomic_write_json
+            orig_append = server._append_jsonl_line
+            orig_read = server.read_json_detailed
+
+            def barrier_write(path, data):
+                p = Path(path)
+                if takeover_done.is_set() and drive.resolve() in p.resolve().parents:
+                    post_takeover_drive_writes.append(p.name)
+                ok = orig_write(p, data)
+                if (
+                    drive.resolve() in p.resolve().parents
+                    and p.parent.name == "jobs"
+                    and data.get("status") == "running"
+                    and data.get("monster_id") == "first"
+                ):
+                    written.set()
+                return ok
+
+            def barrier_append(path, data):
+                p = Path(path)
+                if takeover_done.is_set() and drive.resolve() in p.resolve().parents:
+                    post_takeover_drive_writes.append(p.name)
+                return orig_append(p, data)
+
+            def barrier_read(path, *a, **kw):
+                if (
+                    written.is_set()
+                    and Path(path) == server._get_registry_path()
+                    and threading.current_thread() is server.SCHEDULER._gpu_thread
+                    and not waiting.is_set()
+                ):
+                    waiting.set()
+                    assert go.wait(timeout=5.0)
+                return orig_read(path, *a, **kw)
+
+            def stack_top(th: threading.Thread) -> str:
+                frame = sys._current_frames().get(th.ident)
+                if not frame:
+                    return ""
+                st = traceback.extract_stack(frame)
+                return st[-1].name if st else ""
+
+            fake_pr = types.SimpleNamespace(
+                DRIVE_ROOT=drive,
+                WORK_ROOT=work,
+                reexam_existing_monster=lambda mid, **kw: pipeline_calls.append(mid) or {},
+            )
+
+            with patch.object(server, "DRIVE_ROOT", drive), \
+                 patch.object(server, "WORK_ROOT", work), \
+                 patch.object(server, "atomic_write_json", side_effect=barrier_write), \
+                 patch.object(server, "_append_jsonl_line", side_effect=barrier_append), \
+                 patch.object(server, "read_json_detailed", side_effect=barrier_read), \
+                 patch.dict(sys.modules, {"pipeline_runner": fake_pr}):
+                try:
+                    with server.GUARD.lock:
+                        a = json.loads(server.api_submit_job("reexam_only", "first", "{}"))
+                        self.assertTrue(
+                            self._wait_until(lambda: server.SCHEDULER.queue_state()["gpu_running_job_id"] == a["job_id"])
+                        )
+                        b = json.loads(server.api_submit_job("reexam_only", "second", "{}"))
+
+                    self.assertTrue(written.wait(timeout=3.0))
+                    self.assertTrue(waiting.wait(timeout=3.0))
+                    self.assertTrue(server._ORDERED_PERSIST_LOCK.locked())
+
+                    # Takeover by unexpired foreign boot while GPU thread holds _ORDERED_PERSIST_LOCK at registry recheck!
+                    self.assertTrue(
+                        orig_write(
+                            server._get_registry_path(),
+                            {"status": "ONLINE", "worker_boot_id": "boot_r3_new", "lease_expires_unix": time.time() + 1000.0},
+                        )
+                    )
+                    takeover_done.set()
+
+                    # Concurrent real api_heartbeat triggers _renew_boot_lease -> _mark_boot_ownership_lost -> revoke + local persist!
+                    t_hb = threading.Thread(target=lambda: hb_responses.append(json.loads(server.api_heartbeat())), daemon=True)
+                    t_hb.start()
+                    self.assertTrue(
+                        self._wait_until(lambda: bool(hb_responses) or stack_top(t_hb) == "_persist_job_record", timeout=3.0)
+                    )
+
+                    # Release GPU thread registry read — MUST NOT deadlock on AB-BA (_ORDERED_PERSIST_LOCK <-> _BOOT_LEASE_LOCK)!
+                    go.set()
+                    t_hb.join(timeout=3.0)
+                    self.assertFalse(t_hb.is_alive(), "Concurrent api_heartbeat deadlocked with GPU scheduler!")
+                    self.assertEqual(len(hb_responses), 1)
+                    self.assertFalse(hb_responses[0]["exclusive_boot"])
+
+                    self.assertTrue(
+                        self._wait_until(
+                            lambda: (
+                                server.ASYNC_JOBS[a["job_id"]]["status"] == "failed"
+                                and server.ASYNC_JOBS[b["job_id"]]["status"] == "failed"
+                            ),
+                            timeout=3.0,
+                        ),
+                        f"Both jobs should converge to failed: {[(j['monster_id'], j['status']) for j in server.ASYNC_JOBS.values()]}",
+                    )
+                    self.assertFalse(server._ORDERED_PERSIST_LOCK.locked())
+                    # Verify _BOOT_LEASE_LOCK is also completely free (non-blocking acquire succeeds immediately).
+                    acquired = server._BOOT_LEASE_LOCK.acquire(blocking=False)
+                    self.assertTrue(acquired, "_BOOT_LEASE_LOCK remained locked after concurrent takeover!")
+                    if acquired:
+                        server._BOOT_LEASE_LOCK.release()
+
+                    self.assertEqual(server.ASYNC_JOBS[a["job_id"]].get("failure_code"), "boot_ownership_lost")
+                    self.assertEqual(server.ASYNC_JOBS[b["job_id"]].get("failure_code"), "boot_ownership_lost")
+                    self.assertEqual(pipeline_calls, [], f"Pipeline must not run after takeover: {pipeline_calls}")
+                    self.assertEqual(
+                        post_takeover_drive_writes,
+                        [],
+                        f"Zero post-takeover Drive writes allowed: {post_takeover_drive_writes}",
+                    )
+                finally:
+                    go.set()
+
 
 if __name__ == "__main__":
     unittest.main()

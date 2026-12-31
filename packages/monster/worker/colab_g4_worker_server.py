@@ -3072,7 +3072,13 @@ def _renew_boot_lease(
     drive_root: Path | None = None,
     registry_path: Path | None = None,
 ) -> bool:
-    """Refreshes the renewable boot lease timestamp ONLY when this boot owns exclusivity; fences on loss (Q2 P0 #3)."""
+    """Refreshes the renewable boot lease timestamp ONLY when this boot owns exclusivity; fences on loss (Q2 P0 #3).
+
+    Lock-order invariant (Round 3 AB-BA fix): _BOOT_LEASE_LOCK is a strict leaf lock — NEVER acquire
+    GUARD._state_lock, ASYNC_JOB_LOCK, SCHEDULER._lock, or _ORDERED_PERSIST_LOCK while holding _BOOT_LEASE_LOCK.
+    """
+    lost_reason: str | None = None
+    renewed = False
     with _BOOT_LEASE_LOCK:
         if not GUARD.exclusive_boot:
             return False
@@ -3086,15 +3092,24 @@ def _renew_boot_lease(
         if reg_boot and reg_boot != WORKER_BOOT_ID:
             is_live, reason = _is_other_boot_registry_live(reg)
             if is_live or reg_status == "ONLINE":
-                _mark_boot_ownership_lost(f"lease_renew_saw_other_boot:{reason or reg_boot}")
+                if _BOOT_LEASE_STOP_EV is not None:
+                    _BOOT_LEASE_STOP_EV.set()
+                lost_reason = f"lease_renew_saw_other_boot:{reason or reg_boot}"
+            else:
+                return False
+        elif reg_status != "ONLINE" or not GUARD.accepting_jobs:
             return False
-        if reg_status != "ONLINE" or not GUARD.accepting_jobs:
-            return False
-        now = time.time()
-        reg["last_heartbeat_unix"] = now
-        reg["lease_expires_unix"] = now + BOOT_LEASE_TTL_SEC
-        reg["updated_at"] = now_taipei_str()
-        return bool(atomic_write_json(reg_p, reg))
+        else:
+            now = time.time()
+            reg["last_heartbeat_unix"] = now
+            reg["lease_expires_unix"] = now + BOOT_LEASE_TTL_SEC
+            reg["updated_at"] = now_taipei_str()
+            renewed = bool(atomic_write_json(reg_p, reg))
+    if lost_reason is not None:
+        # Execute full fencing, ticket revocation, and local-only terminal persistence strictly OUTSIDE _BOOT_LEASE_LOCK!
+        _mark_boot_ownership_lost(lost_reason)
+        return False
+    return renewed
 
 
 def stop_boot_lease_renewer() -> None:
