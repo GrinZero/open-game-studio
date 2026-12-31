@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
 import { closeSync, fstatSync, openSync, readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { validateWorkbenchHtml } from "../shared/workbench-html.js";
+
+export { validateWorkbenchHtml };
 
 export interface McpResourceIdentity {
   dev: bigint;
@@ -79,30 +82,6 @@ function sameIdentity(
     a.mtimeNs === b.mtimeNs &&
     a.ctimeNs === b.ctimeNs
   );
-}
-
-/**
- * Validates that a workbench single-file HTML bundle is structurally complete
- * (non-empty, doctype + html, #root container, script open/close, body/html
- * closing tags) so truncated or 0-byte writes can never poison the cache.
- */
-export function validateWorkbenchHtml(text: string): string | null {
-  if (!text || text.trim().length === 0) {
-    return "MCP 工作台 HTML 为空（0 字节），拒绝缓存并返回";
-  }
-  if (!/^\s*<!doctype\s+html>/i.test(text) || !/<html[\s>]/i.test(text)) {
-    return "MCP 工作台 HTML 缺少文档头或 <html> 标签";
-  }
-  if (!/<div\s+id=["']root["']\s*><\/div>/i.test(text)) {
-    return "MCP 工作台 HTML 缺少 #root 挂载容器";
-  }
-  if (!/<script[\s>]/i.test(text) || !/<\/script>/i.test(text)) {
-    return "MCP 工作台 HTML 脚本块不完整或被截断";
-  }
-  if (!/<\/body>\s*<\/html>\s*$/i.test(text)) {
-    return "MCP 工作台 HTML 缺少闭合 </body></html>，文件可能被截断";
-  }
-  return null;
 }
 
 /**

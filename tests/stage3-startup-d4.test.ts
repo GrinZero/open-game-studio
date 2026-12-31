@@ -272,7 +272,7 @@ test("D4 P1-5: 并发双原子替换（A→B→C）绝不把旧内容绑定到�
       '<!doctype html><html lang="zh-CN"><head></head><body><div id="root"></div><script type="module">const a = 1;';
     assert.ok(validateWorkbenchHtml(truncated) !== null);
     writeFileSync(filePath, truncated, "utf8");
-    assert.throws(() => realCache.read(), /截断|不完整/);
+    assert.throws(() => realCache.read(), /截断|不完整|缺少闭合/);
     assert.equal(realCache.stats().currentSha256, null);
 
     // Mismatched trusted SHA-256 digest is also rejected
@@ -287,6 +287,64 @@ test("D4 P1-5: 并发双原子替换（A→B→C）绝不把旧内容绑定到�
     const recovered = realCache.read();
     assert.equal(recovered.cacheHit, false);
     assert.equal(recovered.text, htmlB);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("D4 P1-5 (Round 2): 真实构建 dist/mcp/index.html 仅删首个 <div id=\"root\"></div> 时服务端连续拒收清槽、恢复后冷读再命中，绝不被内联脚本字面量冒充", () => {
+  // 1. Inline script carrying a literal '<div id="root"></div>' and HTML comment in <body> must NOT pass
+  const spoofedByScript =
+    '<!doctype html><html lang="zh-CN"><head><title>spoof</title></head><body><!-- <div id="root"></div> --><script type="module">const x = "<div id=\\"root\\"></div>";</script></body></html>';
+  assert.ok(
+    validateWorkbenchHtml(spoofedByScript) !== null,
+    "Script literal and HTML comment must never spoof a real <body> #root mount node",
+  );
+
+  // 2. Real built dist/mcp/index.html mutated with ONLY a single replace (never replaceAll!)
+  assert.ok(existsSync("dist/mcp/index.html"), "dist/mcp/index.html must exist");
+  const realHtml = readFileSync("dist/mcp/index.html", "utf8");
+  assert.equal(validateWorkbenchHtml(realHtml), null);
+
+  const brokenHtml = realHtml.replace('<div id="root"></div>', "");
+  assert.notEqual(brokenHtml, realHtml, "Single replace must remove the real <body> mount div");
+  assert.ok(
+    validateWorkbenchHtml(brokenHtml) !== null,
+    "Real built HTML missing <body> #root must fail validation even with inline script intact",
+  );
+
+  const dir = mkdtempSync(path.join(os.tmpdir(), "studio-d4-r2-noroot-"));
+  const filePath = path.join(dir, "index.html");
+  try {
+    writeFileSync(filePath, realHtml, "utf8");
+    const cache = new McpResourceCache(filePath);
+    const warmCold = cache.read();
+    assert.equal(warmCold.cacheHit, false);
+    const warmHit = cache.read();
+    assert.equal(warmHit.cacheHit, true);
+
+    // Atomically swap in broken HTML (only first <div id="root"></div> removed)
+    const brokenTmp = path.join(dir, "broken.tmp");
+    writeFileSync(brokenTmp, brokenHtml, "utf8");
+    renameSync(brokenTmp, filePath);
+
+    // Both 1st and 2nd consecutive reads must throw and keep cache slot empty
+    assert.throws(() => cache.read(), /#root|挂载容器/);
+    assert.equal(cache.stats().currentSha256, null);
+    assert.throws(() => cache.read(), /#root|挂载容器/);
+    assert.equal(cache.stats().currentSha256, null);
+
+    // Atomically restore valid HTML -> cold read succeeds, then next read hits cache
+    const restoreTmp = path.join(dir, "restore.tmp");
+    writeFileSync(restoreTmp, realHtml, "utf8");
+    renameSync(restoreTmp, filePath);
+
+    const restoredCold = cache.read();
+    assert.equal(restoredCold.cacheHit, false);
+    assert.equal(restoredCold.text, realHtml);
+    const restoredHit = cache.read();
+    assert.equal(restoredHit.cacheHit, true);
+    assert.equal(restoredHit.sha256, warmCold.sha256);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -634,12 +692,30 @@ test(
           return document.activeElement === items[1];
         });
         assert.equal(secondFocused, true);
-        // Open DocumentEditor and verify wide dialog class
+        // Open DocumentEditor, verify wide dialog class, and verify unmount explicitly calls dialog.close()
         await page.keyboard.press("ArrowUp");
         await menu.getByRole("menuitem", { name: /文档\s*编写 Markdown/ }).click();
         const docDialog = page.getByRole("dialog", { name: "新建文档", exact: true });
         await docDialog.waitFor();
         assert.match(await docDialog.getAttribute("class") || "", /resource-dialog-wide/);
+        await docDialog.evaluate((el) => {
+          const dialogEl = el as HTMLDialogElement;
+          (window as any).__dialogCloseCalls = 0;
+          const origClose = dialogEl.close.bind(dialogEl);
+          dialogEl.close = () => {
+            (window as any).__dialogCloseCalls += 1;
+            origClose();
+          };
+          (window as any).__closedDialogRef = dialogEl;
+        });
+        await docDialog.getByRole("button", { name: "取消", exact: true }).click();
+        assert.equal(await docDialog.count(), 0);
+        const closeState = await page.evaluate(() => ({
+          calls: (window as any).__dialogCloseCalls,
+          open: (window as any).__closedDialogRef?.open,
+        }));
+        assert.equal(closeState.calls, 1, "ResourceDialog cleanup must explicitly invoke dialog.close()");
+        assert.equal(closeState.open, false);
         await ctx.close();
       }
 
@@ -828,6 +904,9 @@ iframe.srcdoc = await (await fetch("/resource")).text();
         });
         const csp = `default-src 'none'; script-src 'unsafe-inline' blob:; style-src 'unsafe-inline'; img-src blob: data:; font-src data:; connect-src blob: ${origin}; media-src blob:; worker-src blob:`;
         const polledProjectIds: string[] = [];
+        const realMcpHtml = readFileSync("dist/mcp/index.html", "utf8");
+        const brokenReloadHtml = realMcpHtml.replace('<div id="root"></div>', "");
+        let reloadReadCount = 0;
         let releaseOpenA!: () => void;
         const openAStarted = makeDeferred<void>();
         const openAGate = new Promise<void>((res) => {
@@ -843,6 +922,21 @@ iframe.srcdoc = await (await fetch("/resource")).text();
                   "<head>",
                   `<head><meta http-equiv="Content-Security-Policy" content="${csp}">`,
                 ),
+              );
+            } else if (req.url === "/read-resource") {
+              reloadReadCount += 1;
+              res.setHeader("Content-Type", "application/json");
+              // Return real built dist/mcp/index.html with ONLY the first <body> #root removed
+              res.end(
+                JSON.stringify({
+                  contents: [
+                    {
+                      uri: "ui://game-studio/workbench",
+                      mimeType: "text/html;profile=mcp-app",
+                      text: brokenReloadHtml,
+                    },
+                  ],
+                }),
               );
             } else if (req.url === "/tool") {
               let body = "";
@@ -876,6 +970,8 @@ iframe.srcdoc = await (await fetch("/resource")).text();
 
         const ctx = await browser.newContext({ viewport: { width: 1440, height: 960 } });
         const page = await ctx.newPage();
+        const mcpPageErrors: string[] = [];
+        page.on("pageerror", (err) => mcpPageErrors.push(err.message));
         await page.goto(`${hostOrigin}/`);
         // Wait until iframe has started studio_open for Project A
         await openAStarted.promise;
@@ -910,6 +1006,23 @@ iframe.srcdoc = await (await fetch("/resource")).text();
           polledProjectIds.every((id) => id === projB.id),
           `Live sync must only poll Project B, saw: ${JSON.stringify(polledProjectIds)}`,
         );
+
+        // Round 2 P1-5 client check: clicking reload when resource is real HTML missing <body> #root
+        // must reject before Blob navigation and keep the existing workbench fully usable!
+        const reloadBtn = ui.getByRole("button", { name: /重新加载工作台/ });
+        await reloadBtn.click();
+        await ui
+          .getByRole("alert")
+          .filter({ hasText: "重新加载失败" })
+          .waitFor({ timeout: 10000 });
+        assert.equal(reloadReadCount, 1);
+        assert.deepEqual(mcpPageErrors, [], "Rejected broken reload must produce 0 page errors");
+        assert.ok(
+          (await ui.locator("#root > *").count()) > 0,
+          "Existing workbench #root must remain mounted after rejecting broken reload HTML",
+        );
+        assert.equal(await ui.locator(".breadcrumb-project").textContent(), "项目乙B");
+        assert.equal(await reloadBtn.isEnabled(), true);
         await ctx.close();
       }
     } finally {
