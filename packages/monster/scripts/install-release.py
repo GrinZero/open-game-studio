@@ -9,13 +9,40 @@ import tempfile
 from pathlib import Path, PurePosixPath
 
 
+EXCLUDED_RUNTIME_SEGMENTS = frozenset({
+    ".venv",
+    ".blender-venv",
+    "__pycache__",
+    "var",
+    ".game-studio",
+    "endpoint_registry.json",
+    "runtime-update.json",
+    "scratch",
+    "node_modules",
+    ".DS_Store",
+})
+
+
+def _is_excluded_part(part: str) -> bool:
+    if part in EXCLUDED_RUNTIME_SEGMENTS:
+        return True
+    if part == ".env":
+        return True
+    if part.startswith(".env.") and not part.endswith(".example"):
+        return True
+    if part.endswith(".pyc") or part.endswith(".pyo"):
+        return True
+    return False
+
+
 def _compute_unpacked_digest(package: Path) -> tuple[str, dict[str, str]]:
     file_hashes: dict[str, str] = {}
     for file_path in sorted(package.rglob("*"), key=lambda p: p.relative_to(package).as_posix()):
         if not file_path.is_file():
             continue
+        rel_parts = file_path.relative_to(package).parts
         rel = file_path.relative_to(package).as_posix()
-        if rel == "release-manifest.json" or "__pycache__" in file_path.parts:
+        if rel == "release-manifest.json" or any(_is_excluded_part(part) for part in rel_parts):
             continue
         file_hashes[rel] = hashlib.sha256(file_path.read_bytes()).hexdigest()
     outer = hashlib.sha256()

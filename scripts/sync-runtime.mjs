@@ -132,6 +132,7 @@ export function getManagedRuntimeEntries(repo) {
     "src",
     "packages",
     "assets",
+    "samples",
     "dist",
     "package.json",
     "package-lock.json",

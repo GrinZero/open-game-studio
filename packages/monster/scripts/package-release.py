@@ -22,6 +22,32 @@ SOURCE_DIRS = {
 }
 
 
+EXCLUDED_RUNTIME_SEGMENTS = frozenset({
+    ".venv",
+    ".blender-venv",
+    "__pycache__",
+    "var",
+    ".game-studio",
+    "endpoint_registry.json",
+    "runtime-update.json",
+    "scratch",
+    "node_modules",
+    ".DS_Store",
+})
+
+
+def _is_excluded_part(part: str) -> bool:
+    if part in EXCLUDED_RUNTIME_SEGMENTS:
+        return True
+    if part == ".env":
+        return True
+    if part.startswith(".env.") and not part.endswith(".example"):
+        return True
+    if part.endswith(".pyc") or part.endswith(".pyo"):
+        return True
+    return False
+
+
 def source_files(root=ROOT):
     root = Path(root).resolve()
     files = [root / name for name in ("package.json", "README.md", "LICENSE", "LICENSING.md", "THIRD_PARTY.md")]
@@ -29,8 +55,13 @@ def source_files(root=ROOT):
         base = root / directory
         if not base.exists():
             continue
-        files.extend(p for p in base.rglob("*")
-                     if p.is_file() and p.suffix in suffixes and "__pycache__" not in p.parts)
+        files.extend(
+            p
+            for p in base.rglob("*")
+            if p.is_file()
+            and p.suffix in suffixes
+            and not any(_is_excluded_part(part) for part in p.relative_to(root).parts)
+        )
     if any(not p.exists() or p.is_symlink() or not p.is_relative_to(root) for p in files):
         raise ValueError("Release sources must be regular files inside the package")
     return sorted(files, key=lambda p: p.relative_to(root).as_posix())

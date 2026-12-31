@@ -14,7 +14,10 @@ import {
   SKILLS_MANIFEST_RELATIVE_PATH,
   buildControlledSkillsManifest,
 } from "./export-package-skills.mjs";
-import { runtimeCopyFilter } from "./runtime-copy.mjs";
+import {
+  isExcludedRuntimeSegment,
+  runtimeCopyFilter,
+} from "./runtime-copy.mjs";
 
 export const RELEASE_MANIFEST_RELATIVE_PATH = "dist/release-manifest.json";
 
@@ -263,7 +266,11 @@ export function computeMonsterIdentity(repo = process.cwd()) {
     if (!existsSync(dirRoot)) continue;
     walkTreeFiles(dirRoot, monsterRoot, files, {
       filter: (rel, _full, entry, st) => {
-        if (entry.name === "__pycache__" || rel.split("/").includes("__pycache__")) {
+        if (
+          rel
+            .split("/")
+            .some((part) => isExcludedRuntimeSegment(part, "packages"))
+        ) {
           return false;
         }
         if (st.isDirectory()) return true;

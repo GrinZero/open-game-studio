@@ -203,6 +203,35 @@ class ReleaseIdentityD3Tests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "EXPECTED_RELEASE_ID"):
                 _exec_cell(strict_source)
 
+    def test_protected_dirs_with_allowed_extensions_excluded_from_identity_and_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg_copy = _copy_canonical_package(root / "pkg")
+            baseline_meta = runtime_metadata_mod.runtime_metadata(pkg_copy)
+
+            skill_dir = pkg_copy / "skills/monster-workflow"
+            planted = [
+                "scratch/notes.md",
+                ".game-studio/brief.md",
+                ".venv/lib/sample.py",
+                "var/user.txt",
+            ]
+            for rel in planted:
+                full = skill_dir / rel
+                full.parent.mkdir(parents=True, exist_ok=True)
+                full.write_text(f"protected {rel}\n")
+
+            after_meta = runtime_metadata_mod.runtime_metadata(pkg_copy)
+            self.assertEqual(after_meta["release_id"], baseline_meta["release_id"])
+            self.assertEqual(after_meta["source_digest"], baseline_meta["source_digest"])
+
+            built = package_release.build_release(root / "dist", root=pkg_copy)
+            self.assertEqual(built["release_id"], baseline_meta["release_id"])
+            with tarfile.open(built["archive"], "r:gz") as tar:
+                names = tar.getnames()
+            for rel in planted:
+                self.assertFalse(any(rel in n for n in names), f"archive must exclude {rel}")
+
 
 if __name__ == "__main__":
     unittest.main()
