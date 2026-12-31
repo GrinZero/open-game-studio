@@ -1,15 +1,21 @@
 import { DatabaseSync } from "node:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import {
+  closeSync,
+  constants as fsConstants,
   existsSync,
+  fsyncSync,
   mkdirSync,
+  openSync,
   readdirSync,
   realpathSync,
   readFileSync,
   writeFileSync,
+  writeSync,
   renameSync,
   rmSync,
   statSync,
+  unlinkSync,
 } from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -56,12 +62,28 @@ export class StudioError extends Error {
   constructor(
     public status: number,
     message: string,
+    public code?: string,
   ) {
     super(message);
   }
 }
-function fail(message: string, status = 400): never {
-  throw new StudioError(status, message);
+export interface StudioStateHooks {
+  onStateExportWrite?: (ctx: {
+    projectId: string;
+    seq: number;
+    stateFile: string;
+    tmpFile: string;
+    serialized: string;
+  }) => void;
+  onStateExportAfterRenameBeforeConfirm?: (ctx: {
+    projectId: string;
+    seq: number;
+    stateFile: string;
+  }) => void;
+  onWalTruncate?: (projectId: string) => void;
+}
+function fail(message: string, status = 400, code?: string): never {
+  throw new StudioError(status, message, code);
 }
 const uid = (prefix: string) => `${prefix}_${randomUUID()}`;
 const now = () => new Date().toISOString();
@@ -183,12 +205,29 @@ function rows<T>(db: DatabaseSync, table: string): T[] {
     db.prepare(`SELECT data FROM ${table}`).all() as { data: string }[]
   ).map((r) => JSON.parse(r.data));
 }
-function inputAssets(db: DatabaseSync): Asset[] {
-  const revisions = rows<AssetRevision>(db, "revisions");
-  return rows<Asset>(db, "assets").map((asset) => ({
+export function attachRevisionsByAssetId(
+  assets: Asset[],
+  revisions: AssetRevision[],
+): Asset[] {
+  const byAsset = new Map<string, AssetRevision[]>();
+  for (const rev of revisions) {
+    let bucket = byAsset.get(rev.assetId);
+    if (!bucket) {
+      bucket = [];
+      byAsset.set(rev.assetId, bucket);
+    }
+    bucket.push(rev);
+  }
+  return assets.map((asset) => ({
     ...asset,
-    revisions: revisions.filter((r) => r.assetId === asset.id),
+    revisions: byAsset.get(asset.id) || [],
   }));
+}
+function inputAssets(db: DatabaseSync): Asset[] {
+  return attachRevisionsByAssetId(
+    rows<Asset>(db, "assets"),
+    rows<AssetRevision>(db, "revisions"),
+  );
 }
 function get<T>(db: DatabaseSync, table: string, id: string): T {
   const r = db.prepare(`SELECT data FROM ${table} WHERE id=?`).get(id) as
@@ -206,10 +245,249 @@ function put<T extends { id: string }>(
     `INSERT INTO ${table}(id,data) VALUES (?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data`,
   ).run(obj.id, json(obj));
 }
+function getMeta(db: DatabaseSync, key: string): string | undefined {
+  const row = db
+    .prepare("SELECT value FROM meta WHERE key=?")
+    .get(key) as { value: string } | undefined;
+  return row?.value;
+}
+function getMetaInt(db: DatabaseSync, key: string): number {
+  const raw = getMeta(db, key);
+  if (raw === undefined) return 0;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+}
+function setMeta(db: DatabaseSync, key: string, value: string) {
+  db.prepare(
+    "INSERT INTO meta(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+  ).run(key, value);
+}
+function getTotalChanges(db: DatabaseSync): number {
+  const row = db.prepare("SELECT total_changes() AS n").get() as
+    | { n: number }
+    | undefined;
+  return Number(row?.n ?? 0);
+}
+function buildProjectMeta(p: Project) {
+  return {
+    id: p.id,
+    name: p.name,
+    engine: p.engine,
+    collection: p.collection,
+    archived: p.archived,
+    createdAt: p.createdAt,
+    updatedAt: p.updatedAt,
+    ...(p.cover ? { cover: p.cover } : {}),
+  };
+}
+const sleepWaitArray = new Int32Array(new SharedArrayBuffer(4));
+function sleepSync(ms: number) {
+  Atomics.wait(sleepWaitArray, 0, 0, ms);
+}
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error: any) {
+    return error?.code === "EPERM";
+  }
+}
+function writeFileAtomicSync(
+  dir: string,
+  targetFile: string,
+  content: string,
+  tmpFile: string,
+) {
+  const buffer = Buffer.from(content, "utf8");
+  const fd = openSync(tmpFile, "w", 0o644);
+  try {
+    let offset = 0;
+    while (offset < buffer.length) {
+      offset += writeSync(fd, buffer, offset, buffer.length - offset);
+    }
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  renameSync(tmpFile, targetFile);
+  try {
+    const dirFd = openSync(dir, fsConstants.O_RDONLY);
+    try {
+      fsyncSync(dirFd);
+    } finally {
+      closeSync(dirFd);
+    }
+  } catch {
+    /* Directory fsync may not be supported on all filesystems. */
+  }
+}
+function withProjectExportLock<T>(root: string, fn: () => T): T {
+  const dir = path.join(root, ".game-studio");
+  if (!existsSync(dir)) {
+    throw new Error(".game-studio 目录不存在");
+  }
+  const lockPath = path.join(dir, ".state.export.lock");
+  const deadline = Date.now() + 10_000;
+  let acquired = false;
+  while (!acquired) {
+    try {
+      const fd = openSync(
+        lockPath,
+        fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_RDWR,
+        0o644,
+      );
+      try {
+        writeSync(
+          fd,
+          JSON.stringify({ pid: process.pid, createdAt: Date.now() }),
+        );
+      } finally {
+        closeSync(fd);
+      }
+      acquired = true;
+    } catch (error: any) {
+      if (error?.code !== "EEXIST") throw error;
+      let stale = false;
+      try {
+        const raw = readFileSync(lockPath, "utf8");
+        const parsed = JSON.parse(raw) as { pid?: number; createdAt?: number };
+        const ageMs =
+          typeof parsed.createdAt === "number"
+            ? Date.now() - parsed.createdAt
+            : Number.POSITIVE_INFINITY;
+        if (
+          ageMs > 30_000 ||
+          (typeof parsed.pid === "number" && !isProcessAlive(parsed.pid))
+        ) {
+          stale = true;
+        }
+      } catch {
+        try {
+          const st = statSync(lockPath);
+          if (Date.now() - st.mtimeMs > 30_000) stale = true;
+        } catch {
+          stale = true;
+        }
+      }
+      if (stale) {
+        try {
+          unlinkSync(lockPath);
+        } catch {}
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        fail("项目状态文件导出锁等待超时，请稍后重试", 503, "STATE_LOCK_TIMEOUT");
+      }
+      sleepSync(10);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      unlinkSync(lockPath);
+    } catch {}
+  }
+}
 function createProjectTables(db: DatabaseSync) {
   db.exec(
-    `CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY,value TEXT NOT NULL); ${["assets", "revisions", "canvases", "runs", "reviews", "exports", "plans", "operations", "tasks"].map((t) => `CREATE TABLE IF NOT EXISTS ${t}(id TEXT PRIMARY KEY,data TEXT NOT NULL);`).join(" ")} CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT,kind TEXT NOT NULL,data TEXT NOT NULL,created_at TEXT NOT NULL);`,
+    `CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY,value TEXT NOT NULL); ${["assets", "revisions", "canvases", "runs", "reviews", "exports", "plans", "operations", "tasks"].map((t) => `CREATE TABLE IF NOT EXISTS ${t}(id TEXT PRIMARY KEY,data TEXT NOT NULL);`).join(" ")} CREATE TABLE IF NOT EXISTS dag_node_heartbeats(id TEXT PRIMARY KEY,run_id TEXT NOT NULL,node_key TEXT NOT NULL,data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT,kind TEXT NOT NULL,data TEXT NOT NULL,created_at TEXT NOT NULL); CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(json_extract(data, '$.status'));`,
   );
+}
+function ensureProjectSchema(db: DatabaseSync) {
+  const existing = new Set(
+    (
+      db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE name IN ('tasks', 'dag_node_heartbeats', 'idx_tasks_status')",
+        )
+        .all() as { name: string }[]
+    ).map((r) => r.name),
+  );
+  if (!existing.has("tasks")) {
+    db.exec(
+      "CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,data TEXT NOT NULL)",
+    );
+  }
+  if (!existing.has("dag_node_heartbeats")) {
+    db.exec(
+      "CREATE TABLE IF NOT EXISTS dag_node_heartbeats(id TEXT PRIMARY KEY,run_id TEXT NOT NULL,node_key TEXT NOT NULL,data TEXT NOT NULL)",
+    );
+  }
+  if (!existing.has("idx_tasks_status")) {
+    db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(json_extract(data, '$.status'))",
+    );
+  }
+}
+export interface DagNodeHeartbeatRecord {
+  agentId: string;
+  agentName: string;
+  attemptId?: string;
+  leaseGeneration?: number;
+  claimedAt: string;
+  expiresAt: string;
+  progress: number;
+  message: string;
+  updatedAt: string;
+}
+export function overlayRunHeartbeats(
+  db: DatabaseSync,
+  runs: WorkflowRun[],
+): WorkflowRun[] {
+  if (!runs.length) return runs;
+  const hasTable = db
+    .prepare(
+      "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dag_node_heartbeats'",
+    )
+    .get();
+  if (!hasTable) return runs;
+  const rowsList = db
+    .prepare("SELECT run_id, node_key, data FROM dag_node_heartbeats")
+    .all() as Array<{ run_id: string; node_key: string; data: string }>;
+  if (!rowsList.length) return runs;
+  const byRunNode = new Map<string, DagNodeHeartbeatRecord>();
+  for (const row of rowsList) {
+    try {
+      byRunNode.set(
+        `${row.run_id}:${row.node_key}`,
+        JSON.parse(row.data) as DagNodeHeartbeatRecord,
+      );
+    } catch {}
+  }
+  for (const run of runs) {
+    if (!run.dag?.length) continue;
+    for (const node of run.dag) {
+      if (node.status !== "running" || !node.lease) continue;
+      const hb = byRunNode.get(`${run.id}:${node.key}`);
+      if (!hb) continue;
+      if (
+        node.lease.attemptId &&
+        hb.attemptId &&
+        hb.attemptId !== node.lease.attemptId
+      ) {
+        continue;
+      }
+      if (
+        node.lease.leaseGeneration !== undefined &&
+        hb.leaseGeneration !== undefined &&
+        hb.leaseGeneration !== node.lease.leaseGeneration
+      ) {
+        continue;
+      }
+      node.lease = {
+        ...node.lease,
+        agentId: hb.agentId || node.lease.agentId,
+        agentName: hb.agentName || node.lease.agentName,
+        expiresAt: hb.expiresAt || node.lease.expiresAt,
+        progress: hb.progress,
+        message: hb.message || node.lease.message,
+      };
+      if (hb.updatedAt) node.updatedAt = hb.updatedAt;
+    }
+  }
+  return runs;
 }
 function event(db: DatabaseSync, kind: string, data: unknown) {
   db.prepare("INSERT INTO events(kind,data,created_at) VALUES (?,?,?)").run(
@@ -549,6 +827,7 @@ export class StudioCore {
   constructor(
     public configDir = process.env.STUDIO_HOME ||
       path.join(os.homedir(), ".game-studio"),
+    public stateHooks?: StudioStateHooks,
   ) {
     mkdirSync(configDir, { recursive: true });
     this.registry = openDb(path.join(configDir, "registry.db"));
@@ -567,107 +846,365 @@ export class StudioCore {
       }))
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
-  private hydrateDbFromStateFile(db: DatabaseSync, root: string) {
-    const stateFile = path.join(root, ".game-studio", "state.json");
-    if (!existsSync(stateFile)) return;
-    try {
-      const raw = readFileSync(within(root, stateFile), "utf8");
-      const sha256 = createHash("sha256").update(raw).digest("hex");
-      const recorded = db
-        .prepare("SELECT value FROM meta WHERE key='stateSha256'")
-        .get() as { value: string } | undefined;
-      const storedId = db
-        .prepare("SELECT value FROM meta WHERE key='projectId'")
-        .get() as { value: string } | undefined;
-      if (storedId && recorded?.value === sha256) return;
-      const parsed = JSON.parse(raw);
-      if (!parsed || typeof parsed !== "object") return;
-      createProjectTables(db);
-      transaction(db, () => {
-        if (parsed.project?.id) {
-          db.prepare(
-            "INSERT INTO meta(key,value) VALUES ('projectId',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-          ).run(String(parsed.project.id));
-          db.prepare(
-            "INSERT INTO meta(key,value) VALUES ('projectMeta',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-          ).run(json(parsed.project));
-        }
-        for (const table of [
-          "assets",
-          "revisions",
-          "canvases",
-          "tasks",
-          "runs",
-          "reviews",
-          "exports",
-        ] as const) {
-          if (Array.isArray(parsed[table])) {
-            db.exec(`DELETE FROM ${table}`);
-            for (const item of parsed[table]) {
-              if (item && typeof item.id === "string") put(db, table, item);
-            }
+  private buildPortableState(
+    db: DatabaseSync,
+    root: string,
+    project: Project | undefined,
+    changeSeq: number,
+  ): { serialized: string; sha256: string } {
+    let projectMeta: Record<string, unknown> | undefined;
+    const rawStoredMeta = getMeta(db, "projectMeta");
+    if (rawStoredMeta) {
+      try {
+        projectMeta = JSON.parse(rawStoredMeta);
+      } catch {}
+    }
+    if (!projectMeta && project) {
+      projectMeta = buildProjectMeta(project);
+    }
+    const state = {
+      schemaVersion: 1,
+      changeSeq,
+      project: projectMeta,
+      assets: rows<Asset>(db, "assets"),
+      revisions: rows<AssetRevision>(db, "revisions"),
+      canvases: rows<Canvas>(db, "canvases"),
+      tasks: rows<GenerationTask>(db, "tasks"),
+      runs: rows<WorkflowRun>(db, "runs"),
+      reviews: rows<ReviewDecision>(db, "reviews"),
+      exports: rows<ExportBundle>(db, "exports").map((b) => ({
+        ...b,
+        path: path.isAbsolute(b.path)
+          ? path.relative(root, b.path).replaceAll("\\", "/")
+          : b.path,
+      })),
+    };
+    const serialized = `${JSON.stringify(state, null, 2)}\n`;
+    const sha256 = createHash("sha256").update(serialized).digest("hex");
+    return { serialized, sha256 };
+  }
+  private recordProjectCommit(db: DatabaseSync, p: Project): number {
+    const nextSeq =
+      Math.max(
+        getMetaInt(db, "changeSeq"),
+        getMetaInt(db, "pendingExportSeq"),
+        getMetaInt(db, "exportedSeq"),
+      ) + 1;
+    setMeta(db, "projectId", p.id);
+    setMeta(db, "projectMeta", json(buildProjectMeta(p)));
+    setMeta(db, "changeSeq", String(nextSeq));
+    setMeta(db, "pendingExportSeq", String(nextSeq));
+    return nextSeq;
+  }
+  private hydrateTablesFromParsedState(
+    db: DatabaseSync,
+    parsed: Record<string, any>,
+    sha256: string,
+  ) {
+    createProjectTables(db);
+    transaction(db, () => {
+      if (parsed.project?.id) {
+        setMeta(db, "projectId", String(parsed.project.id));
+        setMeta(db, "projectMeta", json(parsed.project));
+      }
+      for (const table of [
+        "assets",
+        "revisions",
+        "canvases",
+        "tasks",
+        "runs",
+        "reviews",
+        "exports",
+      ] as const) {
+        if (Array.isArray(parsed[table])) {
+          db.exec(`DELETE FROM ${table}`);
+          for (const item of parsed[table]) {
+            if (item && typeof item.id === "string") put(db, table, item);
           }
         }
-        db.prepare(
-          "INSERT INTO meta(key,value) VALUES ('stateSha256',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        ).run(sha256);
-      });
+      }
+      const parsedSeq =
+        typeof parsed.changeSeq === "number" &&
+        Number.isInteger(parsed.changeSeq) &&
+        parsed.changeSeq > 0
+          ? parsed.changeSeq
+          : Math.max(getMetaInt(db, "changeSeq"), 1);
+      setMeta(db, "changeSeq", String(parsedSeq));
+      setMeta(db, "pendingExportSeq", String(parsedSeq));
+      setMeta(db, "exportedSeq", String(parsedSeq));
+      setMeta(db, "stateSha256", sha256);
+    });
+  }
+  private reconcileStateOnOpen(
+    db: DatabaseSync,
+    root: string,
+    project?: Project,
+    options: { retryPendingExport?: boolean; strictRetry?: boolean } = {},
+  ) {
+    const stateFile = path.join(root, ".game-studio", "state.json");
+    const storedId = getMeta(db, "projectId");
+    const recordedSha = getMeta(db, "stateSha256");
+    const changeSeq = getMetaInt(db, "changeSeq");
+    const pendingExportSeq = getMetaInt(db, "pendingExportSeq");
+    const exportedSeq = getMetaInt(db, "exportedSeq");
+    const hasPendingLocal =
+      Boolean(storedId) &&
+      (pendingExportSeq > exportedSeq ||
+        (changeSeq > 0 && changeSeq > exportedSeq));
+
+    const fileExists = existsSync(stateFile);
+
+    // Case 1: Fresh DB / cloned repository bootstrap from portable state.json.
+    if (!storedId) {
+      if (!fileExists) return;
+      try {
+        const raw = readFileSync(within(root, stateFile), "utf8");
+        const sha256 = createHash("sha256").update(raw).digest("hex");
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== "object") return;
+        this.hydrateTablesFromParsedState(db, parsed, sha256);
+      } catch {
+        /* Keep existing SQLite state if state.json cannot be parsed. */
+      }
+      return;
+    }
+
+    // Case 2: Local DB has committed mutations not yet confirmed exported.
+    if (hasPendingLocal) {
+      const targetSeq = Math.max(changeSeq, pendingExportSeq);
+      if (fileExists) {
+        const raw = readFileSync(within(root, stateFile), "utf8");
+        const fileSha = createHash("sha256").update(raw).digest("hex");
+        if (recordedSha && fileSha !== recordedSha) {
+          // Check whether crash happened after atomic rename but before SQLite confirm.
+          db.exec("BEGIN");
+          let currentPayload: { serialized: string; sha256: string };
+          try {
+            currentPayload = this.buildPortableState(
+              db,
+              root,
+              project,
+              targetSeq,
+            );
+            db.exec("COMMIT");
+          } catch (error) {
+            db.exec("ROLLBACK");
+            throw error;
+          }
+          if (fileSha === currentPayload.sha256) {
+            transaction(db, () => {
+              if (getMetaInt(db, "exportedSeq") < targetSeq) {
+                setMeta(db, "exportedSeq", String(targetSeq));
+              }
+              setMeta(db, "stateSha256", fileSha);
+            });
+            return;
+          }
+          fail(
+            "项目状态冲突：本地数据库存在待发布提交，且 .game-studio/state.json 已被外部修改；已保留双方数据，禁止盲目覆盖或回灌。",
+            409,
+            "STATE_SYNC_CONFLICT",
+          );
+        }
+      }
+      // File is missing or equals the known previously published hash: never downgrade DB.
+      if (options.retryPendingExport && project) {
+        try {
+          this.exportProjectState(db, project, targetSeq);
+        } catch (error) {
+          if (
+            options.strictRetry ||
+            (error instanceof StudioError &&
+              error.code === "STATE_SYNC_CONFLICT")
+          ) {
+            throw error;
+          }
+          /* Read paths retain the committed SQLite state even if disk export still fails. */
+        }
+      }
+      return;
+    }
+
+    // Case 3: DB has no pending local commits; sync external legitimate edits if file hash changed.
+    if (!fileExists) return;
+    let raw: string;
+    try {
+      raw = readFileSync(within(root, stateFile), "utf8");
     } catch {
-      /* Keep existing SQLite state if state.json cannot be parsed. */
+      return;
+    }
+    const sha256 = createHash("sha256").update(raw).digest("hex");
+    if (recordedSha === sha256) return;
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object") return;
+      this.hydrateTablesFromParsedState(db, parsed, sha256);
+    } catch {
+      /* Keep existing SQLite state if external state.json cannot be parsed. */
     }
   }
-  private syncProjectState(db: DatabaseSync, p: Project) {
-    try {
-      const hasTasks = db
-        .prepare(
-          "SELECT name FROM sqlite_master WHERE type='table' AND name='tasks'",
-        )
-        .get();
-      if (!hasTasks) return;
-      const projectMeta = {
-        id: p.id,
-        name: p.name,
-        engine: p.engine,
-        collection: p.collection,
-        archived: p.archived,
-        createdAt: p.createdAt,
-        updatedAt: p.updatedAt,
-        ...(p.cover ? { cover: p.cover } : {}),
-      };
-      db.prepare(
-        "INSERT INTO meta(key,value) VALUES ('projectId',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-      ).run(p.id);
-      db.prepare(
-        "INSERT INTO meta(key,value) VALUES ('projectMeta',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-      ).run(json(projectMeta));
-      const state = {
-        schemaVersion: 1,
-        project: projectMeta,
-        assets: rows<Asset>(db, "assets"),
-        revisions: rows<AssetRevision>(db, "revisions"),
-        canvases: rows<Canvas>(db, "canvases"),
-        tasks: rows<GenerationTask>(db, "tasks"),
-        runs: rows<WorkflowRun>(db, "runs"),
-        reviews: rows<ReviewDecision>(db, "reviews"),
-        exports: rows<ExportBundle>(db, "exports").map((b) => ({
-          ...b,
-          path: path.isAbsolute(b.path)
-            ? path.relative(p.root, b.path).replaceAll("\\", "/")
-            : b.path,
-        })),
-      };
-      const serialized = `${JSON.stringify(state, null, 2)}\n`;
-      const stateSha256 = createHash("sha256").update(serialized).digest("hex");
-      db.prepare(
-        "INSERT INTO meta(key,value) VALUES ('stateSha256',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-      ).run(stateSha256);
-      const dir = path.join(p.root, ".game-studio");
-      if (existsSync(dir)) {
-        ensureStudioGitignore(dir);
-        writeFileSync(path.join(dir, "state.json"), serialized);
+  private exportProjectState(
+    db: DatabaseSync,
+    p: Project,
+    targetSeq?: number,
+  ) {
+    const dir = path.join(p.root, ".game-studio");
+    if (!existsSync(dir)) {
+      fail(
+        "数据库已提交，文件待修复：项目 .game-studio 目录不存在",
+        500,
+        "STATE_EXPORT_PENDING",
+      );
+    }
+    withProjectExportLock(p.root, () => {
+      const stateFile = path.join(dir, "state.json");
+      db.exec("BEGIN");
+      let effectiveSeq: number;
+      let exportedSeq: number;
+      let pendingExportSeq: number;
+      let recordedSha: string | undefined;
+      let payload: { serialized: string; sha256: string };
+      try {
+        const hasTasks = db
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='tasks'",
+          )
+          .get();
+        if (!hasTasks) {
+          db.exec("COMMIT");
+          return;
+        }
+        const changeSeq = getMetaInt(db, "changeSeq");
+        pendingExportSeq = getMetaInt(db, "pendingExportSeq");
+        exportedSeq = getMetaInt(db, "exportedSeq");
+        recordedSha = getMeta(db, "stateSha256");
+        effectiveSeq = Math.max(changeSeq, pendingExportSeq, 1);
+        if (targetSeq !== undefined && exportedSeq >= targetSeq) {
+          db.exec("COMMIT");
+          return;
+        }
+        if (
+          targetSeq === undefined &&
+          pendingExportSeq <= exportedSeq &&
+          existsSync(stateFile)
+        ) {
+          db.exec("COMMIT");
+          return;
+        }
+        payload = this.buildPortableState(db, p.root, p, effectiveSeq);
+        db.exec("COMMIT");
+      } catch (error) {
+        db.exec("ROLLBACK");
+        throw error;
       }
-    } catch {
-      /* Ignore sync failure if a test dropped tables or removed directory. */
+
+      if (existsSync(stateFile)) {
+        let diskRaw: string;
+        try {
+          diskRaw = readFileSync(within(p.root, stateFile), "utf8");
+        } catch (error) {
+          fail(
+            `数据库已提交，文件待修复：读取现有 state.json 失败（${error instanceof Error ? error.message : String(error)}）`,
+            500,
+            "STATE_EXPORT_PENDING",
+          );
+        }
+        const diskSha = createHash("sha256").update(diskRaw).digest("hex");
+        if (diskSha === payload.sha256) {
+          transaction(db, () => {
+            if (getMetaInt(db, "exportedSeq") < effectiveSeq) {
+              setMeta(db, "exportedSeq", String(effectiveSeq));
+            }
+            setMeta(db, "stateSha256", payload.sha256);
+          });
+          return;
+        }
+        let diskSeq: number | undefined;
+        try {
+          const parsed = JSON.parse(diskRaw);
+          if (parsed && typeof parsed.changeSeq === "number") {
+            diskSeq = parsed.changeSeq;
+          }
+        } catch {}
+        if (diskSeq !== undefined && diskSeq > effectiveSeq) {
+          return;
+        }
+        if (recordedSha && diskSha !== recordedSha) {
+          fail(
+            "项目状态冲突：本地数据库存在待发布提交，且 .game-studio/state.json 已被外部修改；已保留双方数据，禁止覆盖。",
+            409,
+            "STATE_SYNC_CONFLICT",
+          );
+        }
+      }
+
+      const tmpFile = path.join(
+        dir,
+        `.state.json.tmp.${process.pid}.${randomUUID()}`,
+      );
+      try {
+        ensureStudioGitignore(dir);
+        this.stateHooks?.onStateExportWrite?.({
+          projectId: p.id,
+          seq: effectiveSeq,
+          stateFile,
+          tmpFile,
+          serialized: payload.serialized,
+        });
+        writeFileAtomicSync(dir, stateFile, payload.serialized, tmpFile);
+        this.stateHooks?.onStateExportAfterRenameBeforeConfirm?.({
+          projectId: p.id,
+          seq: effectiveSeq,
+          stateFile,
+        });
+      } catch (error) {
+        try {
+          rmSync(tmpFile, { force: true });
+        } catch {}
+        if (error instanceof StudioError) throw error;
+        fail(
+          `数据库已提交，文件待修复：state.json 写入失败（${error instanceof Error ? error.message : String(error)}）`,
+          500,
+          "STATE_EXPORT_PENDING",
+        );
+      }
+
+      transaction(db, () => {
+        const curExported = getMetaInt(db, "exportedSeq");
+        if (
+          curExported < effectiveSeq ||
+          (curExported === effectiveSeq &&
+            getMeta(db, "stateSha256") !== payload.sha256)
+        ) {
+          setMeta(db, "exportedSeq", String(effectiveSeq));
+          setMeta(db, "stateSha256", payload.sha256);
+        }
+      });
+    });
+  }
+  repairProjectState(projectId: string) {
+    const { db, project } = this.openProjectDb(projectId, {
+      retryPendingExport: false,
+    });
+    try {
+      this.reconcileStateOnOpen(db, project.root, project, {
+        retryPendingExport: true,
+        strictRetry: true,
+      });
+      const pending = getMetaInt(db, "pendingExportSeq");
+      const exported = getMetaInt(db, "exportedSeq");
+      const stateFile = path.join(project.root, ".game-studio", "state.json");
+      if (pending > exported || !existsSync(stateFile)) {
+        this.exportProjectState(db, project, Math.max(pending, 1));
+      }
+      return {
+        projectId: project.id,
+        changeSeq: getMetaInt(db, "changeSeq"),
+        exportedSeq: getMetaInt(db, "exportedSeq"),
+        pendingExportSeq: getMetaInt(db, "pendingExportSeq"),
+      };
+    } finally {
+      db.close();
     }
   }
   private readStoredProjectMeta(
@@ -711,7 +1248,7 @@ export class StudioCore {
             const d = openDb(file);
             createProjectTables(d);
             try {
-              this.hydrateDbFromStateFile(d, current);
+              this.reconcileStateOnOpen(d, current);
               const storedId = (
                 d
                   .prepare("SELECT value FROM meta WHERE key='projectId'")
@@ -754,7 +1291,13 @@ export class StudioCore {
       }
     }
   }
-  db(projectId: string): { db: DatabaseSync; project: Project } {
+  private openProjectDb(
+    projectId: string,
+    options: { retryPendingExport?: boolean; strictRetry?: boolean } = {
+      retryPendingExport: true,
+      strictRetry: false,
+    },
+  ): { db: DatabaseSync; project: Project } {
     const p = get<Project>(this.registry, "projects", projectId);
     if (!existsSync(p.root)) fail("项目目录丢失，请重新定位目录", 409);
     if (!hasProjectStore(p.root)) fail("项目数据库丢失，请重新定位原项目", 409);
@@ -763,29 +1306,104 @@ export class StudioCore {
     const hadDb = existsSync(file);
     if (hadDb) within(p.root, file);
     const d = openDb(file);
-    if (!hadDb) createProjectTables(d);
-    if (
-      !d
-        .prepare(
-          "SELECT name FROM sqlite_master WHERE type='table' AND name='tasks'",
-        )
-        .get()
-    )
-      d.exec(
-        "CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,data TEXT NOT NULL)",
-      );
-    this.hydrateDbFromStateFile(d, p.root);
-    return { db: d, project: p };
+    try {
+      if (!hadDb) createProjectTables(d);
+      else ensureProjectSchema(d);
+      this.reconcileStateOnOpen(d, p.root, p, options);
+      return { db: d, project: p };
+    } catch (error) {
+      d.close();
+      throw error;
+    }
   }
-  inProject<T>(id: string, fn: (db: DatabaseSync, p: Project) => T): T {
-    const { db, project } = this.db(id);
+  db(projectId: string): { db: DatabaseSync; project: Project } {
+    return this.openProjectDb(projectId, {
+      retryPendingExport: false,
+      strictRetry: false,
+    });
+  }
+  inProjectRead<T>(id: string, fn: (db: DatabaseSync, p: Project) => T): T {
+    const { db, project } = this.openProjectDb(id, {
+      retryPendingExport: true,
+      strictRetry: false,
+    });
     try {
       return fn(db, project);
     } finally {
-      this.syncProjectState(db, project);
-      try {
-        db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
-      } catch {}
+      db.close();
+    }
+  }
+  inProjectTransaction<T>(
+    id: string,
+    fn: (db: DatabaseSync, p: Project) => T,
+    options: { forceCommit?: boolean } = {},
+  ): T {
+    const { db, project } = this.openProjectDb(id, {
+      retryPendingExport: false,
+      strictRetry: false,
+    });
+    try {
+      let committedSeq: number | undefined;
+      const result = transaction(db, () => {
+        const beforeChanges = getTotalChanges(db);
+        const value = fn(db, project);
+        const mutated =
+          options.forceCommit || getTotalChanges(db) > beforeChanges;
+        if (mutated) {
+          committedSeq = this.recordProjectCommit(db, project);
+        }
+        return value;
+      });
+      if (committedSeq !== undefined) {
+        this.exportProjectState(db, project, committedSeq);
+      } else {
+        // Still heal any previously pending export on write entry if needed.
+        const pending = getMetaInt(db, "pendingExportSeq");
+        const exported = getMetaInt(db, "exportedSeq");
+        if (pending > exported) {
+          this.exportProjectState(db, project, pending);
+        }
+      }
+      return result;
+    } finally {
+      db.close();
+    }
+  }
+  inProjectHeartbeat<T>(
+    id: string,
+    fn: (db: DatabaseSync, p: Project) => T,
+  ): T {
+    const { db, project } = this.openProjectDb(id, {
+      retryPendingExport: false,
+      strictRetry: false,
+    });
+    try {
+      return transaction(db, () => fn(db, project));
+    } finally {
+      db.close();
+    }
+  }
+  inProject<T>(id: string, fn: (db: DatabaseSync, p: Project) => T): T {
+    const { db, project } = this.openProjectDb(id, {
+      retryPendingExport: false,
+      strictRetry: false,
+    });
+    try {
+      const beforeChanges = getTotalChanges(db);
+      const beforeSeq = getMetaInt(db, "changeSeq");
+      const result = fn(db, project);
+      const afterSeq = getMetaInt(db, "changeSeq");
+      const afterChanges = getTotalChanges(db);
+      if (afterSeq > beforeSeq) {
+        this.exportProjectState(db, project, afterSeq);
+      } else if (afterChanges > beforeChanges) {
+        const seq = transaction(db, () =>
+          this.recordProjectCommit(db, project),
+        );
+        this.exportProjectState(db, project, seq);
+      }
+      return result;
+    } finally {
       db.close();
     }
   }
@@ -829,7 +1447,7 @@ export class StudioCore {
       const db = openDb(file);
       createProjectTables(db);
       try {
-        this.hydrateDbFromStateFile(db, root);
+        this.reconcileStateOnOpen(db, root);
         const stored = db
           .prepare("SELECT value FROM meta WHERE key='projectId'")
           .get() as { value: string } | undefined;
@@ -847,16 +1465,16 @@ export class StudioCore {
           available: true,
           ...(meta?.cover ? { cover: meta.cover } : {}),
         };
-        db.prepare(
-          "INSERT OR IGNORE INTO meta(key,value) VALUES ('projectId',?)",
-        ).run(project.id);
-        if (rows<Canvas>(db, "canvases").length === 0)
-          this.createCanvas(db, "角色探索");
+        const seq = transaction(db, () => {
+          db.prepare(
+            "INSERT OR IGNORE INTO meta(key,value) VALUES ('projectId',?)",
+          ).run(project.id);
+          if (rows<Canvas>(db, "canvases").length === 0)
+            this.createCanvas(db, "角色探索");
+          return this.recordProjectCommit(db, project);
+        });
         put(this.registry, "projects", project);
-        this.syncProjectState(db, project);
-        try {
-          db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
-        } catch {}
+        this.exportProjectState(db, project, seq);
         return project;
       } finally {
         db.close();
@@ -876,7 +1494,7 @@ export class StudioCore {
       const d = openDb(file);
       createProjectTables(d);
       try {
-        this.hydrateDbFromStateFile(d, root);
+        this.reconcileStateOnOpen(d, root);
         const stored = d
           .prepare("SELECT value FROM meta WHERE key='projectId'")
           .get() as { value: string } | undefined;
@@ -907,7 +1525,13 @@ export class StudioCore {
     p.updatedAt = now();
     put(this.registry, "projects", p);
     if (hasProjectStore(p.root)) {
-      this.inProject(p.id, () => {});
+      this.inProjectTransaction(
+        p.id,
+        (db, project) => {
+          setMeta(db, "projectMeta", json(buildProjectMeta(project)));
+        },
+        { forceCommit: true },
+      );
     }
     return p;
   }
@@ -927,8 +1551,7 @@ export class StudioCore {
     put(db, "canvases", c);
     return c;
   }
-  private refreshFileMetadata(
-    db: DatabaseSync,
+  private inspectFileMetadata(
     p: Project,
     r: AssetRevision,
     index: number,
@@ -941,19 +1564,31 @@ export class StudioCore {
     if (!statSync(resolved).isFile()) fail("资源文件无效", 404);
     const bytes = readFileSync(resolved);
     const sha256 = createHash("sha256").update(bytes).digest("hex");
-    if (sha256 !== f.sha256 || bytes.length !== f.sizeBytes) {
+    const changed = sha256 !== f.sha256 || bytes.length !== f.sizeBytes;
+    if (changed) {
       if (bytes.length === 0) fail("不能导入空文件");
       const identified = identify(f.name, bytes);
       f.sha256 = sha256;
       f.sizeBytes = bytes.length;
       f.mime = identified.mime;
       f.role = identified.role;
+    }
+    return { file: resolved, metadata: f, bytes, changed };
+  }
+  private refreshFileMetadata(
+    db: DatabaseSync,
+    p: Project,
+    r: AssetRevision,
+    index: number,
+  ) {
+    const res = this.inspectFileMetadata(p, r, index);
+    if (res.changed) {
       put(db, "revisions", r);
     }
-    return { file: resolved, metadata: f, bytes };
+    return res;
   }
   snapshot(projectId: string): ProjectSnapshot {
-    return this.inProject(projectId, (db, project) => {
+    return this.inProjectRead(projectId, (db, project) => {
       db.exec("BEGIN");
       try {
         const revisions = rows<AssetRevision>(db, "revisions");
@@ -973,7 +1608,10 @@ export class StudioCore {
           })),
           canvases: rows<Canvas>(db, "canvases"),
           tasks: rows<GenerationTask>(db, "tasks"),
-          runs: rows<WorkflowRun>(db, "runs").map((r) => ensureRunDag(r)),
+          runs: overlayRunHeartbeats(
+            db,
+            rows<WorkflowRun>(db, "runs").map((r) => ensureRunDag(r)),
+          ),
           reviews: rows<ReviewDecision>(db, "reviews"),
           exports: rows<ExportBundle>(db, "exports").map((b) => ({
             ...b,
@@ -992,7 +1630,7 @@ export class StudioCore {
   }
   private commitRevision(
     db: DatabaseSync,
-    projectId: string,
+    p: Project,
     assetId: string,
     revId: string,
     old: Asset | undefined,
@@ -1021,6 +1659,7 @@ export class StudioCore {
       };
     },
   ): AssetRevision {
+    const projectId = p.id;
     return transaction(db, () => {
       if (
         options.expectedLatestRevisionId &&
@@ -1093,6 +1732,7 @@ export class StudioCore {
       put(db, "revisions", r);
       put(db, "assets", a);
       event(db, "asset.imported", { assetId, revisionId: revId });
+      this.recordProjectCommit(db, p);
       return r;
     });
   }
@@ -1191,7 +1831,7 @@ export class StudioCore {
         if (needsWrite) renameSync(stage, target);
         return this.commitRevision(
           db,
-          projectId,
+          p,
           assetId,
           revId,
           old,
@@ -1311,7 +1951,7 @@ export class StudioCore {
         if (needsWrite) renameSync(stage, target);
         return this.commitRevision(
           db,
-          projectId,
+          p,
           assetId,
           revId,
           old,
@@ -1345,118 +1985,116 @@ export class StudioCore {
       )
       .min(1)
       .parse(input);
-    return this.inProject(projectId, (db, project) =>
-      transaction(db, () => {
-        const paths = new Map<string, (typeof entries)[number]>();
-        const revisions = new Map<string, AssetRevision>();
-        let changedFiles = 0;
-        for (const entry of entries) {
-          for (const relative of [entry.from, entry.to]) {
-            if (
-              path.posix.normalize(relative) !== relative ||
-              relative.includes("\\")
-            )
-              fail("迁移路径必须是规范的项目相对路径");
-          }
-          const prior = paths.get(entry.from);
-          if (prior && (prior.to !== entry.to || prior.sha256 !== entry.sha256))
-            fail("同一源文件有冲突的迁移目标");
-          paths.set(entry.from, entry);
-          const revision =
-            revisions.get(entry.revisionId) ||
-            get<AssetRevision>(db, "revisions", entry.revisionId);
-          revisions.set(revision.id, revision);
-          const file = revision.files[entry.fileIndex];
+    let projectRoot = "";
+    const result = this.inProjectTransaction(projectId, (db, project) => {
+      projectRoot = project.root;
+      const paths = new Map<string, (typeof entries)[number]>();
+      const revisions = new Map<string, AssetRevision>();
+      let changedFiles = 0;
+      for (const entry of entries) {
+        for (const relative of [entry.from, entry.to]) {
           if (
-            !file ||
-            (file.relativePath !== entry.from &&
-              file.relativePath !== entry.to) ||
-            file.sha256 !== entry.sha256 ||
-            file.sizeBytes !== entry.sizeBytes
+            path.posix.normalize(relative) !== relative ||
+            relative.includes("\\")
           )
-            fail("资源记录已变化，请重新生成迁移计划", 409);
-          // Validate actual bytes, not refreshFileMetadata, which would accept edited history.
-          const targets =
-            file.relativePath === entry.to
-              ? [entry.to]
-              : [entry.from, entry.to];
-          for (const relative of targets) {
-            const bytes = readFileSync(
-              within(project.root, path.join(project.root, relative)),
-            );
-            if (
-              bytes.length !== entry.sizeBytes ||
-              createHash("sha256").update(bytes).digest("hex") !== entry.sha256
-            )
-              fail(`历史文件内容与迁移计划不符：${relative}`, 409);
-          }
-          if (file.relativePath !== entry.to) {
-            file.relativePath = entry.to;
-            changedFiles++;
-          }
+            fail("迁移路径必须是规范的项目相对路径");
         }
-        // Frozen workflow inputs also contain AssetFile descriptors. Plain strings,
-        // sourceRef, notes and event history retain their original meaning.
-        const changedRecords: Record<string, number> = {};
-        for (const table of ["revisions", "runs", "tasks", "plans"]) {
-          let count = 0;
-          for (const record of rows<{ id: string }>(db, table)) {
-            let changed = false;
-            const visit = (value: any) => {
-              if (!value || typeof value !== "object") return;
-              const entry = paths.get(value.relativePath);
-              if (
-                entry &&
-                typeof value.name === "string" &&
-                typeof value.sha256 === "string" &&
-                typeof value.sizeBytes === "number"
-              ) {
-                if (
-                  value.sha256 !== entry.sha256 ||
-                  value.sizeBytes !== entry.sizeBytes
-                )
-                  fail("冻结输入与待迁移历史内容不一致", 409);
-                value.relativePath = entry.to;
-                changed = true;
-              }
-              for (const nested of Object.values(value)) visit(nested);
-            };
-            visit(record);
-            if (changed) {
-              put(db, table, record);
-              count++;
-            }
-          }
-          changedRecords[table] = count;
-        }
-        if (changedFiles)
-          event(db, "asset.storage_relocated", {
-            entries,
-            changedFiles,
-            changedRecords,
-          });
-        // Publish state.json while holding the write transaction, so readers cannot
-        // publish an older state between the database update and state sync.
-        this.syncProjectState(db, project);
-        const state = JSON.parse(
-          readFileSync(
-            path.join(project.root, ".game-studio/state.json"),
-            "utf8",
-          ),
-        );
-        for (const entry of entries) {
-          const revision = state.revisions.find(
-            (item: AssetRevision) => item.id === entry.revisionId,
+        const prior = paths.get(entry.from);
+        if (prior && (prior.to !== entry.to || prior.sha256 !== entry.sha256))
+          fail("同一源文件有冲突的迁移目标");
+        paths.set(entry.from, entry);
+        const revision =
+          revisions.get(entry.revisionId) ||
+          get<AssetRevision>(db, "revisions", entry.revisionId);
+        revisions.set(revision.id, revision);
+        const file = revision.files[entry.fileIndex];
+        if (
+          !file ||
+          (file.relativePath !== entry.from &&
+            file.relativePath !== entry.to) ||
+          file.sha256 !== entry.sha256 ||
+          file.sizeBytes !== entry.sizeBytes
+        )
+          fail("资源记录已变化，请重新生成迁移计划", 409);
+        // Validate actual bytes, not refreshFileMetadata, which would accept edited history.
+        const targets =
+          file.relativePath === entry.to
+            ? [entry.to]
+            : [entry.from, entry.to];
+        for (const relative of targets) {
+          const bytes = readFileSync(
+            within(project.root, path.join(project.root, relative)),
           );
-          if (revision?.files[entry.fileIndex]?.relativePath !== entry.to)
-            fail("迁移状态文件未同步", 500);
+          if (
+            bytes.length !== entry.sizeBytes ||
+            createHash("sha256").update(bytes).digest("hex") !== entry.sha256
+          )
+            fail(`历史文件内容与迁移计划不符：${relative}`, 409);
         }
-        return { changedFiles, changedRecords };
-      }),
+        if (file.relativePath !== entry.to) {
+          file.relativePath = entry.to;
+          changedFiles++;
+        }
+      }
+      // Frozen workflow inputs also contain AssetFile descriptors. Plain strings,
+      // sourceRef, notes and event history retain their original meaning.
+      const changedRecords: Record<string, number> = {};
+      for (const table of ["revisions", "runs", "tasks", "plans"]) {
+        let count = 0;
+        for (const record of rows<{ id: string }>(db, table)) {
+          let changed = false;
+          const visit = (value: any) => {
+            if (!value || typeof value !== "object") return;
+            const entry = paths.get(value.relativePath);
+            if (
+              entry &&
+              typeof value.name === "string" &&
+              typeof value.sha256 === "string" &&
+              typeof value.sizeBytes === "number"
+            ) {
+              if (
+                value.sha256 !== entry.sha256 ||
+                value.sizeBytes !== entry.sizeBytes
+              )
+                fail("冻结输入与待迁移历史内容不一致", 409);
+              value.relativePath = entry.to;
+              changed = true;
+            }
+            for (const nested of Object.values(value)) visit(nested);
+          };
+          visit(record);
+          if (changed) {
+            put(db, table, record);
+            count++;
+          }
+        }
+        changedRecords[table] = count;
+      }
+      if (changedFiles)
+        event(db, "asset.storage_relocated", {
+          entries,
+          changedFiles,
+          changedRecords,
+        });
+      return { changedFiles, changedRecords };
+    });
+    const state = JSON.parse(
+      readFileSync(
+        path.join(projectRoot, ".game-studio/state.json"),
+        "utf8",
+      ),
     );
+    for (const entry of entries) {
+      const revision = state.revisions.find(
+        (item: AssetRevision) => item.id === entry.revisionId,
+      );
+      if (revision?.files[entry.fileIndex]?.relativePath !== entry.to)
+        fail("迁移状态文件未同步", 500);
+    }
+    return result;
   }
   listWorkspaceFiles(projectId: string) {
-    return this.inProject(projectId, (_db, p) => {
+    return this.inProjectRead(projectId, (_db, p) => {
       const results: {
         relativePath: string;
         name: string;
@@ -1572,76 +2210,74 @@ export class StudioCore {
           .default({}),
       })
       .parse(input);
-    return this.inProject(a.projectId, (db, p) =>
-      transaction(db, () => {
-        const existing = rows<GenerationTask>(db, "tasks").find(
-          (t) => t.idempotencyKey === a.idempotencyKey,
-        );
-        if (existing) {
-          if (
-            existing.canvasId !== a.canvasId ||
-            existing.kind !== a.kind ||
-            existing.prompt !== a.prompt ||
-            existing.name !== a.name ||
-            json(existing.settings) !== json(a.settings) ||
-            json(existing.inputSnapshot.targetNodeIds) !== json(a.inputNodeIds)
-          )
-            fail("幂等键已用于另一组参数", 409);
-          return existing;
-        }
-        const c = get<Canvas>(db, "canvases", a.canvasId);
-        cas(c.graphRevision, a.expectedRevision);
-        if (c.archived) fail("画布已归档");
-        const inputSnapshot = this.freezeInputs(
-          this.resolveInputs(c, a.inputNodeIds, inputAssets(db)),
-          p,
-          db,
-        );
+    return this.inProjectTransaction(a.projectId, (db, p) => {
+      const existing = rows<GenerationTask>(db, "tasks").find(
+        (t) => t.idempotencyKey === a.idempotencyKey,
+      );
+      if (existing) {
         if (
-          a.kind === "animation" &&
-          !inputSnapshot.items.some((i) => i.kind === "model")
+          existing.canvasId !== a.canvasId ||
+          existing.kind !== a.kind ||
+          existing.prompt !== a.prompt ||
+          existing.name !== a.name ||
+          json(existing.settings) !== json(a.settings) ||
+          json(existing.inputSnapshot.targetNodeIds) !== json(a.inputNodeIds)
         )
-          fail("绑定动画需要一个 3D 模型参考");
-        const t: GenerationTask = {
-          id: uid("gen"),
-          projectId: a.projectId,
-          canvasId: a.canvasId,
-          nodeId: uid("n"),
-          kind: a.kind,
-          name: a.name,
-          prompt: a.prompt,
-          settings: a.settings,
-          inputSnapshot,
-          status: "draft",
-          revision: 0,
-          idempotencyKey: a.idempotencyKey,
-          createdAt: now(),
-          updatedAt: now(),
-        };
-        c.nodes.push({
-          id: t.nodeId,
-          type: "generation",
-          position: a.position,
-          data: { title: t.name, taskId: t.id },
+          fail("幂等键已用于另一组参数", 409);
+        return existing;
+      }
+      const c = get<Canvas>(db, "canvases", a.canvasId);
+      cas(c.graphRevision, a.expectedRevision);
+      if (c.archived) fail("画布已归档");
+      const inputSnapshot = this.freezeInputs(
+        this.resolveInputs(c, a.inputNodeIds, inputAssets(db)),
+        p,
+        db,
+      );
+      if (
+        a.kind === "animation" &&
+        !inputSnapshot.items.some((i) => i.kind === "model")
+      )
+        fail("绑定动画需要一个 3D 模型参考");
+      const t: GenerationTask = {
+        id: uid("gen"),
+        projectId: a.projectId,
+        canvasId: a.canvasId,
+        nodeId: uid("n"),
+        kind: a.kind,
+        name: a.name,
+        prompt: a.prompt,
+        settings: a.settings,
+        inputSnapshot,
+        status: "draft",
+        revision: 0,
+        idempotencyKey: a.idempotencyKey,
+        createdAt: now(),
+        updatedAt: now(),
+      };
+      c.nodes.push({
+        id: t.nodeId,
+        type: "generation",
+        position: a.position,
+        data: { title: t.name, taskId: t.id },
+      });
+      for (const source of a.inputNodeIds)
+        c.edges.push({
+          id: uid("e"),
+          source,
+          target: t.nodeId,
+          kind: "reference",
         });
-        for (const source of a.inputNodeIds)
-          c.edges.push({
-            id: uid("e"),
-            source,
-            target: t.nodeId,
-            kind: "reference",
-          });
-        c.graphRevision++;
-        c.updatedAt = now();
-        put(db, "canvases", c);
-        put(db, "tasks", t);
-        event(db, "generation.created", { taskId: t.id });
-        return t;
-      }),
-    );
+      c.graphRevision++;
+      c.updatedAt = now();
+      put(db, "canvases", c);
+      put(db, "tasks", t);
+      event(db, "generation.created", { taskId: t.id });
+      return t;
+    });
   }
   generationGet(projectId: string, taskId: string) {
-    return this.inProject(projectId, (db, p) => {
+    return this.inProjectRead(projectId, (db, p) => {
       const task = get<GenerationTask>(db, "tasks", taskId);
       const referenceFiles = task.inputSnapshot.items.flatMap((i) =>
         (i.files || []).map((f) => ({
@@ -1652,6 +2288,21 @@ export class StudioCore {
       return { task, projectRoot: p.root, referenceFiles };
     });
   }
+  listRunningTasks(projectId: string): {
+    project: Project;
+    tasks: GenerationTask[];
+  } {
+    return this.inProjectRead(projectId, (db, project) => {
+      const tasks = (
+        db
+          .prepare(
+            "SELECT data FROM tasks WHERE json_extract(data, '$.status') = 'running'",
+          )
+          .all() as Array<{ data: string }>
+      ).map((row) => JSON.parse(row.data) as GenerationTask);
+      return { project, tasks };
+    });
+  }
   generationUpdate(
     projectId: string,
     taskId: string,
@@ -1659,20 +2310,18 @@ export class StudioCore {
     changes: Partial<GenerationTask>,
     allowed: GenerationTask["status"][],
   ) {
-    return this.inProject(projectId, (db) =>
-      transaction(db, () => {
-        const t = get<GenerationTask>(db, "tasks", taskId);
-        cas(t.revision, expectedRevision);
-        if (!allowed.includes(t.status))
-          fail(`当前任务状态不允许此操作：${t.status}`, 409);
-        Object.assign(t, changes);
-        t.revision++;
-        t.updatedAt = now();
-        put(db, "tasks", t);
-        event(db, "generation.updated", { taskId, status: t.status });
-        return t;
-      }),
-    );
+    return this.inProjectTransaction(projectId, (db) => {
+      const t = get<GenerationTask>(db, "tasks", taskId);
+      cas(t.revision, expectedRevision);
+      if (!allowed.includes(t.status))
+        fail(`当前任务状态不允许此操作：${t.status}`, 409);
+      Object.assign(t, changes);
+      t.revision++;
+      t.updatedAt = now();
+      put(db, "tasks", t);
+      event(db, "generation.updated", { taskId, status: t.status });
+      return t;
+    });
   }
   generationComplete(
     projectId: string,
@@ -1684,7 +2333,7 @@ export class StudioCore {
     const { task } = this.generationGet(projectId, taskId);
     cas(task.revision, expectedRevision);
     if (task.status !== "running") fail("任务未在执行", 409);
-    const files = this.inProject(projectId, (_db, p) =>
+    const files = this.inProjectRead(projectId, (_db, p) =>
       fileRefs.map((ref) => {
         const file = within(p.root, path.resolve(p.root, ref));
         if (!statSync(file).isFile() || statSync(file).size > 200 * 1024 * 1024)
@@ -1782,15 +2431,13 @@ export class StudioCore {
       if (!data.animations?.length || !data.skins?.length)
         fail("动画产物必须包含骨架和动画片段");
     }
-    return this.inProject(input.projectId, (db) =>
-      transaction(db, () =>
-        this.bindGeneration(
-          db,
-          input.taskId,
-          input.expectedRevision,
-          revision,
-          "采用已导入的真实产物",
-        ),
+    return this.inProjectTransaction(input.projectId, (db) =>
+      this.bindGeneration(
+        db,
+        input.taskId,
+        input.expectedRevision,
+        revision,
+        "采用已导入的真实产物",
       ),
     );
   }
@@ -1805,18 +2452,16 @@ export class StudioCore {
         archived: z.boolean().optional(),
       })
       .parse(input);
-    return this.inProject(a.projectId, (db) =>
-      transaction(db, () => {
-        const asset = get<Asset>(db, "assets", a.assetId);
-        cas(asset.revision, a.expectedRevision);
-        if (a.name) asset.name = a.name;
-        if (a.tags) asset.tags = a.tags;
-        if (a.archived !== undefined) asset.archived = a.archived;
-        asset.revision++;
-        put(db, "assets", asset);
-        return asset;
-      }),
-    );
+    return this.inProjectTransaction(a.projectId, (db) => {
+      const asset = get<Asset>(db, "assets", a.assetId);
+      cas(asset.revision, a.expectedRevision);
+      if (a.name) asset.name = a.name;
+      if (a.tags) asset.tags = a.tags;
+      if (a.archived !== undefined) asset.archived = a.archived;
+      asset.revision++;
+      put(db, "assets", asset);
+      return asset;
+    });
   }
   canvasManage(input: unknown) {
     const a = z
@@ -1829,11 +2474,10 @@ export class StudioCore {
         expectedRevision: z.number().int().optional(),
       })
       .parse(input);
-    return this.inProject(a.projectId, (db) =>
-      transaction(db, () => {
-        if (a.action === "create")
-          return this.createCanvas(db, nameSchema.parse(a.name));
-        const c = get<Canvas>(db, "canvases", idSchema.parse(a.canvasId));
+    return this.inProjectTransaction(a.projectId, (db) => {
+      if (a.action === "create")
+        return this.createCanvas(db, nameSchema.parse(a.name));
+      const c = get<Canvas>(db, "canvases", idSchema.parse(a.canvasId));
         if (a.action === "duplicate") {
           const copy = {
             ...c,
@@ -1856,10 +2500,9 @@ export class StudioCore {
         if (a.archived !== undefined) c.archived = a.archived;
         c.graphRevision++;
         c.updatedAt = now();
-        put(db, "canvases", c);
-        return c;
-      }),
-    );
+      put(db, "canvases", c);
+      return c;
+    });
   }
   canvasPatch(input: unknown) {
     const a = z
@@ -1871,11 +2514,10 @@ export class StudioCore {
         ops: z.array(z.unknown()).max(1000),
       })
       .parse(input);
-    return this.inProject(a.projectId, (db) =>
-      transaction(db, () => {
-        const c = get<Canvas>(db, "canvases", a.canvasId);
-        cas(
-          a.target === "graph" ? c.graphRevision : c.layoutRevision,
+    return this.inProjectTransaction(a.projectId, (db) => {
+      const c = get<Canvas>(db, "canvases", a.canvasId);
+      cas(
+        a.target === "graph" ? c.graphRevision : c.layoutRevision,
           a.expectedRevision,
         );
         for (const raw of a.ops) {
@@ -2039,10 +2681,9 @@ export class StudioCore {
         else c.layoutRevision++;
         c.updatedAt = now();
         put(db, "canvases", c);
-        event(db, "canvas.patched", { canvasId: c.id, target: a.target });
-        return c;
-      }),
-    );
+      event(db, "canvas.patched", { canvasId: c.id, target: a.target });
+      return c;
+    });
   }
   private resolveInputs(c: Canvas, ids: string[], assets: Asset[]) {
     try {
@@ -2112,11 +2753,10 @@ export class StudioCore {
     const a = z
       .object({ projectId: idSchema, canvasId: idSchema, instanceId: idSchema })
       .parse(input);
-    return this.inProject(a.projectId, (db, p) =>
-      transaction(db, () => {
-        const c = get<Canvas>(db, "canvases", a.canvasId);
-        const i = c.instances.find((i) => i.id === a.instanceId);
-        if (!i) fail("制作分组不存在");
+    return this.inProjectTransaction(a.projectId, (db, p) => {
+      const c = get<Canvas>(db, "canvases", a.canvasId);
+      const i = c.instances.find((i) => i.id === a.instanceId);
+      if (!i) fail("制作分组不存在");
         const node = c.nodes.find(
           (n) => n.type === "workflow" && n.data.instanceId === i!.id,
         );
@@ -2147,10 +2787,9 @@ export class StudioCore {
             reason: "当前路线使用 Codex 与人工导入，不提交模型服务请求。",
           },
         };
-        put(db, "plans", plan);
-        return plan;
-      }),
-    );
+      put(db, "plans", plan);
+      return plan;
+    });
   }
   start(input: unknown) {
     const a = z
@@ -2161,11 +2800,10 @@ export class StudioCore {
         idempotencyKey: z.string().min(8).max(160),
       })
       .parse(input);
-    return this.inProject(a.projectId, (db, p) =>
-      transaction(db, () => {
-        const operationId = `start:${a.idempotencyKey}`;
-        const prior = db
-          .prepare("SELECT data FROM operations WHERE id=?")
+    return this.inProjectTransaction(a.projectId, (db, p) => {
+      const operationId = `start:${a.idempotencyKey}`;
+      const prior = db
+        .prepare("SELECT data FROM operations WHERE id=?")
           .get(operationId) as { data: string } | undefined;
         if (prior) {
           const op = JSON.parse(prior.data);
@@ -2264,8 +2902,7 @@ export class StudioCore {
         });
         event(db, "workflow.started", { runId: run.id });
         return run;
-      }),
-    );
+      });
   }
   private advance(run: WorkflowRun, index: number) {
     const next = run.steps[index + 1];
@@ -2291,11 +2928,10 @@ export class StudioCore {
         expectedRevision: z.number().int(),
       })
       .parse(input);
-    return this.inProject(a.projectId, (db) =>
-      transaction(db, () => {
-        const r = get<WorkflowRun>(db, "runs", a.runId);
-        cas(r.revision, a.expectedRevision);
-        if (r.status !== "active") fail("此运行已结束");
+    return this.inProjectTransaction(a.projectId, (db) => {
+      const r = get<WorkflowRun>(db, "runs", a.runId);
+      cas(r.revision, a.expectedRevision);
+      if (r.status !== "active") fail("此运行已结束");
         const index = r.steps.findIndex((s) => s.key === a.stepKey);
         const step = r.steps[index];
         if (
@@ -2341,8 +2977,7 @@ export class StudioCore {
           revisionIds: a.revisionIds,
         });
         return r;
-      }),
-    );
+      });
   }
   decide(input: unknown) {
     const a = z
@@ -2357,11 +2992,10 @@ export class StudioCore {
         actor: z.enum(["user", "delegated_agent"]).default("user"),
       })
       .parse(input);
-    return this.inProject(a.projectId, (db) =>
-      transaction(db, () => {
-        const run = get<WorkflowRun>(db, "runs", a.runId);
-        cas(run.revision, a.expectedRevision);
-        if (run.status !== "active") fail("此运行已结束");
+    return this.inProjectTransaction(a.projectId, (db) => {
+      const run = get<WorkflowRun>(db, "runs", a.runId);
+      cas(run.revision, a.expectedRevision);
+      if (run.status !== "active") fail("此运行已结束");
         const index = run.steps.findIndex((s) => s.key === a.stepKey);
         const s = run.steps[index];
         if (
@@ -2402,8 +3036,7 @@ export class StudioCore {
         put(db, "runs", run);
         event(db, "workflow.reviewed", { reviewId: d.id, runId: run.id });
         return run;
-      }),
-    );
+      });
   }
   rerun(input: unknown) {
     const a = z
@@ -2416,11 +3049,10 @@ export class StudioCore {
         idempotencyKey: z.string().min(8).max(160),
       })
       .parse(input);
-    return this.inProject(a.projectId, (db, p) =>
-      transaction(db, () => {
-        const key = `rerun:${a.idempotencyKey}`;
-        const prior = db
-          .prepare("SELECT data FROM operations WHERE id=?")
+    return this.inProjectTransaction(a.projectId, (db, p) => {
+      const key = `rerun:${a.idempotencyKey}`;
+      const prior = db
+        .prepare("SELECT data FROM operations WHERE id=?")
           .get(key) as { data: string } | undefined;
         if (prior) {
           const op = JSON.parse(prior.data);
@@ -2525,28 +3157,33 @@ export class StudioCore {
           fromStep: a.fromStep,
         });
         return r;
-      }),
-    );
+      });
   }
   cancel(projectId: string, runId: string, expectedRevision: number) {
-    return this.inProject(projectId, (db) =>
-      transaction(db, () => {
-        const r = get<WorkflowRun>(db, "runs", runId);
-        cas(r.revision, expectedRevision);
-        if (r.status === "active") {
-          r.status = "cancelled";
-          for (const s of r.steps)
-            if (s.status !== "succeeded") s.status = "cancelled";
-          r.revision++;
-          r.updatedAt = now();
-          put(db, "runs", r);
-        }
-        return r;
-      }),
-    );
+    return this.inProjectTransaction(projectId, (db) => {
+      const r = get<WorkflowRun>(db, "runs", runId);
+      cas(r.revision, expectedRevision);
+      if (r.status === "active") {
+        r.status = "cancelled";
+        for (const s of r.steps)
+          if (s.status !== "succeeded") s.status = "cancelled";
+        r.revision++;
+        r.updatedAt = now();
+        put(db, "runs", r);
+      }
+      return r;
+    });
   }
   assetFile(projectId: string, revisionId: string, index: number) {
-    return this.inProject(projectId, (db, p) => {
+    const inspected = this.inProjectRead(projectId, (db, p) => {
+      const r = get<AssetRevision>(db, "revisions", revisionId);
+      const { file, metadata, changed } = this.inspectFileMetadata(p, r, index);
+      return { file, metadata, changed };
+    });
+    if (!inspected.changed) {
+      return { file: inspected.file, metadata: inspected.metadata };
+    }
+    return this.inProjectTransaction(projectId, (db, p) => {
       const r = get<AssetRevision>(db, "revisions", revisionId);
       const { file, metadata } = this.refreshFileMetadata(db, p, r, index);
       return { file, metadata };
@@ -2562,11 +3199,10 @@ export class StudioCore {
         idempotencyKey: z.string().min(8).max(160),
       })
       .parse(input);
-    return this.inProject(a.projectId, (db, p) =>
-      transaction(db, () => {
-        const key = `export:${a.idempotencyKey}`;
-        const prev = db
-          .prepare("SELECT data FROM operations WHERE id=?")
+    return this.inProjectTransaction(a.projectId, (db, p) => {
+      const key = `export:${a.idempotencyKey}`;
+      const prev = db
+        .prepare("SELECT data FROM operations WHERE id=?")
           .get(key) as { data: string } | undefined;
         if (prev) {
           const op = JSON.parse(prev.data);
@@ -2778,8 +3414,7 @@ export class StudioCore {
         }
         event(db, "bundle.exported", { bundleId: id });
         return bundle;
-      }),
-    );
+      });
   }
   context(projectId: string, canvasId: string, nodeIds: string[]) {
     let s = this.snapshot(projectId);
@@ -2787,10 +3422,36 @@ export class StudioCore {
     if (!c) fail("画布不存在", 404);
     const nodes = c!.nodes.filter((n) => nodeIds.includes(n.id));
     if (nodes.length !== new Set(nodeIds).size) fail("选择集中有不存在的节点");
-    const inputSnapshot = this.inProject(projectId, (db, p) =>
-      this.freezeInputs(this.resolveInputs(c!, nodeIds, s.assets), p, db),
+    const resolved = this.resolveInputs(c!, nodeIds, s.assets);
+    const { frozen: inputSnapshot, mutated } = this.inProjectRead(
+      projectId,
+      (db, p) => {
+        const before = getTotalChanges(db);
+        const snap = this.freezeInputs(resolved, p, undefined);
+        const needsPersist = snap.items.some((item) => {
+          if (!item.revisionId || !item.files?.length) return false;
+          const row = db
+            .prepare("SELECT data FROM revisions WHERE id=?")
+            .get(item.revisionId) as { data: string } | undefined;
+          if (!row) return false;
+          const rev = JSON.parse(row.data) as AssetRevision;
+          return item.files.some((f) => {
+            const rf = rev.files.find(
+              (x) => x.relativePath === f.relativePath || x.name === f.name,
+            );
+            return rf && (rf.sha256 !== f.sha256 || rf.sizeBytes !== f.sizeBytes);
+          });
+        });
+        void before;
+        return { frozen: snap, mutated: needsPersist };
+      },
     );
-    s = this.snapshot(projectId);
+    if (mutated) {
+      this.inProjectTransaction(projectId, (db, p) => {
+        this.freezeInputs(resolved, p, db);
+      });
+      s = this.snapshot(projectId);
+    }
     return {
       schemaVersion: 1,
       project: {

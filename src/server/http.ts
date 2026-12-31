@@ -21,10 +21,14 @@ import {
 } from "./codex-collaboration.js";
 const app = express();
 const core = new StudioCore();
-reconcileGenerations(core);
+reconcileGenerations(core, { fullSweep: true });
+let generationRecoveryTick = 0;
 const generationRecovery = setInterval(() => {
   try {
-    reconcileGenerations(core);
+    generationRecoveryTick++;
+    reconcileGenerations(core, {
+      fullSweep: generationRecoveryTick % 6 === 0,
+    });
   } catch (e) {
     console.error("generation recovery", e);
   }
@@ -256,7 +260,12 @@ app.use(
       .status(status)
       .json({
         error:
-          status === 500 ? "本地服务操作失败；详情见服务日志" : error.message,
+          status === 500 && !(error instanceof StudioError && error.code)
+            ? "本地服务操作失败；详情见服务日志"
+            : error.message,
+        ...(error instanceof StudioError && error.code
+          ? { code: error.code }
+          : {}),
       });
   },
 );

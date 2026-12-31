@@ -5,6 +5,7 @@ import {
   realpathSync,
   mkdirSync,
   readFileSync,
+  statSync,
   writeFileSync,
   openSync,
   closeSync,
@@ -15,6 +16,44 @@ import { StudioError } from "./core.js";
 import type { GenerationTask } from "../shared/types.js";
 
 const workers = new Map<string, ChildProcess>();
+const workerProjects = new Map<string, string>();
+interface GenerationRecoveryState {
+  activeProjects: Set<string>;
+  dbStamps: Map<string, string>;
+  initialized: boolean;
+}
+const recoveryStateByCore = new WeakMap<StudioCore, GenerationRecoveryState>();
+function getRecoveryState(core: StudioCore): GenerationRecoveryState {
+  let state = recoveryStateByCore.get(core);
+  if (!state) {
+    state = {
+      activeProjects: new Set<string>(),
+      dbStamps: new Map<string, string>(),
+      initialized: false,
+    };
+    recoveryStateByCore.set(core, state);
+  }
+  return state;
+}
+function projectStoreStamp(root: string): string {
+  const studioDir = path.join(root, ".game-studio");
+  const parts: string[] = [];
+  for (const name of ["studio.db", "studio.db-wal", "state.json"]) {
+    try {
+      const st = statSync(path.join(studioDir, name));
+      parts.push(`${name}:${st.mtimeMs}:${st.size}`);
+    } catch {
+      parts.push(`${name}:missing`);
+    }
+  }
+  return parts.join("|");
+}
+export function markGenerationProjectActive(
+  core: StudioCore,
+  projectId: string,
+) {
+  getRecoveryState(core).activeProjects.add(projectId);
+}
 export function generationCapabilities() {
   const executable = process.env.STUDIO_CODEX_BIN || "/opt/homebrew/bin/codex";
   return {
@@ -138,6 +177,8 @@ export function startGeneration(
   }
   closeSync(log);
   workers.set(task.id, child);
+  workerProjects.set(task.id, a.projectId);
+  markGenerationProjectActive(core, a.projectId);
   const started = core.generationUpdate(
     a.projectId,
     a.taskId,
@@ -152,6 +193,7 @@ export function startGeneration(
     if (settled) return;
     settled = true;
     workers.delete(task.id);
+    workerProjects.delete(task.id);
     try {
       const current = core.generationGet(a.projectId, task.id).task;
       if (current.status !== "running") return;
@@ -250,58 +292,107 @@ export function controlGeneration(
   }
   return updated;
 }
-export function reconcileGenerations(core: StudioCore) {
-  for (const project of core.listProjects().filter((p) => p.available)) {
-    for (const t of core.snapshot(project.id).tasks || []) {
-      if (t.status !== "running" || workers.has(t.id)) continue;
-      const dir = path.join(project.root, ".game-studio", "generated", t.id),
-        result = path.join(dir, "result.json");
-      if (existsSync(result)) {
-        try {
-          const output = JSON.parse(readFileSync(result, "utf8"));
-          if (!Array.isArray(output.fileRefs) || !output.fileRefs.length)
-            throw new Error(output.summary || "制作未返回产物");
-          for (const file of output.fileRefs) {
-            const rel = path.relative(realpathSync(dir), realpathSync(file));
-            if (rel.startsWith("..") || path.isAbsolute(rel))
-              throw new Error("产物位于任务目录之外");
+export interface ReconcileGenerationsOptions {
+  fullSweep?: boolean;
+  onProjectError?: (projectId: string, error: unknown) => void;
+}
+export function reconcileGenerations(
+  core: StudioCore,
+  options: ReconcileGenerationsOptions = {},
+) {
+  const state = getRecoveryState(core);
+  const fullSweep = options.fullSweep ?? true;
+  const availableProjects = core.listProjects().filter((p) => p.available);
+  const availableIds = new Set(availableProjects.map((p) => p.id));
+  for (const id of [...state.activeProjects]) {
+    if (!availableIds.has(id)) state.activeProjects.delete(id);
+  }
+  for (const id of [...state.dbStamps.keys()]) {
+    if (!availableIds.has(id)) state.dbStamps.delete(id);
+  }
+
+  for (const project of availableProjects) {
+    const stamp = projectStoreStamp(project.root);
+    const hasInProcessWorker = [...workerProjects.values()].includes(project.id);
+    const shouldInspect =
+      fullSweep ||
+      !state.initialized ||
+      hasInProcessWorker ||
+      state.activeProjects.has(project.id) ||
+      state.dbStamps.get(project.id) !== stamp;
+    if (!shouldInspect) continue;
+
+    try {
+      const { tasks } = core.listRunningTasks(project.id);
+      let stillActive = hasInProcessWorker;
+      for (const t of tasks) {
+        if (t.status !== "running") continue;
+        if (workers.has(t.id)) {
+          stillActive = true;
+          continue;
+        }
+        const dir = path.join(project.root, ".game-studio", "generated", t.id),
+          result = path.join(dir, "result.json");
+        if (existsSync(result)) {
+          try {
+            const output = JSON.parse(readFileSync(result, "utf8"));
+            if (!Array.isArray(output.fileRefs) || !output.fileRefs.length)
+              throw new Error(output.summary || "制作未返回产物");
+            for (const file of output.fileRefs) {
+              const rel = path.relative(realpathSync(dir), realpathSync(file));
+              if (rel.startsWith("..") || path.isAbsolute(rel))
+                throw new Error("产物位于任务目录之外");
+            }
+            core.generationComplete(
+              project.id,
+              t.id,
+              t.revision,
+              output.fileRefs,
+              String(output.summary || "恢复制作结果"),
+            );
+          } catch (e) {
+            core.generationUpdate(
+              project.id,
+              t.id,
+              t.revision,
+              { status: "failed", error: String(e) },
+              ["running"],
+            );
           }
-          core.generationComplete(
-            project.id,
-            t.id,
-            t.revision,
-            output.fileRefs,
-            String(output.summary || "恢复制作结果"),
-          );
-        } catch (e) {
+          continue;
+        }
+        let alive = false;
+        if (t.workerPid)
+          try {
+            process.kill(t.workerPid, 0);
+            alive = true;
+          } catch {}
+        if (alive) {
+          stillActive = true;
+        } else {
           core.generationUpdate(
             project.id,
             t.id,
             t.revision,
-            { status: "failed", error: String(e) },
+            {
+              status: "interrupted",
+              error:
+                "执行服务已中断。请检查原任务记录并导入已完成产物；不会自动重复生成。",
+            },
             ["running"],
           );
         }
-        continue;
       }
-      let alive = false;
-      if (t.workerPid)
-        try {
-          process.kill(t.workerPid, 0);
-          alive = true;
-        } catch {}
-      if (!alive)
-        core.generationUpdate(
-          project.id,
-          t.id,
-          t.revision,
-          {
-            status: "interrupted",
-            error:
-              "执行服务已中断。请检查原任务记录并导入已完成产物；不会自动重复生成。",
-          },
-          ["running"],
-        );
+      if (stillActive) state.activeProjects.add(project.id);
+      else state.activeProjects.delete(project.id);
+      state.dbStamps.set(project.id, projectStoreStamp(project.root));
+    } catch (error) {
+      if (options.onProjectError) {
+        options.onProjectError(project.id, error);
+      } else {
+        console.error(`generation recovery [${project.id}]`, error);
+      }
     }
   }
+  state.initialized = true;
 }
