@@ -313,10 +313,16 @@ class P0P1MonsterHardeningTests(unittest.TestCase):
     # ------------------------------------------------------------------
     def test_q4_cancel_signal_p95_under_100ms_during_3s_drive_stall_and_no_late_overwrite(self):
         server = self._fresh_server("q4_stall")
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as sentinel_tmp:
             root = Path(tmp)
             drive = root / "drive"
             work = root / "work"
+            sentinel_root = Path(sentinel_tmp)
+            sentinel_drive = sentinel_root / "drive"
+            sentinel_work = sentinel_root / "work"
+            sentinel_drive.mkdir(parents=True, exist_ok=True)
+            sentinel_work.mkdir(parents=True, exist_ok=True)
+
             real_write = server.atomic_write_json
             stall_gate = threading.Event()
 
@@ -327,76 +333,83 @@ class P0P1MonsterHardeningTests(unittest.TestCase):
                 return real_write(target, data)
 
             latencies_ms: list[float] = []
-            try:
+            with patch.object(server, "DRIVE_ROOT", sentinel_drive), \
+                 patch.object(server, "WORK_ROOT", sentinel_work):
                 with patch.object(server, "DRIVE_ROOT", drive), \
                      patch.object(server, "WORK_ROOT", work), \
                      patch.object(server, "atomic_write_json", side_effect=slow_drive_write):
-                    for i in range(10):
-                        jid = f"mjob_lat_{i}"
-                        sig_time: dict[str, float] = {}
-                        server.ASYNC_JOBS[jid] = {
-                            "job_id": jid,
-                            "job_type": "train_monster_probe",
+                    try:
+                        for i in range(10):
+                            jid = f"mjob_lat_{i}"
+                            sig_time: dict[str, float] = {}
+                            server.ASYNC_JOBS[jid] = {
+                                "job_id": jid,
+                                "job_type": "train_monster_probe",
+                                "monster_id": "wolf_01",
+                                "attempt": 1,
+                                "seq": 2,
+                                "status": "running",
+                                "stage": "training",
+                                "worker_boot_id": server.WORKER_BOOT_ID,
+                                "created_at": "2026-12-31T00:00:00+08:00",
+                                "updated_unix": time.time(),
+                            }
+                            server.ASYNC_CANCEL_CTXS[jid] = types.SimpleNamespace(
+                                request_cancel=lambda reason="", holder=sig_time: holder.__setitem__("t", time.monotonic())
+                            )
+                            t_req = time.monotonic()
+                            resp = json.loads(server.api_cancel_job(jid))
+                            self.assertEqual(resp["status"], "cancelling")
+                            self.assertEqual(resp["cancel_phase"], "signal_sent")
+                            self.assertIn("t", sig_time)
+                            latencies_ms.append((sig_time["t"] - t_req) * 1000.0)
+
+                        # Also verify a running job WITHOUT cancel context reports honestly (NOT falsely cancelled).
+                        server.ASYNC_JOBS["mjob_noctx"] = {
+                            "job_id": "mjob_noctx",
+                            "job_type": "reexam_only",
                             "monster_id": "wolf_01",
                             "attempt": 1,
                             "seq": 2,
                             "status": "running",
-                            "stage": "training",
+                            "stage": "reexam_inference",
                             "worker_boot_id": server.WORKER_BOOT_ID,
                             "created_at": "2026-12-31T00:00:00+08:00",
                             "updated_unix": time.time(),
                         }
-                        server.ASYNC_CANCEL_CTXS[jid] = types.SimpleNamespace(
-                            request_cancel=lambda reason="", holder=sig_time: holder.__setitem__("t", time.monotonic())
-                        )
-                        t_req = time.monotonic()
-                        resp = json.loads(server.api_cancel_job(jid))
-                        self.assertEqual(resp["status"], "cancelling")
-                        self.assertEqual(resp["cancel_phase"], "signal_sent")
-                        self.assertIn("t", sig_time)
-                        latencies_ms.append((sig_time["t"] - t_req) * 1000.0)
+                        noctx_resp = json.loads(server.api_cancel_job("mjob_noctx"))
+                        self.assertFalse(noctx_resp.get("cancellable", True))
+                        self.assertEqual(noctx_resp["cancel_ack"], "not_cancellable_no_context")
+                        self.assertEqual(noctx_resp["status"], "running")
 
-                    # Also verify a running job WITHOUT cancel context reports honestly (NOT falsely cancelled).
-                    server.ASYNC_JOBS["mjob_noctx"] = {
-                        "job_id": "mjob_noctx",
-                        "job_type": "reexam_only",
-                        "monster_id": "wolf_01",
-                        "attempt": 1,
-                        "seq": 2,
-                        "status": "running",
-                        "stage": "reexam_inference",
-                        "worker_boot_id": server.WORKER_BOOT_ID,
-                        "created_at": "2026-12-31T00:00:00+08:00",
-                        "updated_unix": time.time(),
-                    }
-                    noctx_resp = json.loads(server.api_cancel_job("mjob_noctx"))
-                    self.assertFalse(noctx_resp.get("cancellable", True))
-                    self.assertEqual(noctx_resp["cancel_ack"], "not_cancellable_no_context")
-                    self.assertEqual(noctx_resp["status"], "running")
+                        # Verify late cancelling write with lower seq NEVER overwrites completed record.
+                        completed_rec = {
+                            "job_id": "mjob_order",
+                            "job_type": "reexam_only",
+                            "monster_id": "wolf_01",
+                            "attempt": 1,
+                            "seq": 5,
+                            "status": "completed",
+                            "stage": "awaiting_reexam_review",
+                            "worker_boot_id": server.WORKER_BOOT_ID,
+                            "created_at": "2026-12-31T00:00:00+08:00",
+                            "updated_unix": time.time(),
+                        }
+                        stall_gate.set()
+                        server._persist_job_record(completed_rec)
+                        stale_cancelling = {**completed_rec, "seq": 4, "status": "cancelling"}
+                        res_stale = server._persist_job_record(stale_cancelling)
+                        self.assertTrue(res_stale["skipped_stale"])
+                        on_disk = json.loads((work / "runtime" / "jobs" / "mjob_order.json").read_text(encoding="utf-8"))
+                        self.assertEqual(on_disk["status"], "completed")
+                    finally:
+                        stall_gate.set()
+                        flushed = server._flush_ordered_writer(timeout=5.0)
+                        self.assertTrue(flushed)
 
-                    # Verify late cancelling write with lower seq NEVER overwrites completed record.
-                    completed_rec = {
-                        "job_id": "mjob_order",
-                        "job_type": "reexam_only",
-                        "monster_id": "wolf_01",
-                        "attempt": 1,
-                        "seq": 5,
-                        "status": "completed",
-                        "stage": "awaiting_reexam_review",
-                        "worker_boot_id": server.WORKER_BOOT_ID,
-                        "created_at": "2026-12-31T00:00:00+08:00",
-                        "updated_unix": time.time(),
-                    }
-                    stall_gate.set()
-                    server._persist_job_record(completed_rec)
-                    stale_cancelling = {**completed_rec, "seq": 4, "status": "cancelling"}
-                    res_stale = server._persist_job_record(stale_cancelling)
-                    self.assertTrue(res_stale["skipped_stale"])
-                    on_disk = json.loads((work / "runtime" / "jobs" / "mjob_order.json").read_text(encoding="utf-8"))
-                    self.assertEqual(on_disk["status"], "completed")
-            finally:
-                stall_gate.set()
-                server._flush_ordered_writer(timeout=3.0)
+                # Q4 P0 #12: Sentinel root MUST remain 100% untouched before and after async ordered writes.
+                self.assertEqual(list(sentinel_drive.rglob("*")), [])
+                self.assertEqual(list(sentinel_work.rglob("*")), [])
 
             latencies_ms.sort()
             p95_ms = latencies_ms[int(0.95 * (len(latencies_ms) - 1))]
@@ -559,9 +572,12 @@ class P0P1MonsterHardeningTests(unittest.TestCase):
                     (out_dir / "exam_gt.json").write_text(json.dumps({"frames": 96, "rig": "v1"}), encoding="utf-8")
                 elif mode == "exam":
                     out_json = Path(cmd[cmd.index("--out_json") + 1])
+                    exam_dir_arg = Path(cmd[cmd.index("--exam_dir") + 1])
                     out_json.parent.mkdir(parents=True, exist_ok=True)
                     out_json.write_text(json.dumps({"exam_passed": True, "mpjre_deg": 1.8}), encoding="utf-8")
-                    (m_work / "studio_exam" / "exam_pred_traj.json").write_text(json.dumps({"frames": [1]}), encoding="utf-8")
+                    (exam_dir_arg / "exam_pred_traj.json").write_text(
+                        json.dumps({"frames": [1], "attempt_nonce": time.time_ns()}), encoding="utf-8"
+                    )
                 elif mode == "bake_ik":
                     out_glb = Path(cmd[cmd.index("--out_glb") + 1])
                     out_glb.parent.mkdir(parents=True, exist_ok=True)
@@ -569,7 +585,17 @@ class P0P1MonsterHardeningTests(unittest.TestCase):
                 elif mode == "verify_exam_glb":
                     out_rep = Path(cmd[cmd.index("--out_report") + 1])
                     out_rep.parent.mkdir(parents=True, exist_ok=True)
-                    out_rep.write_text(json.dumps({"passed": True, "max_err_deg": 0.4}), encoding="utf-8")
+                    out_rep.write_text(
+                        json.dumps(
+                            {
+                                "glb_roundtrip_verified": True,
+                                "exam_passed": True,
+                                "baked_glb": "stage4_reexam_fixed.glb",
+                                "max_err_deg": 0.4,
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
                 return None
 
             with patch.object(server, "DRIVE_ROOT", drive), \
@@ -610,11 +636,12 @@ class P0P1MonsterHardeningTests(unittest.TestCase):
                     mode = cmd[cmd.index("--mode") + 1]
                     if mode == "exam":
                         out_json = Path(cmd[cmd.index("--out_json") + 1])
+                        exam_dir_arg = Path(cmd[cmd.index("--exam_dir") + 1])
                         out_json.write_text(json.dumps({"exam_passed": True}), encoding="utf-8")
                         # Delete trajectory so bake/verify cannot run; old roundtrip report still sits in m_drive!
-                        traj = m_work / "studio_exam" / "exam_pred_traj.json"
-                        if traj.exists():
-                            traj.unlink()
+                        for traj in (exam_dir_arg / "exam_pred_traj.json", m_work / "studio_exam" / "exam_pred_traj.json"):
+                            if traj.exists():
+                                traj.unlink()
                     return None
 
                 with patch.object(server, "_run_managed_subprocess", side_effect=no_traj_subproc):

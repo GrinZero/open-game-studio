@@ -232,7 +232,16 @@ class ColabMonitorRegressionTests(unittest.TestCase):
                     elif mode == "bake_ik":
                         (m_drive / "stage4_reexam_fixed.glb").write_bytes(b"glb")
                     elif mode == "verify_exam_glb":
-                        (m_drive / "exam_glb_roundtrip_report.json").write_text("{}", encoding="utf-8")
+                        (m_drive / "exam_glb_roundtrip_report.json").write_text(
+                            json.dumps(
+                                {
+                                    "glb_roundtrip_verified": True,
+                                    "exam_passed": True,
+                                    "baked_glb": "stage4_reexam_fixed.glb",
+                                }
+                            ),
+                            encoding="utf-8",
+                        )
                 return None
 
             with patch.object(server, "DRIVE_ROOT", drive), \

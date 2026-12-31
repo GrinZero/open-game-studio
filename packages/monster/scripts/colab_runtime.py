@@ -298,15 +298,19 @@ def get_progress_data(monster_id: str | None = None, job_id: str | None = None) 
             probe_mid = str(newest.get("monster_id") or "").strip() or None
 
     if not probe_mid and global_progress_candidates:
-        newest_g = max(global_progress_candidates, key=lambda d: float(d.get("updated_unix") or 0.0))
-        probe_mid = str(newest_g.get("monster_id") or "").strip() or None
+        newest_g = tp._select_newest_progress(
+            global_progress_candidates,
+            live_boot_id=worker_info.get("worker_boot_id"),
+        )
+        if newest_g:
+            probe_mid = str(newest_g.get("monster_id") or "").strip() or None
 
-    # Pull referenced job records when queried by monster_id only so job_record owns terminal status.
+    # Pull referenced job records across scoped & global progress files so authoritative job owns terminal status (Q5 P0 #10).
     if not requested_jid:
         ref_jids = {
             str(c.get("job_id") or "").strip()
             for c in (*scoped_progress_candidates, *global_progress_candidates)
-            if c.get("job_id") and (not probe_mid or str(c.get("monster_id") or "").strip() == probe_mid)
+            if c.get("job_id") and (not requested_mid or str(c.get("monster_id") or "").strip() == requested_mid)
         }
         for rjid in ref_jids:
             safe_rjid = Path(rjid).name

@@ -2,7 +2,8 @@
 
 Provides shared, side-effect-free selection/merging logic for Worker, Notebook,
 and CLI monitors (Q2 / Q5 / Q10), canonical path deduplication, durable atomic
-writes, and a single-instance timestamped GPU telemetry sampler.
+writes, structured missing/corrupt/unreadable diagnostics, schema validation,
+and a single-instance background-refreshing timestamped GPU telemetry sampler.
 """
 from __future__ import annotations
 
@@ -20,6 +21,7 @@ PROGRESS_SCHEMA_VERSION = 2
 
 TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
 ACTIVE_STATUSES = frozenset({"queued", "running", "cancelling"})
+VALID_JOB_STATUSES = frozenset(TERMINAL_STATUSES | ACTIVE_STATUSES | {"conflict_quarantined"})
 TRAINING_STAGES = frozenset({"training", "stage3_dinov2_done"})
 REVIEW_PENDING_STAGES = frozenset({
     "stage1_completed",
@@ -177,20 +179,41 @@ def write_progress_files(targets: list[Path], data: dict[str, Any]) -> dict[str,
     }
 
 
-def read_json_with_diagnostics(path: Path) -> tuple[dict[str, Any] | None, str | None]:
-    if not path.is_file():
-        return None, None
+def read_json_detailed(path: Path) -> dict[str, Any]:
+    """Reads a JSON object file distinguishing `ok`, `missing`, `corrupt`, and `unreadable` (EIO)."""
     try:
         raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {"path": str(path), "state": "missing", "data": None, "error": None}
     except Exception as exc:
-        return None, f"读取 {path.name} 失败: {type(exc).__name__}: {exc}"
+        return {
+            "path": str(path),
+            "state": "unreadable",
+            "data": None,
+            "error": f"读取 {path.name} 失败: {type(exc).__name__}: {exc}",
+        }
     try:
         data = json.loads(raw)
     except Exception as exc:
-        return None, f"解析 {path.name} JSON 失败: {type(exc).__name__}: {exc}"
+        return {
+            "path": str(path),
+            "state": "corrupt",
+            "data": None,
+            "error": f"解析 {path.name} JSON 失败: {type(exc).__name__}: {exc}",
+        }
     if not isinstance(data, dict):
-        return None, f"{path.name} 内容格式异常: 期望 JSON 对象"
-    return data, None
+        return {
+            "path": str(path),
+            "state": "corrupt",
+            "data": None,
+            "error": f"{path.name} 内容格式异常: 期望 JSON 对象",
+        }
+    return {"path": str(path), "state": "ok", "data": data, "error": None}
+
+
+def read_json_with_diagnostics(path: Path) -> tuple[dict[str, Any] | None, str | None]:
+    res = read_json_detailed(path)
+    return res["data"], res["error"]
 
 
 def _safe_int(val: Any, default: int = 0) -> int:
@@ -211,6 +234,102 @@ def _safe_float(val: Any, default: float = 0.0) -> float:
         return default
 
 
+def _strict_optional_int(val: Any) -> tuple[bool, int]:
+    if val is None:
+        return True, 0
+    if isinstance(val, bool):
+        return False, 0
+    if isinstance(val, int):
+        return True, val
+    if isinstance(val, float) and val.is_integer():
+        return True, int(val)
+    if isinstance(val, str) and val.strip().lstrip("-").isdigit():
+        return True, int(val.strip())
+    return False, 0
+
+
+def _strict_optional_float(val: Any) -> tuple[bool, float]:
+    if val is None:
+        return True, 0.0
+    if isinstance(val, bool):
+        return False, 0.0
+    if isinstance(val, (int, float)):
+        return True, float(val)
+    try:
+        return True, float(str(val).strip())
+    except Exception:
+        return False, 0.0
+
+
+def validate_job_record(
+    rec: Any,
+    *,
+    expected_job_id: str | None = None,
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Validates job record schema and field types (compatible with legacy records; isolates corrupt JSON)."""
+    errors: list[str] = []
+    if not isinstance(rec, dict):
+        return None, ["job_record_not_object"]
+
+    jid = rec.get("job_id")
+    if not isinstance(jid, str) or not jid.strip():
+        errors.append("missing_or_invalid:job_id")
+    else:
+        jid = jid.strip()
+        if expected_job_id and jid != str(expected_job_id).strip():
+            errors.append(f"mismatched_job_id:{jid}")
+
+    jtype = rec.get("job_type")
+    if not isinstance(jtype, str) or not jtype.strip():
+        errors.append("missing_or_invalid:job_type")
+
+    status = rec.get("status")
+    if not isinstance(status, str) or status.strip() not in VALID_JOB_STATUSES:
+        errors.append(f"missing_or_invalid:status:{status!r}")
+
+    mid = rec.get("monster_id")
+    if mid is not None and not isinstance(mid, str):
+        errors.append("invalid_type:monster_id")
+
+    seq_ok, seq_val = _strict_optional_int(rec.get("seq"))
+    if not seq_ok or seq_val < 0:
+        errors.append(f"invalid_field:seq:{rec.get('seq')!r}")
+
+    att_raw = rec.get("attempt")
+    if att_raw is not None:
+        att_ok, att_val = _strict_optional_int(att_raw)
+        if not att_ok or att_val < 1:
+            errors.append(f"invalid_field:attempt:{att_raw!r}")
+    else:
+        att_val = 1
+
+    upd_ok, upd_val = _strict_optional_float(rec.get("updated_unix"))
+    if not upd_ok:
+        errors.append(f"invalid_field:updated_unix:{rec.get('updated_unix')!r}")
+
+    pct_raw = rec.get("overall_pct")
+    if pct_raw is not None:
+        pct_ok, _ = _strict_optional_float(pct_raw)
+        if not pct_ok:
+            errors.append(f"invalid_field:overall_pct:{pct_raw!r}")
+
+    if errors:
+        return None, errors
+
+    normalized = dict(rec)
+    normalized["job_id"] = str(jid).strip()
+    normalized["job_type"] = str(jtype).strip()
+    normalized["monster_id"] = str(mid or "").strip()
+    normalized["status"] = str(status).strip()
+    normalized["attempt"] = att_val
+    normalized["seq"] = seq_val
+    if rec.get("updated_unix") is not None:
+        normalized["updated_unix"] = upd_val
+    if not isinstance(normalized.get("created_at"), str) or not normalized.get("created_at"):
+        normalized["created_at"] = str(normalized.get("updated_at") or now_taipei_iso())
+    return normalized, []
+
+
 def _terminal_signature(rec: dict[str, Any]) -> tuple[Any, ...]:
     """Signature for detecting materially conflicting terminal copies of the same attempt."""
     status = str(rec.get("status") or "").strip()
@@ -225,8 +344,7 @@ def _is_verifiable_terminal(rec: dict[str, Any]) -> bool:
     status = str(rec.get("status") or "").strip()
     if status not in TERMINAL_STATUSES:
         return False
-    # Basic structural sanity: must have job_id (or status + updated_unix)
-    return bool(str(rec.get("job_id") or "").strip() or _safe_float(rec.get("updated_unix"), 0.0) > 0.0)
+    return bool(str(rec.get("job_id") or "").strip() and str(rec.get("job_type") or "").strip())
 
 
 def select_authoritative_job_record(
@@ -236,39 +354,43 @@ def select_authoritative_job_record(
     """Side-effect-free authoritative selector across multiple job copies (local WORK / Drive / memory).
 
     Rules (Q2):
-      1. Inspects job_id, worker_boot_id, attempt, and monotonic seq first; updated_unix is only
+      1. Validates every candidate's required identity and field types (isolating corrupt copies
+         and preferring valid mirrors rather than crashing startup).
+      2. Inspects job_id, worker_boot_id, attempt, and monotonic seq first; updated_unix is only
          a compatibility tie-breaker.
-      2. Within the highest attempt, a verifiable terminal record wins over non-terminal copies
-         (preventing local stale `running@10` from clobbering Drive `completed@20`).
-      3. Two materially conflicting terminal records for the same attempt are quarantined rather
+      3. Within the highest attempt, a verifiable terminal record wins over non-terminal copies.
+      4. Two materially conflicting terminal records for the same attempt are quarantined rather
          than silently overwritten.
     """
     norm_jid = str(job_id or "").strip() or None
     diagnostics: list[str] = []
     warnings: list[str] = []
     valid: list[dict[str, Any]] = []
+    corrupt_count = 0
+
     for item in candidates:
-        if not isinstance(item, dict):
+        if item is None:
             continue
-        item_jid = str(item.get("job_id") or "").strip()
-        if norm_jid and item_jid != norm_jid:
-            diagnostics.append(f"ignored_mismatched_job_id:{item_jid or 'empty'}")
+        norm_rec, errs = validate_job_record(item, expected_job_id=norm_jid)
+        if errs:
+            corrupt_count += 1
+            diagnostics.append(f"corrupt_job_record:{','.join(errs)}")
+            warnings.append(f"检测到结构损坏或字段非法的作业副本（已隔离忽略）：{', '.join(errs)}")
             continue
-        if not norm_jid and not item_jid:
-            continue
-        valid.append(dict(item))
+        assert norm_rec is not None
+        valid.append(norm_rec)
 
     if not valid:
         return {
             "record": None,
             "conflict": False,
+            "corrupt": corrupt_count > 0,
             "conflict_records": [],
             "diagnostics": diagnostics,
             "warnings": warnings,
-            "selection_reason": "no_candidates",
+            "selection_reason": "all_candidates_corrupt" if corrupt_count > 0 else "no_candidates",
         }
 
-    # Partition by highest attempt number (legacy records default to attempt=1).
     max_attempt = max(max(1, _safe_int(c.get("attempt"), 1)) for c in valid)
     top_attempt = [c for c in valid if max(1, _safe_int(c.get("attempt"), 1)) == max_attempt]
     if len(top_attempt) < len(valid):
@@ -276,7 +398,6 @@ def select_authoritative_job_record(
 
     terminals = [c for c in top_attempt if _is_verifiable_terminal(c)]
     if terminals:
-        # Check for conflicting terminal statuses or incompatible terminal records on the same attempt.
         distinct_statuses = {str(c.get("status") or "").strip() for c in terminals}
         if len(distinct_statuses) > 1:
             warnings.append(
@@ -284,7 +405,6 @@ def select_authoritative_job_record(
                 f"存在冲突终态 {sorted(distinct_statuses)}，已隔离待人工核查（拒绝盲目覆盖）。"
             )
             diagnostics.append(f"conflicting_terminal_statuses:{','.join(sorted(distinct_statuses))}")
-            # Pick most recent metadata carrier only for display, marked quarantined.
             anchor = max(
                 terminals,
                 key=lambda c: (_safe_int(c.get("seq"), 0), _safe_float(c.get("updated_unix"), 0.0)),
@@ -306,19 +426,17 @@ def select_authoritative_job_record(
             return {
                 "record": quarantined,
                 "conflict": True,
+                "corrupt": corrupt_count > 0,
                 "conflict_records": terminals,
                 "diagnostics": diagnostics,
                 "warnings": warnings,
                 "selection_reason": "conflicting_terminals_quarantined",
             }
 
-        # Check if same terminal status came from conflicting boots with conflicting outcomes/errors.
         distinct_sigs = {_terminal_signature(c) for c in terminals}
         if len(distinct_sigs) > 1:
-            # If one has strictly higher seq on the SAME boot, allow it; otherwise check if boots conflict.
             boots = {str(c.get("worker_boot_id") or "").strip() for c in terminals if c.get("worker_boot_id")}
             if len(boots) > 1:
-                # Two different boots claiming terminal for the same attempt: quarantine if outcomes differ.
                 f_codes = {str(c.get("failure_code") or "") for c in terminals}
                 if len(f_codes) > 1 or any(bool(c.get("interrupted")) for c in terminals) != all(bool(c.get("interrupted")) for c in terminals):
                     warnings.append(
@@ -342,6 +460,7 @@ def select_authoritative_job_record(
                     return {
                         "record": quarantined,
                         "conflict": True,
+                        "corrupt": corrupt_count > 0,
                         "conflict_records": terminals,
                         "diagnostics": diagnostics,
                         "warnings": warnings,
@@ -362,13 +481,13 @@ def select_authoritative_job_record(
         return {
             "record": best_terminal,
             "conflict": False,
+            "corrupt": corrupt_count > 0,
             "conflict_records": [],
             "diagnostics": diagnostics,
             "warnings": warnings,
             "selection_reason": "verifiable_terminal",
         }
 
-    # All candidates are non-terminal: prefer explicit seq, then cancelling over running over queued, then updated_unix.
     status_rank = {"queued": 1, "running": 2, "cancelling": 3}
     best_active = max(
         top_attempt,
@@ -382,6 +501,7 @@ def select_authoritative_job_record(
     return {
         "record": best_active,
         "conflict": False,
+        "corrupt": corrupt_count > 0,
         "conflict_records": [],
         "diagnostics": diagnostics,
         "warnings": warnings,
@@ -394,11 +514,7 @@ def training_progress_matches_task(
     train_data: dict[str, Any] | None,
     monster_id: str | None = None,
 ) -> tuple[bool, str | None]:
-    """Validates whether `training_progress.json` belongs to the active task & stage.
-
-    Prevents stale 100% completed training telemetry from hijacking exam, re-exam,
-    rigging, animation, failed, cancelled, or another character's task progress.
-    """
+    """Validates whether `training_progress.json` belongs to the active task & stage."""
     if not train_data:
         return False, None
 
@@ -446,10 +562,10 @@ def training_progress_matches_task(
 
 
 class GpuTelemetrySampler:
-    """Single-instance timestamped GPU telemetry sampler (Q10).
+    """Single-instance timestamped GPU telemetry sampler with non-blocking background refresh (Q10 / P1 #3).
 
-    Avoids firing blocking `nvidia-smi` subprocesses on control/cancel/training hot paths.
-    Marks expired samples as stale/unknown instead of pretending they are live.
+    Queries read the cache immediately and trigger at most one in-flight background `nvidia-smi`
+    probe when expired, preventing 1.5s blocking stalls or duplicate concurrent probes.
     """
 
     def __init__(
@@ -465,6 +581,7 @@ class GpuTelemetrySampler:
         self._lock = threading.Lock()
         self._last_sample: dict[str, Any] | None = None
         self._last_sampled_unix: float = 0.0
+        self._inflight: bool = False
         self.probe_count: int = 0
 
     def _probe_live(self, *, allow_subprocess: bool = True) -> dict[str, Any]:
@@ -519,6 +636,26 @@ class GpuTelemetrySampler:
             "telemetry_status": "ok" if ok else "unknown",
         }
 
+    def _trigger_background_probe(self) -> None:
+        with self._lock:
+            if self._inflight:
+                return
+            self._inflight = True
+
+        def _bg() -> None:
+            try:
+                fresh = self._probe_live(allow_subprocess=True)
+                now = time.time()
+                with self._lock:
+                    self.probe_count += 1
+                    self._last_sample = dict(fresh)
+                    self._last_sampled_unix = now
+            finally:
+                with self._lock:
+                    self._inflight = False
+
+        threading.Thread(target=_bg, daemon=True, name="monster-gpu-telemetry").start()
+
     def snapshot(
         self,
         *,
@@ -531,28 +668,49 @@ class GpuTelemetrySampler:
             cached = dict(self._last_sample) if self._last_sample is not None else None
             cached_ts = self._last_sampled_unix
 
-        if cached is not None and not force and (now - cached_ts) < self.min_interval_sec:
+        if cached is not None and not force:
             age = round(max(0.0, now - cached_ts), 2)
             is_stale = age > self.stale_threshold_sec
+            if allow_subprocess and (now - cached_ts) >= self.min_interval_sec:
+                self._trigger_background_probe()
             return self._decorate(cached, sampled_unix=cached_ts, age_sec=age, is_stale=is_stale)
 
-        if not allow_subprocess:
+        if force and allow_subprocess:
+            # Single-flight blocking refresh only when explicitly forced.
+            with self._lock:
+                already_running = self._inflight
+                if not already_running:
+                    self._inflight = True
+            if not already_running:
+                try:
+                    fresh = self._probe_live(allow_subprocess=True)
+                    with self._lock:
+                        self.probe_count += 1
+                        self._last_sample = dict(fresh)
+                        self._last_sampled_unix = now
+                    return self._decorate(fresh, sampled_unix=now, age_sec=0.0, is_stale=False)
+                finally:
+                    with self._lock:
+                        self._inflight = False
             if cached is not None:
                 age = round(max(0.0, now - cached_ts), 2)
-                is_stale = age > self.stale_threshold_sec
-                return self._decorate(cached, sampled_unix=cached_ts, age_sec=age, is_stale=is_stale)
-            fresh = self._probe_live(allow_subprocess=False)
-            with self._lock:
-                self._last_sample = dict(fresh)
-                self._last_sampled_unix = now
-            return self._decorate(fresh, sampled_unix=now, age_sec=0.0, is_stale=False)
+                return self._decorate(cached, sampled_unix=cached_ts, age_sec=age, is_stale=age > self.stale_threshold_sec)
 
-        fresh = self._probe_live(allow_subprocess=True)
+        # First-ever sample or allow_subprocess=False: return lightweight non-blocking sample & schedule background refresh.
+        light = self._probe_live(allow_subprocess=False)
         with self._lock:
-            self.probe_count += 1
-            self._last_sample = dict(fresh)
-            self._last_sampled_unix = now
-        return self._decorate(fresh, sampled_unix=now, age_sec=0.0, is_stale=False)
+            if self._last_sample is None:
+                self._last_sample = dict(light)
+                self._last_sampled_unix = now
+                out_sample = dict(light)
+                out_ts = now
+            else:
+                out_sample = dict(self._last_sample)
+                out_ts = self._last_sampled_unix
+        if allow_subprocess:
+            self._trigger_background_probe()
+        age = round(max(0.0, now - out_ts), 2)
+        return self._decorate(out_sample, sampled_unix=out_ts, age_sec=age, is_stale=age > self.stale_threshold_sec)
 
     def seed(self, sample: dict[str, Any], sampled_unix: float | None = None) -> None:
         ts = time.time() if sampled_unix is None else float(sampled_unix)
@@ -564,6 +722,7 @@ class GpuTelemetrySampler:
         with self._lock:
             self._last_sample = None
             self._last_sampled_unix = 0.0
+            self._inflight = False
             self.probe_count = 0
 
     @staticmethod
@@ -591,6 +750,23 @@ def sample_gpu_telemetry(*, allow_subprocess: bool = True, force: bool = False) 
     return _GPU_SAMPLER.snapshot(allow_subprocess=allow_subprocess, force=force)
 
 
+def interpret_external_verifier_result(raw: Any) -> bool:
+    """Strictly validates external shutdown verifier results (Observation #1).
+
+    ONLY accepts strict `True` or an explicit dict proving `verified_terminated is True`
+    (and `termination_state` absent or `"verified"`). Never treats non-empty dicts like
+    `{"verified_terminated": False}` as truthy!
+    """
+    if raw is True:
+        return True
+    if isinstance(raw, dict):
+        if raw.get("verified_terminated") is True:
+            tstate = raw.get("termination_state")
+            if tstate is None or str(tstate).strip().lower() == "verified":
+                return True
+    return False
+
+
 def _derive_review_status(
     job_type: str,
     stage: str,
@@ -613,19 +789,104 @@ def _derive_review_status(
 def _select_newest_progress(
     candidates: Iterable[dict[str, Any] | None],
     predicate: Any | None = None,
+    *,
+    live_boot_id: str = "",
 ) -> dict[str, Any]:
-    best: dict[str, Any] = {}
-    best_key: tuple[int, float] = (-1, -1.0)
+    """Selects newest progress record WITHOUT comparing local `seq` across different jobs (P0 #10).
+
+    1. Groups candidates by `(job_id, attempt)` (or anonymous key when legacy lacks `job_id`).
+    2. Within the SAME `(job_id, attempt)`, compares `(terminal_rank, seq, updated_unix)` so
+       higher seq / terminal wins for the same job.
+    3. Across DIFFERENT jobs, selects by `(updated_unix, active_on_live_boot)` — never letting an
+       old cancelled job with seq=11 at t=10 beat a newer running job with no seq at t=20!
+    """
+    per_group: dict[tuple[str, int], dict[str, Any]] = {}
     for item in candidates:
         if not isinstance(item, dict) or not item:
             continue
         if predicate is not None and not predicate(item):
             continue
-        key = (_safe_int(item.get("seq"), 0), _safe_float(item.get("updated_unix"), 0.0))
-        if key >= best_key:
-            best = dict(item)
-            best_key = key
-    return best
+        jid = str(item.get("job_id") or "").strip()
+        att = max(1, _safe_int(item.get("attempt"), 1))
+        if jid:
+            group_key = (f"job:{jid}", att)
+        else:
+            mid = str(item.get("monster_id") or "").strip()
+            stage = str(item.get("stage") or "").strip()
+            group_key = (f"legacy:{mid}:{stage}", 1)
+
+        cand_term = 1 if str(item.get("status") or "").strip() in TERMINAL_STATUSES else 0
+        cand_seq = _safe_int(item.get("seq"), 0)
+        cand_ts = _safe_float(item.get("updated_unix"), 0.0)
+        existing = per_group.get(group_key)
+        if existing is None:
+            per_group[group_key] = dict(item)
+        else:
+            ex_term = 1 if str(existing.get("status") or "").strip() in TERMINAL_STATUSES else 0
+            ex_seq = _safe_int(existing.get("seq"), 0)
+            ex_ts = _safe_float(existing.get("updated_unix"), 0.0)
+            if (cand_term, cand_seq, cand_ts) >= (ex_term, ex_seq, ex_ts):
+                per_group[group_key] = dict(item)
+
+    if not per_group:
+        return {}
+
+    def _cross_job_key(rec: dict[str, Any]) -> tuple[float, int, int]:
+        ts = _safe_float(rec.get("updated_unix"), 0.0)
+        is_live_active = (
+            1
+            if (
+                live_boot_id
+                and str(rec.get("worker_boot_id") or "").strip() == live_boot_id
+                and str(rec.get("status") or "").strip() in ACTIVE_STATUSES
+            )
+            else 0
+        )
+        att = max(1, _safe_int(rec.get("attempt"), 1))
+        return (ts, is_live_active, att)
+
+    return max(per_group.values(), key=_cross_job_key)
+
+
+def _merge_authoritative_job_into_task(
+    task_data: dict[str, Any],
+    authoritative_job: dict[str, Any],
+    *,
+    conflict_detected: bool,
+    diags: list[str],
+) -> dict[str, Any]:
+    """Reconciles a progress snapshot against its authoritative job record (validating monster/boot/stage)."""
+    if conflict_detected:
+        return dict(authoritative_job)
+
+    auth_mid = str(authoritative_job.get("monster_id") or "").strip()
+    td_mid = str(task_data.get("monster_id") or "").strip()
+    if auth_mid and td_mid and auth_mid != td_mid:
+        diags.append(f"progress_monster_mismatch_ignored:progress={td_mid}:job={auth_mid}")
+        return dict(authoritative_job)
+
+    auth_status = str(authoritative_job.get("status") or "").strip()
+    td_status = str(task_data.get("status") or "").strip()
+    if auth_status in TERMINAL_STATUSES:
+        # Authoritative job terminal status ALWAYS wins over lagging running/cancelling progress!
+        if td_status in ACTIVE_STATUSES:
+            diags.append(f"authoritative_job_terminal_precedence:{auth_status}")
+        return {**task_data, **authoritative_job}
+
+    if auth_status in ACTIVE_STATUSES:
+        merged = {**authoritative_job, **task_data}
+        # Never let non-authoritative progress file promote an active job to completed.
+        if td_status in TERMINAL_STATUSES:
+            merged["status"] = auth_status
+            diags.append("job_record_owns_terminal_status")
+        if auth_status == "cancelling" and merged.get("status") == "running":
+            merged["status"] = "cancelling"
+        # Preserve authoritative boot_id if progress omitted it.
+        if authoritative_job.get("worker_boot_id") and not merged.get("worker_boot_id"):
+            merged["worker_boot_id"] = authoritative_job["worker_boot_id"]
+        return merged
+
+    return {**authoritative_job, **task_data}
 
 
 def resolve_progress_snapshot(
@@ -646,16 +907,7 @@ def resolve_progress_snapshot(
     stale_threshold_sec: float = 180.0,
     allow_legacy_job_precedence: bool = False,
 ) -> dict[str, Any]:
-    """Unified, side-effect-free progress resolver shared by Worker, Notebook, and CLI (Q5).
-
-    Guarantees:
-      - Exact intersection when both `monster_id` and `job_id` are provided: mismatches return
-        `status="scope_mismatch"` without silently switching character.
-      - Authoritative job record owns terminal status; trainer telemetry (`stage3_dinov2_done` /
-        `training_completed`) can NEVER prematurely mark a running job `completed`.
-      - Explicitly separates `stage_pct`, `job_status`, and `review_status` while preserving
-        backwards-compatible `overall_pct` and `status` fields.
-    """
+    """Unified, side-effect-free progress resolver shared by Worker, Notebook, and CLI (Q5)."""
     now = time.time() if now_unix is None else float(now_unix)
     refreshed_at = now_taipei_str()
     requested_mid = str(monster_id or "").strip() or None
@@ -665,6 +917,7 @@ def resolve_progress_snapshot(
     winfo = dict(worker_info or {})
     gpu = dict(gpu_telemetry) if isinstance(gpu_telemetry, dict) else {"gpu": "unknown", "display": "CPU 模式"}
     drive_base = Path(drive_root) if drive_root else Path("/content/drive/MyDrive/MonsterStudio")
+    all_job_candidates = list(job_candidates)
 
     legacy_source = False
     if winfo.get("registry_found") and not winfo.get("worker_capabilities"):
@@ -685,7 +938,7 @@ def resolve_progress_snapshot(
     conflict_detected = False
 
     if requested_jid:
-        sel = select_authoritative_job_record(job_candidates, job_id=requested_jid)
+        sel = select_authoritative_job_record(all_job_candidates, job_id=requested_jid)
         diags.extend(sel["diagnostics"])
         warns.extend(sel["warnings"])
         authoritative_job = sel["record"]
@@ -813,19 +1066,17 @@ def resolve_progress_snapshot(
         active_id = job_mid or requested_mid
         task_data = dict(authoritative_job)
 
-        # Merge fresher scoped progress ONLY for non-terminal, non-conflict authoritative jobs,
-        # and NEVER allow trainer stage completion to overwrite authoritative job status!
         if not conflict_detected and task_data.get("status") not in TERMINAL_STATUSES:
             all_prog = [*scoped_progress_candidates, *global_progress_candidates]
             scoped_prog = _select_newest_progress(
                 all_prog,
                 predicate=lambda d: str(d.get("job_id") or "").strip() == requested_jid,
+                live_boot_id=live_boot_id,
             )
             if scoped_prog and _safe_float(scoped_prog.get("updated_unix"), 0.0) >= _safe_float(task_data.get("updated_unix"), 0.0):
                 merged_prog = dict(scoped_prog)
                 prog_stage = str(merged_prog.get("stage") or "").strip()
                 prog_status = str(merged_prog.get("status") or "").strip()
-                # Guard: trainer writing stage3_dinov2_done / status=completed MUST NOT mark job completed!
                 if prog_status == "completed" and (
                     prog_stage == "stage3_dinov2_done"
                     or bool(merged_prog.get("training_completed"))
@@ -833,56 +1084,55 @@ def resolve_progress_snapshot(
                 ):
                     merged_prog["status"] = task_data.get("status") or "running"
                     diags.append("blocked_trainer_premature_job_completed")
-                # Guard: authoritative job owns terminal/cancelling precedence.
-                if task_data.get("status") == "cancelling" and merged_prog.get("status") == "running":
-                    merged_prog["status"] = "cancelling"
-                # Never let non-authoritative progress file promote running job to terminal completed.
-                if merged_prog.get("status") in TERMINAL_STATUSES and task_data.get("status") in ACTIVE_STATUSES:
-                    merged_prog["status"] = task_data["status"]
-                    diags.append("job_record_owns_terminal_status")
-                task_data = {**task_data, **merged_prog}
+                task_data = _merge_authoritative_job_into_task(
+                    merged_prog,
+                    authoritative_job,
+                    conflict_detected=False,
+                    diags=diags,
+                )
     elif requested_mid:
-        per_monster_task = _select_newest_progress(
-            scoped_progress_candidates,
-            predicate=lambda d: not d.get("monster_id") or str(d.get("monster_id")).strip() == requested_mid,
-        )
-        matching_global = _select_newest_progress(
-            global_progress_candidates,
-            predicate=lambda d: str(d.get("monster_id") or "").strip() == requested_mid,
-        )
-        if per_monster_task and matching_global:
-            task_data = (
-                matching_global
-                if (_safe_int(matching_global.get("seq"), 0), _safe_float(matching_global.get("updated_unix"), 0.0))
-                >= (_safe_int(per_monster_task.get("seq"), 0), _safe_float(per_monster_task.get("updated_unix"), 0.0))
-                else per_monster_task
-            )
-        else:
-            task_data = matching_global or per_monster_task
-        # If the selected progress belongs to a known job_id and we also have job_candidates, verify job status!
+        combined_mid = [
+            *(c for c in scoped_progress_candidates if isinstance(c, dict) and (not c.get("monster_id") or str(c.get("monster_id")).strip() == requested_mid)),
+            *(c for c in global_progress_candidates if isinstance(c, dict) and str(c.get("monster_id") or "").strip() == requested_mid),
+        ]
+        task_data = _select_newest_progress(combined_mid, live_boot_id=live_boot_id)
         inferred_jid = str(task_data.get("job_id") or "").strip()
         if inferred_jid:
-            sel = select_authoritative_job_record(job_candidates, job_id=inferred_jid)
+            sel = select_authoritative_job_record(all_job_candidates, job_id=inferred_jid)
             if sel["record"] is not None:
                 authoritative_job = sel["record"]
                 conflict_detected = bool(sel["conflict"])
                 diags.extend(sel["diagnostics"])
                 warns.extend(sel["warnings"])
-                if conflict_detected:
-                    task_data = dict(authoritative_job)
-                elif authoritative_job.get("status") in TERMINAL_STATUSES:
-                    task_data = {**task_data, **authoritative_job}
-                elif authoritative_job.get("status") in ACTIVE_STATUSES and task_data.get("status") == "completed":
-                    task_data["status"] = authoritative_job["status"]
-                    diags.append("job_record_owns_terminal_status")
+                task_data = _merge_authoritative_job_into_task(
+                    task_data,
+                    authoritative_job,
+                    conflict_detected=conflict_detected,
+                    diags=diags,
+                )
     else:
-        task_data = _select_newest_progress(global_progress_candidates)
+        task_data = _select_newest_progress(global_progress_candidates, live_boot_id=live_boot_id)
         if not task_data:
-            task_data = _select_newest_progress(scoped_progress_candidates)
+            task_data = _select_newest_progress(scoped_progress_candidates, live_boot_id=live_boot_id)
         active_id = str(task_data.get("monster_id") or "").strip() or None
+        # P0 #10: Global query MUST also reconcile against authoritative job record if present!
+        inferred_jid = str(task_data.get("job_id") or "").strip()
+        if inferred_jid:
+            sel = select_authoritative_job_record(all_job_candidates, job_id=inferred_jid)
+            if sel["record"] is not None:
+                authoritative_job = sel["record"]
+                conflict_detected = bool(sel["conflict"])
+                diags.extend(sel["diagnostics"])
+                warns.extend(sel["warnings"])
+                task_data = _merge_authoritative_job_into_task(
+                    task_data,
+                    authoritative_job,
+                    conflict_detected=conflict_detected,
+                    diags=diags,
+                )
+                if authoritative_job.get("monster_id"):
+                    active_id = str(authoritative_job["monster_id"]).strip() or active_id
 
-    # Guard standalone task_progress where legacy trainer wrote stage3_dinov2_done + status=completed
-    # for a multi-stage train_monster_probe job.
     if task_data and not conflict_detected:
         td_stage = str(task_data.get("stage") or "").strip()
         td_status = str(task_data.get("status") or "").strip()
@@ -894,7 +1144,6 @@ def resolve_progress_snapshot(
             task_data = {**task_data, "status": "running"}
             diags.append("blocked_trainer_premature_job_completed")
 
-    # Reconcile stale active progress if from an older Worker boot (read-only view).
     if task_data and not conflict_detected and task_data.get("status") in ACTIVE_STATUSES:
         rec_boot_id = str(task_data.get("worker_boot_id") or "").strip()
         if live_boot_id and rec_boot_id and rec_boot_id != live_boot_id:
@@ -913,6 +1162,7 @@ def resolve_progress_snapshot(
     train_data = _select_newest_progress(
         train_progress_candidates,
         predicate=lambda d: not active_id or not d.get("monster_id") or str(d.get("monster_id")).strip() == active_id,
+        live_boot_id=live_boot_id,
     )
     use_train, match_reason = training_progress_matches_task(task_data or None, train_data or None, active_id)
     if match_reason and not use_train:
@@ -981,7 +1231,6 @@ def resolve_progress_snapshot(
     elif use_train and train_data:
         stage = str(train_data.get("stage") or "training")
         job_type = str(train_data.get("job_type") or "train_monster_probe")
-        # Legacy training-only fallback NEVER promotes multi-stage training_completed to job completed.
         status = "running"
         stage_display = str(train_data.get("stage_display") or stage_display_for(stage))
         detail = str(train_data.get("detail") or "")

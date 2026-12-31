@@ -378,16 +378,129 @@ class MonsterClient:
         norm_jid = str(job_id or "").strip()
         boot_key = str(self._last_heartbeat.get("worker_boot_id") or "legacy_no_boot")
         known_missing = self._missing_endpoints_by_boot.get(boot_key, set())
+        tp = _load_shared_task_progress()
+
+        def _harden_remote_progress_response(resp: Any) -> Any:
+            if not isinstance(resp, dict):
+                return resp
+            out = dict(resp)
+            warns = list(out.get("capability_warnings") or [])
+            resp_mid = str(out.get("monster_id") or "").strip()
+            resp_jid = str(out.get("job_id") or norm_jid or "").strip()
+
+            # P0 #9: ALWAYS re-check requested scope intersection even on older Workers with /get_progress!
+            if norm_mid and norm_jid and resp_mid and resp_mid != norm_mid and out.get("status") != "scope_mismatch":
+                msg = (
+                    f"作用域错配 (scope_mismatch)：客户端请求 monster_id={norm_mid!r} + job_id={norm_jid!r}，"
+                    f"远端返回归属角色 {resp_mid!r}；客户端已拦截并拒绝静默切换角色。"
+                )
+                warns.append(msg)
+                return {
+                    **out,
+                    "monster_id": norm_mid,
+                    "actual_monster_id": resp_mid,
+                    "job_id": norm_jid,
+                    "status": "scope_mismatch",
+                    "job_status": "scope_mismatch",
+                    "stage": "scope_mismatch",
+                    "stage_display": tp.stage_display_for("scope_mismatch"),
+                    "review_status": "not_required",
+                    "state_classification": "scope_mismatch",
+                    "failure_code": "scope_mismatch",
+                    "error": msg,
+                    "detail": msg,
+                    "warnings": [*list(out.get("warnings") or []), msg],
+                    "capability_warnings": warns,
+                }
+
+            # When remote Worker lacks strict_scope_intersection, apply shared rules for training stage & review_status!
+            if not self.has_capability("strict_scope_intersection"):
+                auth_job: dict[str, Any] | None = None
+                if resp_jid:
+                    try:
+                        polled = self.poll_job(resp_jid)
+                        if isinstance(polled, dict) and polled.get("job_id") == resp_jid and not polled.get("error"):
+                            auth_job = polled
+                    except Exception:
+                        auth_job = None
+
+                # Verify scope against authoritative job if retrieved.
+                if auth_job is not None:
+                    auth_mid = str(auth_job.get("monster_id") or "").strip()
+                    if norm_mid and auth_mid and auth_mid != norm_mid:
+                        msg = (
+                            f"作用域错配 (scope_mismatch)：客户端请求 monster_id={norm_mid!r} + job_id={resp_jid!r}，"
+                            f"权威作业记录归属角色 {auth_mid!r}；已拒绝静默切换角色。"
+                        )
+                        warns.append(msg)
+                        return {
+                            **out,
+                            "monster_id": norm_mid,
+                            "actual_monster_id": auth_mid,
+                            "job_id": resp_jid,
+                            "status": "scope_mismatch",
+                            "job_status": "scope_mismatch",
+                            "stage": "scope_mismatch",
+                            "stage_display": tp.stage_display_for("scope_mismatch"),
+                            "review_status": "not_required",
+                            "state_classification": "scope_mismatch",
+                            "failure_code": "scope_mismatch",
+                            "error": msg,
+                            "detail": msg,
+                            "warnings": [*list(out.get("warnings") or []), msg],
+                            "capability_warnings": warns,
+                        }
+
+                # Never allow legacy Worker's stage3_dinov2_done / training_completed to prematurely claim job completed!
+                stage = str(out.get("stage") or "").strip()
+                status = str(out.get("status") or "").strip()
+                jtype = str(out.get("job_type") or (auth_job or {}).get("job_type") or "").strip()
+                if auth_job is not None:
+                    auth_st = str(auth_job.get("status") or "").strip()
+                    if auth_st in tp.TERMINAL_STATUSES:
+                        out["status"] = auth_st
+                        out["job_status"] = auth_st
+                    elif auth_st in tp.ACTIVE_STATUSES and status in tp.TERMINAL_STATUSES:
+                        out["status"] = auth_st
+                        out["job_status"] = auth_st
+                        warns.append(
+                            f"旧版 Worker 进度端点提前上报 {status!r}，但权威作业仍为 {auth_st!r}，已按权威作业修正。"
+                        )
+                elif stage == "stage3_dinov2_done" and status == "completed" and (
+                    jtype == "train_monster_probe" or not jtype
+                ):
+                    out["status"] = "running"
+                    out["job_status"] = "running"
+                    warns.append(
+                        "旧版 Worker 在训练完成阶段 (stage3_dinov2_done) 提前上报 completed 且无法从权威作业核实，已按运行中处理并告警。"
+                    )
+
+                out["job_status"] = str(out.get("status") or "idle")
+                out["stage_pct"] = float(out.get("stage_pct") if out.get("stage_pct") is not None else out.get("overall_pct") or 0.0)
+                out["review_status"] = tp._derive_review_status(
+                    jtype,
+                    stage,
+                    out["job_status"],
+                    None,  # Never trust unverified legacy review_status="approved"
+                )
+                warns.append(
+                    "远端 Worker 缺少 strict_scope_intersection 能力声明，客户端已按共享规则复核作用域与阶段语义。"
+                )
+                out["legacy_source"] = True
+                out["capability_warnings"] = list(dict.fromkeys(warns))
+                out["warnings"] = list(dict.fromkeys([*list(out.get("warnings") or []), *warns]))
+            return out
 
         if self.has_capability("job_progress_query"):
             raw = self._client.predict(norm_mid, norm_jid, api_name="/get_progress")
-            return json.loads(raw) if isinstance(raw, str) else raw
+            parsed = json.loads(raw) if isinstance(raw, str) else raw
+            return _harden_remote_progress_response(parsed)
 
         if "/get_progress" not in known_missing:
-            # Try endpoint once per boot in case a newer worker omitted capability metadata, then cache & fall back.
             try:
                 raw = self._client.predict(norm_mid, norm_jid, api_name="/get_progress")
-                return json.loads(raw) if isinstance(raw, str) else raw
+                parsed = json.loads(raw) if isinstance(raw, str) else raw
+                return _harden_remote_progress_response(parsed)
             except Exception as exc:
                 if not _is_missing_endpoint_error(exc, "/get_progress"):
                     raise
@@ -400,7 +513,6 @@ class MonsterClient:
         if not self.has_capability("reexam_progress"):
             warnings.append("旧版 Worker 缺少复考（reexam_only）实时进度上报与终态保留能力。")
 
-        tp = _load_shared_task_progress()
         resolved_snapshot = None
         local_snapshot = None
         if drive_root or work_root:
@@ -427,11 +539,18 @@ class MonsterClient:
                 if sel["record"]:
                     probe_mid = str(sel["record"].get("monster_id") or "").strip()
 
+            global_cands = _read_existing(
+                [p / "runtime" / "current_task_progress.json" for p in (wrk, drv) if p is not None]
+            )
+            if not probe_mid and global_cands:
+                newest_g = tp._select_newest_progress(global_cands, live_boot_id=str(hb.get("worker_boot_id") or ""))
+                probe_mid = str(newest_g.get("monster_id") or "").strip()
+
             scoped_cands: list[dict[str, Any]] = []
             train_cands: list[dict[str, Any]] = []
             if probe_mid:
-                sp = []
-                tp_paths = []
+                sp: list[Path] = []
+                tp_paths: list[Path] = []
                 if wrk is not None:
                     sp.append(wrk / "work" / probe_mid / "task_progress.json")
                     tp_paths.append(wrk / "work" / probe_mid / "training_progress.json")
@@ -441,9 +560,19 @@ class MonsterClient:
                 scoped_cands = _read_existing(sp)
                 train_cands = _read_existing(tp_paths)
 
-            global_cands = _read_existing(
-                [p / "runtime" / "current_task_progress.json" for p in (wrk, drv) if p is not None]
-            )
+            # P0 #9 & #10: Also load authoritative job records referenced by per-monster or global progress!
+            if not norm_jid:
+                ref_jids = {
+                    str(c.get("job_id") or "").strip()
+                    for c in (*scoped_cands, *global_cands)
+                    if c.get("job_id") and (not probe_mid or str(c.get("monster_id") or "").strip() == probe_mid)
+                }
+                for rjid in ref_jids:
+                    safe_rjid = Path(rjid).name
+                    job_cands.extend(
+                        _read_existing([p / "runtime" / "jobs" / f"{safe_rjid}.json" for p in (wrk, drv) if p is not None])
+                    )
+
             worker_info = {
                 "worker_state": hb.get("status") or "READY",
                 "worker_busy": hb.get("status") == "BUSY",
@@ -482,7 +611,51 @@ class MonsterClient:
         }
 
 
-def main():
+def _evaluate_direct_shutdown_dry_run(
+    *,
+    reason: str,
+    session_id: str | None = None,
+    drive_root: str | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Strictly read-only dry-run check for direct CLI `shutdown --dry-run` (P0 #1: zero RPCs, zero dirs, zero ledger writes)."""
+    blockers: list[str] = []
+    lease_paths = [REPO_ROOT / "var" / "monster" / "active_sessions.json"]
+    if drive_root:
+        lease_paths.append(Path(drive_root).expanduser().resolve() / "runtime" / "active_sessions.json")
+    now = time.time()
+    ttl_default = float(os.environ.get("MONSTER_LEASE_TTL_SEC", "14400"))
+    for lp in lease_paths:
+        if lp.is_file():
+            try:
+                ldata = json.loads(lp.read_text(encoding="utf-8"))
+                for sid_k, sinfo in (ldata.get("sessions") or {}).items():
+                    if not isinstance(sinfo, dict) or sid_k == session_id:
+                        continue
+                    ttl = float(sinfo.get("ttl_sec", ttl_default) or ttl_default)
+                    upd = float(sinfo.get("updated_unix", 0.0) or 0.0)
+                    if ttl > 0 and upd > 0 and (now - upd) > ttl:
+                        continue
+                    if str(sinfo.get("status") or "").upper() in ("ACTIVE", "QUEUED", "SHUTDOWN_UNVERIFIED"):
+                        blockers.append(
+                            f"发现其他活跃或未确认会话租约 {sid_k} (monster={sinfo.get('monster_id')})，干跑评估拦截关机。"
+                        )
+            except Exception:
+                pass
+    return {
+        "allowed": (len(blockers) == 0) or bool(force),
+        "executed": False,
+        "dry_run": True,
+        "force_requested": bool(force),
+        "release_reason": reason,
+        "termination_state": "dry_run",
+        "verified_terminated": False,
+        "lease_retained": True,
+        "blockers": blockers,
+    }
+
+
+def main(argv: list[str] | None = None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--registry", default=None, help="Optional endpoint_registry.json path (auto-discovered by default)")
     parser.add_argument("--output", default=str(REPO_ROOT / "var/monster/downloads"))
@@ -525,7 +698,7 @@ def main():
     poll.add_argument("job_id")
     cancel = sub.add_parser("cancel", help="Cancel a queued or running async job")
     cancel.add_argument("job_id")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.operation == "connect":
         result = save_registry(
             args.payload,
@@ -533,7 +706,67 @@ def main():
             output_dir=args.output,
         )
         print(json.dumps(result, ensure_ascii=False, indent=2))
-        return
+        return 0
+
+    # P0 #1: Dispatch `shutdown` BEFORE constructing MonsterClient so `--dry-run` and invalid
+    # SOP reasons NEVER create download/scratch directories, handshake, write ledger, or call /shutdown!
+    if args.operation == "shutdown":
+        valid_sop_reasons = ("stage1_candidates_fetched", "final_batch_approved")
+        if args.monster_id:
+            norm_mid = monster_id(args.monster_id)
+            if args.reason not in valid_sop_reasons:
+                err_payload = {
+                    "allowed": False,
+                    "executed": False,
+                    "dry_run": bool(args.dry_run),
+                    "error": "invalid_release_reason",
+                    "monster_id": norm_mid,
+                    "release_reason": args.reason,
+                    "termination_state": "dry_run" if args.dry_run else "rejected",
+                    "verified_terminated": False,
+                    "blockers": [
+                        f"带 --monster-id={norm_mid} 时，--reason 必须为 {valid_sop_reasons} 之一，"
+                        f"收到无效原因 {args.reason!r}；已拒绝执行关机。"
+                    ],
+                }
+                print(json.dumps(err_payload, ensure_ascii=False, indent=2))
+                raise SystemExit(2)
+            sop_dir = str(ROOT / "skills/monster-workflow/scripts")
+            if sop_dir not in sys.path:
+                sys.path.insert(0, sop_dir)
+            import sop_colab_guard
+            result = sop_colab_guard.execute_safe_shutdown(
+                norm_mid,
+                args.reason,
+                session_id=args.session_id,
+                project_root=args.project_root,
+                drive_root=args.drive_root,
+                registry_path=args.registry,
+                dry_run=bool(args.dry_run),
+            )
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0 if result.get("allowed") else 2
+
+        if args.dry_run:
+            result = _evaluate_direct_shutdown_dry_run(
+                reason=args.reason,
+                session_id=args.session_id,
+                drive_root=args.drive_root,
+                force=bool(args.force),
+            )
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0 if result.get("allowed") else 2
+
+        client = MonsterClient.from_registry(args.registry, args.output)
+        result = client.shutdown(
+            reason=args.reason,
+            session_id=args.session_id,
+            drive_root=args.drive_root,
+            force=bool(args.force),
+        )
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if (isinstance(result, dict) and result.get("allowed", True)) else 2
+
     client = MonsterClient.from_registry(args.registry, args.output)
     if args.operation == "status":
         result = client.heartbeat()
@@ -565,28 +798,9 @@ def main():
     elif args.operation == "cancel":
         result = client.cancel_job(args.job_id)
     else:
-        if args.monster_id and args.reason in ("stage1_candidates_fetched", "final_batch_approved"):
-            sop_dir = str(ROOT / "skills/monster-workflow/scripts")
-            if sop_dir not in sys.path:
-                sys.path.insert(0, sop_dir)
-            import sop_colab_guard
-            result = sop_colab_guard.execute_safe_shutdown(
-                args.monster_id,
-                args.reason,
-                session_id=args.session_id,
-                project_root=args.project_root,
-                drive_root=args.drive_root,
-                registry_path=args.registry,
-                dry_run=args.dry_run,
-            )
-        else:
-            result = client.shutdown(
-                reason=args.reason,
-                session_id=args.session_id,
-                drive_root=args.drive_root,
-                force=args.force,
-            )
+        raise ValueError(f"Unsupported operation: {args.operation!r}")
     print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
 
 
 if __name__ == "__main__":

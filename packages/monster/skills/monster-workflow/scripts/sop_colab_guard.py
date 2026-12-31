@@ -266,8 +266,8 @@ def evaluate_safe_shutdown(
     if other_procs:
         blockers.append(f"本机后台进程安全检查拦截：发现并发 Monster 任务进程 -> {'; '.join(other_procs)}")
 
-    # 4. Check stage-specific SOP preconditions
-    dirs = resolve_scratch_dirs(proj, monster_id)
+    # 4. Check stage-specific SOP preconditions (dry_run MUST NOT create scratch dirs!)
+    dirs = resolve_scratch_dirs(proj, monster_id, create=not dry_run)
     work_dir = dirs["work_dir"]
     ledger = load_ledger(monster_id, project_root=proj, drive_root=drv)
 
@@ -574,10 +574,13 @@ def execute_safe_shutdown(
     if external_verifier is not None:
         try:
             ext_result = external_verifier(shutdown_resp)
-            if isinstance(ext_result, dict):
-                verified_terminated = bool(ext_result.get("verified_terminated") is True)
+            if ext_result is True:
+                verified_terminated = True
+            elif isinstance(ext_result, dict) and ext_result.get("verified_terminated") is True:
+                t_st = ext_result.get("termination_state")
+                verified_terminated = t_st is None or str(t_st).strip().lower() == "verified"
             else:
-                verified_terminated = bool(ext_result)
+                verified_terminated = False
         except Exception:
             verified_terminated = False
         termination_state = "verified" if verified_terminated else "unverified"

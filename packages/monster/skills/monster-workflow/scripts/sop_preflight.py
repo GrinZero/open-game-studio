@@ -70,12 +70,13 @@ MANAGED_MANIFESTS = (
 )
 
 
-def resolve_scratch_dirs(project_root: Path | str, monster_id: str) -> dict[str, Path]:
+def resolve_scratch_dirs(project_root: Path | str, monster_id: str, *, create: bool = True) -> dict[str, Path]:
     proj = Path(project_root).resolve()
     work_dir = proj / "scratch" / "work" / monster_id
     checks_dir = proj / "scratch" / "checks" / monster_id
-    work_dir.mkdir(parents=True, exist_ok=True)
-    checks_dir.mkdir(parents=True, exist_ok=True)
+    if create:
+        work_dir.mkdir(parents=True, exist_ok=True)
+        checks_dir.mkdir(parents=True, exist_ok=True)
     return {
         "project_root": proj,
         "work_dir": work_dir,
