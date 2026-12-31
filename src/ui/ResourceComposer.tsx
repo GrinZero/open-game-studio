@@ -168,14 +168,18 @@ export function ResourceMenu({
   onClose: () => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   useEffect(() => {
     ref.current?.querySelector<HTMLButtonElement>("button")?.focus();
+  }, []);
+  useEffect(() => {
     const outside = (e: PointerEvent) => {
-      if (!ref.current?.contains(e.target as Node)) onClose();
+      if (!ref.current?.contains(e.target as Node)) onCloseRef.current();
     };
     document.addEventListener("pointerdown", outside, true);
     return () => document.removeEventListener("pointerdown", outside, true);
-  }, [onClose]);
+  }, []);
   return createPortal(
     <div
       ref={ref}
