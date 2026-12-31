@@ -1890,10 +1890,13 @@ export function submitDagNodeOutput(
     });
     // P0 #3: Unconditionally verify claimedInputStamp on ANY lease carrying it,
     // even when caller omits expectedRevision (prevents binding old outputs to new upstream inputs!).
+    // Note: Do NOT reject on preNode.stale here — stale reflects an older superseded artifact from
+    // a model swap or Gate 1 request_changes; a fresh claim records the new claimedInputStamp and
+    // clears stale upon legitimate commit.
     const preClaimedStamp = preNode.lease?.claimedInputStamp;
     if (
       preClaimedStamp !== undefined &&
-      (preNode.inputStamp !== preClaimedStamp || preNode.stale)
+      preNode.inputStamp !== preClaimedStamp
     ) {
       throw new StudioError(
         409,
@@ -1984,10 +1987,11 @@ export function submitDagNodeOutput(
           action: "submit",
         });
         // P0 #3: Unconditionally verify claimedInputStamp inside write transaction regardless of expectedRevision!
+        // Distinguish superseded prior-artifact `stale` from post-claim input mutation (`inputStamp !== claimedStamp`).
         const claimedStamp = targetNode.lease?.claimedInputStamp;
         if (
           claimedStamp !== undefined &&
-          (targetNode.inputStamp !== claimedStamp || targetNode.stale)
+          targetNode.inputStamp !== claimedStamp
         ) {
           throw new StudioError(
             409,

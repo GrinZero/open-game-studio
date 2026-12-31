@@ -26,8 +26,10 @@ import {
 import {
   claimDagNode,
   createStandaloneCharacterRun,
+  decideDagGate,
   reportDagNodeProgress,
   submitDagNodeOutput,
+  updateMonsterConfig,
 } from "../src/server/character-workflow.js";
 import { projectChangeVersion } from "../src/server/codex-collaboration.js";
 import { uiRequest } from "../src/server/ui.js";
@@ -1027,6 +1029,334 @@ test("R1 P1-7: exportBundle 在 rename 后、INSERT INTO exports 抛错回滚时
     );
   } finally {
     core.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("R2 P1 双向对照：合法重做蒙皮（updateMonsterConfig 换模型 / 重交 intake / Gate 1 返修）新租约提交均成功清除 stale，中途换输入原租约仍 409 拒绝", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "studio-r2-p1-redo-"));
+  const core = new StudioCore(path.join(dir, "registry"));
+  try {
+    const project = core.projectManage({
+      action: "create",
+      name: "R2 合法重做对照",
+      root: path.join(dir, "project"),
+    });
+    const glbA = core.importFiles(project.id, [
+      { name: "m_a.glb", bytes: makeMinimalGlb("redo-A") },
+    ]);
+    const glbB = core.importFiles(project.id, [
+      { name: "m_b.glb", bytes: makeMinimalGlb("redo-B") },
+    ]);
+    const glbC = core.importFiles(project.id, [
+      { name: "m_c.glb", bytes: makeMinimalGlb("redo-C") },
+    ]);
+    const run0 = createStandaloneCharacterRun(core, {
+      projectId: project.id,
+      templateId: "monster_vnext",
+      characterName: "重做测试兽",
+      archetype: "biped",
+      sourceModelRevisionId: glbA.id,
+    });
+
+    const makeSkinEntries = (attemptId: string, tag: string): BatchImportEntry[] => {
+      const attemptDir = path.join(
+        project.root,
+        "scratch",
+        "work",
+        run0.id,
+        "vnext",
+        attemptId,
+      );
+      mkdirSync(attemptDir, { recursive: true });
+      const blendPath = path.join(attemptDir, "rig_vnext_geodesic.blend");
+      const npzPath = path.join(attemptDir, "vnext_rig_data.npz");
+      const repPath = path.join(attemptDir, "gate1_rig_report.json");
+      writeFileSync(blendPath, Buffer.concat([FAKE_BLEND, Buffer.from(tag)]));
+      writeFileSync(npzPath, Buffer.concat([FAKE_NPZ, Buffer.from(tag)]));
+      writeFileSync(repPath, JSON.stringify({ passed: true, tag }));
+      return [
+        { filePaths: [blendPath], fileNames: ["rig_vnext_geodesic.blend"], allowExternalCopy: true, name: `rig-${tag}`, runId: run0.id },
+        { filePaths: [npzPath], fileNames: ["vnext_rig_data.npz"], allowExternalCopy: true, name: `npz-${tag}`, runId: run0.id },
+        { filePaths: [repPath], fileNames: ["gate1_rig_report.json"], allowExternalCopy: true, name: `rep-${tag}`, runId: run0.id },
+      ];
+    };
+
+    // Initial A intake -> first skinning submit -> Gate 1 awaiting_review
+    const intakeClaimA = claimDagNode(core, {
+      projectId: project.id,
+      runId: run0.id,
+      nodeKey: "monster_intake",
+      agentId: "agent-intake",
+    });
+    const intakeLeaseA = intakeClaimA.dag!.find((n) => n.key === "monster_intake")!.lease!;
+    submitDagNodeOutput(core, {
+      projectId: project.id,
+      runId: run0.id,
+      nodeKey: "monster_intake",
+      agentId: "agent-intake",
+      attemptId: intakeLeaseA.attemptId,
+      leaseGeneration: intakeLeaseA.leaseGeneration,
+      revisionIds: [glbA.id],
+    });
+    const skinClaim1 = claimDagNode(core, {
+      projectId: project.id,
+      runId: run0.id,
+      nodeKey: "monster_rig_skinning",
+      agentId: "local-monster-runner",
+    });
+    const skinLease1 = skinClaim1.dag!.find((n) => n.key === "monster_rig_skinning")!.lease!;
+    const afterSkin1 = submitDagNodeOutput(
+      core,
+      {
+        projectId: project.id,
+        runId: run0.id,
+        nodeKey: "monster_rig_skinning",
+        agentId: "local-monster-runner",
+        attemptId: skinLease1.attemptId,
+        leaseGeneration: skinLease1.leaseGeneration,
+        expectedRevision: skinClaim1.revision,
+        revisionIds: [],
+      },
+      makeSkinEntries(skinLease1.attemptId!, "attempt-1"),
+    );
+    assert.equal(afterSkin1.dag!.find((n) => n.key === "monster_rig_gate")!.status, "awaiting_review");
+
+    // Path ①: updateMonsterConfig swaps GLB A -> GLB B (marks monster_rig_skinning stale=true)
+    const afterSwapB = updateMonsterConfig(core, {
+      projectId: project.id,
+      runId: run0.id,
+      sourceModelRevisionId: glbB.id,
+      expectedRevision: afterSkin1.revision,
+    });
+    assert.equal(afterSwapB.dag!.find((n) => n.key === "monster_rig_skinning")!.stale, true);
+
+    const skinClaim2 = claimDagNode(core, {
+      projectId: project.id,
+      runId: run0.id,
+      nodeKey: "monster_rig_skinning",
+      agentId: "local-monster-runner",
+      expectedRevision: afterSwapB.revision,
+    });
+    const skinNode2Claimed = skinClaim2.dag!.find((n) => n.key === "monster_rig_skinning")!;
+    const skinLease2 = skinNode2Claimed.lease!;
+    assert.equal(skinLease2.claimedInputStamp, skinNode2Claimed.inputStamp);
+
+    const afterSkin2 = submitDagNodeOutput(
+      core,
+      {
+        projectId: project.id,
+        runId: run0.id,
+        nodeKey: "monster_rig_skinning",
+        agentId: "local-monster-runner",
+        attemptId: skinLease2.attemptId,
+        leaseGeneration: skinLease2.leaseGeneration,
+        expectedRevision: skinClaim2.revision,
+        revisionIds: [],
+      },
+      makeSkinEntries(skinLease2.attemptId!, "attempt-2-B"),
+    );
+    const skinNode2Done = afterSkin2.dag!.find((n) => n.key === "monster_rig_skinning")!;
+    const gate1AfterB = afterSkin2.dag!.find((n) => n.key === "monster_rig_gate")!;
+    assert.equal(skinNode2Done.status, "succeeded");
+    assert.equal(skinNode2Done.stale, false);
+    assert.equal(skinNode2Done.completedInputStamp, skinNode2Claimed.inputStamp);
+    assert.equal(gate1AfterB.status, "awaiting_review");
+    assert.equal(gate1AfterB.stale, false);
+
+    // Path ②: Re-submit monster_intake with GLB C -> re-claim & submit skinning succeeds
+    const intakeClaimC = claimDagNode(core, {
+      projectId: project.id,
+      runId: run0.id,
+      nodeKey: "monster_intake",
+      agentId: "agent-intake-c",
+    });
+    const intakeLeaseC = intakeClaimC.dag!.find((n) => n.key === "monster_intake")!.lease!;
+    const afterIntakeC = submitDagNodeOutput(core, {
+      projectId: project.id,
+      runId: run0.id,
+      nodeKey: "monster_intake",
+      agentId: "agent-intake-c",
+      attemptId: intakeLeaseC.attemptId,
+      leaseGeneration: intakeLeaseC.leaseGeneration,
+      revisionIds: [glbC.id],
+    });
+    assert.equal(afterIntakeC.dag!.find((n) => n.key === "monster_rig_skinning")!.stale, true);
+
+    const skinClaim3 = claimDagNode(core, {
+      projectId: project.id,
+      runId: run0.id,
+      nodeKey: "monster_rig_skinning",
+      agentId: "local-monster-runner",
+      expectedRevision: afterIntakeC.revision,
+    });
+    const skinLease3 = skinClaim3.dag!.find((n) => n.key === "monster_rig_skinning")!.lease!;
+    const afterSkin3 = submitDagNodeOutput(
+      core,
+      {
+        projectId: project.id,
+        runId: run0.id,
+        nodeKey: "monster_rig_skinning",
+        agentId: "local-monster-runner",
+        attemptId: skinLease3.attemptId,
+        leaseGeneration: skinLease3.leaseGeneration,
+        expectedRevision: skinClaim3.revision,
+        revisionIds: [],
+      },
+      makeSkinEntries(skinLease3.attemptId!, "attempt-3-C"),
+    );
+    assert.equal(afterSkin3.dag!.find((n) => n.key === "monster_rig_skinning")!.status, "succeeded");
+    assert.equal(afterSkin3.dag!.find((n) => n.key === "monster_rig_skinning")!.stale, false);
+
+    // Path ③: Gate 1 request_changes -> re-claim & submit skinning succeeds
+    const afterReject = decideDagGate(core, {
+      projectId: project.id,
+      runId: run0.id,
+      nodeKey: "monster_rig_gate",
+      decision: "request_changes",
+      comment: "肩部权重需要微调",
+      expectedRevision: afterSkin3.revision,
+    });
+    assert.equal(afterReject.dag!.find((n) => n.key === "monster_rig_skinning")!.stale, true);
+
+    const skinClaim4 = claimDagNode(core, {
+      projectId: project.id,
+      runId: run0.id,
+      nodeKey: "monster_rig_skinning",
+      agentId: "local-monster-runner",
+      expectedRevision: afterReject.revision,
+    });
+    const skinLease4 = skinClaim4.dag!.find((n) => n.key === "monster_rig_skinning")!.lease!;
+    const afterSkin4 = submitDagNodeOutput(
+      core,
+      {
+        projectId: project.id,
+        runId: run0.id,
+        nodeKey: "monster_rig_skinning",
+        agentId: "local-monster-runner",
+        attemptId: skinLease4.attemptId,
+        leaseGeneration: skinLease4.leaseGeneration,
+        expectedRevision: skinClaim4.revision,
+        revisionIds: [],
+      },
+      makeSkinEntries(skinLease4.attemptId!, "attempt-4-rework"),
+    );
+    assert.equal(afterSkin4.dag!.find((n) => n.key === "monster_rig_skinning")!.status, "succeeded");
+    assert.equal(afterSkin4.dag!.find((n) => n.key === "monster_rig_skinning")!.stale, false);
+
+    // Negative guard ④: Claim on current input C, then mid-flight intake swap to A -> old lease MUST 409 (with & without expectedRevision)!
+    const skinClaim5 = claimDagNode(core, {
+      projectId: project.id,
+      runId: run0.id,
+      nodeKey: "monster_rig_skinning",
+      agentId: "local-monster-runner",
+    });
+    const skinLease5 = skinClaim5.dag!.find((n) => n.key === "monster_rig_skinning")!.lease!;
+    const intakeClaimA2 = claimDagNode(core, {
+      projectId: project.id,
+      runId: run0.id,
+      nodeKey: "monster_intake",
+      agentId: "agent-intake-midflight",
+    });
+    const intakeLeaseA2 = intakeClaimA2.dag!.find((n) => n.key === "monster_intake")!.lease!;
+    submitDagNodeOutput(core, {
+      projectId: project.id,
+      runId: run0.id,
+      nodeKey: "monster_intake",
+      agentId: "agent-intake-midflight",
+      attemptId: intakeLeaseA2.attemptId,
+      leaseGeneration: intakeLeaseA2.leaseGeneration,
+      revisionIds: [glbA.id],
+    });
+    const staleEntries = makeSkinEntries(skinLease5.attemptId!, "attempt-5-stale");
+    assert.throws(
+      () =>
+        submitDagNodeOutput(
+          core,
+          {
+            projectId: project.id,
+            runId: run0.id,
+            nodeKey: "monster_rig_skinning",
+            agentId: "local-monster-runner",
+            attemptId: skinLease5.attemptId,
+            leaseGeneration: skinLease5.leaseGeneration,
+            revisionIds: [],
+          },
+          staleEntries,
+        ),
+      (err: any) => err instanceof StudioError && err.status === 409,
+    );
+    assert.throws(
+      () =>
+        submitDagNodeOutput(
+          core,
+          {
+            projectId: project.id,
+            runId: run0.id,
+            nodeKey: "monster_rig_skinning",
+            agentId: "local-monster-runner",
+            attemptId: skinLease5.attemptId,
+            leaseGeneration: skinLease5.leaseGeneration,
+            expectedRevision: skinClaim5.revision,
+            revisionIds: [],
+          },
+          staleEntries,
+        ),
+      (err: any) => err instanceof StudioError && err.status === 409,
+    );
+  } finally {
+    core.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("R2 边界打磨：upload-sessions 对 1 MiB + 1..5 字节超限单片全部在 Buffer.from 解码前精确拒绝", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "studio-r2-b64-cap-"));
+  const mgr = new BoundedUploadSessionManager();
+  const failFn = (m: string, status = 400, code?: string): never => {
+    throw new StudioError(status, m, code);
+  };
+  const origFrom = Buffer.from;
+  try {
+    const oneMiB = 1024 * 1024;
+    for (const extra of [1, 2, 3, 4, 5]) {
+      const encoded = origFrom(Buffer.alloc(oneMiB + extra, 65)).toString("base64");
+      const s = mgr.create({
+        projectId: "p1",
+        projectWorkDir: dir,
+        files: [{ name: `over_${extra}.txt`, sizeBytes: oneMiB + extra }],
+        failFn,
+      });
+      let base64Decodes = 0;
+      Buffer.from = ((...args: any[]) => {
+        if (args[1] === "base64") base64Decodes++;
+        return (origFrom as any)(...args);
+      }) as typeof Buffer.from;
+      try {
+        assert.throws(
+          () =>
+            mgr.appendChunk({
+              projectId: "p1",
+              sessionId: s.sessionId,
+              fileIndex: 0,
+              offset: 0,
+              base64: encoded,
+              failFn,
+            }),
+          (err: any) => err instanceof StudioError && err.status === 400,
+        );
+      } finally {
+        Buffer.from = origFrom;
+      }
+      assert.equal(
+        base64Decodes,
+        0,
+        `1 MiB + ${extra} bytes chunk must be rejected BEFORE Buffer.from(..., 'base64')`,
+      );
+    }
+  } finally {
+    Buffer.from = origFrom;
+    mgr.clear();
     rmSync(dir, { recursive: true, force: true });
   }
 });

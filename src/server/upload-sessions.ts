@@ -13,7 +13,7 @@ import { streamHashFile, type FileIdentity } from "./file-streaming.js";
 export const MAX_IMPORT_COLLECTION_BYTES = 200 * 1024 * 1024;
 export const MAX_IMPORT_FILES = 12;
 export const MAX_UPLOAD_CHUNK_BYTES = 1024 * 1024; // 1 MiB hard cap per chunk
-const MAX_UPLOAD_CHUNK_BASE64_LEN = Math.ceil(MAX_UPLOAD_CHUNK_BYTES / 3) * 4 + 4;
+const MAX_UPLOAD_CHUNK_BASE64_LEN = Math.ceil(MAX_UPLOAD_CHUNK_BYTES / 3) * 4;
 
 export interface StagedImportFile {
   name: string;
@@ -227,11 +227,17 @@ export class BoundedUploadSessionManager {
       this.destroySession(session.sessionId, session);
       params.failFn("文件编码无效", 400);
     }
-    const bytes = Buffer.from(params.base64, "base64");
-    if (bytes.length === 0 || bytes.length > MAX_UPLOAD_CHUNK_BYTES) {
+    const pad = params.base64.endsWith("==")
+      ? 2
+      : params.base64.endsWith("=")
+        ? 1
+        : 0;
+    const decodedLength = (params.base64.length / 4) * 3 - pad;
+    if (decodedLength === 0 || decodedLength > MAX_UPLOAD_CHUNK_BYTES) {
       this.destroySession(session.sessionId, session);
       params.failFn("上传分片大小无效", 400);
     }
+    const bytes = Buffer.from(params.base64, "base64");
     if (params.offset !== target.receivedBytes) {
       this.destroySession(session.sessionId, session);
       params.failFn("上传分片偏移不连续", 400);
