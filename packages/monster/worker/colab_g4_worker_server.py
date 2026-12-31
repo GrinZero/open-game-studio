@@ -294,44 +294,54 @@ def _cancel_and_verify_comfy_prompts(
     for base_url, entries in by_url.items():
         pid_set = {str(e["prompt_id"]).strip() for e in entries if str(e.get("prompt_id") or "").strip()}
         cid_set = {str(e["client_id"]).strip() for e in entries if str(e.get("client_id") or "").strip()}
-        has_unbound_submit = any(not str(e.get("prompt_id") or "").strip() for e in entries)
         try:
-            with urllib.request.urlopen(f"{base_url}/queue", timeout=timeout) as resp:
-                q_data = json.loads(resp.read().decode("utf-8"))
-            running_items, pending_items = _extract_comfy_queue_items(q_data)
+            def _observe_queue_matches(items: list[tuple[str, str | None]]) -> None:
+                for pid, cid in items:
+                    for e in entries:
+                        e_pid = str(e.get("prompt_id") or "").strip()
+                        e_cid = str(e.get("client_id") or "").strip()
+                        if (e_pid and pid == e_pid) or (e_cid and cid == e_cid):
+                            e["observed_in_queue"] = True
+                            if not e_pid and pid:
+                                e["prompt_id"] = pid
+                                pid_set.add(pid)
 
-            pending_hits = sorted(
-                {pid for pid, cid in pending_items if (pid in pid_set) or (cid and cid in cid_set)}
-            )
-            running_hits = sorted(
-                {pid for pid, cid in running_items if (pid in pid_set) or (cid and cid in cid_set)}
-            )
-            # If we have a pre-POST submitting entry without prompt_id and queue has running items with unknown client_id,
-            # send /interrupt best-effort and require verified clearance before confirming cancel!
-            ambiguous_running = [
-                pid for pid, cid in running_items if has_unbound_submit and cid is None and pid not in running_hits
-            ]
-
-            if pending_hits:
-                req = urllib.request.Request(
-                    f"{base_url}/queue",
-                    data=json.dumps({"delete": pending_hits}).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
+            def _send_cancel_requests(r_items: list[tuple[str, str | None]], p_items: list[tuple[str, str | None]]) -> None:
+                has_unbound = any(not str(e.get("prompt_id") or "").strip() for e in entries)
+                pending_hits = sorted(
+                    {pid for pid, cid in p_items if (pid in pid_set) or (cid and cid in cid_set)}
                 )
-                urllib.request.urlopen(req, timeout=timeout).read()
-
-            if running_hits or ambiguous_running:
-                for hit_pid in (running_hits or ambiguous_running):
+                running_hits = sorted(
+                    {pid for pid, cid in r_items if (pid in pid_set) or (cid and cid in cid_set)}
+                )
+                ambiguous_running = [
+                    pid for pid, cid in r_items if has_unbound and cid is None and pid not in running_hits
+                ]
+                if pending_hits:
                     req = urllib.request.Request(
-                        f"{base_url}/interrupt",
-                        data=json.dumps({"prompt_id": hit_pid}).encode("utf-8"),
+                        f"{base_url}/queue",
+                        data=json.dumps({"delete": pending_hits}).encode("utf-8"),
                         headers={"Content-Type": "application/json"},
                         method="POST",
                     )
                     urllib.request.urlopen(req, timeout=timeout).read()
+                if running_hits or ambiguous_running:
+                    for hit_pid in (running_hits or ambiguous_running):
+                        req = urllib.request.Request(
+                            f"{base_url}/interrupt",
+                            data=json.dumps({"prompt_id": hit_pid}).encode("utf-8"),
+                            headers={"Content-Type": "application/json"},
+                            method="POST",
+                        )
+                        urllib.request.urlopen(req, timeout=timeout).read()
 
-            still_present: list[str] = []
+            with urllib.request.urlopen(f"{base_url}/queue", timeout=timeout) as resp:
+                q_data = json.loads(resp.read().decode("utf-8"))
+            running_items, pending_items = _extract_comfy_queue_items(q_data)
+            _observe_queue_matches(running_items + pending_items)
+            _send_cancel_requests(running_items, pending_items)
+
+            all_after: list[tuple[str, str | None]] = []
             for attempt_idx in range(3):
                 if attempt_idx > 0:
                     time.sleep(0.12)
@@ -339,15 +349,34 @@ def _cancel_and_verify_comfy_prompts(
                     q_after = json.loads(resp2.read().decode("utf-8"))
                 r2, p2 = _extract_comfy_queue_items(q_after)
                 all_after = r2 + p2
+                prev_pids = set(pid_set)
+                _observe_queue_matches(all_after)
+                # If a previously unbound pre-POST submission just appeared in /queue during re-poll, interrupt/delete it!
+                if pid_set != prev_pids:
+                    _send_cancel_requests(r2, p2)
+                    continue
+                has_unbound_now = any(not str(e.get("prompt_id") or "").strip() for e in entries)
                 direct_hits = [pid for pid, cid in all_after if (pid in pid_set) or (cid and cid in cid_set)]
-                unknown_hits = [pid for pid, cid in all_after if has_unbound_submit and cid is None]
-                still_present = sorted(set(direct_hits + unknown_hits))
-                if not still_present:
+                unknown_hits = [pid for pid, cid in all_after if has_unbound_now and cid is None]
+                if not direct_hits and not unknown_hits:
                     break
-            if still_present:
-                unresolved.append(f"{base_url}:{still_present}")
-            else:
-                for e in entries:
+
+            for e in entries:
+                e_pid = str(e.get("prompt_id") or "").strip()
+                e_cid = str(e.get("client_id") or "").strip()
+                observed = bool(e.get("observed_in_queue", False))
+                in_after = any(
+                    (e_pid and pid == e_pid) or (e_cid and cid == e_cid)
+                    for pid, cid in all_after
+                )
+                ambiguous_after = (not e_pid) and any(cid is None for _, cid in all_after)
+                if in_after or ambiguous_after:
+                    unresolved.append(f"{base_url}:{e_pid or e_cid or 'unknown_running'}")
+                elif not e_pid and not observed:
+                    # Round 3 P0 #7: Pre-POST `submitting`/`submit_uncertain` without prompt_id AND never observed
+                    # in `/queue` MUST NOT be falsely confirmed cancelled on a transiently empty `/queue`!
+                    unresolved.append(f"{base_url}:pending_submit({e_cid or 'unknown_client'})")
+                else:
                     e["status"] = "cancelled"
                     e["cancelled_verified_unix"] = time.time()
         except Exception as exc:
@@ -572,6 +601,32 @@ class ColabLifecycleGuard:
                         active_ids.append(jid)
 
         try:
+            # Round 3 P0 #3: Fenced / non-exclusive boot MUST NEVER call unassign or overwrite another boot's registry!
+            if not self.exclusive_boot or not _verify_boot_ownership_before_shared_write():
+                with self._state_lock:
+                    self.exclusive_boot = False
+                    self.accepting_jobs = False
+                    if self.shutdown_state == "ONLINE":
+                        self.shutdown_state = "FENCED_NON_EXCLUSIVE"
+                report = {
+                    "allowed": False,
+                    "status": "RETAINED",
+                    "termination_state": "fenced_non_exclusive",
+                    "verified_terminated": False,
+                    "accepting_jobs": False,
+                    "exclusive_boot": False,
+                    "active_job_count": len(active_ids),
+                    "queued_job_count": len(queued_ids),
+                    "worker_boot_id": WORKER_BOOT_ID,
+                    "reason": reason,
+                    "blockers": [
+                        "当前 Worker 实例已丧失 boot 独占所有权（exclusive_boot=False 或 Drive 注册表已被新实例接管），禁止执行关机或改写 endpoint_registry.json。"
+                    ],
+                    "timestamp": now,
+                }
+                self.last_shutdown_report = report
+                return report
+
             if expected_boot_id and str(expected_boot_id).strip() != WORKER_BOOT_ID:
                 blockers.append(
                     f"Worker boot 不匹配：期望 {expected_boot_id}，实际 {WORKER_BOOT_ID}，拒绝关机。"
@@ -642,9 +697,14 @@ class ColabLifecycleGuard:
 
         def _update_registry_termination(state_label: str, term_state: str, extra: dict[str, Any] | None = None) -> None:
             try:
+                if not self.exclusive_boot:
+                    return
                 reg_p = _get_registry_path()
                 if reg_p.exists():
                     reg = json.loads(reg_p.read_text(encoding="utf-8"))
+                    reg_boot = str(reg.get("worker_boot_id") or "").strip()
+                    if reg_boot and reg_boot != WORKER_BOOT_ID:
+                        return
                     reg["status"] = state_label
                     reg["termination_state"] = term_state
                     reg["terminated_reason"] = reason
@@ -1597,6 +1657,30 @@ def _mark_boot_ownership_lost(reason: str) -> None:
             _BOOT_LEASE_STOP_EV.set()
 
 
+def _is_other_boot_registry_live(
+    reg: dict[str, Any],
+    *,
+    now: float | None = None,
+) -> tuple[bool, str | None]:
+    """Single source of truth determining whether another boot holds an active, unexpired ONLINE lease (Round 3 P0 #3)."""
+    reg_status = str(reg.get("status") or "").upper()
+    reg_boot = str(reg.get("worker_boot_id") or "").strip()
+    if reg_status != "ONLINE" or not reg_boot or reg_boot == WORKER_BOOT_ID:
+        return False, None
+    cur = time.time() if now is None else float(now)
+    lease_exp = _safe_float(reg.get("lease_expires_unix"), 0.0)
+    hb_ts = _safe_float(reg.get("last_heartbeat_unix"), _safe_float(reg.get("started_at"), 0.0))
+    if lease_exp > cur:
+        return True, f"active_other_worker_boot:{reg_boot}:lease_remaining={lease_exp - cur:.1f}s"
+    if lease_exp <= 0.0:
+        if hb_ts <= 0.0:
+            return True, f"active_other_worker_boot:{reg_boot}:missing_lease_timestamp"
+        age = cur - hb_ts
+        if age < BOOT_LEASE_TTL_SEC:
+            return True, f"active_other_worker_boot:{reg_boot}:age={age:.1f}s"
+    return False, None
+
+
 def _verify_boot_ownership_before_shared_write(
     *,
     drive_root: Path | None = None,
@@ -1612,10 +1696,9 @@ def _verify_boot_ownership_before_shared_write(
     if res["state"] == "unreadable":
         return False
     if res["state"] == "ok" and isinstance(res["data"], dict):
-        reg_boot = str(res["data"].get("worker_boot_id") or "").strip()
-        reg_status = str(res["data"].get("status") or "").upper()
-        if reg_boot and reg_boot != WORKER_BOOT_ID and reg_status == "ONLINE":
-            _mark_boot_ownership_lost(f"shared_write_fenced_by:{reg_boot}")
+        is_live, reason = _is_other_boot_registry_live(res["data"])
+        if is_live:
+            _mark_boot_ownership_lost(f"shared_write_fenced_by:{reason}")
             return False
     return True
 
@@ -1636,8 +1719,9 @@ def _renew_boot_lease(
     reg_status = str(reg.get("status") or "").upper()
     reg_boot = str(reg.get("worker_boot_id") or "").strip()
     if reg_boot and reg_boot != WORKER_BOOT_ID:
-        if reg_status == "ONLINE":
-            _mark_boot_ownership_lost(f"lease_renew_saw_other_boot:{reg_boot}")
+        is_live, reason = _is_other_boot_registry_live(reg)
+        if is_live or reg_status == "ONLINE":
+            _mark_boot_ownership_lost(f"lease_renew_saw_other_boot:{reason or reg_boot}")
         return False
     if reg_status != "ONLINE" or not GUARD.accepting_jobs:
         return False
@@ -1737,18 +1821,9 @@ def _check_boot_exclusivity(exclusive_boot: bool | None = None) -> tuple[bool, s
     if reg_res["state"] == "unreadable":
         return False, f"registry_unreadable:{reg_res['error']}"
     if reg_res["state"] == "ok" and isinstance(reg_res["data"], dict):
-        reg = reg_res["data"]
-        reg_status = str(reg.get("status") or "").upper()
-        reg_boot = str(reg.get("worker_boot_id") or "").strip()
-        if reg_status == "ONLINE" and reg_boot and reg_boot != WORKER_BOOT_ID:
-            now = time.time()
-            lease_exp = _safe_float(reg.get("lease_expires_unix"), 0.0)
-            hb_ts = _safe_float(reg.get("last_heartbeat_unix"), _safe_float(reg.get("started_at"), 0.0))
-            if lease_exp > now:
-                return False, f"active_other_worker_boot:{reg_boot}:lease_remaining={lease_exp - now:.1f}s"
-            age = now - hb_ts if hb_ts > 0 else 0.0
-            if hb_ts > 0 and age < BOOT_LEASE_TTL_SEC:
-                return False, f"active_other_worker_boot:{reg_boot}:age={age:.1f}s"
+        is_live, reason = _is_other_boot_registry_live(reg_res["data"])
+        if is_live:
+            return False, reason
     return True, None
 
 
@@ -2164,32 +2239,73 @@ def _admit_job_record(
             owner_ev.set()
 
 
-def _is_final_batch_approved_on_drive(monster_id: str) -> tuple[bool, str]:
-    """Verifies SOP §7.2 final_batch approval evidence from Drive audit ledger (Q3 P0 #5)."""
-    ledger_candidates = [
-        DRIVE_ROOT / "monsters" / monster_id / "audit_ledger.json",
-        DRIVE_ROOT / "monsters" / monster_id / "reviews.json",
-    ]
-    for lp in ledger_candidates:
-        res = read_json_detailed(lp)
-        if res["state"] != "ok" or not isinstance(res["data"], dict):
-            continue
-        gates = res["data"].get("gates")
-        if not isinstance(gates, dict):
-            continue
-        fb = gates.get("final_batch")
-        if not isinstance(fb, dict):
-            continue
-        if fb.get("user_decision") != "approved" or fb.get("status") != "approved":
-            return False, "final_batch 尚未获得用户明确全部满意 (user_decision/status != approved)"
-        clips = fb.get("clips")
-        if not isinstance(clips, dict) or not clips:
-            return False, "final_batch.clips 为空，缺少逐动作批准证据"
-        unapproved = [k for k, v in clips.items() if not isinstance(v, dict) or v.get("decision") != "approved"]
-        if unapproved:
-            return False, f"final_batch 存在未批准动作: {unapproved}"
-        return True, "final_batch_approved_verified"
-    return False, "Drive 缺少已批准的 final_batch 审计门禁记录（动作生成完成后默认保留实例待用户验收）"
+VALID_SOP_RELEASE_GATES = ("stage1_candidates_fetched", "final_batch_approved")
+
+
+def _extract_sop_release_reason(raw_reason: str | None) -> str | None:
+    """Normalizes bare or prefixed SOP shutdown reasons (`sop_safe_shutdown:<gate>[:<monster_id>]`) (Round 3 P0 #5)."""
+    text = str(raw_reason or "").strip()
+    if text in VALID_SOP_RELEASE_GATES:
+        return text
+    if text.startswith("sop_safe_shutdown:"):
+        parts = text.split(":")
+        if len(parts) == 2 and parts[1].strip() in VALID_SOP_RELEASE_GATES:
+            return parts[1].strip()
+        if len(parts) == 3 and parts[1].strip() in VALID_SOP_RELEASE_GATES and parts[2].strip():
+            return parts[1].strip()
+    return None
+
+
+def _is_final_batch_approved_on_drive(
+    monster_id: str,
+    *,
+    required_actions: list[str] | None = None,
+) -> tuple[bool, str]:
+    """Verifies SOP §7.2 final_batch approval from production `stage_state.json` (`sop_ledger`) or legacy ledgers (Q3 P0 #5)."""
+    m_drive = DRIVE_ROOT / "monsters" / monster_id
+    fb: dict[str, Any] | None = None
+
+    # 1. Production ledger: `save_ledger()` writes into `stage_state.json["sop_ledger"]`.
+    st_res = read_json_detailed(m_drive / "stage_state.json")
+    if st_res["state"] == "ok" and isinstance(st_res["data"], dict):
+        sop_ledger = st_res["data"].get("sop_ledger")
+        if isinstance(sop_ledger, dict):
+            gates = sop_ledger.get("gates")
+            if isinstance(gates, dict) and isinstance(gates.get("final_batch"), dict):
+                fb = gates["final_batch"]
+
+    # 2. Legacy/test fallback ledgers (`audit_ledger.json`, `reviews.json`).
+    if fb is None:
+        for lp in (m_drive / "audit_ledger.json", m_drive / "reviews.json"):
+            res = read_json_detailed(lp)
+            if res["state"] != "ok" or not isinstance(res["data"], dict):
+                continue
+            gates = res["data"].get("gates")
+            if isinstance(gates, dict) and isinstance(gates.get("final_batch"), dict):
+                fb = gates["final_batch"]
+                break
+
+    if fb is None:
+        return False, "Drive 缺少已批准的 final_batch 审计门禁记录（动作生成完成后默认保留实例待用户验收）"
+    if fb.get("user_decision") != "approved" or fb.get("status") != "approved":
+        return False, "final_batch 尚未获得用户明确全部满意 (user_decision/status != approved)"
+    clips = fb.get("clips")
+    if not isinstance(clips, dict) or not clips:
+        return False, "final_batch.clips 为空，缺少逐动作批准证据"
+    unapproved = [k for k, v in clips.items() if not isinstance(v, dict) or v.get("decision") != "approved"]
+    if unapproved:
+        return False, f"final_batch 存在未批准动作: {unapproved}"
+    if required_actions is not None:
+        req = list(dict.fromkeys(str(a).strip() for a in required_actions if str(a).strip()))
+        if not req:
+            return False, "当前批次动作列表为空，无法核实逐动作审批"
+        missing_or_unapproved = [
+            a for a in req
+            if not isinstance(clips.get(a), dict) or clips[a].get("decision") != "approved"
+        ]
+        if missing_or_unapproved:
+            return False, f"当前批次存在未获 final_batch 批准的动作: {missing_or_unapproved}"
+    return True, "final_batch_approved_verified"
 
 
 def _maybe_post_job_safe_shutdown(
@@ -2201,6 +2317,8 @@ def _maybe_post_job_safe_shutdown(
     review_status: str,
     completed_cleanly: bool,
     terminal_persist_ok: bool = True,
+    required_actions: list[str] | None = None,
+    archived_by_action: dict[str, Path] | None = None,
 ) -> dict[str, Any]:
     """Controlled post-job shutdown gate called ONLY after terminal durability, Drive archive & SOP gate approval (Q3 P0 #5)."""
     if not completed_cleanly:
@@ -2223,26 +2341,37 @@ def _maybe_post_job_safe_shutdown(
         }
     # Archive proof MUST reside strictly inside DRIVE_ROOT (NEVER accept WORK-only files as Drive archive!).
     drive_resolved = DRIVE_ROOT.resolve()
+
+    def _is_valid_drive_file(p: Path | None) -> bool:
+        if p is None:
+            return False
+        try:
+            p_res = Path(p).resolve()
+            p_res.relative_to(drive_resolved)
+            return p_res.is_file() and p_res.stat().st_size > 0
+        except Exception:
+            return False
+
     drive_archive_ok = False
-    if archive_paths:
-        drive_archive_ok = True
-        for p in archive_paths:
-            try:
-                p_res = p.resolve()
-                p_res.relative_to(drive_resolved)
-                if not p_res.is_file() or p_res.stat().st_size <= 0:
-                    drive_archive_ok = False
-                    break
-            except Exception:
-                drive_archive_ok = False
-                break
+    if job_type == "generate_actions_batch":
+        req_acts = list(dict.fromkeys(str(a).strip() for a in (required_actions or []) if str(a).strip()))
+        if req_acts and isinstance(archived_by_action, dict):
+            drive_archive_ok = all(_is_valid_drive_file(archived_by_action.get(act)) for act in req_acts)
+        else:
+            drive_archive_ok = False
+    elif archive_paths:
+        drive_archive_ok = all(_is_valid_drive_file(p) for p in archive_paths)
 
     # SOP §7.2: Only stage1_candidates_fetched or final_batch_approved may release GPU;
-    # generate_actions_batch completion MUST retain GPU until final_batch is explicitly approved!
+    # generate_actions_batch completion MUST retain GPU until EVERY action in this batch is approved & archived!
     if review_status == "pending":
         stage_gate_verified = False
     elif job_type == "generate_actions_batch":
-        stage_gate_verified, _ = _is_final_batch_approved_on_drive(monster_id)
+        req_acts = list(dict.fromkeys(str(a).strip() for a in (required_actions or []) if str(a).strip()))
+        stage_gate_verified, _ = _is_final_batch_approved_on_drive(
+            monster_id,
+            required_actions=req_acts,
+        )
     else:
         stage_gate_verified = False
 
@@ -2301,6 +2430,32 @@ def reconcile_persisted_state_on_startup(*, exclusive_boot: bool | None = None) 
         GUARD.exclusive_boot = bool(exclusive)
         if not exclusive:
             GUARD.accepting_jobs = False
+    if exclusive:
+        # Round 3 P0 #3: If Drive already holds an EXPIRED foreign ONLINE registry, atomically claim ownership
+        # BEFORE any startup recovery writes so the old boot is immediately fenced and recovery writes stay consistent.
+        reg_p = _get_registry_path()
+        reg_res = read_json_detailed(reg_p)
+        if reg_res["state"] == "ok" and isinstance(reg_res["data"], dict):
+            reg_boot = str(reg_res["data"].get("worker_boot_id") or "").strip()
+            reg_status = str(reg_res["data"].get("status") or "").upper()
+            other_live, _ = _is_other_boot_registry_live(reg_res["data"])
+            if reg_boot and reg_boot != WORKER_BOOT_ID and reg_status == "ONLINE" and not other_live:
+                now_claim = time.time()
+                claimed_reg = {
+                    **reg_res["data"],
+                    "worker_boot_id": WORKER_BOOT_ID,
+                    "previous_worker_boot_id": reg_boot,
+                    "status": "ONLINE",
+                    "last_heartbeat_unix": now_claim,
+                    "lease_expires_unix": now_claim + BOOT_LEASE_TTL_SEC,
+                    "updated_at": now_taipei_str(),
+                }
+                if not atomic_write_json(reg_p, claimed_reg):
+                    exclusive = False
+                    excl_reason = "failed_to_claim_expired_registry"
+                    with GUARD._state_lock:
+                        GUARD.exclusive_boot = False
+                        GUARD.accepting_jobs = False
     if not exclusive:
         warnings.append(
             f"未确认新实例独占权 ({excl_reason})，启动对账进入只读隔离模式（accepting_jobs=False）："
@@ -3957,6 +4112,8 @@ def _run_generate_actions_batch(
     completed_cleanly = False
     terminal_persist_ok = True
     anim_archive_paths: list[Path] = []
+    batch_action_names: list[str] = []
+    archived_by_action: dict[str, Path] = {}
     try:
         try:
             _acquire_gpu_lock_cancellable(cancel_ctx, job_id=active_job_id)
@@ -4033,6 +4190,7 @@ def _run_generate_actions_batch(
             out_zip = m_work / f"{monster_id}_animations_bundle.zip"
             summary = []
             archived_drive_files: list[Path] = []
+            archived_by_action = {}
             with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED) as zf:
                 if bake_glb_on_cloud:
                     for act_name in batch_action_names:
@@ -4043,6 +4201,7 @@ def _run_generate_actions_batch(
                             zf.write(glb_p, f"animations/{glb_p.name}")
                             summary.append(glb_p.name)
                             archived_drive_files.append(glb_p)
+                            archived_by_action[act_name] = glb_p
                 actions_dir = m_work / "actions"
                 if actions_dir.is_dir():
                     for tj_p in actions_dir.rglob("joints_3d_traj.json"):
@@ -4053,6 +4212,7 @@ def _run_generate_actions_batch(
                             drive_tj = m_drive / "actions" / act_name / "joints_3d_traj.json"
                             if not bake_glb_on_cloud and drive_tj.is_file():
                                 archived_drive_files.append(drive_tj)
+                                archived_by_action[act_name] = drive_tj
                 batch_manifest = {
                     "monster_id": monster_id,
                     "job_id": active_job_id,
@@ -4072,6 +4232,7 @@ def _run_generate_actions_batch(
                     "batch_actions": batch_action_names,
                     "bake_glb_on_cloud": bool(bake_glb_on_cloud),
                     "completed_actions": summary,
+                    "archived_drive_by_action": {k: str(v) for k, v in archived_by_action.items()},
                     "auto_shutdown_requested": bool(auto_shutdown_after),
                 },
                 ensure_ascii=False,
@@ -4260,6 +4421,8 @@ def _run_generate_actions_batch(
                 review_status="not_required",
                 completed_cleanly=True,
                 terminal_persist_ok=terminal_persist_ok,
+                required_actions=batch_action_names,
+                archived_by_action=archived_by_action,
             )
 
 
@@ -4283,8 +4446,9 @@ def api_shutdown(reason: str = "local_scheduler_explicit_shutdown") -> str:
 
     External requests CANNOT override server-internal bypass flags (force / exclude_job_id / check_leases)
     and MUST provide verified SOP stage & archive evidence (direct CLI null/null requests are rejected).
+    Accepts BOTH bare SOP release gates (`stage1_candidates_fetched`, `final_batch_approved`) and
+    standard prefixed SOP reasons (`sop_safe_shutdown:<gate>[:<monster_id>]`).
     """
-    valid_sop_reasons = ("stage1_candidates_fetched", "final_batch_approved")
     parsed_reason = str(reason or "local_scheduler_explicit_shutdown")
     kwargs: dict[str, Any] = {
         "stage_gate_verified": None,
@@ -4300,7 +4464,7 @@ def api_shutdown(reason: str = "local_scheduler_explicit_shutdown") -> str:
                     if key in obj:
                         kwargs[key] = obj[key]
                 # Only accept explicit boolean True evidence alongside one of the two valid SOP release gates!
-                is_valid_sop = parsed_reason.strip() in valid_sop_reasons
+                is_valid_sop = _extract_sop_release_reason(parsed_reason) is not None
                 for ev_key in ("stage_gate_verified", "archive_verified"):
                     if ev_key in obj:
                         if obj[ev_key] is False:
@@ -4676,18 +4840,43 @@ def _execute_async_job(job_id: str) -> None:
             if bool(payload.get("auto_shutdown_after", False)) and not reexam_incomplete:
                 m_drive = DRIVE_ROOT / "monsters" / monster_id
                 arch: list[Path] = []
+                req_actions_for_shutdown: list[str] | None = None
+                archived_by_action_for_shutdown: dict[str, Path] | None = None
                 rev_st = str(snap_copy.get("review_status") or "not_required")
                 if job_type == "generate_actions_batch":
                     rev_st = "not_required"
+                    req_actions_for_shutdown = []
+                    archived_by_action_for_shutdown = {}
                     if isinstance(res, tuple) and len(res) >= 2:
                         try:
                             meta_obj = json.loads(res[0]) if isinstance(res[0], str) else {}
                         except Exception:
                             meta_obj = {}
-                        for fn in (meta_obj.get("completed_actions") or []):
-                            p_cand = m_drive / "animations" / str(fn)
-                            if p_cand.is_file():
+                        req_actions_for_shutdown = [
+                            str(a).strip()
+                            for a in (meta_obj.get("batch_actions") or [])
+                            if str(a).strip()
+                        ]
+                        if not req_actions_for_shutdown:
+                            raw_specs = [
+                                s.strip()
+                                for s in str(payload.get("actions_csv", "")).replace(",", " ").split()
+                                if s.strip()
+                            ]
+                            req_actions_for_shutdown = [
+                                s.split(":")[0].strip() for s in raw_specs if s.split(":")[0].strip()
+                            ]
+                        raw_arch_map = meta_obj.get("archived_drive_by_action")
+                        if isinstance(raw_arch_map, dict):
+                            for act_k, p_str in raw_arch_map.items():
+                                p_cand = Path(str(p_str))
+                                archived_by_action_for_shutdown[str(act_k)] = p_cand
                                 arch.append(p_cand)
+                        else:
+                            for fn in (meta_obj.get("completed_actions") or []):
+                                p_cand = m_drive / "animations" / str(fn)
+                                if p_cand.is_file():
+                                    arch.append(p_cand)
                 elif job_type in ("train_monster_probe", "reexam_only"):
                     rev_st = "pending"
                     arch = [m_drive / "exam_report.json"]
@@ -4699,6 +4888,8 @@ def _execute_async_job(job_id: str) -> None:
                     "review_status": rev_st,
                     "completed_cleanly": True,
                     "terminal_persist_ok": bool(persist_res.get("ok") and persist_res.get("durability") != "failed"),
+                    "required_actions": req_actions_for_shutdown,
+                    "archived_by_action": archived_by_action_for_shutdown,
                 }
         except JobCancelledError as exc:
             reason = str(exc) or "执行端已确认取消任务"

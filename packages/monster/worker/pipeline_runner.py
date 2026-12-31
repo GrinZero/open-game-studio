@@ -1212,12 +1212,20 @@ def reexam_existing_monster(
     _atomic_write_json_file(manifest_file, attempt_manifest)
     _atomic_write_json_file(exam_dir / "latest_reexam_manifest.json", attempt_manifest)
 
+    drive_attempt_bundle_verified = False
+    drive_attempt_report = drive_attempt_dir / "exam_report.json"
+    drive_attempt_glb = drive_attempt_dir / "stage4_reexam_fixed.glb"
+    drive_attempt_rt = drive_attempt_dir / "exam_glb_roundtrip_report.json"
     if verification_complete:
         prev_bundle = load_latest_verified_reexam_bundle(monster_drive)
-        drive_attempt_report = drive_attempt_dir / "exam_report.json"
-        drive_attempt_glb = drive_attempt_dir / "stage4_reexam_fixed.glb"
-        drive_attempt_rt = drive_attempt_dir / "exam_glb_roundtrip_report.json"
+        fixed_dsts = {
+            "exam_report": exam_report_path,
+            "reexam_glb": reexam_glb_path,
+            "roundtrip_report": roundtrip_report_path,
+        }
         mirrored_keys: list[str] = []
+        legacy_backup_map: dict[str, Path] = {}
+        preexisting_fixed_keys: set[str] = set()
         try:
             # Step 1: Populate complete immutable per-attempt bundle on Drive and verify hashes.
             _atomic_copy_file(attempt_exam_report, drive_attempt_report)
@@ -1232,8 +1240,20 @@ def reexam_existing_monster(
                 or not drive_manifest_sha
             ):
                 raise OSError("Drive attempt bundle hash verification mismatch after copy")
+            drive_attempt_bundle_verified = True
 
-            # Step 2: Update legacy fixed compat files with transactional rollback from previous verified bundle!
+            # Round 3 P1 #5: On legacy Drive upgrade (no existing `latest_verified_reexam.json`), snapshot any
+            # pre-existing legacy fixed files BEFORE replacing any of them so single EIO can roll back ALL files!
+            if not prev_bundle.get("ok"):
+                legacy_backup_dir = monster_drive / "reexam_attempts" / f"legacy_pre_{attempt_id}"
+                for fkey, fpath in fixed_dsts.items():
+                    if fpath.is_file():
+                        preexisting_fixed_keys.add(fkey)
+                        b_dst = legacy_backup_dir / fpath.name
+                        _atomic_copy_file(fpath, b_dst)
+                        legacy_backup_map[fkey] = b_dst
+
+            # Step 2: Update legacy fixed compat files with transactional rollback from previous verified bundle or legacy snapshot!
             compat_pairs = [
                 ("exam_report", drive_attempt_report, exam_report_path),
                 ("reexam_glb", drive_attempt_glb, reexam_glb_path),
@@ -1262,18 +1282,18 @@ def reexam_existing_monster(
         except OSError as exc:
             publish_error = f"{type(exc).__name__}: {exc}"
             published_to_drive = False
-            # Roll back any already-mirrored legacy fixed files from previous verified bundle so fixed files NEVER mix!
+            # Roll back EVERY mirrored legacy fixed file from previous verified bundle OR legacy pre-upgrade snapshot!
             prev_artifacts = prev_bundle.get("artifacts") if prev_bundle.get("ok") else {}
-            fixed_dsts = {
-                "exam_report": exam_report_path,
-                "reexam_glb": reexam_glb_path,
-                "roundtrip_report": roundtrip_report_path,
-            }
             for mkey in mirrored_keys:
-                prev_src = prev_artifacts.get(mkey)
+                prev_src = prev_artifacts.get(mkey) or legacy_backup_map.get(mkey)
                 if prev_src and Path(prev_src).is_file():
                     try:
                         _atomic_copy_file(Path(prev_src), fixed_dsts[mkey])
+                    except OSError:
+                        pass
+                elif not prev_bundle.get("ok") and mkey not in preexisting_fixed_keys:
+                    try:
+                        fixed_dsts[mkey].unlink(missing_ok=True)
                     except OSError:
                         pass
             try:
@@ -1289,11 +1309,50 @@ def reexam_existing_monster(
         except OSError:
             pass
 
+    # Round 3 P1 #5: When NOT published to Drive, returned `artifacts.*.path` MUST point consistently to the
+    # verified attempt bundle (NEVER to untouched v1 or partially-modified legacy fixed files!).
+    if not published_to_drive:
+        consistent_targets = (
+            {
+                "exam_report": (drive_attempt_report, exam_report_path),
+                "reexam_glb": (drive_attempt_glb, reexam_glb_path),
+                "roundtrip_report": (drive_attempt_rt, roundtrip_report_path),
+            }
+            if drive_attempt_bundle_verified
+            else {
+                "exam_report": (attempt_exam_report, exam_report_path),
+                "reexam_glb": (attempt_reexam_glb, reexam_glb_path),
+                "roundtrip_report": (attempt_roundtrip_report, roundtrip_report_path),
+            }
+        )
+        for akey, (consistent_p, fixed_p) in consistent_targets.items():
+            entry = artifacts_manifest.get(akey)
+            if isinstance(entry, dict):
+                entry["fixed_entry_path"] = str(fixed_p)
+                entry["path"] = str(consistent_p)
+                if drive_attempt_bundle_verified:
+                    entry["drive_attempt_path"] = str(consistent_p)
+    else:
+        for akey, dpath in (
+            ("exam_report", drive_attempt_report),
+            ("reexam_glb", drive_attempt_glb),
+            ("roundtrip_report", drive_attempt_rt),
+        ):
+            entry = artifacts_manifest.get(akey)
+            if isinstance(entry, dict):
+                entry["drive_attempt_path"] = str(dpath)
+
     attempt_manifest["published_to_drive"] = published_to_drive
+    attempt_manifest["artifacts"] = artifacts_manifest
     if publish_error:
         attempt_manifest["publish_error"] = publish_error
     _atomic_write_json_file(manifest_file, attempt_manifest)
     _atomic_write_json_file(exam_dir / "latest_reexam_manifest.json", attempt_manifest)
+    if drive_attempt_bundle_verified and not published_to_drive:
+        try:
+            _atomic_write_json_file(drive_attempt_manifest, attempt_manifest)
+        except OSError:
+            pass
 
     return {
         **base_report,

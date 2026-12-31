@@ -232,12 +232,11 @@ class MonsterClient:
         check_safety=True,
     ):
         """Unified CLI safe shutdown entry (Q3): checks SOP stage/archive evidence, live worker, queue & leases (fail-closed)."""
-        valid_sop_reasons = ("stage1_candidates_fetched", "final_batch_approved")
         if check_safety and not force:
             blockers: list[str] = []
-            if str(reason or "").strip() not in valid_sop_reasons:
+            if _extract_sop_release_reason(reason) is None:
                 blockers.append(
-                    f"直接关机原因 {reason!r} 不在允许的 SOP 释放节点 {valid_sop_reasons} 内，拒绝关机。"
+                    f"直接关机原因 {reason!r} 不在允许的 SOP 释放节点 {VALID_SOP_RELEASE_GATES} 内，拒绝关机。"
                 )
             if stage_gate_verified is not True:
                 blockers.append("缺少已核实的阶段门禁证据（stage_gate_verified!=True），拒绝直接关机。")
@@ -633,6 +632,29 @@ class MonsterClient:
         }
 
 
+VALID_SOP_RELEASE_GATES = ("stage1_candidates_fetched", "final_batch_approved")
+
+
+def _extract_sop_release_reason(
+    raw_reason: str | None,
+    *,
+    expected_monster_id: str | None = None,
+) -> str | None:
+    """Normalizes bare or prefixed SOP shutdown reasons (`sop_safe_shutdown:<gate>[:<monster_id>]`) (Round 3 P0 #5)."""
+    text = str(raw_reason or "").strip()
+    if text in VALID_SOP_RELEASE_GATES:
+        return text
+    if text.startswith("sop_safe_shutdown:"):
+        parts = text.split(":")
+        if len(parts) == 2 and parts[1].strip() in VALID_SOP_RELEASE_GATES:
+            return parts[1].strip()
+        if len(parts) == 3 and parts[1].strip() in VALID_SOP_RELEASE_GATES and parts[2].strip():
+            if expected_monster_id and monster_id(parts[2].strip()) != monster_id(expected_monster_id):
+                return None
+            return parts[1].strip()
+    return None
+
+
 def _evaluate_direct_shutdown_dry_run(
     *,
     reason: str,
@@ -641,11 +663,10 @@ def _evaluate_direct_shutdown_dry_run(
     force: bool = False,
 ) -> dict[str, Any]:
     """Strictly read-only dry-run check for direct CLI `shutdown --dry-run` (P0 #1 & P0 #5: zero RPCs, fail-closed on lease EIO)."""
-    valid_sop_reasons = ("stage1_candidates_fetched", "final_batch_approved")
     blockers: list[str] = []
-    if str(reason or "").strip() not in valid_sop_reasons:
+    if _extract_sop_release_reason(reason) is None:
         blockers.append(
-            f"直接关机原因 {reason!r} 不在允许的 SOP 释放节点 {valid_sop_reasons} 内，缺少阶段与归档证据。"
+            f"直接关机原因 {reason!r} 不在允许的 SOP 释放节点 {VALID_SOP_RELEASE_GATES} 内，缺少阶段与归档证据。"
         )
     lease_paths = [REPO_ROOT / "var" / "monster" / "active_sessions.json"]
     if drive_root:
@@ -748,10 +769,10 @@ def main(argv: list[str] | None = None):
     # P0 #1: Dispatch `shutdown` BEFORE constructing MonsterClient so `--dry-run` and invalid
     # SOP reasons NEVER create download/scratch directories, handshake, write ledger, or call /shutdown!
     if args.operation == "shutdown":
-        valid_sop_reasons = ("stage1_candidates_fetched", "final_batch_approved")
         if args.monster_id:
             norm_mid = monster_id(args.monster_id)
-            if args.reason not in valid_sop_reasons:
+            norm_reason = _extract_sop_release_reason(args.reason, expected_monster_id=norm_mid)
+            if norm_reason is None:
                 err_payload = {
                     "allowed": False,
                     "executed": False,
@@ -762,8 +783,8 @@ def main(argv: list[str] | None = None):
                     "termination_state": "dry_run" if args.dry_run else "rejected",
                     "verified_terminated": False,
                     "blockers": [
-                        f"带 --monster-id={norm_mid} 时，--reason 必须为 {valid_sop_reasons} 之一，"
-                        f"收到无效原因 {args.reason!r}；已拒绝执行关机。"
+                        f"带 --monster-id={norm_mid} 时，--reason 必须为 {VALID_SOP_RELEASE_GATES} 之一"
+                        f"（或标准前缀 sop_safe_shutdown:<gate>:<monster_id>），收到无效原因 {args.reason!r}；已拒绝执行关机。"
                     ],
                 }
                 print(json.dumps(err_payload, ensure_ascii=False, indent=2))
@@ -774,7 +795,7 @@ def main(argv: list[str] | None = None):
             import sop_colab_guard
             result = sop_colab_guard.execute_safe_shutdown(
                 norm_mid,
-                args.reason,
+                norm_reason,
                 session_id=args.session_id,
                 project_root=args.project_root,
                 drive_root=args.drive_root,
