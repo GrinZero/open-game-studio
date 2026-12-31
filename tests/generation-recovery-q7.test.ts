@@ -280,3 +280,95 @@ test("Q7 P1-2：空查询返回后、写回 stamp 前另一连接启任务，下
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Q7 R2 P1-2：本轮非空结算任务 A 期间另一连接启动并发布任务 B，下一轮轻轮询立即发现并结算 B（不漏 5 轮）", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "studio-q7-r2-p12-"));
+  const registryDir = path.join(dir, "registry");
+  const httpCore = new StudioCore(registryDir);
+  const peerCore = new StudioCore(registryDir);
+  try {
+    const project = httpCore.projectManage({
+      action: "create",
+      name: "P1-2 非空结算窗口",
+      root: path.join(dir, "p12-nonempty"),
+    });
+
+    // 1. 先准备任务 A（running + 已有完整产物 result.json）
+    const taskA = createTask(httpCore, project.id, "task-A");
+    httpCore.generationUpdate(
+      project.id,
+      taskA.id,
+      0,
+      { status: "running", workerPid: 2147483647 },
+      ["draft"],
+    );
+    const outDirA = path.join(
+      project.root,
+      ".game-studio",
+      "generated",
+      taskA.id,
+    );
+    mkdirSync(outDirA, { recursive: true });
+    const pngA = path.join(outDirA, "a.png");
+    writeFileSync(pngA, TINY_PNG);
+    writeGenerationResultAtomically(path.join(outDirA, "result.json"), {
+      fileRefs: [pngA],
+      summary: "产物 A",
+    });
+
+    // 2. 第 1 轮对账：listRunningTasks 返回 [A]（非空）后、结算 A 前，由 peerCore 启动并原子发布完整产物 B
+    let taskBId = "";
+    reconcileGenerations(httpCore, {
+      fullSweep: true,
+      onAfterListTasks: (_projectId, tasks) => {
+        assert.equal(tasks.length, 1);
+        assert.equal(tasks[0].id, taskA.id);
+        const taskB = createTask(peerCore, project.id, "task-B");
+        taskBId = taskB.id;
+        peerCore.generationUpdate(
+          project.id,
+          taskB.id,
+          0,
+          { status: "running", workerPid: 2147483647 },
+          ["draft"],
+        );
+        const outDirB = path.join(
+          project.root,
+          ".game-studio",
+          "generated",
+          taskB.id,
+        );
+        mkdirSync(outDirB, { recursive: true });
+        const pngB = path.join(outDirB, "b.png");
+        writeFileSync(pngB, TINY_PNG);
+        writeGenerationResultAtomically(path.join(outDirB, "result.json"), {
+          fileRefs: [pngB],
+          summary: "产物 B",
+        });
+      },
+    });
+    assert.ok(taskBId);
+    assert.equal(
+      httpCore.generationGet(project.id, taskA.id).task.status,
+      "succeeded",
+      "本轮应已结算任务 A",
+    );
+    assert.equal(
+      httpCore.generationGet(project.id, taskBId).task.status,
+      "running",
+      "任务 B 在本轮 listRunningTasks 之后启动，尚未结算",
+    );
+
+    // 3. 紧接着的下一轮轻轮询（fullSweep=false）必须立即发现并结算 B，绝不能因为缓存 stampAfter 漏扫 5 轮！
+    reconcileGenerations(httpCore, { fullSweep: false });
+    assert.equal(
+      httpCore.generationGet(project.id, taskBId).task.status,
+      "succeeded",
+      "非空结算 A 后，并发新启任务 B 必须在下一轮轻轮询立即发现并结算",
+    );
+  } finally {
+    httpCore.close();
+    peerCore.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

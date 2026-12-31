@@ -498,17 +498,15 @@ export function reconcileGenerations(
       }
 
       const stampAfter = projectStoreStamp(project.root);
-      const concurrentChangeDetected = !mutatedProject && stampAfter !== stampBefore;
-      if (stillActive || concurrentChangeDetected) {
+      const stampChanged = stampAfter !== stampBefore;
+      if (stillActive || mutatedProject || stampChanged) {
         state.activeProjects.add(project.id);
       } else {
         state.activeProjects.delete(project.id);
       }
-      // Never cache a post-query stamp that includes unqueried concurrent changes!
-      state.dbStamps.set(
-        project.id,
-        mutatedProject ? stampAfter : stampBefore,
-      );
+      // Only ever cache the stamp that was actually queried (stampBefore).
+      // Any settlement or concurrent mutation keeps the project active for next-tick re-check.
+      state.dbStamps.set(project.id, stampBefore);
     } catch (error) {
       if (options.onProjectError) {
         options.onProjectError(project.id, error);
