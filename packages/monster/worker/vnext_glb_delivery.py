@@ -10,12 +10,22 @@ import math
 import re
 import struct
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
 
 AUDIT_SCHEMA_VERSION = "monster-vnext-10gate-audit-v3"
+DEFAULT_VERTEX_TRANSFORM_CHUNK_SIZE = 16384
+_EDGE_BAD_HIGH = 1.8
+_EDGE_BAD_LOW = 0.45
+_EDGE_RATIO_BOUNDARY_TOL = 1e-4
+_P99_GATE_THRESHOLD = 1.35
+_P99_GATE_BOUNDARY_TOL = 1e-3
+_FLOOR_PEN_GATE_MM = 3.0
+_FLOOR_PEN_BOUNDARY_MM = 0.05
+_PROP_DRIFT_GATE_MM = 5.0
+_PROP_DRIFT_BOUNDARY_MM = 0.05
 
 PROP_BONE_PREFIXES = (
     "Prop_",
@@ -570,6 +580,478 @@ def bake_clean_vnext_glb(
     }
 
 
+class VertexTransformBuffer:
+    """Reusable flat coordinate & float64 world-vertex buffers with safe growth for varying topology."""
+
+    def __init__(self) -> None:
+        self.co_buf: np.ndarray | None = None
+        self.world_buf: np.ndarray | None = None
+        self.co_allocations: int = 0
+        self.world_allocations: int = 0
+        self.foreach_get_calls: int = 0
+
+    def acquire_co_view(self, n_verts: int, dtype: Any) -> np.ndarray:
+        req_len = max(0, int(n_verts)) * 3
+        dt = np.dtype(dtype)
+        if self.co_buf is None or self.co_buf.dtype != dt or self.co_buf.size < req_len:
+            self.co_buf = np.empty(req_len, dtype=dt)
+            self.co_allocations += 1
+        return self.co_buf[:req_len]
+
+    def acquire_world_view(self, n_verts: int) -> np.ndarray:
+        n = max(0, int(n_verts))
+        if self.world_buf is None or self.world_buf.shape[0] < n:
+            self.world_buf = np.empty((n, 3), dtype=np.float64)
+            self.world_allocations += 1
+        return self.world_buf[:n]
+
+
+def transform_vertices_world_chunked(
+    local_verts: np.ndarray,
+    matrix_world: Any,
+    *,
+    chunk_size: int = DEFAULT_VERTEX_TRANSFORM_CHUNK_SIZE,
+    out: np.ndarray | None = None,
+    matrix_order: str = "row_major",
+) -> np.ndarray:
+    """Transform [N, 3] local vertices into world space in cache-friendly float64 chunks.
+
+    Correctly handles row/column-major 4x4 layout, translation, rotation, non-uniform scale,
+    negative scale / mirror reflections (det < 0), and optional projective bottom rows.
+    """
+    csize = int(chunk_size)
+    if csize < 1:
+        raise ValueError(f"chunk_size must be >= 1, got {csize}")
+    if matrix_order not in ("row_major", "column_major"):
+        raise ValueError(f"Unsupported matrix_order: {matrix_order!r}")
+
+    pts = np.asarray(local_verts)
+    if pts.size == 0:
+        if out is not None and out.dtype == np.float64 and out.ndim == 2 and out.shape[1] == 3:
+            return out[:0]
+        return np.zeros((0, 3), dtype=np.float64)
+    if pts.ndim != 2 or pts.shape[1] != 3:
+        raise ValueError(f"Expected local_verts shape (N, 3), got {pts.shape}")
+
+    M = np.asarray(matrix_world, dtype=np.float64)
+    if M.shape != (4, 4):
+        raise ValueError(f"Expected 4x4 matrix_world, got {M.shape}")
+    if matrix_order == "column_major":
+        M = M.T
+
+    n = int(pts.shape[0])
+    if out is not None and out.dtype == np.float64 and out.ndim == 2 and out.shape[0] >= n and out.shape[1] == 3:
+        dst = out[:n]
+    else:
+        dst = np.empty((n, 3), dtype=np.float64)
+
+    R_T = np.ascontiguousarray(M[:3, :3].T, dtype=np.float64)
+    t = np.ascontiguousarray(M[:3, 3], dtype=np.float64)
+    is_affine = bool(M[3, 0] == 0.0 and M[3, 1] == 0.0 and M[3, 2] == 0.0 and M[3, 3] == 1.0)
+    w_lin = None if is_affine else np.ascontiguousarray(M[3, :3], dtype=np.float64)
+    w_bias = 1.0 if is_affine else float(M[3, 3])
+
+    for s in range(0, n, csize):
+        e = min(s + csize, n)
+        chunk = pts[s:e] if pts.dtype == np.float64 else pts[s:e].astype(np.float64)
+        np.matmul(chunk, R_T, out=dst[s:e])
+        dst[s:e] += t
+        if not is_affine and w_lin is not None:
+            w = (chunk @ w_lin) + w_bias
+            dst[s:e] /= w[:, None]
+
+    return dst
+
+
+def read_mesh_world_vertices(
+    mesh: Any,
+    matrix_world: Any,
+    *,
+    scratch: VertexTransformBuffer | None = None,
+    chunk_size: int = DEFAULT_VERTEX_TRANSFORM_CHUNK_SIZE,
+    copy_output: bool = True,
+    read_dtype: Any = None,
+    matrix_order: str = "row_major",
+) -> np.ndarray:
+    """Batch-read mesh vertex coordinates via foreach_get and apply chunked float64 world transform."""
+    verts = mesh.vertices
+    n = len(verts)
+    if n == 0:
+        return np.zeros((0, 3), dtype=np.float64)
+
+    if hasattr(verts, "foreach_get"):
+        if read_dtype is not None:
+            use_dtype = np.dtype(read_dtype)
+        elif type(verts).__module__.startswith("bpy"):
+            # Blender MeshVertex.co stores native 32-bit float[3]; float32 foreach_get hits the C memcpy
+            # fast path and promotes losslessly to float64 per chunk during world matrix multiplication.
+            use_dtype = np.dtype(np.float32)
+        else:
+            use_dtype = np.dtype(np.float64)
+
+        buf = scratch if scratch is not None else VertexTransformBuffer()
+        co_flat = buf.acquire_co_view(n, use_dtype)
+        verts.foreach_get("co", co_flat)
+        buf.foreach_get_calls += 1
+        world_view = buf.acquire_world_view(n)
+        world_pts = transform_vertices_world_chunked(
+            co_flat.reshape(n, 3),
+            matrix_world,
+            chunk_size=chunk_size,
+            out=world_view,
+            matrix_order=matrix_order,
+        )
+        return world_pts.copy() if copy_output else world_pts
+
+    return np.array([list(matrix_world @ v.co) for v in verts], dtype=np.float64)
+
+
+def compute_edge_stretch_ratios(
+    world_verts: np.ndarray,
+    valid_edges: np.ndarray,
+    valid_rest_len: np.ndarray,
+    *,
+    ref_vertex_fn: Callable[[np.ndarray], np.ndarray] | None = None,
+    ref_rest_len_fn: Callable[[np.ndarray], np.ndarray] | None = None,
+    boundary_tol: float = _EDGE_RATIO_BOUNDARY_TOL,
+) -> np.ndarray:
+    """Compute edge length stretch ratios with varying-topology safety and boundary exact recompute."""
+    n_verts = int(len(world_verts))
+    if n_verts == 0 or len(valid_edges) == 0:
+        return np.zeros(0, dtype=np.float64)
+
+    edges = valid_edges
+    rest_len = valid_rest_len
+    edge_orig_idx: np.ndarray | None = None
+    if int(edges.max()) >= n_verts:
+        in_bounds = (edges[:, 0] < n_verts) & (edges[:, 1] < n_verts)
+        if not np.any(in_bounds):
+            return np.zeros(0, dtype=np.float64)
+        edge_orig_idx = np.flatnonzero(in_bounds)
+        edges = edges[in_bounds]
+        rest_len = rest_len[in_bounds]
+
+    diff = world_verts[edges[:, 0]] - world_verts[edges[:, 1]]
+    plen = np.linalg.norm(diff, axis=1)
+    rat = plen / rest_len
+
+    if ref_vertex_fn is not None and boundary_tol > 0.0:
+        bmask = (np.abs(rat - _EDGE_BAD_HIGH) <= boundary_tol) | (np.abs(rat - _EDGE_BAD_LOW) <= boundary_tol)
+        if np.any(bmask):
+            b_pos = np.flatnonzero(bmask)
+            b_edges = edges[b_pos]
+            uniq_vids, inv = np.unique(b_edges, return_inverse=True)
+            ref_pts = np.asarray(ref_vertex_fn(uniq_vids), dtype=np.float64)
+            inv_2d = inv.reshape(-1, 2)
+            exact_plen = np.linalg.norm(ref_pts[inv_2d[:, 0]] - ref_pts[inv_2d[:, 1]], axis=1)
+            if ref_rest_len_fn is not None:
+                orig_eids = b_pos if edge_orig_idx is None else edge_orig_idx[b_pos]
+                exact_rlen = np.asarray(ref_rest_len_fn(orig_eids), dtype=np.float64)
+            else:
+                exact_rlen = rest_len[b_pos]
+            rat[b_pos] = exact_plen / exact_rlen
+
+    return rat
+
+
+def summarize_frame_edge_ratios(frame_ratios: list[np.ndarray]) -> dict[str, float] | None:
+    """Compute max, p99, p99.9 (in a single quantile pass), and bad-edge ratio for one frame."""
+    non_empty = [r for r in frame_ratios if len(r) > 0]
+    if not non_empty:
+        return None
+    all_r = non_empty[0] if len(non_empty) == 1 else np.concatenate(non_empty)
+    f_max = float(all_r.max())
+    q_vals = np.quantile(all_r, (0.99, 0.999))
+    f_p99 = float(q_vals[0])
+    f_p999 = float(q_vals[1])
+    f_bad = float(np.mean((all_r > _EDGE_BAD_HIGH) | (all_r < _EDGE_BAD_LOW)))
+    return {
+        "max": f_max,
+        "p99": f_p99,
+        "p999": f_p999,
+        "bad_edge_ratio": f_bad,
+    }
+
+
+def evaluate_mesh_sequence_core(
+    body_rest_info: list[dict[str, Any]],
+    prop_anchors: list[dict[str, Any]],
+    frame_evaluator: Callable[[int], tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]],
+    *,
+    expected_frames: int,
+    z_floor: float,
+    chunk_size: int = DEFAULT_VERTEX_TRANSFORM_CHUNK_SIZE,
+    read_dtype: Any = None,
+    matrix_order: str = "row_major",
+    scratch: VertexTransformBuffer | None = None,
+) -> dict[str, Any]:
+    """Evaluate all frames and all body/prop meshes using batched foreach_get + chunked float64 transform.
+
+    Preserves every frame and every mesh check, releases temporary evaluated meshes in finally blocks,
+    computes frame p99 & p99.9 in a single quantile pass, and re-evaluates gate-boundary metrics at
+    original reference precision when reference callbacks are provided.
+    """
+    eval_scratch = scratch if scratch is not None else VertexTransformBuffer()
+    peak_max_stretch = 1.0
+    peak_p999_stretch = 1.0
+    peak_p99_stretch = 1.0
+    peak_bad_edge = 0.0
+    min_body_z_all = 1e9
+    min_all_z_all = 1e9
+    worst_p99_frame = 0
+    worst_bad_edge_frame = 0
+    worst_floor_frame = 0
+    worst_floor_mesh = ""
+    worst_stretch_mesh = ""
+    max_prop_drift_mm = 0.0
+    worst_prop_name = ""
+
+    body_verts_f0: np.ndarray | None = None
+    body_verts_fend: np.ndarray | None = None
+    bone_mats_hist: list[dict[str, Any]] = []
+    boundary_recomputes = {
+        "floor_z": 0,
+        "p99_frame": 0,
+        "prop_drift": 0,
+    }
+
+    for f in range(expected_frames):
+        body_handles, prop_handles, bmats = frame_evaluator(f)
+        need_frame_snapshot = (f == 0) or (f == expected_frames - 1)
+        frame_ratios: list[np.ndarray] = []
+        frame_body_verts: list[np.ndarray] = []
+        frame_max_r = 1.0
+        frame_max_mesh = ""
+
+        for info, handle in zip(body_rest_info, body_handles):
+            acquire_mesh = handle["acquire_mesh"]
+            release_mesh = handle.get("release_mesh")
+            matrix_world = handle["matrix_world"]
+            em = acquire_mesh()
+            try:
+                pv = read_mesh_world_vertices(
+                    em,
+                    matrix_world,
+                    scratch=eval_scratch,
+                    chunk_size=chunk_size,
+                    copy_output=need_frame_snapshot,
+                    read_dtype=read_dtype,
+                    matrix_order=matrix_order,
+                )
+                if need_frame_snapshot:
+                    frame_body_verts.append(pv)
+                ref_vertex_fn = handle.get("ref_vertex_fn_factory")
+                ref_fn = ref_vertex_fn(em, matrix_world) if callable(ref_vertex_fn) else None
+
+                if len(pv):
+                    mz = float(pv[:, 2].min())
+                    pen_mm = max(0.0, (z_floor - mz) * 1000.0)
+                    if ref_fn is not None and (
+                        abs(pen_mm - _FLOOR_PEN_GATE_MM) <= _FLOOR_PEN_BOUNDARY_MM
+                        or abs(mz - min_body_z_all) <= 1e-5
+                    ):
+                        cand_idx = np.flatnonzero(pv[:, 2] <= mz + 1e-4)
+                        if len(cand_idx):
+                            ref_pts = np.asarray(ref_fn(cand_idx), dtype=np.float64)
+                            mz = float(ref_pts[:, 2].min())
+                            boundary_recomputes["floor_z"] += 1
+                    if mz < min_body_z_all:
+                        min_body_z_all = mz
+                        worst_floor_frame = f
+                        worst_floor_mesh = info["name"]
+                    if mz < min_all_z_all:
+                        min_all_z_all = mz
+
+                valid_edges = info["valid_edges"]
+                if len(valid_edges):
+                    rat = compute_edge_stretch_ratios(
+                        pv,
+                        valid_edges,
+                        info["valid_rest_len"],
+                        ref_vertex_fn=ref_fn,
+                        ref_rest_len_fn=info.get("ref_rest_len_fn"),
+                    )
+                    if len(rat):
+                        frame_ratios.append(rat)
+                        mr = float(rat.max())
+                        if mr > frame_max_r:
+                            frame_max_r = mr
+                            frame_max_mesh = info["name"]
+            finally:
+                if callable(release_mesh):
+                    release_mesh()
+
+        frame_summary = summarize_frame_edge_ratios(frame_ratios)
+        if frame_summary is not None:
+            # Critical G04 p99 gate boundary exact recomputation (zero boundary flip guarantee)
+            if abs(frame_summary["p99"] - _P99_GATE_THRESHOLD) <= _P99_GATE_BOUNDARY_TOL and any(
+                callable(h.get("ref_vertex_fn_factory")) for h in body_handles
+            ):
+                exact_ratios: list[np.ndarray] = []
+                exact_max_r = 1.0
+                exact_max_mesh = ""
+                for info, handle in zip(body_rest_info, body_handles):
+                    valid_edges = info["valid_edges"]
+                    if not len(valid_edges):
+                        continue
+                    acquire_mesh = handle["acquire_mesh"]
+                    release_mesh = handle.get("release_mesh")
+                    matrix_world = handle["matrix_world"]
+                    em = acquire_mesh()
+                    try:
+                        n_v = len(em.vertices)
+                        ref_fn_factory = handle.get("ref_vertex_fn_factory")
+                        if callable(ref_fn_factory) and n_v > 0:
+                            ref_fn = ref_fn_factory(em, matrix_world)
+                            pv_ref = np.asarray(ref_fn(np.arange(n_v, dtype=np.int64)), dtype=np.float64)
+                        else:
+                            pv_ref = read_mesh_world_vertices(
+                                em,
+                                matrix_world,
+                                scratch=eval_scratch,
+                                chunk_size=chunk_size,
+                                copy_output=False,
+                                read_dtype=read_dtype,
+                                matrix_order=matrix_order,
+                            )
+                        edges_e = valid_edges
+                        rlen_e = info["valid_rest_len"]
+                        ref_rlen_fn = info.get("ref_rest_len_fn")
+                        if int(edges_e.max()) >= len(pv_ref):
+                            in_b = (edges_e[:, 0] < len(pv_ref)) & (edges_e[:, 1] < len(pv_ref))
+                            eids = np.flatnonzero(in_b)
+                            edges_e = edges_e[in_b]
+                            rlen_e = np.asarray(ref_rlen_fn(eids), dtype=np.float64) if callable(ref_rlen_fn) else rlen_e[in_b]
+                        elif callable(ref_rlen_fn):
+                            rlen_e = np.asarray(ref_rlen_fn(np.arange(len(edges_e), dtype=np.int64)), dtype=np.float64)
+                        if len(edges_e):
+                            plen_ref = np.linalg.norm(pv_ref[edges_e[:, 0]] - pv_ref[edges_e[:, 1]], axis=1)
+                            rat_ref = plen_ref / rlen_e
+                            exact_ratios.append(rat_ref)
+                            mr_ref = float(rat_ref.max())
+                            if mr_ref > exact_max_r:
+                                exact_max_r = mr_ref
+                                exact_max_mesh = info["name"]
+                    finally:
+                        if callable(release_mesh):
+                            release_mesh()
+                exact_summary = summarize_frame_edge_ratios(exact_ratios)
+                if exact_summary is not None:
+                    frame_summary = exact_summary
+                    frame_max_r = exact_max_r
+                    frame_max_mesh = exact_max_mesh
+                    boundary_recomputes["p99_frame"] += 1
+
+            f_max = frame_summary["max"]
+            f_p999 = frame_summary["p999"]
+            f_p99 = frame_summary["p99"]
+            f_bad = frame_summary["bad_edge_ratio"]
+            if f_max > peak_max_stretch:
+                peak_max_stretch = f_max
+                worst_stretch_mesh = frame_max_mesh
+            peak_p999_stretch = max(peak_p999_stretch, f_p999)
+            if f_p99 > peak_p99_stretch:
+                peak_p99_stretch = f_p99
+                worst_p99_frame = f
+            if f_bad > peak_bad_edge:
+                peak_bad_edge = f_bad
+                worst_bad_edge_frame = f
+
+        bone_mats_hist.append(bmats)
+
+        for pa, handle in zip(prop_anchors, prop_handles):
+            acquire_mesh = handle["acquire_mesh"]
+            release_mesh = handle.get("release_mesh")
+            matrix_world = handle["matrix_world"]
+            em = acquire_mesh()
+            try:
+                pv = read_mesh_world_vertices(
+                    em,
+                    matrix_world,
+                    scratch=eval_scratch,
+                    chunk_size=chunk_size,
+                    copy_output=False,
+                    read_dtype=read_dtype,
+                    matrix_order=matrix_order,
+                )
+                if len(pv):
+                    min_all_z_all = min(min_all_z_all, float(pv[:, 2].min()))
+                bn = pa["anchor_bone"]
+                if bn and bn in bmats and len(pv) and not pa["is_flexible"]:
+                    bm_val = bmats[bn]
+                    bm_inv = bm_val.inverted() if hasattr(bm_val, "inverted") else np.linalg.inv(np.asarray(bm_val, dtype=np.float64))
+                    s_idx = pa["sample_idx"]
+                    if len(s_idx) and int(s_idx[-1]) >= len(pv):
+                        s_idx = s_idx[s_idx < len(pv)]
+                    if len(s_idx):
+                        pts_sub = pv[s_idx]
+                        local_pts = transform_vertices_world_chunked(
+                            pts_sub,
+                            bm_inv,
+                            chunk_size=chunk_size,
+                            matrix_order=matrix_order,
+                        )
+                        if pa["rest_local_pts"] is None:
+                            pa["rest_local_pts"] = local_pts.copy()
+                            ref_prop_fn = handle.get("ref_local_fn_factory")
+                            if callable(ref_prop_fn):
+                                pa["_rest_local_pts_ref"] = np.asarray(
+                                    ref_prop_fn(em, matrix_world, bm_inv, s_idx), dtype=np.float64
+                                )
+                        else:
+                            n_cmp = min(len(local_pts), len(pa["rest_local_pts"]))
+                            drift_mm = float(
+                                np.linalg.norm(local_pts[:n_cmp] - pa["rest_local_pts"][:n_cmp], axis=1).max() * 1000.0
+                            )
+                            ref_prop_fn = handle.get("ref_local_fn_factory")
+                            if callable(ref_prop_fn) and abs(drift_mm - _PROP_DRIFT_GATE_MM) <= _PROP_DRIFT_BOUNDARY_MM:
+                                ref_local = np.asarray(
+                                    ref_prop_fn(em, matrix_world, bm_inv, s_idx[:n_cmp]), dtype=np.float64
+                                )
+                                ref_rest = pa.get("_rest_local_pts_ref", pa["rest_local_pts"])[:n_cmp]
+                                drift_mm = float(np.linalg.norm(ref_local - ref_rest, axis=1).max() * 1000.0)
+                                boundary_recomputes["prop_drift"] += 1
+                            if drift_mm > max_prop_drift_mm:
+                                max_prop_drift_mm = drift_mm
+                                worst_prop_name = pa["name"]
+            finally:
+                if callable(release_mesh):
+                    release_mesh()
+
+        if f == 0:
+            body_verts_f0 = np.vstack(frame_body_verts) if frame_body_verts else np.zeros((0, 3), dtype=np.float64)
+        if f == expected_frames - 1:
+            body_verts_fend = np.vstack(frame_body_verts) if frame_body_verts else np.zeros((0, 3), dtype=np.float64)
+
+    if min_body_z_all > 1e8:
+        min_body_z_all = z_floor
+    if min_all_z_all > 1e8:
+        min_all_z_all = z_floor
+
+    return {
+        "peak_max_stretch": peak_max_stretch,
+        "peak_p999_stretch": peak_p999_stretch,
+        "peak_p99_stretch": peak_p99_stretch,
+        "peak_bad_edge": peak_bad_edge,
+        "min_body_z_all": min_body_z_all,
+        "min_all_z_all": min_all_z_all,
+        "worst_p99_frame": worst_p99_frame,
+        "worst_bad_edge_frame": worst_bad_edge_frame,
+        "worst_floor_frame": worst_floor_frame,
+        "worst_floor_mesh": worst_floor_mesh,
+        "worst_stretch_mesh": worst_stretch_mesh,
+        "max_prop_drift_mm": max_prop_drift_mm,
+        "worst_prop_name": worst_prop_name,
+        "body_verts_f0": body_verts_f0,
+        "body_verts_fend": body_verts_fend,
+        "bone_mats_hist": bone_mats_hist,
+        "foreach_get_calls": int(eval_scratch.foreach_get_calls),
+        "buffer_co_allocations": int(eval_scratch.co_allocations),
+        "buffer_world_allocations": int(eval_scratch.world_allocations),
+        "boundary_recomputes": boundary_recomputes,
+    }
+
+
 def _compute_mesh_set_metrics(
     mesh_objs: list[Any],
     *,
@@ -596,6 +1078,7 @@ def _compute_mesh_set_metrics(
     max_w_err = 0.0
     has_skin = False
     rest_min_z_body = 1e9
+    eval_scratch = VertexTransformBuffer()
 
     for m in body_meshes:
         n_v = len(m.data.vertices)
@@ -611,7 +1094,7 @@ def _compute_mesh_set_metrics(
                 max_inf = max(max_inf, len(ws))
                 max_w_err = max(max_w_err, abs(sum(ws) - 1.0))
 
-        rv = np.array([list(m.matrix_world @ v.co) for v in m.data.vertices], dtype=np.float64)
+        rv = read_mesh_world_vertices(m.data, m.matrix_world, scratch=eval_scratch, copy_output=True)
         if len(rv):
             rest_min_z_body = min(rest_min_z_body, float(rv[:, 2].min()))
         m.data.calc_loop_triangles()
@@ -620,10 +1103,27 @@ def _compute_mesh_set_metrics(
             edges = np.vstack([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]])
             rlen = np.linalg.norm(rv[edges[:, 0]] - rv[edges[:, 1]], axis=1)
             ve = rlen > 1e-6
+            valid_edges = np.ascontiguousarray(edges[ve], dtype=np.int64)
+            valid_rest_len = np.ascontiguousarray(rlen[ve], dtype=np.float64)
         else:
             edges = np.zeros((0, 2), dtype=np.int64)
             rlen = np.zeros(0, dtype=np.float64)
             ve = np.zeros(0, dtype=bool)
+            valid_edges = np.zeros((0, 2), dtype=np.int64)
+            valid_rest_len = np.zeros(0, dtype=np.float64)
+
+        def _make_rest_len_ref(mesh_obj: Any, ve_arr: np.ndarray) -> Callable[[np.ndarray], np.ndarray]:
+            def _ref_rest_len(edge_ids: np.ndarray) -> np.ndarray:
+                mw_r = mesh_obj.matrix_world
+                vs_r = mesh_obj.data.vertices
+                sub_e = ve_arr[edge_ids]
+                uniq_v, inv = np.unique(sub_e, return_inverse=True)
+                pts_r = np.array([list(mw_r @ vs_r[int(vi)].co) for vi in uniq_v], dtype=np.float64)
+                inv2 = inv.reshape(-1, 2)
+                return np.linalg.norm(pts_r[inv2[:, 0]] - pts_r[inv2[:, 1]], axis=1)
+
+            return _ref_rest_len
+
         body_rest_info.append({
             "obj": m,
             "name": m.name,
@@ -631,6 +1131,9 @@ def _compute_mesh_set_metrics(
             "edges": edges,
             "rest_len": rlen,
             "valid_e": ve,
+            "valid_edges": valid_edges,
+            "valid_rest_len": valid_rest_len,
+            "ref_rest_len_fn": _make_rest_len_ref(m, valid_edges),
         })
 
     if rest_min_z_body > 1e8:
@@ -672,109 +1175,77 @@ def _compute_mesh_set_metrics(
         })
 
     scene = bpy.context.scene
-    peak_max_stretch = 1.0
-    peak_p999_stretch = 1.0
-    peak_p99_stretch = 1.0
-    peak_bad_edge = 0.0
-    min_body_z_all = 1e9
-    min_all_z_all = 1e9
-    worst_p99_frame = 0
-    worst_bad_edge_frame = 0
-    worst_floor_frame = 0
-    worst_floor_mesh = ""
-    worst_stretch_mesh = ""
-    max_prop_drift_mm = 0.0
-    worst_prop_name = ""
-
-    body_verts_f0 = body_verts_fend = None
-    bone_mats_hist: list[dict[str, Any]] = []
     root_candidates = [b.name for b in arm.data.bones if b.parent is None]
     root_key = root_candidates[0] if root_candidates else next(iter(arm.pose.bones)).name
 
-    for f in range(expected_frames):
+    def _ref_vertex_fn_factory(em: Any, matrix_world: Any) -> Callable[[np.ndarray], np.ndarray]:
+        verts = em.vertices
+
+        def _ref_verts(vids: np.ndarray) -> np.ndarray:
+            return np.array([list(matrix_world @ verts[int(vi)].co) for vi in vids], dtype=np.float64)
+
+        return _ref_verts
+
+    def _ref_prop_local_fn_factory(
+        em: Any, matrix_world: Any, bm_inv: Any, sample_idx: np.ndarray
+    ) -> np.ndarray:
+        verts = em.vertices
+        pts_sub = [matrix_world @ verts[int(vi)].co for vi in sample_idx]
+        return np.array([list(bm_inv @ Vector(pt)) for pt in pts_sub], dtype=np.float64)
+
+    def _blender_frame_evaluator(f: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
         scene.frame_set(f)
         bpy.context.view_layer.update()
         deps = bpy.context.evaluated_depsgraph_get()
 
-        frame_ratios: list[np.ndarray] = []
-        frame_body_verts: list[np.ndarray] = []
-        frame_max_r = 1.0
-        frame_max_mesh = ""
-
+        body_handles: list[dict[str, Any]] = []
         for info in body_rest_info:
             ev = info["obj"].evaluated_get(deps)
-            em = ev.to_mesh()
-            pv = np.array([list(ev.matrix_world @ v.co) for v in em.vertices], dtype=np.float64)
-            ev.to_mesh_clear()
-            frame_body_verts.append(pv)
-            if len(pv):
-                mz = float(pv[:, 2].min())
-                if mz < min_body_z_all:
-                    min_body_z_all = mz
-                    worst_floor_frame = f
-                    worst_floor_mesh = info["name"]
-                if mz < min_all_z_all:
-                    min_all_z_all = mz
-            ve = info["valid_e"]
-            if np.any(ve):
-                e = info["edges"]
-                plen = np.linalg.norm(pv[e[:, 0]] - pv[e[:, 1]], axis=1)
-                rat = plen[ve] / info["rest_len"][ve]
-                frame_ratios.append(rat)
-                mr = float(rat.max())
-                if mr > frame_max_r:
-                    frame_max_r = mr
-                    frame_max_mesh = info["name"]
-
-        if frame_ratios:
-            all_r = np.concatenate(frame_ratios)
-            f_max = float(all_r.max())
-            f_p999 = float(np.percentile(all_r, 99.9))
-            f_p99 = float(np.percentile(all_r, 99.0))
-            f_bad = float(np.mean((all_r > 1.8) | (all_r < 0.45)))
-            if f_max > peak_max_stretch:
-                peak_max_stretch = f_max
-                worst_stretch_mesh = frame_max_mesh
-            peak_p999_stretch = max(peak_p999_stretch, f_p999)
-            if f_p99 > peak_p99_stretch:
-                peak_p99_stretch = f_p99
-                worst_p99_frame = f
-            if f_bad > peak_bad_edge:
-                peak_bad_edge = f_bad
-                worst_bad_edge_frame = f
+            body_handles.append({
+                "acquire_mesh": ev.to_mesh,
+                "release_mesh": ev.to_mesh_clear,
+                "matrix_world": ev.matrix_world,
+                "ref_vertex_fn_factory": _ref_vertex_fn_factory,
+            })
 
         bmats = {pb.name: (arm.matrix_world @ pb.matrix).copy() for pb in arm.pose.bones}
-        bone_mats_hist.append(bmats)
 
+        prop_handles: list[dict[str, Any]] = []
         for pa in prop_anchors:
             ev = pa["obj"].evaluated_get(deps)
-            em = ev.to_mesh()
-            pv = np.array([list(ev.matrix_world @ v.co) for v in em.vertices], dtype=np.float64)
-            ev.to_mesh_clear()
-            if len(pv):
-                min_all_z_all = min(min_all_z_all, float(pv[:, 2].min()))
-            bn = pa["anchor_bone"]
-            if bn and bn in bmats and len(pv) and not pa["is_flexible"]:
-                bm_inv = bmats[bn].inverted()
-                pts_sub = pv[pa["sample_idx"]]
-                local_pts = np.array([list(bm_inv @ Vector(pt.tolist())) for pt in pts_sub], dtype=np.float64)
-                if pa["rest_local_pts"] is None:
-                    pa["rest_local_pts"] = local_pts
-                else:
-                    drift_mm = float(np.linalg.norm(local_pts - pa["rest_local_pts"], axis=1).max() * 1000.0)
-                    if drift_mm > max_prop_drift_mm:
-                        max_prop_drift_mm = drift_mm
-                        worst_prop_name = pa["name"]
+            prop_handles.append({
+                "acquire_mesh": ev.to_mesh,
+                "release_mesh": ev.to_mesh_clear,
+                "matrix_world": ev.matrix_world,
+                "ref_local_fn_factory": _ref_prop_local_fn_factory,
+            })
 
-        if f == 0:
-            body_verts_f0 = np.vstack(frame_body_verts) if frame_body_verts else np.zeros((0, 3))
-        if f == expected_frames - 1:
-            body_verts_fend = np.vstack(frame_body_verts) if frame_body_verts else np.zeros((0, 3))
+        return body_handles, prop_handles, bmats
 
-    if min_body_z_all > 1e8:
-        min_body_z_all = z_floor
-    if min_all_z_all > 1e8:
-        min_all_z_all = z_floor
+    seq = evaluate_mesh_sequence_core(
+        body_rest_info,
+        prop_anchors,
+        _blender_frame_evaluator,
+        expected_frames=expected_frames,
+        z_floor=z_floor,
+        scratch=eval_scratch,
+    )
+    peak_max_stretch = seq["peak_max_stretch"]
+    peak_p999_stretch = seq["peak_p999_stretch"]
+    peak_p99_stretch = seq["peak_p99_stretch"]
+    peak_bad_edge = seq["peak_bad_edge"]
+    min_body_z_all = seq["min_body_z_all"]
+    min_all_z_all = seq["min_all_z_all"]
+    worst_p99_frame = seq["worst_p99_frame"]
+    worst_bad_edge_frame = seq["worst_bad_edge_frame"]
+    worst_floor_frame = seq["worst_floor_frame"]
+    worst_floor_mesh = seq["worst_floor_mesh"]
+    worst_stretch_mesh = seq["worst_stretch_mesh"]
+    max_prop_drift_mm = seq["max_prop_drift_mm"]
+    worst_prop_name = seq["worst_prop_name"]
+    body_verts_f0 = seq["body_verts_f0"]
+    body_verts_fend = seq["body_verts_fend"]
+    bone_mats_hist = seq["bone_mats_hist"]
 
     loop_rot_err_deg = loop_pos_err_mm = loop_mesh_err_mm = None
     wrap_rot_step_max_deg = interior_rot_step_max_deg = interior_rot_step_p95_deg = None

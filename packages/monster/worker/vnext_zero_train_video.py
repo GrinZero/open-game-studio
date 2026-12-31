@@ -30,6 +30,270 @@ from vnext_motion_solver import (
     swing_twist_angles_y,
 )
 
+DEFAULT_LBS_CHUNK_SIZE = 8
+DEFAULT_LBS_MEMORY_BUDGET_MB = 128.0
+
+
+def _is_memory_runtime_error(exc: BaseException) -> bool:
+    if isinstance(exc, MemoryError):
+        return True
+    oom_cls = getattr(torch, "OutOfMemoryError", None)
+    if oom_cls is not None and isinstance(exc, oom_cls):
+        return True
+    msg = str(exc).lower()
+    return any(tok in msg for tok in ("out of memory", "not enough memory", "can't allocate", "cannot allocate"))
+
+
+def estimate_lbs_chunk_bytes(
+    n_frames: int,
+    n_verts: int,
+    n_influences: int,
+    n_bones: int,
+    *,
+    dtype_bytes: int = 4,
+    include_host_copy: bool = True,
+) -> int:
+    """Estimate peak intermediate tensor bytes for batched DifferentiableRig.lbs_transform."""
+    frames = max(0, int(n_frames))
+    verts = max(0, int(n_verts))
+    inf = max(1, int(n_influences))
+    bones = max(0, int(n_bones))
+    elem_bytes = max(1, int(dtype_bytes))
+    if frames == 0:
+        return 0
+    # g_R + g_R*w (18*K), g_t + g_t*w (6*K), b_R (9), b_t (3), out (3), optional host copy (3)
+    per_vert_elems = (24 * inf) + 15 + (3 if include_host_copy else 0)
+    per_bone_elems = 12
+    return frames * (verts * per_vert_elems + bones * per_bone_elems) * elem_bytes
+
+
+def resolve_lbs_chunk_size(
+    requested_chunk_size: int | None,
+    n_sample_frames: int,
+    n_verts: int,
+    n_influences: int,
+    n_bones: int,
+    *,
+    memory_budget_mb: float | None = DEFAULT_LBS_MEMORY_BUDGET_MB,
+    dtype_bytes: int = 4,
+    device_type: str = "cpu",
+) -> tuple[int, dict[str, Any]]:
+    """Choose a safe LBS time-chunk length bounded by requested size and memory budget."""
+    req = DEFAULT_LBS_CHUNK_SIZE if requested_chunk_size is None else int(requested_chunk_size)
+    if req < 1:
+        raise ValueError(f"lbs_chunk_size must be >= 1, got {req}")
+    if memory_budget_mb is not None and (not np.isfinite(memory_budget_mb) or memory_budget_mb <= 0.0):
+        raise ValueError(f"lbs_memory_budget_mb must be > 0 or None, got {memory_budget_mb}")
+
+    host_copy = str(device_type) != "cpu"
+    host_transfer_mode = "cpu_array_view" if not host_copy else "device_to_host_copy"
+    if n_sample_frames <= 0:
+        return 1, {
+            "device_type": str(device_type),
+            "host_transfer_mode": host_transfer_mode,
+            "requested_lbs_chunk_size": req,
+            "effective_lbs_chunk_size": 0,
+            "lbs_memory_budget_mb": None if memory_budget_mb is None else float(memory_budget_mb),
+            "memory_budget_clamped": False,
+            "estimated_per_frame_bytes": 0,
+            "estimated_chunk_bytes": 0,
+        }
+
+    initial_chunk = max(1, min(req, int(n_sample_frames)))
+    per_frame_bytes = estimate_lbs_chunk_bytes(
+        1,
+        n_verts,
+        n_influences,
+        n_bones,
+        dtype_bytes=dtype_bytes,
+        include_host_copy=host_copy,
+    )
+    effective_chunk = initial_chunk
+    clamped = False
+    if memory_budget_mb is not None and per_frame_bytes > 0:
+        budget_bytes = int(float(memory_budget_mb) * 1024.0 * 1024.0)
+        max_by_budget = max(1, budget_bytes // per_frame_bytes)
+        if max_by_budget < effective_chunk:
+            effective_chunk = max_by_budget
+            clamped = True
+
+    return effective_chunk, {
+        "device_type": str(device_type),
+        "host_transfer_mode": host_transfer_mode,
+        "requested_lbs_chunk_size": req,
+        "effective_lbs_chunk_size": int(effective_chunk),
+        "lbs_memory_budget_mb": None if memory_budget_mb is None else float(memory_budget_mb),
+        "memory_budget_clamped": bool(clamped),
+        "estimated_per_frame_bytes": int(per_frame_bytes),
+        "estimated_chunk_bytes": int(per_frame_bytes * effective_chunk),
+    }
+
+
+def _slice_or_index_frames(tensor: torch.Tensor, frame_indices: list[int]) -> torch.Tensor:
+    if len(frame_indices) == 1:
+        t0 = frame_indices[0]
+        return tensor[t0 : t0 + 1]
+    step = frame_indices[1] - frame_indices[0]
+    if step > 0 and all(frame_indices[i + 1] - frame_indices[i] == step for i in range(len(frame_indices) - 1)):
+        return tensor[frame_indices[0] : frame_indices[-1] + 1 : step]
+    idx_t = torch.tensor(frame_indices, dtype=torch.long, device=tensor.device)
+    return tensor[idx_t]
+
+
+def _iter_chunked_lbs_numpy(
+    rig: DifferentiableRig,
+    wR: torch.Tensor,
+    wt: torch.Tensor,
+    frame_indices: list[int],
+    uvt: torch.Tensor,
+    ubit: torch.Tensor,
+    ubwt: torch.Tensor,
+    *,
+    lbs_chunk_size: int | None = DEFAULT_LBS_CHUNK_SIZE,
+    lbs_memory_budget_mb: float | None = DEFAULT_LBS_MEMORY_BUDGET_MB,
+    stats_out: dict[str, Any] | None = None,
+):
+    """Yield (chunk_frame_indices, chunk_world_verts_np) with shared batched LBS and memory fallback."""
+    device = wR.device
+    n_verts = int(uvt.shape[0])
+    n_inf = int(ubit.shape[1]) if ubit.ndim >= 2 else 1
+    n_bones = int(wR.shape[1])
+    cur_chunk, budget_info = resolve_lbs_chunk_size(
+        lbs_chunk_size,
+        len(frame_indices),
+        n_verts,
+        n_inf,
+        n_bones,
+        memory_budget_mb=lbs_memory_budget_mb,
+        dtype_bytes=int(uvt.element_size()),
+        device_type=str(device.type),
+    )
+    if stats_out is not None:
+        stats_out.update(budget_info)
+        stats_out.setdefault("lbs_batch_calls", 0)
+        stats_out.setdefault("lbs_frames_evaluated", 0)
+        stats_out.setdefault("host_conversions", 0)
+        stats_out.setdefault("oom_fallbacks", 0)
+
+    idx = 0
+    n_total = len(frame_indices)
+    is_cpu = device.type == "cpu"
+    while idx < n_total:
+        chunk_frames = frame_indices[idx : idx + cur_chunk]
+        wR_sub = _slice_or_index_frames(wR, chunk_frames)
+        wt_sub = _slice_or_index_frames(wt, chunk_frames)
+        try:
+            pu_batch_t = rig.lbs_transform(wR_sub, wt_sub, uvt, ubit, ubwt)
+            pu_batch_np = pu_batch_t.detach().numpy() if is_cpu else pu_batch_t.detach().cpu().numpy()
+            del pu_batch_t
+        except Exception as exc:
+            if cur_chunk > 1 and _is_memory_runtime_error(exc):
+                cur_chunk = max(1, cur_chunk // 2)
+                if stats_out is not None:
+                    stats_out["oom_fallbacks"] += 1
+                    stats_out["effective_lbs_chunk_size"] = int(cur_chunk)
+                    stats_out["memory_budget_clamped"] = True
+                continue
+            raise
+
+        if stats_out is not None:
+            stats_out["lbs_batch_calls"] += 1
+            stats_out["lbs_frames_evaluated"] += len(chunk_frames)
+            stats_out["host_conversions"] += 1
+
+        yield chunk_frames, pu_batch_np
+        idx += len(chunk_frames)
+
+
+def recompute_multiview_flow_visibility(
+    rig: DifferentiableRig,
+    wR_m: torch.Tensor,
+    wt_m: torch.Tensor,
+    views: list[dict[str, Any]],
+    u_verts: np.ndarray,
+    u_tris: np.ndarray,
+    u_bidx: np.ndarray,
+    u_bw: np.ndarray,
+    *,
+    num_frames: int,
+    rerasterize_stride: int = 4,
+    lbs_chunk_size: int | None = DEFAULT_LBS_CHUNK_SIZE,
+    lbs_memory_budget_mb: float | None = DEFAULT_LBS_MEMORY_BUDGET_MB,
+    uvt: torch.Tensor | None = None,
+    ubit: torch.Tensor | None = None,
+    ubwt: torch.Tensor | None = None,
+) -> dict[str, Any]:
+    """Recompute per-view anchor flow visibility via shared time-chunked LBS across active views."""
+    device = wR_m.device
+    active_views = [vw for vw in views if len(vw["anchor_ids"]) > 0]
+    skipped_views = len(views) - len(active_views)
+    T_flow = max(int(num_frames) - 1, 0)
+    step_r = max(1, int(rerasterize_stride))
+    sample_frames = list(range(0, T_flow, step_r)) if (T_flow > 0 and active_views) else []
+
+    stats: dict[str, Any] = {
+        "effective_views": len(active_views),
+        "skipped_zero_anchor_views": skipped_views,
+        "sampled_frames": len(sample_frames),
+        "rerasterize_stride": step_r,
+        "lbs_batch_calls": 0,
+        "lbs_frames_evaluated": 0,
+        "host_conversions": 0,
+        "rasterize_calls": 0,
+        "oom_fallbacks": 0,
+    }
+    if not sample_frames:
+        _, budget_info = resolve_lbs_chunk_size(
+            lbs_chunk_size,
+            0,
+            int(len(u_verts)),
+            int(u_bidx.shape[1]) if np.asarray(u_bidx).ndim >= 2 else 1,
+            int(wR_m.shape[1]),
+            memory_budget_mb=lbs_memory_budget_mb,
+            device_type=str(device.type),
+        )
+        stats.update(budget_info)
+        return stats
+
+    if uvt is None:
+        uvt = torch.tensor(u_verts, dtype=torch.float32, device=device)
+    if ubit is None:
+        ubit = torch.tensor(u_bidx, dtype=torch.long, device=device)
+    if ubwt is None:
+        ubwt = torch.tensor(u_bw, dtype=torch.float32, device=device)
+
+    nv_by_view = [np.ones((T_flow, len(vw["anchor_ids"])), dtype=np.float32) for vw in active_views]
+    rasterize_calls = 0
+
+    with torch.no_grad():
+        for chunk_frames, pu_batch_np in _iter_chunked_lbs_numpy(
+            rig,
+            wR_m,
+            wt_m,
+            sample_frames,
+            uvt,
+            ubit,
+            ubwt,
+            lbs_chunk_size=lbs_chunk_size,
+            lbs_memory_budget_mb=lbs_memory_budget_mb,
+            stats_out=stats,
+        ):
+            for local_i, t in enumerate(chunk_frames):
+                pu = pu_batch_np[local_i]
+                end_t = min(t + step_r, T_flow)
+                for v_idx, vw in enumerate(active_views):
+                    _, _, vt, _, _ = rasterize_visibility_zbuf(
+                        pu, u_tris, vw["K_np"], vw["R_np"], vw["t_np"], vw["W"], vw["H"]
+                    )
+                    rasterize_calls += 1
+                    nv_by_view[v_idx][t:end_t] = vt[vw["anchor_ids"]].astype(np.float32)
+
+        for v_idx, vw in enumerate(active_views):
+            vw["flow_vis"] = torch.tensor(nv_by_view[v_idx], dtype=torch.float32, device=device)
+
+    stats["rasterize_calls"] = rasterize_calls
+    return stats
+
 
 def project_points_np(
     pts_w: np.ndarray, K: np.ndarray, R_cw: np.ndarray, t_cw: np.ndarray
@@ -403,6 +667,8 @@ def solve_zero_train_video_to_motion(
     stage2_adam_steps: int = 140,
     lbfgs_steps: int = 45,
     rerasterize_stride: int = 4,
+    lbs_chunk_size: int | None = DEFAULT_LBS_CHUNK_SIZE,
+    lbs_memory_budget_mb: float | None = DEFAULT_LBS_MEMORY_BUDGET_MB,
     out_motion_npz: Path | str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
     """Unified single-view or multi-view Zero-Train Analysis-by-Synthesis 3D motion solver.
@@ -555,29 +821,49 @@ def solve_zero_train_video_to_motion(
             opt.step()
             sched.step()
 
+    uvt: torch.Tensor | None = None
+    ubit: torch.Tensor | None = None
+    ubwt: torch.Tensor | None = None
+    rerasterize_stats: dict[str, Any] = {
+        "effective_views": sum(1 for vw in views if len(vw["anchor_ids"]) > 0),
+        "skipped_zero_anchor_views": sum(1 for vw in views if len(vw["anchor_ids"]) == 0),
+        "sampled_frames": 0,
+        "rerasterize_stride": max(1, int(rerasterize_stride)),
+        "lbs_batch_calls": 0,
+        "lbs_frames_evaluated": 0,
+        "host_conversions": 0,
+        "rasterize_calls": 0,
+        "oom_fallbacks": 0,
+        "device_type": str(device.type),
+        "host_transfer_mode": "cpu_array_view" if device.type == "cpu" else "device_to_host_copy",
+    }
+
     if T > 1 and stage2_adam_steps > 0:
         with torch.no_grad():
             rp_m = torch.cat([z_r0, root_dyn[: T - 1]], dim=0)
             jo_m = torch.cat([z_o0, omega_dyn[: T - 1]], dim=0)
             wR_m, wt_m, _ = rig.fk(rp_m, jo_m)
-            uvt = torch.tensor(u_verts, dtype=torch.float32, device=device)
-            ubit = torch.tensor(u_bidx, dtype=torch.long, device=device)
-            ubwt = torch.tensor(u_bw, dtype=torch.float32, device=device)
-            step_r = max(1, int(rerasterize_stride))
-            for vw in views:
-                if len(vw["anchor_ids"]) == 0:
-                    continue
-                nv = np.ones((T - 1, len(vw["anchor_ids"])), dtype=np.float32)
-                for t in range(0, T - 1, step_r):
-                    pu = rig.lbs_transform(wR_m[t : t + 1], wt_m[t : t + 1], uvt, ubit, ubwt)[0].cpu().numpy()
-                    _, _, vt, _, _ = rasterize_visibility_zbuf(
-                        pu, u_tris, vw["K_np"], vw["R_np"], vw["t_np"], vw["W"], vw["H"]
-                    )
-                    va = vt[vw["anchor_ids"]].astype(np.float32)
-                    for dt_i in range(step_r):
-                        if t + dt_i < T - 1:
-                            nv[t + dt_i] = va
-                vw["flow_vis"] = torch.tensor(nv, dtype=torch.float32, device=device)
+            if any(len(vw["anchor_ids"]) > 0 for vw in views):
+                uvt = torch.tensor(u_verts, dtype=torch.float32, device=device)
+                ubit = torch.tensor(u_bidx, dtype=torch.long, device=device)
+                ubwt = torch.tensor(u_bw, dtype=torch.float32, device=device)
+            rerasterize_stats = recompute_multiview_flow_visibility(
+                rig,
+                wR_m,
+                wt_m,
+                views,
+                u_verts,
+                u_tris,
+                u_bidx,
+                u_bw,
+                num_frames=T,
+                rerasterize_stride=rerasterize_stride,
+                lbs_chunk_size=lbs_chunk_size,
+                lbs_memory_budget_mb=lbs_memory_budget_mb,
+                uvt=uvt,
+                ubit=ubit,
+                ubwt=ubwt,
+            )
 
         opt2 = torch.optim.Adam([root_dyn, omega_dyn], lr=0.015)
         sched2 = torch.optim.lr_scheduler.CosineAnnealingLR(opt2, T_max=stage2_adam_steps, eta_min=0.001)
@@ -609,21 +895,36 @@ def solve_zero_train_video_to_motion(
         pred_wR, pred_wt, _ = rig.fk(pred_root, pred_omega)
         pred_q = axis_angle_to_quat(pred_omega).cpu().numpy()
 
-    # Silhouette IoU check on View 0
+    # Silhouette IoU check on View 0 (reusing shared chunked LBS helper)
     ious: list[float] = []
     vw0 = views[0]
-    uvt = torch.tensor(u_verts, dtype=torch.float32, device=device)
-    ubit = torch.tensor(u_bidx, dtype=torch.long, device=device)
-    ubwt = torch.tensor(u_bw, dtype=torch.float32, device=device)
-    with torch.no_grad():
-        for t in range(1, T, max(1, T // 16)):
-            pu = rig.lbs_transform(pred_wR[t : t + 1], pred_wt[t : t + 1], uvt, ubit, ubwt)[0].cpu().numpy()
-            pm, _, _, _, _ = rasterize_visibility_zbuf(
-                pu, u_tris, vw0["K_np"], vw0["R_np"], vw0["t_np"], vw0["W"], vw0["H"]
-            )
-            inter = float(np.logical_and(pm > 0, vw0["masks"][t] > 0).sum())
-            union = max(float(np.logical_or(pm > 0, vw0["masks"][t] > 0).sum()), 1.0)
-            ious.append(inter / union)
+    iou_frames = list(range(1, T, max(1, T // 16)))
+    if iou_frames:
+        if uvt is None:
+            uvt = torch.tensor(u_verts, dtype=torch.float32, device=device)
+        if ubit is None:
+            ubit = torch.tensor(u_bidx, dtype=torch.long, device=device)
+        if ubwt is None:
+            ubwt = torch.tensor(u_bw, dtype=torch.float32, device=device)
+        with torch.no_grad():
+            for chunk_frames, pu_batch_np in _iter_chunked_lbs_numpy(
+                rig,
+                pred_wR,
+                pred_wt,
+                iou_frames,
+                uvt,
+                ubit,
+                ubwt,
+                lbs_chunk_size=lbs_chunk_size,
+                lbs_memory_budget_mb=lbs_memory_budget_mb,
+            ):
+                for local_i, t in enumerate(chunk_frames):
+                    pm, _, _, _, _ = rasterize_visibility_zbuf(
+                        pu_batch_np[local_i], u_tris, vw0["K_np"], vw0["R_np"], vw0["t_np"], vw0["W"], vw0["H"]
+                    )
+                    inter = float(np.logical_and(pm > 0, vw0["masks"][t] > 0).sum())
+                    union = max(float(np.logical_or(pm > 0, vw0["masks"][t] > 0).sum()), 1.0)
+                    ious.append(inter / union)
 
     # Infer physically grounded contact probabilities from predicted FK/LBS pad height + XY velocity
     inferred_contacts = np.zeros((T, len(rig.contact_names)), dtype=np.float32)
@@ -679,5 +980,6 @@ def solve_zero_train_video_to_motion(
         "optimization_sec": round(t_opt, 3),
         "total_elapsed_sec": round(t_total, 3),
         "mean_silhouette_iou_view0": round(float(np.mean(ious)) if ious else 1.0, 4),
+        "rerasterize_stats": rerasterize_stats,
     }
     return pred_root.detach(), pred_omega.detach(), report
