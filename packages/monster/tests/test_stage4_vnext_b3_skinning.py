@@ -754,6 +754,62 @@ class Stage4B3SparseSolverTests(unittest.TestCase):
                 self.assertEqual(rep_new["components"], rep_ref["components"], f"simple drift n={n}, x={x0}")
                 self.assertLess(float(np.abs(W_ref - W_new).max()), 1e-13)
 
+    def test_r2_alpha_zero_symmetric_fallback_does_not_double_polish(self):
+        # Round 2 P1 counterexample (zero.py): alpha=0, polish_alpha=4 on symmetric grids (2x2, 3x3, 5x5, 7x7, 9x9)
+        # must restore un-smoothed Stage 1 projection before COLAMD polish (never smooth twice!).
+        for n in (2, 3, 5, 7, 9):
+            v, t = self._make_sheet(n, n)
+            h = np.array([[-0.2, 0.0, -0.2], [0.2, 0.0, -0.2]], dtype=np.float64)
+            W_ref, rep_ref = _reference_baseline_solve_arrays(
+                v, t, ["Arm.R", "Arm.L"], [-1, 0], h, h + [0.0, 0.0, 0.4], alpha=0.0, polish_alpha=4.0
+            )
+            W_new, rep_new = vs.solve_intrinsic_geodesic_weights_arrays(
+                v, t, ["Arm.R", "Arm.L"], [-1, 0], h, h + [0.0, 0.0, 0.4], alpha=0.0, polish_alpha=4.0
+            )
+            self.assertLess(float(np.abs(W_ref - W_new).max()), 1e-13, f"zero.py drift at n={n}")
+            self.assertEqual(rep_new["components"], rep_ref["components"], f"zero.py components drift at n={n}")
+
+    def test_r2_single_live_lu_factor_during_same_alpha_second_stage_tie_fallback(self):
+        # Round 2 P2 counterexample (lifetime.py): WeakSet monitors real splu instances so peak live count is strictly <= 1
+        # even when Stage 1 has 0 ties, polish_alpha == alpha transfers ownership, and Stage 2 hits a tie fallback.
+        import weakref
+
+        orig_splu = vs.splu
+        live: weakref.WeakSet = weakref.WeakSet()
+        peak_live = [0]
+        created_order: list[str] = []
+
+        class _TrackedLU:
+            def __init__(self, *args, **kwargs):
+                self.spec = kwargs.get("permc_spec", "COLAMD")
+                self._lu = orig_splu(*args, **kwargs)
+                live.add(self)
+                created_order.append(self.spec)
+                peak_live[0] = max(peak_live[0], len(live))
+
+            def solve(self, *args, **kwargs):
+                return self._lu.solve(*args, **kwargs)
+
+        v = np.array([[-0.15, -0.5, 0.0], [-0.15, 0.5, 0.0], [math.sqrt(0.75) - 0.15, 0.0, 0.0]], dtype=np.float64)
+        t = np.array([[0, 1, 2]], dtype=np.int64)
+        h = np.array([[-0.25, 0.0, -0.25], [0.25, 0.0, -0.25]], dtype=np.float64)
+        bt = h + np.array([0.0, 0.0, 0.5], dtype=np.float64)
+
+        for al, po in ((1.0, 0.0), (1.0, 1.0), (0.9, 1.0)):
+            peak_live[0] = 0
+            created_order.clear()
+            W_ref, rep_ref = _reference_baseline_solve_arrays(
+                v, t, ["left", "right"], [-1, 0], h, bt, alpha=al, polish_alpha=po, max_influences=1
+            )
+            with patch.object(vs, "splu", _TrackedLU):
+                W_new, rep_new = vs.solve_intrinsic_geodesic_weights_arrays(
+                    v, t, ["left", "right"], [-1, 0], h, bt, alpha=al, polish_alpha=po, max_influences=1
+                )
+            self.assertEqual(peak_live[0], 1, f"Peak live LU exceeded 1 for alpha={al}, polish={po}: {created_order}")
+            self.assertEqual(len(live), 0, f"Leaked LU handle after solve for alpha={al}, polish={po}")
+            self.assertLess(float(np.abs(W_ref - W_new).max()), 1e-13, f"lifetime drift alpha={al}, polish={po}")
+            self.assertEqual(rep_new["components"], rep_ref["components"])
+
 
 # ---------------------------------------------------------------------------
 # Group 3: Blender compact binding, prop protection & Gate 1 audit equivalence

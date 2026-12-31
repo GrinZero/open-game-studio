@@ -1294,6 +1294,7 @@ def solve_intrinsic_geodesic_weights_compact(
                     same_alpha = lu_stage1 is not None and float(polish_alpha) == float(alpha)
                     if same_alpha:
                         lu_stage2 = lu_stage1
+                        lu_stage1 = None
                         used_colamd_stage2 = used_colamd_stage1
                         factorizations_reused += (n_b + block_w - 1) // block_w
                     else:
@@ -1444,12 +1445,31 @@ def solve_intrinsic_geodesic_weights_compact(
                                 return_col_sums=(polish_alpha <= 0.0),
                             )
                         else:
+                            # Restore un-smoothed Stage 1 seed projection when alpha == 0 so polish runs only once.
+                            c_bidx, c_bw, _ = _solve_and_project_blocked_stage(
+                                M,
+                                n_b,
+                                k_store,
+                                None,
+                                rhs_buf,
+                                top_val,
+                                top_idx,
+                                cur_min_val,
+                                cur_min_slot,
+                                c_verts,
+                                b_heads,
+                                b_tails,
+                                _fill_stage1_retry,
+                                block_w=block_w,
+                                memory_budget_mb=memory_budget_mb,
+                            )
                             col_sums_c = None
                         del min_d_r, nearest_b_r, sigma_r, exp_denom_r, v_side_r
 
                         if polish_alpha > 0.0:
                             if lu_c1 is not None and float(polish_alpha) == float(alpha):
                                 lu_c2 = lu_c1
+                                lu_c1 = None
                             else:
                                 del lu_c1
                                 lu_c1 = None
