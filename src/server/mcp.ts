@@ -19,6 +19,7 @@ import { uiRequest, uiRequestSchema } from "./ui.js";
 import { assetHttpOrigin } from "./asset-http.js";
 import { codexWorkspace } from "./codex-workspace.js";
 import { formatMcpToolText, shouldUseCompactMcpText } from "./mcp-format.js";
+import { McpResourceCache } from "./mcp-resource-cache.js";
 const core = new StudioCore();
 reconcileGenerations(core);
 const server = new McpServer({ name: "game-studio", version: "0.1.14" });
@@ -53,6 +54,9 @@ const resourceMeta = {
     availableDisplayModes: ["fullscreen", "inline"],
   },
 };
+const workbenchHtmlCache = new McpResourceCache(
+  new URL("../../dist/mcp/index.html", import.meta.url),
+);
 registerAppResource(
   server,
   "game-studio-workbench",
@@ -66,10 +70,7 @@ registerAppResource(
       {
         uri: appUri,
         mimeType: RESOURCE_MIME_TYPE,
-        text: readFileSync(
-          new URL("../../dist/mcp/index.html", import.meta.url),
-          "utf8",
-        ),
+        text: workbenchHtmlCache.read().text,
         _meta: resourceMeta,
       },
     ],

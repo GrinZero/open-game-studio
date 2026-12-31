@@ -18,7 +18,9 @@ function initialTarget(): WorkbenchTarget {
     }
   }
   return readWorkbenchTarget(
-    Object.fromEntries(new URLSearchParams(location.search)),
+    typeof location !== "undefined"
+      ? Object.fromEntries(new URLSearchParams(location.search))
+      : {},
   );
 }
 let target = initialTarget();

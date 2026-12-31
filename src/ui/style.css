@@ -5811,3 +5811,33 @@ html[data-mcp-app] .workspace {
 }
 
 
+
+/* D4 lightweight boot & lazy-load placeholders */
+.workbench-boot-shell,
+.workbench-lazy-fallback {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  width: 100%;
+  height: 100%;
+  min-height: 220px;
+  color: var(--text-secondary, #9aa4b2);
+  font-size: 13px;
+}
+
+.workbench-boot-shell strong {
+  color: var(--text-primary, #e6edf3);
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.markdown-fallback {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font: inherit;
+  color: inherit;
+}
