@@ -157,7 +157,10 @@ const server = createServer(async (req, res) => {
         res.end("{}");
       } else {
         assert.equal(args.name, "studio_ui_request");
-        if (/\/files\/[\w-]+\/\d+$/.test(args.arguments.path))
+        if (
+          /\/files\/[\w-]+\/\d+$/.test(args.arguments.path) &&
+          !args.arguments.cancelTransfer
+        )
           bridgeFileReads++;
         if (args.arguments.path === "/api/directories/pick") {
           assert.equal(args.arguments.method, "POST");
@@ -388,8 +391,8 @@ try {
     // Read a newer bundle and navigate the iframe itself; repeated refreshes must
     // reinitialize the MCP bridge and keep the project registry available.
     const originalMarker =
-      resource.contents[0].text.match(/v0\.1\.7-\d{14}/)[0];
-    const newerMarker = "v0.1.7-20990101010101";
+      resource.contents[0].text.match(/v\d+\.\d+\.\d+-\d{14}/)[0];
+    const newerMarker = originalMarker.replace(/-\d{14}$/, "-20990101010101");
     const versionButton = () =>
       ui.getByRole("button", { name: /重新加载工作台/ });
     reloadResourceFailure = true;
@@ -542,7 +545,7 @@ try {
     await ui.locator(".asset-preview img").waitFor();
     await ui.locator(".asset-preview img").evaluate((img) => img.decode());
     await ui
-      .getByRole("button", { name: "添加到切换画布", exact: true })
+      .getByRole("button", { name: "添加到当前画布", exact: true })
       .click();
     await ui.locator(".asset-node img").evaluate((img) => img.decode());
     await ui.getByRole("button", { name: "便签", exact: true }).click();

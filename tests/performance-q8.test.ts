@@ -77,12 +77,12 @@ test("Q8 服务端 3,000 资产 × 12,000 版本分桶：保留原有顺序语�
   );
 });
 
-test("Q8 P1-6：App.tsx 已用 useCallback 固定 onNote 回调，模拟父级选中重渲染未变节点 data 复用率 100%，拖动帧 p95 < 16ms", () => {
-  // 静态源码门禁：确保 App.tsx 不再在 CanvasBoard 上传递每次重渲染新建的内联 onNote 箭头函数
-  const appSrc = readFileSync("src/ui/App.tsx", "utf8");
-  assert.match(appSrc, /const handleCanvasNote = useCallback\(/);
-  assert.match(appSrc, /onNote=\{handleCanvasNote\}/);
-  assert.doesNotMatch(appSrc, /<CanvasBoard[\s\S]*?onNote=\{\(position/);
+test("Q8 P1-6：Workspace.tsx 已用 useCallback 固定 onNote 回调，模拟父级选中重渲染未变节点 data 复用率 100%，拖动帧 p95 < 16ms", () => {
+  // 静态源码门禁：确保 Workspace.tsx 不再在 CanvasBoard 上传递每次重渲染新建的内联 onNote 箭头函数
+  const workspaceSrc = readFileSync("src/ui/Workspace.tsx", "utf8");
+  assert.match(workspaceSrc, /const handleCanvasNote = useCallback\(/);
+  assert.match(workspaceSrc, /onNote=\{handleCanvasNote\}/);
+  assert.doesNotMatch(workspaceSrc, /<CanvasBoard[\s\S]*?onNote=\{\(position/);
 
   const N = 1000;
   const assets: Asset[] = [];

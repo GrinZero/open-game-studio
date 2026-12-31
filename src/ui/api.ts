@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import type { App } from "@modelcontextprotocol/ext-apps";
 import { AssetFileCache, type AssetFile } from "./asset-file-cache";
 import { CodexReferenceStore } from "./codex-references";
+import { validateWorkbenchHtml } from "../shared/workbench-html";
 
 let appTransport: App | undefined;
 export function installAppTransport(app: App) {
@@ -54,12 +55,15 @@ export async function reloadWorkbench() {
   const shell = resource.contents.find(
     (item) => item.uri === "ui://game-studio/workbench" && "text" in item,
   );
-  if (
-    !shell ||
-    !("text" in shell) ||
-    !shell.text.includes('<div id="root"></div>')
-  )
-    throw new Error("服务未返回工作台页面，请重试。");
+  if (!shell || !("text" in shell) || validateWorkbenchHtml(shell.text) !== null)
+    throw new Error("服务未返回完整的工作台页面，请重试。");
+  if (typeof DOMParser !== "undefined") {
+    const parsed = new DOMParser().parseFromString(shell.text, "text/html");
+    const rootEl = parsed.body?.querySelector("#root");
+    const scriptEl = parsed.body?.querySelector("script");
+    if (!rootEl || !scriptEl)
+      throw new Error("服务未返回完整的工作台页面，请重试。");
+  }
   const url = URL.createObjectURL(
     new Blob(
       [

@@ -130,6 +130,50 @@ export async function verifyResourceComposer({
     await ui.getByRole("menu", { name: "添加资源", exact: true }).waitFor();
   };
   await add();
+  // Verify menu is positioned inside viewport, first item is focused, and arrow keys work.
+  const menuGeometry = await ui
+    .getByRole("menu", { name: "添加资源", exact: true })
+    .evaluate((menu) => {
+      const style = getComputedStyle(menu);
+      const mr = menu.getBoundingClientRect();
+      const first = menu.querySelector('button[role="menuitem"]');
+      const fr = first?.getBoundingClientRect();
+      return {
+        className: menu.className,
+        position: style.position,
+        menuRect: { top: mr.top, bottom: mr.bottom, left: mr.left, right: mr.right },
+        firstRect: fr
+          ? { top: fr.top, bottom: fr.bottom, left: fr.left, right: fr.right }
+          : null,
+        firstFocused: document.activeElement === first,
+        innerWidth: window.innerWidth,
+        innerHeight: window.innerHeight,
+      };
+    });
+  assert.equal(menuGeometry.className, "resource-add-menu");
+  assert.equal(menuGeometry.position, "fixed");
+  assert.ok(
+    menuGeometry.menuRect.top >= 0 &&
+      menuGeometry.menuRect.bottom <= menuGeometry.innerHeight + 1 &&
+      menuGeometry.menuRect.left >= 0 &&
+      menuGeometry.menuRect.right <= menuGeometry.innerWidth + 1,
+    `添加资源菜单必须落在视口内：${JSON.stringify(menuGeometry)}`,
+  );
+  assert.ok(
+    menuGeometry.firstRect &&
+      menuGeometry.firstRect.top >= 0 &&
+      menuGeometry.firstRect.bottom <= menuGeometry.innerHeight + 1,
+    "添加资源菜单首项必须落在视口内",
+  );
+  assert.equal(menuGeometry.firstFocused, true, "打开添加资源菜单应自动聚焦首项");
+  const menu = ui.getByRole("menu", { name: "添加资源", exact: true });
+  await menu.locator('button[role="menuitem"]').first().press("ArrowDown");
+  const secondFocused = await menu.evaluate((el) => {
+    const buttons = el.querySelectorAll('button[role="menuitem"]');
+    return document.activeElement === buttons[1];
+  });
+  assert.equal(secondFocused, true, "方向键 ArrowDown 应切换焦点到下一菜单项");
+  await menu.locator('button[role="menuitem"]').nth(1).press("ArrowUp");
   for (const name of [
     "文档",
     "已有文档",
