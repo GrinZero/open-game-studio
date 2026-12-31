@@ -247,6 +247,8 @@ export interface GenerationTask {
   error?: string;
   summary?: string;
   workerPid?: number;
+  startedByPid?: number;
+  startupGraceUntil?: string;
   createdAt: string;
   updatedAt: string;
 }

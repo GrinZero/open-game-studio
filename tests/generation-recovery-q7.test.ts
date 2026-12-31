@@ -11,7 +11,10 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { StudioCore } from "../src/server/core.js";
-import { reconcileGenerations } from "../src/server/generation.js";
+import {
+  reconcileGenerations,
+  writeGenerationResultAtomically,
+} from "../src/server/generation.js";
 
 const TINY_PNG = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aM2cAAAAASUVORK5CYII=",
@@ -53,7 +56,6 @@ test("Q7 空闲项目 360 轮后台对账（模拟 1 小时）：全快照 0 次
     const statBefore = statSync(stateFile);
     exportWrites = 0;
 
-    // 确认 tasks 状态表达式索引存在并被 SQLite 查询计划命中
     const planText = core.inProjectRead(project.id, (db) => {
       const plan = db
         .prepare(
@@ -71,14 +73,13 @@ test("Q7 空闲项目 360 轮后台对账（模拟 1 小时）：全快照 0 次
       return origSnapshot(id);
     }) as typeof core.snapshot;
 
-    // 启动 1 次全量 + 模拟 1 小时 360 次 10 秒轮询（每 60 秒 1 次低频兜底）
     reconcileGenerations(core, { fullSweep: true });
     for (let tick = 1; tick <= 360; tick++) {
       reconcileGenerations(core, { fullSweep: tick % 6 === 0 });
     }
 
-    assert.equal(snapshotCalls, 0, "后台恢复绝不能再调用全项目 snapshot()");
-    assert.equal(exportWrites, 0, "空闲项目 360 轮后台恢复 state.json 写入必须为 0");
+    assert.equal(snapshotCalls, 0);
+    assert.equal(exportWrites, 0);
     assert.equal(statSync(stateFile).mtimeMs, statBefore.mtimeMs);
   } finally {
     core.close();
@@ -101,7 +102,6 @@ test("Q7 坏库与正常库并存隔离：单项目 SQLite 损坏不阻断其余
       root: path.join(dir, "healthy"),
     });
 
-    // 在健康项目中创建一个已产出结果的 running 任务
     const t = createTask(core, healthy.id, "healthy-recover");
     core.generationUpdate(
       healthy.id,
@@ -114,12 +114,11 @@ test("Q7 坏库与正常库并存隔离：单项目 SQLite 损坏不阻断其余
     mkdirSync(outDir, { recursive: true });
     const outPng = path.join(outDir, "ok.png");
     writeFileSync(outPng, TINY_PNG);
-    writeFileSync(
-      path.join(outDir, "result.json"),
-      JSON.stringify({ fileRefs: [outPng], summary: "健康项目恢复成功" }),
-    );
+    writeGenerationResultAtomically(path.join(outDir, "result.json"), {
+      fileRefs: [outPng],
+      summary: "健康项目恢复成功",
+    });
 
-    // 破坏第一个项目的 SQLite 数据库文件（但保留文件存在）
     writeFileSync(
       path.join(broken.root, ".game-studio", "studio.db"),
       Buffer.from("NOT_A_VALID_SQLITE_DATABASE_HEADER"),
@@ -135,69 +134,146 @@ test("Q7 坏库与正常库并存隔离：单项目 SQLite 损坏不阻断其余
 
     assert.equal(errors.length, 1);
     assert.equal(errors[0].projectId, broken.id);
-    assert.equal(
-      core.generationGet(healthy.id, t.id).task.status,
-      "succeeded",
-      "坏库异常必须被隔离，不能阻断健康项目任务恢复",
-    );
+    assert.equal(core.generationGet(healthy.id, t.id).task.status, "succeeded");
   } finally {
     core.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("Q7 跨进程任务启动发现：外部进程启动任务后，非 fullSweep 轻量轮询即时发现并恢复，中断任务拒绝自动重派", () => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), "studio-q7-cross-"));
+test("Q7 P0-9：写 running 后登记 workerPid 前插入对账不误杀；活进程半截 result.json 不标失败、完稿后正常结算", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "studio-q7-p09-"));
+  const registryDir = path.join(dir, "registry");
+  const starterCore = new StudioCore(registryDir);
+  const reconcilerCore = new StudioCore(registryDir);
+  try {
+    const project = starterCore.projectManage({
+      action: "create",
+      name: "启动宽限与半截结果保护",
+      root: path.join(dir, "p09-proj"),
+    });
+
+    // 1. 模拟启动器刚写 running + startupGraceUntil，尚未写 workerPid 时，另一进程介入对账
+    const tStarting = createTask(starterCore, project.id, "starting-grace");
+    const claimed = starterCore.generationUpdate(
+      project.id,
+      tStarting.id,
+      0,
+      {
+        status: "running",
+        startedByPid: process.pid,
+        startupGraceUntil: new Date(Date.now() + 30_000).toISOString(),
+      },
+      ["draft"],
+    );
+    reconcileGenerations(reconcilerCore, { fullSweep: true });
+    assert.equal(
+      starterCore.generationGet(project.id, tStarting.id).task.status,
+      "running",
+      "启动宽限期内的任务绝不能被另一进程误判为 interrupted",
+    );
+    // 原启动器随后登记 workerPid 的 CAS 必须正常成功
+    const withPid = starterCore.generationUpdate(
+      project.id,
+      tStarting.id,
+      claimed.revision,
+      { workerPid: process.pid },
+      ["running"],
+    );
+    assert.equal(withPid.workerPid, process.pid);
+
+    // 2. 活进程正在写半截 result.json ("{") 时对账 -> 不得标 failed；完稿后下一次对账正常结算 succeeded
+    const outDir = path.join(
+      project.root,
+      ".game-studio",
+      "generated",
+      tStarting.id,
+    );
+    mkdirSync(outDir, { recursive: true });
+    const outPng = path.join(outDir, "final.png");
+    writeFileSync(outPng, TINY_PNG);
+    const resultPath = path.join(outDir, "result.json");
+    writeFileSync(resultPath, "{");
+
+    reconcileGenerations(reconcilerCore, { fullSweep: false });
+    assert.equal(
+      starterCore.generationGet(project.id, tStarting.id).task.status,
+      "running",
+      "活进程写半截 result.json 时绝不能立刻标为 failed",
+    );
+
+    // 原子发布完整 result.json 后，下一次对账正常结算为 succeeded
+    writeGenerationResultAtomically(resultPath, {
+      fileRefs: [outPng],
+      summary: "原子发布完稿",
+    });
+    reconcileGenerations(reconcilerCore, { fullSweep: false });
+    assert.equal(
+      starterCore.generationGet(project.id, tStarting.id).task.status,
+      "succeeded",
+    );
+  } finally {
+    starterCore.close();
+    reconcilerCore.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Q7 P1-2：空查询返回后、写回 stamp 前另一连接启任务，下一轮轻轮询立即发现（不盲等 5 轮）", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "studio-q7-p12-"));
   const registryDir = path.join(dir, "registry");
   const httpCore = new StudioCore(registryDir);
   const peerCore = new StudioCore(registryDir);
   try {
     const project = httpCore.projectManage({
       action: "create",
-      name: "跨进程恢复",
-      root: path.join(dir, "cross-proj"),
+      name: "P1-2 Stamp 窗口",
+      root: path.join(dir, "p12-proj"),
     });
 
-    // 先完成一次初始化轮询，此时项目不在活跃集合中
-    reconcileGenerations(httpCore, { fullSweep: true });
+    let peerTaskId = "";
+    // 第 1 轮初始化扫描：在 listRunningTasks 返回空集后、写回 stamp 前，让 peerCore 启动并完成一个任务
+    reconcileGenerations(httpCore, {
+      fullSweep: true,
+      onAfterListTasks: (_projectId, tasks) => {
+        assert.equal(tasks.length, 0);
+        const t = createTask(peerCore, project.id, "mid-window");
+        peerTaskId = t.id;
+        peerCore.generationUpdate(
+          project.id,
+          t.id,
+          0,
+          { status: "running", workerPid: 2147483647 },
+          ["draft"],
+        );
+        const outDir = path.join(
+          project.root,
+          ".game-studio",
+          "generated",
+          t.id,
+        );
+        mkdirSync(outDir, { recursive: true });
+        const outPng = path.join(outDir, "mid.png");
+        writeFileSync(outPng, TINY_PNG);
+        writeGenerationResultAtomically(path.join(outDir, "result.json"), {
+          fileRefs: [outPng],
+          summary: "窗口期跨进程产物",
+        });
+      },
+    });
+    assert.ok(peerTaskId);
+    assert.equal(
+      httpCore.generationGet(project.id, peerTaskId).task.status,
+      "running",
+    );
 
-    // 另一进程（peerCore）创建并启动两个任务：一个完成落盘，一个进程已死
-    const tDone = createTask(peerCore, project.id, "peer-done");
-    peerCore.generationUpdate(
-      project.id,
-      tDone.id,
-      0,
-      { status: "running", workerPid: 2147483647 },
-      ["draft"],
-    );
-    const outDir = path.join(
-      project.root,
-      ".game-studio",
-      "generated",
-      tDone.id,
-    );
-    mkdirSync(outDir, { recursive: true });
-    const outPng = path.join(outDir, "peer.png");
-    writeFileSync(outPng, TINY_PNG);
-    writeFileSync(
-      path.join(outDir, "result.json"),
-      JSON.stringify({ fileRefs: [outPng], summary: "跨进程产物" }),
-    );
-
-    const tDead = createTask(peerCore, project.id, "peer-dead");
-    peerCore.generationUpdate(
-      project.id,
-      tDead.id,
-      0,
-      { status: "running", workerPid: 2147483647 },
-      ["draft"],
-    );
-
-    // 仅运行非 fullSweep 的普通 10s 轮询：通过文件指纹变化自动发现并恢复
+    // 紧接着的下一轮轻轮询（fullSweep=false）必须立即发现并恢复，而不能因为缓存了新 stamp 被跳过！
     reconcileGenerations(httpCore, { fullSweep: false });
-
-    assert.equal(httpCore.generationGet(project.id, tDone.id).task.status, "succeeded");
-    assert.equal(httpCore.generationGet(project.id, tDead.id).task.status, "interrupted");
+    assert.equal(
+      httpCore.generationGet(project.id, peerTaskId).task.status,
+      "succeeded",
+      "查询窗口期新启任务必须在下一轮轻量轮询立即发现并结算",
+    );
   } finally {
     httpCore.close();
     peerCore.close();

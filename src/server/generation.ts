@@ -1,12 +1,17 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { spawn, execFileSync, type ChildProcess } from "node:child_process";
 import {
   existsSync,
+  fsyncSync,
+  readdirSync,
   realpathSync,
   mkdirSync,
   readFileSync,
+  renameSync,
+  rmSync,
   statSync,
   writeFileSync,
+  writeSync,
   openSync,
   closeSync,
 } from "node:fs";
@@ -35,6 +40,42 @@ function getRecoveryState(core: StudioCore): GenerationRecoveryState {
   }
   return state;
 }
+function isProcessAlive(pid: number | undefined): boolean {
+  if (!pid || !Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: any) {
+    return err?.code === "EPERM";
+  }
+}
+export function writeGenerationResultAtomically(
+  resultPath: string,
+  payload: unknown,
+) {
+  const dir = path.dirname(resultPath);
+  mkdirSync(dir, { recursive: true });
+  const tmpPath = path.join(dir, `.result.json.tmp.${process.pid}.${randomUUID()}`);
+  const bytes = Buffer.from(JSON.stringify(payload), "utf8");
+  try {
+    const fd = openSync(tmpPath, "w", 0o644);
+    try {
+      let offset = 0;
+      while (offset < bytes.length) {
+        offset += writeSync(fd, bytes, offset, bytes.length - offset);
+      }
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(tmpPath, resultPath);
+  } catch (error) {
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {}
+    throw error;
+  }
+}
 function projectStoreStamp(root: string): string {
   const studioDir = path.join(root, ".game-studio");
   const parts: string[] = [];
@@ -45,6 +86,20 @@ function projectStoreStamp(root: string): string {
     } catch {
       parts.push(`${name}:missing`);
     }
+  }
+  const genDir = path.join(studioDir, "generated");
+  try {
+    const genStat = statSync(genDir);
+    parts.push(`generated:${genStat.mtimeMs}`);
+    for (const entry of readdirSync(genDir).sort()) {
+      const resPath = path.join(genDir, entry, "result.json");
+      try {
+        const rs = statSync(resPath);
+        parts.push(`res:${entry}:${rs.mtimeMs}:${rs.size}`);
+      } catch {}
+    }
+  } catch {
+    parts.push("generated:missing");
   }
   return parts.join("|");
 }
@@ -129,13 +184,20 @@ export function startGeneration(
       },
     }),
   );
+  const startupGraceMs = Number(process.env.STUDIO_GEN_STARTUP_GRACE_MS || 30_000);
   const claimed = core.generationUpdate(
     a.projectId,
     a.taskId,
     a.expectedRevision,
-    { status: "running", error: undefined },
+    {
+      status: "running",
+      error: undefined,
+      startedByPid: process.pid,
+      startupGraceUntil: new Date(Date.now() + startupGraceMs).toISOString(),
+    },
     ["draft"],
   );
+  markGenerationProjectActive(core, a.projectId);
   const log = openSync(path.join(dir, "worker.log"), "a");
   let child: ChildProcess;
   try {
@@ -176,18 +238,9 @@ export function startGeneration(
     );
   }
   closeSync(log);
+  // Register worker and attach lifecycle handlers BEFORE persisting workerPid so early exits/errors are never lost.
   workers.set(task.id, child);
   workerProjects.set(task.id, a.projectId);
-  markGenerationProjectActive(core, a.projectId);
-  const started = core.generationUpdate(
-    a.projectId,
-    a.taskId,
-    claimed.revision,
-    { workerPid: child.pid },
-    ["running"],
-  );
-  child.stdin?.on("error", () => {});
-  child.stdin?.end(prompt);
   let settled = false;
   const finish = (code: number | null, error?: Error) => {
     if (settled) return;
@@ -245,6 +298,27 @@ export function startGeneration(
   };
   child.once("error", (e) => finish(null, e));
   child.once("exit", (code) => finish(code));
+  child.stdin?.on("error", () => {});
+
+  let started = claimed;
+  try {
+    started = core.generationUpdate(
+      a.projectId,
+      a.taskId,
+      claimed.revision,
+      { workerPid: child.pid },
+      ["running"],
+    );
+  } catch (err) {
+    // If task already transitioned (e.g. cancelled or settled concurrently), stop orphan child cleanly.
+    if (!settled) {
+      try {
+        child.kill("SIGTERM");
+      } catch {}
+    }
+    throw err;
+  }
+  child.stdin?.end(prompt);
   return started;
 }
 export function controlGeneration(
@@ -295,6 +369,7 @@ export function controlGeneration(
 export interface ReconcileGenerationsOptions {
   fullSweep?: boolean;
   onProjectError?: (projectId: string, error: unknown) => void;
+  onAfterListTasks?: (projectId: string, tasks: GenerationTask[]) => void;
 }
 export function reconcileGenerations(
   core: StudioCore,
@@ -312,30 +387,66 @@ export function reconcileGenerations(
   }
 
   for (const project of availableProjects) {
-    const stamp = projectStoreStamp(project.root);
+    const stampBefore = projectStoreStamp(project.root);
     const hasInProcessWorker = [...workerProjects.values()].includes(project.id);
     const shouldInspect =
       fullSweep ||
       !state.initialized ||
       hasInProcessWorker ||
       state.activeProjects.has(project.id) ||
-      state.dbStamps.get(project.id) !== stamp;
+      state.dbStamps.get(project.id) !== stampBefore;
     if (!shouldInspect) continue;
 
     try {
       const { tasks } = core.listRunningTasks(project.id);
+      options.onAfterListTasks?.(project.id, tasks);
       let stillActive = hasInProcessWorker;
+      let mutatedProject = false;
+      const nowMs = Date.now();
+
       for (const t of tasks) {
         if (t.status !== "running") continue;
         if (workers.has(t.id)) {
           stillActive = true;
           continue;
         }
-        const dir = path.join(project.root, ".game-studio", "generated", t.id),
-          result = path.join(dir, "result.json");
+        const dir = path.join(project.root, ".game-studio", "generated", t.id);
+        const result = path.join(dir, "result.json");
+        const workerAlive = isProcessAlive(t.workerPid);
+        const graceUntilMs = t.startupGraceUntil
+          ? Date.parse(t.startupGraceUntil)
+          : Number.NaN;
+        const starterAlive =
+          t.startedByPid === undefined || isProcessAlive(t.startedByPid);
+        const inStartupGrace =
+          !t.workerPid &&
+          Number.isFinite(graceUntilMs) &&
+          nowMs < graceUntilMs &&
+          starterAlive;
+
         if (existsSync(result)) {
+          let output: any;
           try {
-            const output = JSON.parse(readFileSync(result, "utf8"));
+            const raw = readFileSync(result, "utf8");
+            if (!raw.trim()) throw new SyntaxError("empty result file");
+            output = JSON.parse(raw);
+          } catch (parseErr) {
+            // If worker is still alive or starting, a partial/in-flight result.json must NOT mark failed!
+            if (workerAlive || inStartupGrace) {
+              stillActive = true;
+              continue;
+            }
+            core.generationUpdate(
+              project.id,
+              t.id,
+              t.revision,
+              { status: "failed", error: String(parseErr) },
+              ["running"],
+            );
+            mutatedProject = true;
+            continue;
+          }
+          try {
             if (!Array.isArray(output.fileRefs) || !output.fileRefs.length)
               throw new Error(output.summary || "制作未返回产物");
             for (const file of output.fileRefs) {
@@ -350,7 +461,12 @@ export function reconcileGenerations(
               output.fileRefs,
               String(output.summary || "恢复制作结果"),
             );
+            mutatedProject = true;
           } catch (e) {
+            if (workerAlive || inStartupGrace) {
+              stillActive = true;
+              continue;
+            }
             core.generationUpdate(
               project.id,
               t.id,
@@ -358,16 +474,12 @@ export function reconcileGenerations(
               { status: "failed", error: String(e) },
               ["running"],
             );
+            mutatedProject = true;
           }
           continue;
         }
-        let alive = false;
-        if (t.workerPid)
-          try {
-            process.kill(t.workerPid, 0);
-            alive = true;
-          } catch {}
-        if (alive) {
+
+        if (workerAlive || inStartupGrace) {
           stillActive = true;
         } else {
           core.generationUpdate(
@@ -381,11 +493,22 @@ export function reconcileGenerations(
             },
             ["running"],
           );
+          mutatedProject = true;
         }
       }
-      if (stillActive) state.activeProjects.add(project.id);
-      else state.activeProjects.delete(project.id);
-      state.dbStamps.set(project.id, projectStoreStamp(project.root));
+
+      const stampAfter = projectStoreStamp(project.root);
+      const concurrentChangeDetected = !mutatedProject && stampAfter !== stampBefore;
+      if (stillActive || concurrentChangeDetected) {
+        state.activeProjects.add(project.id);
+      } else {
+        state.activeProjects.delete(project.id);
+      }
+      // Never cache a post-query stamp that includes unqueried concurrent changes!
+      state.dbStamps.set(
+        project.id,
+        mutatedProject ? stampAfter : stampBefore,
+      );
     } catch (error) {
       if (options.onProjectError) {
         options.onProjectError(project.id, error);
