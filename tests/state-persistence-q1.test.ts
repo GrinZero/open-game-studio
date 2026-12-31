@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -12,7 +13,11 @@ import {
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { StudioCore, StudioError, type StudioStateHooks } from "../src/server/core.js";
+import {
+  StudioCore,
+  StudioError,
+  type StudioStateHooks,
+} from "../src/server/core.js";
 
 function setupProject(hooks?: StudioStateHooks) {
   const dir = mkdtempSync(path.join(os.tmpdir(), "studio-q1-"));
@@ -37,23 +42,40 @@ function setupProject(hooks?: StudioStateHooks) {
   };
 }
 
-test("Q1 附录 A：10 次纯读 snapshot / assetFile / listWorkspaceFiles 导出与主动 TRUNCATE 均为 0", () => {
+function isSqlWriteOrCheckpoint(sql: string): boolean {
+  const normalized = sql.trim().toUpperCase();
+  return (
+    normalized.includes("WAL_CHECKPOINT") ||
+    normalized.startsWith("INSERT ") ||
+    normalized.startsWith("UPDATE ") ||
+    normalized.startsWith("DELETE ") ||
+    normalized.startsWith("REPLACE ")
+  );
+}
+
+test("Q1 附录 A + P1-8：真实 SQL 捕获验证 10 次纯读 0 导出、0 WAL TRUNCATE、0 DB 写语句", () => {
   let exportWrites = 0;
-  let walTruncates = 0;
+  const capturedSql: string[] = [];
   const x = setupProject({
     onStateExportWrite: () => {
       exportWrites++;
     },
-    onWalTruncate: () => {
-      walTruncates++;
+    onDbSql: (sql) => {
+      capturedSql.push(sql);
     },
   });
   try {
     const rev = x.core.importFiles(x.project.id, [
       { name: "doc1.md", bytes: Buffer.from("# v1") },
     ]);
+    // 确认真实 SQL 捕获器确实生效（刚才的写提交一定捕获到了 INSERT）
+    assert.ok(
+      capturedSql.some((s) => s.toUpperCase().includes("INSERT")),
+      "SQL 捕获钩子必须真实记录执行的 SQLite 语句",
+    );
+
     exportWrites = 0;
-    walTruncates = 0;
+    capturedSql.length = 0;
 
     const past = new Date(Date.now() - 60_000);
     utimesSync(x.stateFile, past, past);
@@ -65,11 +87,17 @@ test("Q1 附录 A：10 次纯读 snapshot / assetFile / listWorkspaceFiles 导�
       const file = x.core.assetFile(x.project.id, rev.id, 0);
       assert.equal(file.metadata.sha256, rev.files[0].sha256);
       x.core.listWorkspaceFiles(x.project.id);
+      x.core.listRunningTasks(x.project.id);
     }
 
     const afterStat = statSync(x.stateFile);
+    const writeSqls = capturedSql.filter(isSqlWriteOrCheckpoint);
     assert.equal(exportWrites, 0, "10 次纯读不得触发任何 state.json 导出");
-    assert.equal(walTruncates, 0, "10 次纯读不得触发主动 WAL TRUNCATE");
+    assert.deepEqual(
+      writeSqls,
+      [],
+      `10 次纯读不得执行任何写语句或 WAL TRUNCATE，实际捕获：${writeSqls.join(" ; ")}`,
+    );
     assert.equal(afterStat.mtimeMs, beforeStat.mtimeMs);
     assert.equal(afterStat.ino, beforeStat.ino);
   } finally {
@@ -77,32 +105,267 @@ test("Q1 附录 A：10 次纯读 snapshot / assetFile / listWorkspaceFiles 导�
   }
 });
 
-test("Q1 故障矩阵：写失败（模拟 EIO / 磁盘满 ENOSPC）返回可区分错误且禁止吞异常、0 版本倒退、故障恢复后自动补齐", () => {
-  let failMode: "none" | "eio" | "enospc" = "none";
+test("Q1 P0-1：已发布 DB=2 还原旧 state.json(seq=1) 拒绝回退；外部导入遇并发 ENOSPC 提交不抹除资产", () => {
+  const x = setupProject();
+  try {
+    const seq1Raw = readFileSync(x.stateFile, "utf8");
+    const seq1Obj = JSON.parse(seq1Raw);
+    assert.equal(seq1Obj.changeSeq, 1);
+    assert.equal(seq1Obj.assets.length, 0);
+
+    // 正常提交后 DB 与 state.json 均推进到 seq=2（1 个资产）
+    x.core.importFiles(x.project.id, [
+      { name: "keep.md", bytes: Buffer.from("# keep") },
+    ]);
+    const seq2Obj = JSON.parse(readFileSync(x.stateFile, "utf8"));
+    assert.equal(seq2Obj.changeSeq, 2);
+    assert.equal(seq2Obj.assets.length, 1);
+
+    // 反例 1a：外部将磁盘 state.json 还原为旧版 seq=1 -> 必须拒绝回退报 409 STATE_SYNC_CONFLICT
+    writeFileSync(x.stateFile, seq1Raw);
+    assert.throws(
+      () => x.core.snapshot(x.project.id),
+      (err: unknown) =>
+        err instanceof StudioError &&
+        err.status === 409 &&
+        err.code === "STATE_SYNC_CONFLICT",
+    );
+
+    // 恢复 seq=2 后，测试反例 1b：A 解析合法外部编辑后、进入 hydrate 事务前，B 先导入并提交新资产（且导出遇 ENOSPC）
+    writeFileSync(x.stateFile, `${JSON.stringify(seq2Obj, null, 2)}\n`);
+    const editedObj = structuredClone(seq2Obj);
+    editedObj.project.name = "A 与 B 同时看到的外部编辑";
+    writeFileSync(x.stateFile, `${JSON.stringify(editedObj, null, 2)}\n`);
+
+    let bFailEnospc = false;
+    const coreB = new StudioCore(x.registryDir, {
+      onStateExportWrite: () => {
+        if (bFailEnospc) {
+          const err = new Error("mock ENOSPC") as NodeJS.ErrnoException;
+          err.code = "ENOSPC";
+          throw err;
+        }
+      },
+    });
+    const coreA = new StudioCore(x.registryDir, {
+      onBeforeHydrateTransaction: () => {
+        // B 在 A 进入写事务前先读取该外部编辑，并提交新资产 + ENOSPC
+        const snapB = coreB.snapshot(x.project.id);
+        assert.equal(snapB.project.name, "A 与 B 同时看到的外部编辑");
+        bFailEnospc = true;
+        assert.throws(
+          () =>
+            coreB.importFiles(x.project.id, [
+              { name: "b-commit.md", bytes: Buffer.from("# from B") },
+            ]),
+          (err: unknown) =>
+            err instanceof StudioError && err.code === "STATE_EXPORT_PENDING",
+        );
+        bFailEnospc = false;
+      },
+    });
+    try {
+      // A 尝试以旧基线重灌必须被事务内基线重验拒绝 409，绝不能抹除 B 的资产与 pendingExportSeq
+      assert.throws(
+        () => coreA.snapshot(x.project.id),
+        (err: unknown) =>
+          err instanceof StudioError &&
+          err.status === 409 &&
+          err.code === "STATE_SYNC_CONFLICT",
+      );
+      // 显式修复后，B 提交的新资产完好保留！
+      const repaired = coreB.repairProjectState(x.project.id);
+      assert.equal(repaired.exportedSeq, repaired.changeSeq);
+      const afterSnap = coreB.snapshot(x.project.id);
+      assert.equal(afterSnap.assets.length, 2);
+      assert.ok(afterSnap.assets.some((a) => a.name === "b-commit"));
+    } finally {
+      coreA.close();
+      coreB.close();
+    }
+  } finally {
+    x.clean();
+  }
+});
+
+test("Q1 P0-2：截断损坏 state.json 执行 create/link 中止且原件完好；外部改 project.name 后 snapshot 与后续写入保持新名", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "studio-q1-p02-"));
+  const core = new StudioCore(path.join(dir, "registry"));
+  try {
+    // 1. 截断损坏的克隆目录：无 studio.db，仅有半截 state.json
+    const brokenRoot = path.join(dir, "corrupt-clone");
+    mkdirSync(path.join(brokenRoot, ".game-studio"), { recursive: true });
+    const truncated = '{"schemaVersion":1,"project":{"id":"p_old","name":"重要项目"},"assets":[{"id":"a1"';
+    const brokenStateFile = path.join(brokenRoot, ".game-studio", "state.json");
+    writeFileSync(brokenStateFile, truncated);
+
+    for (const action of ["create", "link"] as const) {
+      assert.throws(
+        () =>
+          core.projectManage({
+            action,
+            name: "试图覆盖",
+            root: brokenRoot,
+          }),
+        (err: unknown) =>
+          err instanceof StudioError &&
+          err.status === 409 &&
+          err.code === "STATE_FILE_CORRUPT",
+      );
+    }
+    // 确认原件一字未改、未创建空 studio.db、未登记项目
+    assert.equal(readFileSync(brokenStateFile, "utf8"), truncated);
+    assert.equal(existsSync(path.join(brokenRoot, ".game-studio", "studio.db")), false);
+    assert.equal(core.listProjects().length, 0);
+
+    // 2. 合法外部修改 project.name：snapshot 与 listProjects 立刻返回新名，保留本地 root，且后续写入绝不写回旧名
+    const project = core.projectManage({
+      action: "create",
+      name: "原项目名",
+      root: path.join(dir, "rename-proj"),
+    });
+    const stateFile = path.join(project.root, ".game-studio", "state.json");
+    const state = JSON.parse(readFileSync(stateFile, "utf8"));
+    state.project.name = "外部协作改名";
+    writeFileSync(stateFile, `${JSON.stringify(state, null, 2)}\n`);
+
+    const snap = core.snapshot(project.id);
+    assert.equal(snap.project.name, "外部协作改名");
+    assert.equal(snap.project.root, project.root);
+    assert.equal(core.listProjects()[0].name, "外部协作改名");
+
+    // 后续写入必须继续持久化新项目名，而非登记库旧名
+    core.importFiles(project.id, [
+      { name: "after-rename.md", bytes: Buffer.from("# ok") },
+    ]);
+    const diskAfterWrite = JSON.parse(readFileSync(stateFile, "utf8"));
+    assert.equal(diskAfterWrite.project.name, "外部协作改名");
+  } finally {
+    core.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Q1 P0-3：导出前高序号外部文件立刻报 409 冲突；写盘替换窗口外部编辑不被覆盖", () => {
+  // 1. 导出前磁盘出现更高序号外部文件（seq=123）-> 当场报 409 STATE_SYNC_CONFLICT，绝不虚报成功
+  let injectHighSeq = false;
+  const x1 = setupProject({
+    onStateExportWrite: () => {
+      // 不应走到写盘，提前在磁盘摘要核验处拦截
+    },
+  });
+  try {
+    const rev1 = x1.core.importFiles(x1.project.id, [
+      { name: "v1.md", bytes: Buffer.from("# v1") },
+    ]);
+    // 准备一个外部高序号文件，在第二次 importFiles 的导出阶段前写入磁盘（通过先制造一次 DB 已提交或直接改盘）
+    const curState = JSON.parse(readFileSync(x1.stateFile, "utf8"));
+    curState.changeSeq = 123;
+    curState.project.name = "外部高序号";
+    const highSeqRaw = `${JSON.stringify(curState, null, 2)}\n`;
+
+    // 先触发一次写失败让 DB 处于 pending，再放外部 seq=123，再调 repair/写 -> 必须立刻 409 冲突
+    let failOnce = true;
+    const cFail = new StudioCore(x1.registryDir, {
+      onStateExportWrite: () => {
+        if (failOnce) {
+          failOnce = false;
+          throw new Error("mock EIO");
+        }
+      },
+    });
+    try {
+      assert.throws(
+        () =>
+          cFail.importFiles(
+            x1.project.id,
+            [{ name: "v2.md", bytes: Buffer.from("# v2") }],
+            { assetId: rev1.assetId },
+          ),
+        (err: unknown) =>
+          err instanceof StudioError && err.code === "STATE_EXPORT_PENDING",
+      );
+      writeFileSync(x1.stateFile, highSeqRaw);
+      assert.throws(
+        () => cFail.repairProjectState(x1.project.id),
+        (err: unknown) =>
+          err instanceof StudioError &&
+          err.status === 409 &&
+          err.code === "STATE_SYNC_CONFLICT",
+      );
+      assert.equal(readFileSync(x1.stateFile, "utf8"), highSeqRaw);
+    } finally {
+      cFail.close();
+    }
+    void injectHighSeq;
+  } finally {
+    x1.clean();
+  }
+
+  // 2. 写盘替换窗口（tmpFile 写完 fsync 后、rename 前）发生外部编辑 -> 报 409 且外部编辑完好保留不被覆盖
+  let externalEditInWindow = false;
+  let externalExpectedRaw = "";
+  const x2 = setupProject({
+    onBeforeStateSwap: ({ stateFile }) => {
+      if (!externalEditInWindow) return;
+      externalEditInWindow = false;
+      const disk = JSON.parse(readFileSync(stateFile, "utf8"));
+      disk.project.name = "写盘窗口外部编辑";
+      externalExpectedRaw = `${JSON.stringify(disk, null, 2)}\n`;
+      writeFileSync(stateFile, externalExpectedRaw);
+    },
+  });
+  try {
+    x2.core.importFiles(x2.project.id, [
+      { name: "init.md", bytes: Buffer.from("# init") },
+    ]);
+    externalEditInWindow = true;
+    assert.throws(
+      () =>
+        x2.core.importFiles(x2.project.id, [
+          { name: "second.md", bytes: Buffer.from("# second") },
+        ]),
+      (err: unknown) =>
+        err instanceof StudioError &&
+        err.status === 409 &&
+        err.code === "STATE_SYNC_CONFLICT",
+    );
+    assert.equal(readFileSync(x2.stateFile, "utf8"), externalExpectedRaw);
+  } finally {
+    x2.clean();
+  }
+});
+
+test("Q1 P0-4 + P1-1：待发布状态下纯读 0 写盘 0 写 meta；显式 repairProjectState 真实修复及重建缺失文件", () => {
+  let failExport = false;
+  let exportWriteAttempts = 0;
+  let crashAfterRename = false;
+  const capturedSql: string[] = [];
   const x = setupProject({
     onStateExportWrite: () => {
-      if (failMode === "eio") {
+      exportWriteAttempts++;
+      if (failExport) {
         const err = new Error("mock EIO") as NodeJS.ErrnoException;
         err.code = "EIO";
         throw err;
       }
-      if (failMode === "enospc") {
-        const err = new Error("no space left on device") as NodeJS.ErrnoException;
-        err.code = "ENOSPC";
-        throw err;
+    },
+    onStateExportAfterRenameBeforeConfirm: () => {
+      if (crashAfterRename) {
+        throw new Error("simulated crash after rename before confirm");
       }
+    },
+    onDbSql: (sql) => {
+      capturedSql.push(sql);
     },
   });
   try {
     const rev1 = x.core.importFiles(x.project.id, [
       { name: "doc1.md", bytes: Buffer.from("# rev 1") },
     ]);
-    assert.equal(rev1.number, 1);
-    const fileV1 = JSON.parse(readFileSync(x.stateFile, "utf8"));
-    assert.equal(fileV1.revisions.length, 1);
 
-    // 模拟 EIO 导出失败
-    failMode = "eio";
+    // 1. 导出失败后处于 pendingExportSeq > exportedSeq
+    failExport = true;
     assert.throws(
       () =>
         x.core.importFiles(
@@ -117,164 +380,71 @@ test("Q1 故障矩阵：写失败（模拟 EIO / 磁盘满 ENOSPC）返回可区
         err.message.includes("数据库已提交，文件待修复"),
     );
 
-    // 确认没有残留临时文件
-    const leftovers = readdirSync(x.studioDir).filter((n) =>
-      n.startsWith(".state.json.tmp."),
+    // 即使故障已清除，纯读入口（listRunningTasks / snapshot / 未变 assetFile）也必须严格 0 写盘、0 写 meta！
+    failExport = false;
+    exportWriteAttempts = 0;
+    capturedSql.length = 0;
+    const past = new Date(Date.now() - 60_000);
+    utimesSync(x.stateFile, past, past);
+    const statBeforeReads = statSync(x.stateFile);
+
+    x.core.listRunningTasks(x.project.id);
+    const snapPending = x.core.snapshot(x.project.id);
+    assert.equal(snapPending.assets[0].revisions.length, 2);
+    x.core.assetFile(x.project.id, rev1.id, 0);
+
+    assert.equal(exportWriteAttempts, 0, "待发布状态下纯读不得触发任何导出");
+    assert.deepEqual(
+      capturedSql.filter(isSqlWriteOrCheckpoint),
+      [],
+      "待发布状态下纯读不得写入 meta 或业务表",
     );
-    assert.deepEqual(leftovers, []);
+    assert.equal(statSync(x.stateFile).mtimeMs, statBeforeReads.mtimeMs);
+    assert.equal(JSON.parse(readFileSync(x.stateFile, "utf8")).revisions.length, 1);
 
-    // 磁盘仍处于故障状态时读取：仍返回 DB 中已提交的 revision 2，绝不倒退回 1
-    failMode = "enospc";
-    const duringOutage = x.core.snapshot(x.project.id);
-    assert.equal(duringOutage.assets[0].revisions.length, 2);
-    assert.equal(duringOutage.assets[0].revisions[0].number, 2);
-    assert.equal(
-      JSON.parse(readFileSync(x.stateFile, "utf8")).revisions.length,
-      1,
-    );
+    // 2. 显式调用 repairProjectState：真实补齐导出并确认序号
+    const repaired = x.core.repairProjectState(x.project.id);
+    assert.equal(repaired.exportedSeq, repaired.changeSeq);
+    assert.equal(JSON.parse(readFileSync(x.stateFile, "utf8")).revisions.length, 2);
 
-    // 故障清除后读取或显式修复：state.json 自动追平到 revision 2，且后续读取不再写盘
-    failMode = "none";
-    const afterRecovery = x.core.snapshot(x.project.id);
-    assert.equal(afterRecovery.assets[0].revisions.length, 2);
-    const healedFile = JSON.parse(readFileSync(x.stateFile, "utf8"));
-    assert.equal(healedFile.revisions.length, 2);
-    assert.ok(healedFile.changeSeq > fileV1.changeSeq);
-  } finally {
-    x.clean();
-  }
-});
-
-test("Q1 故障矩阵：原子改名成功但 SQLite 确认前崩溃，重启后无冲突自愈确认", () => {
-  let crashAfterRename = false;
-  const x = setupProject({
-    onStateExportAfterRenameBeforeConfirm: () => {
-      if (crashAfterRename) {
-        throw new Error("simulated power loss after rename before confirm");
-      }
-    },
-  });
-  try {
-    const rev1 = x.core.importFiles(x.project.id, [
-      { name: "a.md", bytes: Buffer.from("# a") },
-    ]);
+    // 3. rename 后确认前崩溃：纯读 0 写 meta，显式修复后无冲突确认
     crashAfterRename = true;
     assert.throws(
       () =>
         x.core.importFiles(
           x.project.id,
-          [{ name: "b.md", bytes: Buffer.from("# b") }],
+          [{ name: "doc3.md", bytes: Buffer.from("# rev 3") }],
           { assetId: rev1.assetId },
         ),
       (err: unknown) =>
         err instanceof StudioError && err.code === "STATE_EXPORT_PENDING",
     );
     crashAfterRename = false;
-
-    // 模拟新进程重启读取：磁盘 state.json 已经是最新内容，应直接确认而非报冲突
-    const reopened = new StudioCore(x.registryDir);
-    try {
-      const snap = reopened.snapshot(x.project.id);
-      assert.equal(snap.assets[0].revisions.length, 2);
-      const status = reopened.repairProjectState(x.project.id);
-      assert.equal(status.exportedSeq, status.changeSeq);
-    } finally {
-      reopened.close();
-    }
-  } finally {
-    x.clean();
-  }
-});
-
-test("Q1 故障矩阵：本地待提交与外部修改 state.json 冲突时保留双方并报 409，禁止盲目删表重灌", () => {
-  let blockExport = false;
-  const x = setupProject({
-    onStateExportWrite: () => {
-      if (blockExport) throw new Error("mock disk full");
-    },
-  });
-  try {
-    const rev1 = x.core.importFiles(x.project.id, [
-      { name: "base.md", bytes: Buffer.from("# base") },
-    ]);
-
-    blockExport = true;
-    assert.throws(
-      () =>
-        x.core.importFiles(
-          x.project.id,
-          [{ name: "local-commit.md", bytes: Buffer.from("# local") }],
-          { assetId: rev1.assetId },
-        ),
-      (err: unknown) =>
-        err instanceof StudioError && err.code === "STATE_EXPORT_PENDING",
+    capturedSql.length = 0;
+    const snapAfterCrash = x.core.snapshot(x.project.id);
+    assert.equal(snapAfterCrash.assets[0].revisions.length, 3);
+    assert.deepEqual(
+      capturedSql.filter(isSqlWriteOrCheckpoint),
+      [],
+      "rename 后未确认时纯读也不得写 meta",
     );
-    blockExport = false;
+    const confirmed = x.core.repairProjectState(x.project.id);
+    assert.equal(confirmed.exportedSeq, confirmed.changeSeq);
 
-    // 外部修改了 state.json（不同于上次已发布哈希，也不同于当前 DB 状态）
-    const externalState = JSON.parse(readFileSync(x.stateFile, "utf8"));
-    externalState.project.name = "外部协作修改名称";
-    const externalSerialized = `${JSON.stringify(externalState, null, 2)}\n`;
-    writeFileSync(x.stateFile, externalSerialized);
+    // 4. P1-1：删除已确认发布的 state.json 后调用 repairProjectState 必须真实重建文件
+    rmSync(x.stateFile);
+    assert.equal(existsSync(x.stateFile), false);
+    const rebuilt = x.core.repairProjectState(x.project.id);
+    assert.equal(rebuilt.exportedSeq, rebuilt.changeSeq);
+    assert.equal(existsSync(x.stateFile), true, "repairProjectState 必须重建缺失的 state.json");
+    const rebuiltJson = JSON.parse(readFileSync(x.stateFile, "utf8"));
+    assert.equal(rebuiltJson.revisions.length, 3);
 
-    // 读写都必须明确报 STATE_SYNC_CONFLICT，且同时保留外部文件与 DB 内未发布的第 2 版
-    assert.throws(
-      () => x.core.snapshot(x.project.id),
-      (err: unknown) =>
-        err instanceof StudioError &&
-        err.status === 409 &&
-        err.code === "STATE_SYNC_CONFLICT",
+    // 确认无残留临时文件
+    const leftovers = readdirSync(x.studioDir).filter(
+      (n) => n.startsWith(".state.json.tmp.") || n.startsWith(".state.json.prev."),
     );
-    assert.throws(
-      () => x.core.repairProjectState(x.project.id),
-      (err: unknown) =>
-        err instanceof StudioError &&
-        err.status === 409 &&
-        err.code === "STATE_SYNC_CONFLICT",
-    );
-    assert.equal(readFileSync(x.stateFile, "utf8"), externalSerialized);
-  } finally {
-    x.clean();
-  }
-});
-
-test("Q1 元数据更新、外部合法编辑与预览刷新元数据均正确落盘导出", () => {
-  const x = setupProject();
-  try {
-    const rev = x.core.importFiles(x.project.id, [
-      { name: "story.md", bytes: Buffer.from("# 初稿") },
-    ]);
-    // 1. 项目元数据更新（core.ts:907-911）
-    x.core.projectManage({
-      action: "update",
-      projectId: x.project.id,
-      name: "更新后的项目名",
-      collection: "核心玩法",
-    });
-    const afterMeta = JSON.parse(readFileSync(x.stateFile, "utf8"));
-    assert.equal(afterMeta.project.name, "更新后的项目名");
-    assert.equal(afterMeta.project.collection, "核心玩法");
-
-    // 2. 磁盘资源文件外部合法编辑 -> assetFile 刷新元数据并同步 state.json
-    const diskFile = x.core.assetFile(x.project.id, rev.id, 0).file;
-    writeFileSync(diskFile, "# 外部编辑器更新内容");
-    const refreshed = x.core.assetFile(x.project.id, rev.id, 0);
-    assert.equal(
-      refreshed.metadata.sizeBytes,
-      Buffer.byteLength("# 外部编辑器更新内容"),
-    );
-    const afterRefresh = JSON.parse(readFileSync(x.stateFile, "utf8"));
-    assert.equal(
-      afterRefresh.revisions[0].files[0].sha256,
-      refreshed.metadata.sha256,
-    );
-
-    // 3. 无待提交时外部合法编辑 state.json -> 正常水合进 DB
-    afterRefresh.project.name = "来自 Git Pull 的项目名";
-    afterRefresh.assets[0].name = "来自 Git Pull 的资源名";
-    writeFileSync(x.stateFile, `${JSON.stringify(afterRefresh, null, 2)}\n`);
-    const hydratedSnap = x.core.snapshot(x.project.id);
-    assert.equal(hydratedSnap.assets[0].name, "来自 Git Pull 的资源名");
+    assert.deepEqual(leftovers, []);
   } finally {
     x.clean();
   }
@@ -295,18 +465,13 @@ test("Q1 HTTP / MCP 双实例交错写入：单调序号不倒退、state.json �
       expectedAssets++;
 
       const fileState = JSON.parse(readFileSync(x.stateFile, "utf8"));
-      assert.ok(
-        fileState.changeSeq > lastSeq,
-        `changeSeq 必须严格递增 (${fileState.changeSeq} <= ${lastSeq})`,
-      );
+      assert.ok(fileState.changeSeq > lastSeq);
       lastSeq = fileState.changeSeq;
       assert.equal(fileState.assets.length, expectedAssets);
 
       const reader = i % 2 === 0 ? mcpCore : x.core;
-      const snap = reader.snapshot(x.project.id);
-      assert.equal(snap.assets.length, expectedAssets);
+      assert.equal(reader.snapshot(x.project.id).assets.length, expectedAssets);
     }
-
     assert.equal(existsSync(path.join(x.studioDir, ".state.export.lock")), false);
   } finally {
     mcpCore.close();

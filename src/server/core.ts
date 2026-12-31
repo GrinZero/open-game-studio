@@ -5,6 +5,7 @@ import {
   constants as fsConstants,
   existsSync,
   fsyncSync,
+  linkSync,
   mkdirSync,
   openSync,
   readdirSync,
@@ -75,12 +76,22 @@ export interface StudioStateHooks {
     tmpFile: string;
     serialized: string;
   }) => void;
+  onBeforeStateSwap?: (ctx: {
+    projectId: string;
+    seq: number;
+    stateFile: string;
+    tmpFile: string;
+  }) => void;
   onStateExportAfterRenameBeforeConfirm?: (ctx: {
     projectId: string;
     seq: number;
     stateFile: string;
   }) => void;
-  onWalTruncate?: (projectId: string) => void;
+  onBeforeHydrateTransaction?: (ctx: {
+    projectId?: string;
+    fileSha: string;
+  }) => void;
+  onDbSql?: (sql: string) => void;
 }
 function fail(message: string, status = 400, code?: string): never {
   throw new StudioError(status, message, code);
@@ -182,11 +193,23 @@ function ensureRunDag(r: WorkflowRun, fromLegacyMacro = false): WorkflowRun {
   }
   return r;
 }
-function openDb(file: string) {
+function openDb(file: string, onDbSql?: (sql: string) => void) {
   const d = new DatabaseSync(file);
   d.exec(
     "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;",
   );
+  if (onDbSql) {
+    const origExec = d.exec.bind(d);
+    d.exec = ((sql: string) => {
+      onDbSql(sql);
+      return origExec(sql);
+    }) as typeof d.exec;
+    const origPrepare = d.prepare.bind(d);
+    d.prepare = ((sql: string) => {
+      onDbSql(sql);
+      return origPrepare(sql);
+    }) as typeof d.prepare;
+  }
   return d;
 }
 function transaction<T>(db: DatabaseSync, fn: () => T): T {
@@ -293,12 +316,7 @@ function isProcessAlive(pid: number): boolean {
     return error?.code === "EPERM";
   }
 }
-function writeFileAtomicSync(
-  dir: string,
-  targetFile: string,
-  content: string,
-  tmpFile: string,
-) {
+function writeAndFsyncTempFile(tmpFile: string, content: string) {
   const buffer = Buffer.from(content, "utf8");
   const fd = openSync(tmpFile, "w", 0o644);
   try {
@@ -310,7 +328,8 @@ function writeFileAtomicSync(
   } finally {
     closeSync(fd);
   }
-  renameSync(tmpFile, targetFile);
+}
+function fsyncDirectoryBestEffort(dir: string) {
   try {
     const dirFd = openSync(dir, fsConstants.O_RDONLY);
     try {
@@ -321,6 +340,111 @@ function writeFileAtomicSync(
   } catch {
     /* Directory fsync may not be supported on all filesystems. */
   }
+}
+const PORTABLE_TABLES = [
+  "assets",
+  "revisions",
+  "canvases",
+  "tasks",
+  "runs",
+  "reviews",
+  "exports",
+] as const;
+interface ParsedPortableState {
+  schemaVersion: number;
+  changeSeq?: number;
+  project: Record<string, any> & { id: string };
+  assets?: Array<{ id: string }>;
+  revisions?: Array<{ id: string }>;
+  canvases?: Array<{ id: string }>;
+  tasks?: Array<{ id: string }>;
+  runs?: Array<{ id: string }>;
+  reviews?: Array<{ id: string }>;
+  exports?: Array<{ id: string }>;
+}
+function parseAndValidatePortableState(raw: string): ParsedPortableState {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    fail(
+      `项目快照 .game-studio/state.json 解析失败，已保留原件并中止操作（${error instanceof Error ? error.message : String(error)}）`,
+      409,
+      "STATE_FILE_CORRUPT",
+    );
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    fail(
+      "项目快照 .game-studio/state.json 顶层结构无效，已保留原件并中止操作",
+      409,
+      "STATE_FILE_CORRUPT",
+    );
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (
+    obj.schemaVersion !== undefined &&
+    obj.schemaVersion !== 1
+  ) {
+    fail(
+      `项目快照 .game-studio/state.json schemaVersion 不受支持：${String(obj.schemaVersion)}`,
+      409,
+      "STATE_FILE_CORRUPT",
+    );
+  }
+  if (
+    obj.changeSeq !== undefined &&
+    (typeof obj.changeSeq !== "number" ||
+      !Number.isSafeInteger(obj.changeSeq) ||
+      obj.changeSeq < 1)
+  ) {
+    fail(
+      `项目快照 .game-studio/state.json changeSeq 字段无效：${String(obj.changeSeq)}`,
+      409,
+      "STATE_FILE_CORRUPT",
+    );
+  }
+  const proj = obj.project;
+  if (
+    !proj ||
+    typeof proj !== "object" ||
+    Array.isArray(proj) ||
+    typeof (proj as Record<string, unknown>).id !== "string" ||
+    !(proj as Record<string, unknown>).id
+  ) {
+    fail(
+      "项目快照 .game-studio/state.json 缺少合法的 project.id，已保留原件并中止操作",
+      409,
+      "STATE_FILE_CORRUPT",
+    );
+  }
+  for (const table of PORTABLE_TABLES) {
+    const val = obj[table];
+    if (val === undefined) continue;
+    if (!Array.isArray(val)) {
+      fail(
+        `项目快照 .game-studio/state.json 表 ${table} 不是数组，已保留原件并中止操作`,
+        409,
+        "STATE_FILE_CORRUPT",
+      );
+    }
+    for (let i = 0; i < val.length; i++) {
+      const item = val[i];
+      if (
+        !item ||
+        typeof item !== "object" ||
+        Array.isArray(item) ||
+        typeof (item as Record<string, unknown>).id !== "string" ||
+        !(item as Record<string, unknown>).id
+      ) {
+        fail(
+          `项目快照 .game-studio/state.json 表 ${table}[${i}] 缺少合法 id，已保留原件并中止操作`,
+          409,
+          "STATE_FILE_CORRUPT",
+        );
+      }
+    }
+  }
+  return obj as unknown as ParsedPortableState;
 }
 function withProjectExportLock<T>(root: string, fn: () => T): T {
   const dir = path.join(root, ".game-studio");
@@ -896,51 +1020,188 @@ export class StudioCore {
     setMeta(db, "pendingExportSeq", String(nextSeq));
     return nextSeq;
   }
-  private hydrateTablesFromParsedState(
+  private syncRegistryFromPortableMeta(
+    project: Project,
+    portable: Record<string, any>,
+  ): Project {
+    const next: Project = {
+      ...project,
+      name:
+        typeof portable.name === "string" && portable.name.trim()
+          ? portable.name
+          : project.name,
+      engine:
+        portable.engine === "godot" ||
+        portable.engine === "unity" ||
+        portable.engine === "unreal" ||
+        portable.engine === "other"
+          ? portable.engine
+          : project.engine,
+      collection:
+        typeof portable.collection === "string"
+          ? portable.collection
+          : project.collection,
+      archived:
+        typeof portable.archived === "boolean"
+          ? portable.archived
+          : project.archived,
+      createdAt:
+        typeof portable.createdAt === "string" && portable.createdAt
+          ? portable.createdAt
+          : project.createdAt,
+      updatedAt:
+        typeof portable.updatedAt === "string" && portable.updatedAt
+          ? portable.updatedAt
+          : project.updatedAt,
+      // Always preserve local identity and local root path.
+      id: project.id,
+      root: project.root,
+    };
+    if (portable.cover === null || portable.cover === undefined) {
+      delete next.cover;
+    } else if (
+      typeof portable.cover === "object" &&
+      typeof portable.cover.revisionId === "string" &&
+      typeof portable.cover.fileIndex === "number"
+    ) {
+      next.cover = {
+        revisionId: portable.cover.revisionId,
+        fileIndex: portable.cover.fileIndex,
+      };
+    }
+    if (json(next) !== json(project)) {
+      put(this.registry, "projects", next);
+    }
+    return next;
+  }
+  private hydrateFromExternalState(
     db: DatabaseSync,
-    parsed: Record<string, any>,
+    project: Project | undefined,
+    parsed: ParsedPortableState,
     sha256: string,
-  ) {
+    expectedBaseline?: {
+      storedId?: string;
+      recordedSha?: string;
+      changeSeq: number;
+      exportedSeq: number;
+    },
+  ): Project | undefined {
+    this.stateHooks?.onBeforeHydrateTransaction?.({
+      projectId: project?.id ?? expectedBaseline?.storedId,
+      fileSha: sha256,
+    });
     createProjectTables(db);
     transaction(db, () => {
-      if (parsed.project?.id) {
-        setMeta(db, "projectId", String(parsed.project.id));
+      const currentStoredId = getMeta(db, "projectId");
+      const currentRecordedSha = getMeta(db, "stateSha256");
+      const currentChangeSeq = getMetaInt(db, "changeSeq");
+      const currentPendingSeq = getMetaInt(db, "pendingExportSeq");
+      const currentExportedSeq = getMetaInt(db, "exportedSeq");
+
+      if (!currentStoredId) {
+        // Fresh DB / cloned repository bootstrap
+        setMeta(db, "projectId", parsed.project.id);
         setMeta(db, "projectMeta", json(parsed.project));
+        for (const table of PORTABLE_TABLES) {
+          const items = parsed[table];
+          if (Array.isArray(items)) {
+            db.exec(`DELETE FROM ${table}`);
+            for (const item of items) {
+              put(db, table, item);
+            }
+          }
+        }
+        const initSeq = parsed.changeSeq ?? 1;
+        setMeta(db, "changeSeq", String(initSeq));
+        setMeta(db, "pendingExportSeq", String(initSeq));
+        setMeta(db, "exportedSeq", String(initSeq));
+        setMeta(db, "stateSha256", sha256);
+        return;
       }
-      for (const table of [
-        "assets",
-        "revisions",
-        "canvases",
-        "tasks",
-        "runs",
-        "reviews",
-        "exports",
-      ] as const) {
-        if (Array.isArray(parsed[table])) {
+
+      // Already-initialized DB: re-check inside write lock!
+      const hasPendingNow =
+        currentPendingSeq > currentExportedSeq ||
+        (currentChangeSeq > 0 && currentChangeSeq > currentExportedSeq);
+      if (hasPendingNow) {
+        fail(
+          "项目状态冲突：本地数据库存在并发待发布提交，拒绝用外部 state.json 覆盖。",
+          409,
+          "STATE_SYNC_CONFLICT",
+        );
+      }
+      if (
+        expectedBaseline &&
+        (currentStoredId !== expectedBaseline.storedId ||
+          currentRecordedSha !== expectedBaseline.recordedSha ||
+          currentChangeSeq !== expectedBaseline.changeSeq ||
+          currentExportedSeq !== expectedBaseline.exportedSeq)
+      ) {
+        fail(
+          "项目状态冲突：外部导入期间本地数据库基线已变更，请重试。",
+          409,
+          "STATE_SYNC_CONFLICT",
+        );
+      }
+      if (parsed.project.id !== currentStoredId) {
+        fail(
+          `项目状态冲突：外部 state.json 项目身份 (${parsed.project.id}) 与本地库 (${currentStoredId}) 不一致，拒绝覆盖。`,
+          409,
+          "STATE_SYNC_CONFLICT",
+        );
+      }
+
+      const publishedHighWater = Math.max(currentExportedSeq, currentChangeSeq);
+      if (publishedHighWater > 0) {
+        if (parsed.changeSeq === undefined) {
+          fail(
+            "项目状态冲突：已初始化项目拒绝来源不明的无序号历史 state.json 覆盖。",
+            409,
+            "STATE_SYNC_CONFLICT",
+          );
+        }
+        if (parsed.changeSeq < publishedHighWater) {
+          fail(
+            `项目状态冲突：外部 state.json 序号 (${parsed.changeSeq}) 低于本地已发布序号 (${publishedHighWater})，拒绝版本回退。`,
+            409,
+            "STATE_SYNC_CONFLICT",
+          );
+        }
+      }
+
+      setMeta(db, "projectId", currentStoredId);
+      setMeta(db, "projectMeta", json(parsed.project));
+      for (const table of PORTABLE_TABLES) {
+        const items = parsed[table];
+        if (Array.isArray(items)) {
           db.exec(`DELETE FROM ${table}`);
-          for (const item of parsed[table]) {
-            if (item && typeof item.id === "string") put(db, table, item);
+          for (const item of items) {
+            put(db, table, item);
           }
         }
       }
-      const parsedSeq =
-        typeof parsed.changeSeq === "number" &&
-        Number.isInteger(parsed.changeSeq) &&
-        parsed.changeSeq > 0
-          ? parsed.changeSeq
-          : Math.max(getMetaInt(db, "changeSeq"), 1);
-      setMeta(db, "changeSeq", String(parsedSeq));
-      setMeta(db, "pendingExportSeq", String(parsedSeq));
-      setMeta(db, "exportedSeq", String(parsedSeq));
+      // Advance local sequence for a legitimate external edit so restoring the old file is rejected.
+      const nextSeq =
+        publishedHighWater > 0
+          ? Math.max(publishedHighWater, parsed.changeSeq ?? 0) + 1
+          : Math.max(parsed.changeSeq ?? 1, 1);
+      setMeta(db, "changeSeq", String(nextSeq));
+      setMeta(db, "pendingExportSeq", String(nextSeq));
+      setMeta(db, "exportedSeq", String(nextSeq));
       setMeta(db, "stateSha256", sha256);
     });
+
+    if (project) {
+      return this.syncRegistryFromPortableMeta(project, parsed.project);
+    }
+    return project;
   }
   private reconcileStateOnOpen(
     db: DatabaseSync,
     root: string,
     project?: Project,
-    options: { retryPendingExport?: boolean; strictRetry?: boolean } = {},
-  ) {
+    options: { allowRepairExport?: boolean; strictRetry?: boolean } = {},
+  ): Project | undefined {
     const stateFile = path.join(root, ".game-studio", "state.json");
     const storedId = getMeta(db, "projectId");
     const recordedSha = getMeta(db, "stateSha256");
@@ -956,17 +1217,11 @@ export class StudioCore {
 
     // Case 1: Fresh DB / cloned repository bootstrap from portable state.json.
     if (!storedId) {
-      if (!fileExists) return;
-      try {
-        const raw = readFileSync(within(root, stateFile), "utf8");
-        const sha256 = createHash("sha256").update(raw).digest("hex");
-        const parsed = JSON.parse(raw);
-        if (!parsed || typeof parsed !== "object") return;
-        this.hydrateTablesFromParsedState(db, parsed, sha256);
-      } catch {
-        /* Keep existing SQLite state if state.json cannot be parsed. */
-      }
-      return;
+      if (!fileExists) return project;
+      const raw = readFileSync(within(root, stateFile), "utf8");
+      const sha256 = createHash("sha256").update(raw).digest("hex");
+      const parsed = parseAndValidatePortableState(raw);
+      return this.hydrateFromExternalState(db, project, parsed, sha256);
     }
 
     // Case 2: Local DB has committed mutations not yet confirmed exported.
@@ -992,13 +1247,16 @@ export class StudioCore {
             throw error;
           }
           if (fileSha === currentPayload.sha256) {
-            transaction(db, () => {
-              if (getMetaInt(db, "exportedSeq") < targetSeq) {
-                setMeta(db, "exportedSeq", String(targetSeq));
-              }
-              setMeta(db, "stateSha256", fileSha);
-            });
-            return;
+            // Pure read paths MUST NOT write meta even to confirm rename-before-confirm.
+            if (options.allowRepairExport) {
+              transaction(db, () => {
+                if (getMetaInt(db, "exportedSeq") < targetSeq) {
+                  setMeta(db, "exportedSeq", String(targetSeq));
+                }
+                setMeta(db, "stateSha256", fileSha);
+              });
+            }
+            return project;
           }
           fail(
             "项目状态冲突：本地数据库存在待发布提交，且 .game-studio/state.json 已被外部修改；已保留双方数据，禁止盲目覆盖或回灌。",
@@ -1008,45 +1266,33 @@ export class StudioCore {
         }
       }
       // File is missing or equals the known previously published hash: never downgrade DB.
-      if (options.retryPendingExport && project) {
-        try {
-          this.exportProjectState(db, project, targetSeq);
-        } catch (error) {
-          if (
-            options.strictRetry ||
-            (error instanceof StudioError &&
-              error.code === "STATE_SYNC_CONFLICT")
-          ) {
-            throw error;
-          }
-          /* Read paths retain the committed SQLite state even if disk export still fails. */
-        }
+      // Pure read paths strictly do zero writes; repair/write paths explicitly export and surface errors.
+      if (options.allowRepairExport && project) {
+        this.exportProjectState(db, project, targetSeq, {
+          forceIfMissing: true,
+        });
       }
-      return;
+      return project;
     }
 
     // Case 3: DB has no pending local commits; sync external legitimate edits if file hash changed.
-    if (!fileExists) return;
-    let raw: string;
-    try {
-      raw = readFileSync(within(root, stateFile), "utf8");
-    } catch {
-      return;
-    }
+    if (!fileExists) return project;
+    const raw = readFileSync(within(root, stateFile), "utf8");
     const sha256 = createHash("sha256").update(raw).digest("hex");
-    if (recordedSha === sha256) return;
-    try {
-      const parsed = JSON.parse(raw);
-      if (!parsed || typeof parsed !== "object") return;
-      this.hydrateTablesFromParsedState(db, parsed, sha256);
-    } catch {
-      /* Keep existing SQLite state if external state.json cannot be parsed. */
-    }
+    if (recordedSha === sha256) return project;
+    const parsed = parseAndValidatePortableState(raw);
+    return this.hydrateFromExternalState(db, project, parsed, sha256, {
+      storedId,
+      recordedSha,
+      changeSeq,
+      exportedSeq,
+    });
   }
   private exportProjectState(
     db: DatabaseSync,
     p: Project,
     targetSeq?: number,
+    options: { forceIfMissing?: boolean } = {},
   ) {
     const dir = path.join(p.root, ".game-studio");
     if (!existsSync(dir)) {
@@ -1079,18 +1325,6 @@ export class StudioCore {
         exportedSeq = getMetaInt(db, "exportedSeq");
         recordedSha = getMeta(db, "stateSha256");
         effectiveSeq = Math.max(changeSeq, pendingExportSeq, 1);
-        if (targetSeq !== undefined && exportedSeq >= targetSeq) {
-          db.exec("COMMIT");
-          return;
-        }
-        if (
-          targetSeq === undefined &&
-          pendingExportSeq <= exportedSeq &&
-          existsSync(stateFile)
-        ) {
-          db.exec("COMMIT");
-          return;
-        }
         payload = this.buildPortableState(db, p.root, p, effectiveSeq);
         db.exec("COMMIT");
       } catch (error) {
@@ -1098,7 +1332,10 @@ export class StudioCore {
         throw error;
       }
 
-      if (existsSync(stateFile)) {
+      const preFileExists = existsSync(stateFile);
+      let expectedDiskSha: string | undefined;
+
+      if (preFileExists) {
         let diskRaw: string;
         try {
           diskRaw = readFileSync(within(p.root, stateFile), "utf8");
@@ -1110,14 +1347,28 @@ export class StudioCore {
           );
         }
         const diskSha = createHash("sha256").update(diskRaw).digest("hex");
+        expectedDiskSha = diskSha;
         if (diskSha === payload.sha256) {
           transaction(db, () => {
-            if (getMetaInt(db, "exportedSeq") < effectiveSeq) {
+            const curExported = getMetaInt(db, "exportedSeq");
+            const curSha = getMeta(db, "stateSha256");
+            if (
+              curExported <= effectiveSeq &&
+              (!recordedSha || curSha === recordedSha || curSha === payload.sha256)
+            ) {
               setMeta(db, "exportedSeq", String(effectiveSeq));
+              setMeta(db, "stateSha256", payload.sha256);
             }
-            setMeta(db, "stateSha256", payload.sha256);
           });
           return;
+        }
+        // Always verify digest BEFORE any sequence check: higher external diskSeq is a conflict, NOT success!
+        if (recordedSha && diskSha !== recordedSha) {
+          fail(
+            "项目状态冲突：本地数据库存在待发布提交，且 .game-studio/state.json 已被外部修改；已保留双方数据，禁止覆盖。",
+            409,
+            "STATE_SYNC_CONFLICT",
+          );
         }
         let diskSeq: number | undefined;
         try {
@@ -1127,14 +1378,27 @@ export class StudioCore {
           }
         } catch {}
         if (diskSeq !== undefined && diskSeq > effectiveSeq) {
-          return;
-        }
-        if (recordedSha && diskSha !== recordedSha) {
           fail(
-            "项目状态冲突：本地数据库存在待发布提交，且 .game-studio/state.json 已被外部修改；已保留双方数据，禁止覆盖。",
+            `项目状态冲突：磁盘 state.json 序号 (${diskSeq}) 高于本地待发布序号 (${effectiveSeq})，拒绝虚报发布成功。`,
             409,
             "STATE_SYNC_CONFLICT",
           );
+        }
+        // Only skip early when file actually exists AND matches last published digest.
+        if (
+          targetSeq !== undefined &&
+          exportedSeq >= targetSeq &&
+          (!options.forceIfMissing || (recordedSha && diskSha === recordedSha))
+        ) {
+          return;
+        }
+        if (
+          targetSeq === undefined &&
+          pendingExportSeq <= exportedSeq &&
+          recordedSha &&
+          diskSha === recordedSha
+        ) {
+          return;
         }
       }
 
@@ -1142,6 +1406,11 @@ export class StudioCore {
         dir,
         `.state.json.tmp.${process.pid}.${randomUUID()}`,
       );
+      const backupFile = path.join(
+        dir,
+        `.state.json.prev.${process.pid}.${randomUUID()}`,
+      );
+      let backupCreated = false;
       try {
         ensureStudioGitignore(dir);
         this.stateHooks?.onStateExportWrite?.({
@@ -1151,7 +1420,91 @@ export class StudioCore {
           tmpFile,
           serialized: payload.serialized,
         });
-        writeFileAtomicSync(dir, stateFile, payload.serialized, tmpFile);
+        // Write and fsync tmpFile completely BEFORE re-checking target stateFile.
+        writeAndFsyncTempFile(tmpFile, payload.serialized);
+
+        this.stateHooks?.onBeforeStateSwap?.({
+          projectId: p.id,
+          seq: effectiveSeq,
+          stateFile,
+          tmpFile,
+        });
+
+        // Re-verify target right before atomic swap to catch external edits during write window.
+        const nowExists = existsSync(stateFile);
+        if (nowExists) {
+          const currentRaw = readFileSync(within(p.root, stateFile), "utf8");
+          const currentSha = createHash("sha256").update(currentRaw).digest("hex");
+          if (
+            expectedDiskSha === undefined ||
+            currentSha !== expectedDiskSha
+          ) {
+            fail(
+              "项目状态冲突：导出写盘窗口期间 .game-studio/state.json 已被外部修改；已保留外部修改并中止覆盖。",
+              409,
+              "STATE_SYNC_CONFLICT",
+            );
+          }
+          // Retain hardlink to replaced inode to detect in-place modification across final swap.
+          try {
+            linkSync(stateFile, backupFile);
+            backupCreated = true;
+            const targetIno = statSync(stateFile).ino;
+            const backupIno = statSync(backupFile).ino;
+            if (targetIno !== backupIno) {
+              fail(
+                "项目状态冲突：导出替换瞬间检测到外部原子替换 .game-studio/state.json；已保留外部文件。",
+                409,
+                "STATE_SYNC_CONFLICT",
+              );
+            }
+          } catch (linkErr) {
+            if (linkErr instanceof StudioError) throw linkErr;
+            backupCreated = false;
+          }
+        } else if (expectedDiskSha !== undefined) {
+          fail(
+            "项目状态冲突：导出写盘窗口期间 .game-studio/state.json 被外部删除；请核对后修复。",
+            409,
+            "STATE_SYNC_CONFLICT",
+          );
+        }
+
+        renameSync(tmpFile, stateFile);
+        fsyncDirectoryBestEffort(dir);
+
+        if (backupCreated) {
+          const replacedRaw = readFileSync(backupFile, "utf8");
+          const replacedSha = createHash("sha256")
+            .update(replacedRaw)
+            .digest("hex");
+          if (replacedSha !== expectedDiskSha) {
+            // External editor wrote in-place right before rename; restore external bytes and fail loudly!
+            const restoreTmp = path.join(
+              dir,
+              `.state.json.restore.${process.pid}.${randomUUID()}`,
+            );
+            try {
+              writeAndFsyncTempFile(restoreTmp, replacedRaw);
+              renameSync(restoreTmp, stateFile);
+              fsyncDirectoryBestEffort(dir);
+            } catch {
+              try {
+                rmSync(restoreTmp, { force: true });
+              } catch {}
+            }
+            fail(
+              "项目状态冲突：替换瞬间检测到外部原位修改 .game-studio/state.json；已恢复外部文件并中止确认。",
+              409,
+              "STATE_SYNC_CONFLICT",
+            );
+          }
+          try {
+            unlinkSync(backupFile);
+          } catch {}
+          backupCreated = false;
+        }
+
         this.stateHooks?.onStateExportAfterRenameBeforeConfirm?.({
           projectId: p.id,
           seq: effectiveSeq,
@@ -1161,6 +1514,11 @@ export class StudioCore {
         try {
           rmSync(tmpFile, { force: true });
         } catch {}
+        if (backupCreated) {
+          try {
+            unlinkSync(backupFile);
+          } catch {}
+        }
         if (error instanceof StudioError) throw error;
         fail(
           `数据库已提交，文件待修复：state.json 写入失败（${error instanceof Error ? error.message : String(error)}）`,
@@ -1171,10 +1529,10 @@ export class StudioCore {
 
       transaction(db, () => {
         const curExported = getMetaInt(db, "exportedSeq");
+        const curSha = getMeta(db, "stateSha256");
         if (
-          curExported < effectiveSeq ||
-          (curExported === effectiveSeq &&
-            getMeta(db, "stateSha256") !== payload.sha256)
+          curExported <= effectiveSeq &&
+          (!recordedSha || curSha === recordedSha || curSha === payload.sha256)
         ) {
           setMeta(db, "exportedSeq", String(effectiveSeq));
           setMeta(db, "stateSha256", payload.sha256);
@@ -1184,18 +1542,51 @@ export class StudioCore {
   }
   repairProjectState(projectId: string) {
     const { db, project } = this.openProjectDb(projectId, {
-      retryPendingExport: false,
+      allowRepairExport: false,
+      strictRetry: true,
     });
     try {
       this.reconcileStateOnOpen(db, project.root, project, {
-        retryPendingExport: true,
+        allowRepairExport: true,
         strictRetry: true,
       });
       const pending = getMetaInt(db, "pendingExportSeq");
       const exported = getMetaInt(db, "exportedSeq");
+      const changeSeq = getMetaInt(db, "changeSeq");
+      const recordedSha = getMeta(db, "stateSha256");
       const stateFile = path.join(project.root, ".game-studio", "state.json");
-      if (pending > exported || !existsSync(stateFile)) {
-        this.exportProjectState(db, project, Math.max(pending, 1));
+      let needsRebuild = pending > exported || !existsSync(stateFile);
+      if (!needsRebuild && recordedSha) {
+        const diskSha = createHash("sha256")
+          .update(readFileSync(within(project.root, stateFile), "utf8"))
+          .digest("hex");
+        if (diskSha !== recordedSha) needsRebuild = true;
+      }
+      if (needsRebuild) {
+        this.exportProjectState(
+          db,
+          project,
+          Math.max(changeSeq, pending, 1),
+          { forceIfMissing: true },
+        );
+      }
+      if (!existsSync(stateFile)) {
+        fail(
+          "数据库已提交，文件待修复：修复后 .game-studio/state.json 仍缺失",
+          500,
+          "STATE_EXPORT_PENDING",
+        );
+      }
+      const verifiedSha = createHash("sha256")
+        .update(readFileSync(within(project.root, stateFile), "utf8"))
+        .digest("hex");
+      const finalSha = getMeta(db, "stateSha256");
+      if (!finalSha || verifiedSha !== finalSha) {
+        fail(
+          "数据库已提交，文件待修复：修复后磁盘 state.json 摘要与已确认摘要不一致",
+          500,
+          "STATE_EXPORT_PENDING",
+        );
       }
       return {
         projectId: project.id,
@@ -1293,23 +1684,24 @@ export class StudioCore {
   }
   private openProjectDb(
     projectId: string,
-    options: { retryPendingExport?: boolean; strictRetry?: boolean } = {
-      retryPendingExport: true,
+    options: { allowRepairExport?: boolean; strictRetry?: boolean } = {
+      allowRepairExport: false,
       strictRetry: false,
     },
   ): { db: DatabaseSync; project: Project } {
-    const p = get<Project>(this.registry, "projects", projectId);
+    let p = get<Project>(this.registry, "projects", projectId);
     if (!existsSync(p.root)) fail("项目目录丢失，请重新定位目录", 409);
     if (!hasProjectStore(p.root)) fail("项目数据库丢失，请重新定位原项目", 409);
     const dir = safeDir(p.root, path.join(p.root, ".game-studio"));
     const file = path.join(dir, "studio.db");
     const hadDb = existsSync(file);
     if (hadDb) within(p.root, file);
-    const d = openDb(file);
+    const d = openDb(file, this.stateHooks?.onDbSql);
     try {
       if (!hadDb) createProjectTables(d);
       else ensureProjectSchema(d);
-      this.reconcileStateOnOpen(d, p.root, p, options);
+      const synced = this.reconcileStateOnOpen(d, p.root, p, options);
+      if (synced) p = synced;
       return { db: d, project: p };
     } catch (error) {
       d.close();
@@ -1318,13 +1710,14 @@ export class StudioCore {
   }
   db(projectId: string): { db: DatabaseSync; project: Project } {
     return this.openProjectDb(projectId, {
-      retryPendingExport: false,
+      allowRepairExport: false,
       strictRetry: false,
     });
   }
   inProjectRead<T>(id: string, fn: (db: DatabaseSync, p: Project) => T): T {
+    // Pure read strictly performs zero state.json exports and zero meta writes for pending exports.
     const { db, project } = this.openProjectDb(id, {
-      retryPendingExport: true,
+      allowRepairExport: false,
       strictRetry: false,
     });
     try {
@@ -1339,7 +1732,7 @@ export class StudioCore {
     options: { forceCommit?: boolean } = {},
   ): T {
     const { db, project } = this.openProjectDb(id, {
-      retryPendingExport: false,
+      allowRepairExport: false,
       strictRetry: false,
     });
     try {
@@ -1357,11 +1750,12 @@ export class StudioCore {
       if (committedSeq !== undefined) {
         this.exportProjectState(db, project, committedSeq);
       } else {
-        // Still heal any previously pending export on write entry if needed.
         const pending = getMetaInt(db, "pendingExportSeq");
         const exported = getMetaInt(db, "exportedSeq");
         if (pending > exported) {
-          this.exportProjectState(db, project, pending);
+          this.exportProjectState(db, project, pending, {
+            forceIfMissing: true,
+          });
         }
       }
       return result;
@@ -1374,18 +1768,24 @@ export class StudioCore {
     fn: (db: DatabaseSync, p: Project) => T,
   ): T {
     const { db, project } = this.openProjectDb(id, {
-      retryPendingExport: false,
+      allowRepairExport: false,
       strictRetry: false,
     });
     try {
-      return transaction(db, () => fn(db, project));
+      return transaction(db, () => {
+        const value = fn(db, project);
+        // Local-only live sequence notifies SSE/MCP live-sync without touching run.revision or state.json.
+        const nextLiveSeq = getMetaInt(db, "liveSeq") + 1;
+        setMeta(db, "liveSeq", String(nextLiveSeq));
+        return value;
+      });
     } finally {
       db.close();
     }
   }
   inProject<T>(id: string, fn: (db: DatabaseSync, p: Project) => T): T {
     const { db, project } = this.openProjectDb(id, {
-      retryPendingExport: false,
+      allowRepairExport: false,
       strictRetry: false,
     });
     try {
@@ -1443,8 +1843,15 @@ export class StudioCore {
       safeDir(root, dir);
       ensureStudioGitignore(dir);
       const file = path.join(dir, "studio.db");
+      const stateFile = path.join(dir, "state.json");
+      if (existsSync(stateFile) && !existsSync(file)) {
+        // Validate existing portable snapshot BEFORE creating studio.db or modifying anything.
+        parseAndValidatePortableState(
+          readFileSync(within(root, stateFile), "utf8"),
+        );
+      }
       if (existsSync(file)) within(root, file);
-      const db = openDb(file);
+      const db = openDb(file, this.stateHooks?.onDbSql);
       createProjectTables(db);
       try {
         this.reconcileStateOnOpen(db, root);
@@ -3167,6 +3574,25 @@ export class StudioCore {
         r.status = "cancelled";
         for (const s of r.steps)
           if (s.status !== "succeeded") s.status = "cancelled";
+        if (r.dag) {
+          for (const node of r.dag) {
+            delete node.lease;
+            if (node.status === "running") {
+              node.status = "cancelled";
+              node.updatedAt = now();
+            }
+          }
+        }
+        const hasHeartbeats = db
+          .prepare(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dag_node_heartbeats'",
+          )
+          .get();
+        if (hasHeartbeats) {
+          db.prepare("DELETE FROM dag_node_heartbeats WHERE run_id=?").run(
+            runId,
+          );
+        }
         r.revision++;
         r.updatedAt = now();
         put(db, "runs", r);

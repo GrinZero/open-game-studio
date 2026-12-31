@@ -30,6 +30,10 @@ export function projectChangeVersion(core: StudioCore, projectId: string) {
           .seq,
       ),
     );
+    const liveSeqRow = db
+      .prepare("SELECT value FROM meta WHERE key='liveSeq'")
+      .get() as { value: string } | undefined;
+    digest.update(`liveSeq:${liveSeqRow?.value ?? "0"}`);
     // Some existing edits increment entity revisions without appending an event.
     for (const table of ["assets", "canvases", "runs", "tasks"]) {
       digest.update(
