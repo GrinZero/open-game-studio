@@ -12,10 +12,24 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from scipy.sparse import csr_matrix, diags, identity
-from scipy.sparse.csgraph import connected_components
-from scipy.sparse.linalg import spsolve
-from scipy.spatial import ConvexHull, cKDTree
+
+try:
+    from scipy.sparse import csr_matrix, diags, identity
+    from scipy.sparse.csgraph import connected_components
+    from scipy.sparse.linalg import splu, spsolve
+    from scipy.spatial import ConvexHull, cKDTree
+except ImportError:  # pragma: no cover - allow pure-NumPy helpers without scipy
+    csr_matrix = diags = identity = None  # type: ignore[assignment]
+    connected_components = None  # type: ignore[assignment]
+    splu = spsolve = None  # type: ignore[assignment]
+    ConvexHull = cKDTree = None  # type: ignore[assignment]
+
+_EXP_NEG_50 = math.exp(-50.0)
+
+
+def _require_scipy(feature: str = "sparse geodesic skinning") -> None:
+    if csr_matrix is None or connected_components is None or splu is None:
+        raise ImportError(f"scipy is required for {feature}")
 
 
 RIG_SEMANTICS_SCHEMA = "monster-rig-semantics-vnext-2"
@@ -346,6 +360,1227 @@ def detect_ground_clusters_by_quadrant(
     return clusters
 
 
+def _point_to_segment_dist(pts: np.ndarray, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Vectorized Euclidean distance from points [N, 3] to line segment a -> b (bit-consistent with point_to_segment_dist_and_t)."""
+    ab = b - a
+    ab2 = float(np.dot(ab, ab))
+    if ab2 < 1e-12:
+        return np.linalg.norm(pts - a[None, :], axis=1)
+    ap = pts - a[None, :]
+    t = np.clip((ap @ ab) / ab2, 0.0, 1.0)
+    proj = a[None, :] + t[:, None] * ab[None, :]
+    return np.linalg.norm(pts - proj, axis=1)
+
+
+def _choose_bone_block_width(
+    n_verts: int,
+    n_bones: int,
+    *,
+    bone_block_size: int | None = None,
+    memory_budget_mb: float = 24.0,
+) -> int:
+    """Choose bone block width for chunked RHS/solve under a working-set memory budget."""
+    if n_bones <= 0:
+        return 1
+    if bone_block_size is not None:
+        return max(1, min(int(bone_block_size), n_bones))
+    budget_bytes = max(int(float(memory_budget_mb) * 1024.0 * 1024.0), 1024 * 1024)
+    # Keep ~3 block-sized float64 arrays (rhs + sol + temporary) within budget.
+    bytes_per_col = max(int(n_verts) * 24, 1)
+    adaptive = max(1, budget_bytes // bytes_per_col)
+    return max(1, min(adaptive, 32, n_bones))
+
+
+def _factorize_geodesic_system(M: int, L_loc: Any, alpha_val: float) -> Any:
+    """Factorize SPD system (I + alpha * L_loc) once using symmetric minimum-degree ordering."""
+    _require_scipy("geodesic Laplacian factorization")
+    sys_mat = (identity(M, format="csc") + float(alpha_val) * L_loc).tocsc()
+    return splu(sys_mat, permc_spec="MMD_AT_PLUS_A")
+
+
+def _factorize_geodesic_system_colamd(M: int, L_loc: Any, alpha_val: float) -> Any:
+    """Factorize (I + alpha * L_loc) using SciPy spsolve's default COLAMD ordering for exact baseline fallback."""
+    _require_scipy("geodesic Laplacian factorization")
+    sys_mat = (identity(M, format="csc") + float(alpha_val) * L_loc).tocsc()
+    return splu(sys_mat, permc_spec="COLAMD")
+
+
+def _compute_component_seed_meta(
+    c_verts: np.ndarray,
+    b_heads: np.ndarray,
+    b_tails: np.ndarray,
+    bone_hop: np.ndarray,
+    b_sides: np.ndarray,
+    l_sign: float,
+    H: float,
+    isolate_lr_midline: bool,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
+    """Compute per-vertex nearest bone, min_d, sigma, and baseline-order exp_denom in <=4 MiB vertex chunks."""
+    M = len(c_verts)
+    n_b = len(b_heads)
+    min_d = np.full(M, np.inf, dtype=np.float64)
+    nearest_b = np.zeros(M, dtype=np.int32)
+    exp_denom = np.empty(M, dtype=np.float64)
+    if isolate_lr_midline:
+        v_side: np.ndarray | None = np.where(
+            c_verts[:, 0] * l_sign > 0.02 * H,
+            1,
+            np.where(c_verts[:, 0] * l_sign < -0.02 * H, -1, 0),
+        ).astype(np.int8, copy=False)
+    else:
+        v_side = None
+
+    # Keep temporary (v_chunk, n_b) float64 buffer <= 4 MiB while matching baseline exp_l.sum(axis=1) bit-for-bit.
+    v_chunk = max(1, min(4096, (4 * 1024 * 1024) // max(n_b * 8, 1)))
+    exp_chunk = np.empty((min(M, v_chunk), n_b), dtype=np.float64)
+    for vs in range(0, M, v_chunk):
+        ve = min(vs + v_chunk, M)
+        clen = ve - vs
+        pts_c = c_verts[vs:ve]
+        md_c = min_d[vs:ve]
+        nb_c = nearest_b[vs:ve]
+        for bi in range(n_b):
+            d_c = _point_to_segment_dist(pts_c, b_heads[bi], b_tails[bi])
+            better = d_c < md_c
+            if np.any(better):
+                md_c[better] = d_c[better]
+                nb_c[better] = bi
+        sig_c = np.maximum(0.022 * H, 0.30 * md_c)
+        vs_c = v_side[vs:ve] if v_side is not None else None
+        ec = exp_chunk[:clen]
+        ec.fill(_EXP_NEG_50)
+        for bi in range(n_b):
+            valid_c = bone_hop[nb_c, bi] <= 2
+            if isolate_lr_midline and vs_c is not None and b_sides[bi] != 0:
+                valid_c &= (vs_c == 0) | (vs_c == b_sides[bi])
+            valid_c |= nb_c == bi
+            nz_c = np.flatnonzero(valid_c)
+            if len(nz_c) > 0:
+                d_v = _point_to_segment_dist(pts_c[nz_c], b_heads[bi], b_tails[bi])
+                logits_v = -((d_v - md_c[nz_c]) / sig_c[nz_c]) ** 2
+                ec[nz_c, bi] = np.exp(np.clip(logits_v, -50.0, 0.0))
+        exp_denom[vs:ve] = np.maximum(ec.sum(axis=1), 1e-12)
+    del exp_chunk
+    sigma = np.maximum(0.022 * H, 0.30 * min_d)
+    return min_d, nearest_b, sigma, exp_denom, v_side
+
+
+def _has_dominant_bones_near_tie(col_sums: np.ndarray, n_verts: int) -> bool:
+    """Return True if any top-4 dominant_bones ranking pair or rank-4/5 cutoff is within floating-point tie tolerance."""
+    n_b = len(col_sums)
+    if n_b < 2:
+        return False
+    order = np.argsort(-col_sums)
+    sorted_sums = col_sums[order]
+    tol = max(1e-9, 1e-10 * float(max(n_verts, 1)))
+    limit = min(4, n_b - 1)
+    for i in range(limit):
+        a = float(sorted_sums[i])
+        b = float(sorted_sums[i + 1])
+        if (a > 0.0 or b > 0.0) and abs(a - b) <= tol:
+            return True
+    return False
+
+
+def _solve_stage_baseline_colamd_forward(
+    M: int,
+    n_b: int,
+    k_store: int,
+    lu_colamd: Any,
+    rhs_buf: np.ndarray,
+    top_val: np.ndarray,
+    top_idx: np.ndarray,
+    cur_min_val: np.ndarray,
+    cur_min_slot: np.ndarray,
+    c_verts: np.ndarray,
+    b_heads: np.ndarray,
+    b_tails: np.ndarray,
+    fill_rhs_fn: Any,
+    *,
+    block_w: int,
+    memory_budget_mb: float = 24.0,
+    partial_out: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
+    return_col_sums: bool = False,
+) -> tuple[np.ndarray, np.ndarray, int, np.ndarray | None]:
+    """Exact baseline COLAMD forward solve (never adjoint trans='T') within memory budget.
+
+    When M * n_b * 8 fits inside memory_budget_mb, solves the full (M, n_b) RHS in a single forward call
+    (bit-identical to scipy.sparse.linalg.spsolve). Otherwise uses blocked forward solves + row-batched
+    forward recomputation so memory remains bounded.
+    """
+    budget_bytes = max(int(float(memory_budget_mb) * 1024.0 * 1024.0), 1024 * 1024)
+    full_bytes = int(M) * int(n_b) * 8
+
+    if full_bytes <= budget_bytes:
+        rhs_all = np.empty((M, n_b), dtype=np.float64)
+        for b0 in range(0, n_b, block_w):
+            b1 = min(b0 + block_w, n_b)
+            fill_rhs_fn(rhs_all[:, b0:b1], b0, b1)
+        sol_all = lu_colamd.solve(rhs_all)
+        del rhs_all
+        if sol_all.ndim == 1:
+            sol_all = sol_all[:, None]
+        if n_b <= k_store:
+            W_proj = continuous_top_k_projection(sol_all, k=k_store)
+            n_ties = 0
+        else:
+            d_all = _compute_distance_rows(c_verts, b_heads, b_tails)
+            W_proj = continuous_top_k_projection(sol_all, k=k_store, tie_break_dists=d_all)
+            del d_all
+            n_ties = int(len(partial_out[2])) if partial_out is not None else 0
+        del sol_all
+        out_bidx, out_bw = _pack_projected_rows_to_compact(W_proj, k_store)
+        col_sums = W_proj.sum(axis=0) if return_col_sums else None
+        del W_proj
+        return out_bidx, out_bw, n_ties, col_sums
+
+    # Large-mesh bounded-memory COLAMD forward path.
+    if partial_out is not None and not return_col_sums:
+        out_bidx, out_bw, tie_rows = partial_out
+        n_ties = int(len(tie_rows))
+        row_batch = max(1, budget_bytes // max(n_b * 16, 1))
+        for s in range(0, n_ties, row_batch):
+            sub_rows = tie_rows[s : s + row_batch]
+            W_tie = np.empty((len(sub_rows), n_b), dtype=np.float64)
+            for b0 in range(0, n_b, block_w):
+                b1 = min(b0 + block_w, n_b)
+                bw = b1 - b0
+                has_nz = fill_rhs_fn(rhs_buf[:, :bw], b0, b1)
+                if not has_nz:
+                    W_tie[:, b0:b1] = 0.0
+                else:
+                    sol = lu_colamd.solve(rhs_buf[:, :bw])
+                    if sol.ndim == 1:
+                        sol = sol[:, None]
+                    W_tie[:, b0:b1] = sol[sub_rows, :]
+            d_tie = _compute_distance_rows(c_verts[sub_rows], b_heads, b_tails)
+            W_proj = continuous_top_k_projection(W_tie, k=k_store, tie_break_dists=d_tie)
+            tb, tw = _pack_projected_rows_to_compact(W_proj, k_store)
+            out_bidx[sub_rows] = tb
+            out_bw[sub_rows] = tw
+        return out_bidx, out_bw, n_ties, None
+
+    # Full component forward solve with COLAMD in bone blocks (e.g. giant symmetric dominant_bones fallback or Stage 2).
+    if n_b <= k_store:
+        W_small = np.empty((M, n_b), dtype=np.float64)
+        for b0 in range(0, n_b, block_w):
+            b1 = min(b0 + block_w, n_b)
+            bw = b1 - b0
+            has_nz = fill_rhs_fn(rhs_buf[:, :bw], b0, b1)
+            if not has_nz:
+                W_small[:, b0:b1] = 0.0
+            else:
+                sol = lu_colamd.solve(rhs_buf[:, :bw])
+                if sol.ndim == 1:
+                    sol = sol[:, None]
+                W_small[:, b0:b1] = sol
+        W_proj = continuous_top_k_projection(W_small, k=k_store)
+        del W_small
+        out_bidx, out_bw = _pack_projected_rows_to_compact(W_proj, k_store)
+        col_sums = W_proj.sum(axis=0) if return_col_sums else None
+        del W_proj
+        return out_bidx, out_bw, 0, col_sums
+
+    top_val.fill(-1.0)
+    top_idx.fill(-1)
+    cur_min_val.fill(-1.0)
+    cur_min_slot.fill(0)
+    for b0 in range(0, n_b, block_w):
+        b1 = min(b0 + block_w, n_b)
+        bw = b1 - b0
+        has_nz = fill_rhs_fn(rhs_buf[:, :bw], b0, b1)
+        if not has_nz:
+            sol = rhs_buf[:, :bw]
+        else:
+            sol = lu_colamd.solve(rhs_buf[:, :bw])
+            if sol.ndim == 1:
+                sol = sol[:, None]
+        _streaming_topk_update_block(top_val, top_idx, cur_min_val, cur_min_slot, sol, b0)
+
+    order = np.lexsort((top_idx, -top_val))
+    rows_ar = np.arange(M, dtype=np.intp)[:, None]
+    sorted_val = top_val[rows_ar, order]
+    sorted_idx = top_idx[rows_ar, order]
+
+    rm = sorted_val[:, 0]
+    tau = sorted_val[:, k_store]
+    w_soft = np.maximum(sorted_val[:, :k_store] - tau[:, None], 0.0)
+    s_soft = w_soft.sum(axis=1)
+    out_bw = w_soft / np.maximum(s_soft[:, None], 1e-12)
+    out_bidx = np.where(out_bw > 0.0, sorted_idx[:, :k_store], -1).astype(np.int32, copy=False)
+
+    tie_rows = np.flatnonzero(((rm - tau) < 1e-5) | (s_soft < 1e-7))
+    n_ties = int(len(tie_rows))
+    if n_ties > 0:
+        row_batch = max(1, budget_bytes // max(n_b * 16, 1))
+        for s in range(0, n_ties, row_batch):
+            sub_rows = tie_rows[s : s + row_batch]
+            W_tie = np.empty((len(sub_rows), n_b), dtype=np.float64)
+            for b0 in range(0, n_b, block_w):
+                b1 = min(b0 + block_w, n_b)
+                bw = b1 - b0
+                has_nz = fill_rhs_fn(rhs_buf[:, :bw], b0, b1)
+                if not has_nz:
+                    W_tie[:, b0:b1] = 0.0
+                else:
+                    sol = lu_colamd.solve(rhs_buf[:, :bw])
+                    if sol.ndim == 1:
+                        sol = sol[:, None]
+                    W_tie[:, b0:b1] = sol[sub_rows, :]
+            d_tie = _compute_distance_rows(c_verts[sub_rows], b_heads, b_tails)
+            W_proj = continuous_top_k_projection(W_tie, k=k_store, tie_break_dists=d_tie)
+            tb, tw = _pack_projected_rows_to_compact(W_proj, k_store)
+            out_bidx[sub_rows] = tb
+            out_bw[sub_rows] = tw
+
+    col_sums = None
+    if return_col_sums:
+        col_sums = np.zeros(n_b, dtype=np.float64)
+        for b0 in range(0, n_b, block_w):
+            b1 = min(b0 + block_w, n_b)
+            bw = b1 - b0
+            if _fill_compact_rhs_block(rhs_buf, b0, b1, out_bidx, out_bw):
+                col_sums[b0:b1] = rhs_buf[:, :bw].sum(axis=0)
+    return out_bidx, out_bw, n_ties, col_sums
+
+
+def _streaming_topk_update_block(
+    top_val: np.ndarray,
+    top_idx: np.ndarray,
+    cur_min_val: np.ndarray,
+    cur_min_slot: np.ndarray,
+    blk_vals: np.ndarray,
+    b0: int,
+) -> None:
+    """In-place streaming update of per-vertex top-(k+1) entries across a bone block [b0 : b0 + bw].
+
+    Bones must be streamed in strictly ascending order; on exact value ties, smaller bone indices are kept.
+    """
+    bw = blk_vals.shape[1]
+    for j in range(bw):
+        bi = b0 + j
+        col = np.clip(blk_vals[:, j], 0.0, None)
+        rows = np.flatnonzero(col > cur_min_val)
+        if len(rows) == 0:
+            continue
+        slots = cur_min_slot[rows]
+        top_val[rows, slots] = col[rows]
+        top_idx[rows, slots] = bi
+        sub_v = top_val[rows]
+        sub_i = top_idx[rows]
+        min_v = sub_v.min(axis=1)
+        # Among slots tied at min_v, evict the one with the largest bone index next (unfilled slots have -1).
+        cand_idx = np.where(sub_v == min_v[:, None], sub_i, -2)
+        new_min_slot = np.argmax(cand_idx, axis=1).astype(np.int32, copy=False)
+        cur_min_slot[rows] = new_min_slot
+        cur_min_val[rows] = min_v
+
+
+def _pack_projected_rows_to_compact(W_proj: np.ndarray, k_store: int) -> tuple[np.ndarray, np.ndarray]:
+    """Pack dense projected rows (R, n_b) into compact (R, k_store) bone indices and weights."""
+    R, n_b = W_proj.shape
+    out_bidx = np.full((R, k_store), -1, dtype=np.int32)
+    out_bw = np.zeros((R, k_store), dtype=np.float64)
+    if R == 0 or n_b == 0 or k_store == 0:
+        return out_bidx, out_bw
+    for r in range(R):
+        row = W_proj[r]
+        nz = np.flatnonzero(row > 0.0)
+        if len(nz) == 0:
+            continue
+        if len(nz) > 1:
+            order = np.lexsort((nz, -row[nz]))
+            nz = nz[order]
+        m = min(len(nz), k_store)
+        out_bidx[r, :m] = nz[:m].astype(np.int32)
+        out_bw[r, :m] = row[nz[:m]]
+    return out_bidx, out_bw
+
+
+def _compute_distance_rows(
+    pts: np.ndarray,
+    b_heads: np.ndarray,
+    b_tails: np.ndarray,
+) -> np.ndarray:
+    """Compute exact (R, n_b) point-to-bone distances for a small subset of rows."""
+    R = len(pts)
+    n_b = len(b_heads)
+    d_rows = np.empty((R, n_b), dtype=np.float64)
+    for bi in range(n_b):
+        d_rows[:, bi] = _point_to_segment_dist(pts, b_heads[bi], b_tails[bi])
+    return d_rows
+
+
+def _fill_seed_rhs_block(
+    out_buf: np.ndarray,
+    b0: int,
+    b1: int,
+    c_verts: np.ndarray,
+    b_heads: np.ndarray,
+    b_tails: np.ndarray,
+    bone_hop: np.ndarray,
+    b_sides: np.ndarray,
+    nearest_b: np.ndarray,
+    min_d: np.ndarray,
+    sigma: np.ndarray,
+    exp_denom: np.ndarray,
+    v_side: np.ndarray | None,
+    isolate_lr_midline: bool,
+) -> None:
+    """Fill out_buf[:, :b1-b0] with exact W_seed columns for bones [b0 : b1]."""
+    base_col = _EXP_NEG_50 / exp_denom
+    for j, bi in enumerate(range(b0, b1)):
+        valid_col = bone_hop[nearest_b, bi] <= 2
+        if isolate_lr_midline and v_side is not None and b_sides[bi] != 0:
+            valid_col &= (v_side == 0) | (v_side == b_sides[bi])
+        valid_col |= nearest_b == bi
+        col_out = out_buf[:, j]
+        col_out[:] = base_col
+        nz_rows = np.flatnonzero(valid_col)
+        if len(nz_rows) > 0:
+            d_v = _point_to_segment_dist(c_verts[nz_rows], b_heads[bi], b_tails[bi])
+            logits_v = -((d_v - min_d[nz_rows]) / sigma[nz_rows]) ** 2
+            col_out[nz_rows] = np.exp(np.clip(logits_v, -50.0, 0.0)) / exp_denom[nz_rows]
+
+
+def _fill_compact_rhs_block(
+    out_buf: np.ndarray,
+    b0: int,
+    b1: int,
+    src_bidx: np.ndarray,
+    src_bw: np.ndarray,
+) -> bool:
+    """Scatter compact (M, k) weights into out_buf[:, :b1-b0]; returns True if any entry is nonzero."""
+    bw = b1 - b0
+    sub = out_buf[:, :bw]
+    sub.fill(0.0)
+    mask = (src_bidx >= b0) & (src_bidx < b1) & (src_bw > 0.0)
+    if not np.any(mask):
+        return False
+    rows, slots = np.nonzero(mask)
+    cols = src_bidx[rows, slots] - b0
+    sub[rows, cols] = src_bw[rows, slots]
+    return True
+
+
+def _solve_and_project_blocked_stage(
+    M: int,
+    n_b: int,
+    k: int,
+    lu: Any | None,
+    rhs_buf: np.ndarray,
+    top_val: np.ndarray,
+    top_idx: np.ndarray,
+    cur_min_val: np.ndarray,
+    cur_min_slot: np.ndarray,
+    c_verts: np.ndarray,
+    b_heads: np.ndarray,
+    b_tails: np.ndarray,
+    fill_rhs_fn: Any,
+    *,
+    block_w: int,
+    memory_budget_mb: float = 24.0,
+    defer_tie_rows_out: list[np.ndarray] | None = None,
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Run one blocked solve + streaming top-(k+1) projection + exact full-column tie recomputation."""
+    k_store = max(int(k), 1)
+    if n_b <= k_store:
+        W_small = np.empty((M, n_b), dtype=np.float64)
+        for b0 in range(0, n_b, block_w):
+            b1 = min(b0 + block_w, n_b)
+            bw = b1 - b0
+            has_nz = fill_rhs_fn(rhs_buf[:, :bw], b0, b1)
+            if lu is None:
+                W_small[:, b0:b1] = rhs_buf[:, :bw]
+            elif not has_nz:
+                W_small[:, b0:b1] = 0.0
+            else:
+                sol = lu.solve(rhs_buf[:, :bw])
+                if sol.ndim == 1:
+                    sol = sol[:, None]
+                W_small[:, b0:b1] = sol
+        W_proj = continuous_top_k_projection(W_small, k=k_store)
+        out_bidx, out_bw = _pack_projected_rows_to_compact(W_proj, k_store)
+        return out_bidx, out_bw, 0
+
+    top_val.fill(-1.0)
+    top_idx.fill(-1)
+    cur_min_val.fill(-1.0)
+    cur_min_slot.fill(0)
+
+    for b0 in range(0, n_b, block_w):
+        b1 = min(b0 + block_w, n_b)
+        bw = b1 - b0
+        has_nz = fill_rhs_fn(rhs_buf[:, :bw], b0, b1)
+        if lu is None:
+            sol = rhs_buf[:, :bw]
+        elif not has_nz:
+            sol = rhs_buf[:, :bw]  # already all zeros
+        else:
+            sol = lu.solve(rhs_buf[:, :bw])
+            if sol.ndim == 1:
+                sol = sol[:, None]
+        _streaming_topk_update_block(top_val, top_idx, cur_min_val, cur_min_slot, sol, b0)
+
+    # Sort each row's top-(k+1) descending by value, ascending by bone index.
+    order = np.lexsort((top_idx, -top_val))
+    rows_ar = np.arange(M, dtype=np.intp)[:, None]
+    sorted_val = top_val[rows_ar, order]
+    sorted_idx = top_idx[rows_ar, order]
+
+    rm = sorted_val[:, 0]
+    tau = sorted_val[:, k_store]
+    w_soft = np.maximum(sorted_val[:, :k_store] - tau[:, None], 0.0)
+    s_soft = w_soft.sum(axis=1)
+
+    # Normal rows: strictly above flat_tie thresholds with safety margin.
+    out_bw = w_soft / np.maximum(s_soft[:, None], 1e-12)
+    out_bidx = np.where(out_bw > 0.0, sorted_idx[:, :k_store], -1).astype(np.int32, copy=False)
+
+    # Exact / near-tie rows trigger full-column exact recomputation matching continuous_top_k_projection
+    # (strict superset of flat_tie rm-tau<1e-6, s_soft<1e-8, and all rows where round(val, 5) executes).
+    tie_rows = np.flatnonzero(((rm - tau) < 1e-5) | (s_soft < 1e-7))
+    n_ties = int(len(tie_rows))
+    if n_ties > 0 and defer_tie_rows_out is not None and lu is not None:
+        defer_tie_rows_out.append(tie_rows)
+        return out_bidx, out_bw, n_ties
+    if n_ties > 0:
+        budget_bytes = max(int(float(memory_budget_mb) * 1024.0 * 1024.0), 1024 * 1024)
+        # Choose row batch size so W_tie + d_tie stay well within budget.
+        row_batch = max(1, budget_bytes // max(n_b * 16, 1))
+        adjoint_max_r = min(n_b // 2, 16, max(1, budget_bytes // max(M * 8, 1)))
+
+        if lu is None:
+            for s in range(0, n_ties, row_batch):
+                sub_rows = tie_rows[s : s + row_batch]
+                W_tie = np.empty((len(sub_rows), n_b), dtype=np.float64)
+                for b0 in range(0, n_b, block_w):
+                    b1 = min(b0 + block_w, n_b)
+                    bw = b1 - b0
+                    fill_rhs_fn(rhs_buf[:, :bw], b0, b1)
+                    W_tie[:, b0:b1] = rhs_buf[sub_rows, :bw]
+                d_tie = _compute_distance_rows(c_verts[sub_rows], b_heads, b_tails)
+                W_proj = continuous_top_k_projection(W_tie, k=k_store, tie_break_dists=d_tie)
+                tb, tw = _pack_projected_rows_to_compact(W_proj, k_store)
+                out_bidx[sub_rows] = tb
+                out_bw[sub_rows] = tw
+        elif n_ties <= adjoint_max_r:
+            # Fast adjoint solve: only n_ties back-substitutions instead of n_b, reusing the same LU factor.
+            E_tie = np.zeros((M, n_ties), dtype=np.float64)
+            E_tie[tie_rows, np.arange(n_ties)] = 1.0
+            G = lu.solve(E_tie, trans="T")
+            if G.ndim == 1:
+                G = G[:, None]
+            W_tie = np.empty((n_ties, n_b), dtype=np.float64)
+            for b0 in range(0, n_b, block_w):
+                b1 = min(b0 + block_w, n_b)
+                bw = b1 - b0
+                has_nz = fill_rhs_fn(rhs_buf[:, :bw], b0, b1)
+                if not has_nz:
+                    W_tie[:, b0:b1] = 0.0
+                else:
+                    W_tie[:, b0:b1] = G.T @ rhs_buf[:, :bw]
+            del E_tie, G
+            d_tie = _compute_distance_rows(c_verts[tie_rows], b_heads, b_tails)
+            W_proj = continuous_top_k_projection(W_tie, k=k_store, tie_break_dists=d_tie)
+            tb, tw = _pack_projected_rows_to_compact(W_proj, k_store)
+            out_bidx[tie_rows] = tb
+            out_bw[tie_rows] = tw
+        else:
+            # Row-batched forward recomputation reusing the same LU factor.
+            for s in range(0, n_ties, row_batch):
+                sub_rows = tie_rows[s : s + row_batch]
+                W_tie = np.empty((len(sub_rows), n_b), dtype=np.float64)
+                for b0 in range(0, n_b, block_w):
+                    b1 = min(b0 + block_w, n_b)
+                    bw = b1 - b0
+                    has_nz = fill_rhs_fn(rhs_buf[:, :bw], b0, b1)
+                    if not has_nz:
+                        W_tie[:, b0:b1] = 0.0
+                    else:
+                        sol = lu.solve(rhs_buf[:, :bw])
+                        if sol.ndim == 1:
+                            sol = sol[:, None]
+                        W_tie[:, b0:b1] = sol[sub_rows, :]
+                d_tie = _compute_distance_rows(c_verts[sub_rows], b_heads, b_tails)
+                W_proj = continuous_top_k_projection(W_tie, k=k_store, tie_break_dists=d_tie)
+                tb, tw = _pack_projected_rows_to_compact(W_proj, k_store)
+                out_bidx[sub_rows] = tb
+                out_bw[sub_rows] = tw
+
+    return out_bidx, out_bw, n_ties
+
+
+def expand_compact_weights_dense(
+    u_bidx: np.ndarray,
+    u_bw: np.ndarray,
+    inv: np.ndarray,
+    n_bones: int,
+    *,
+    vertex_chunk: int = 65536,
+) -> np.ndarray:
+    """Expand compact per-unique-vertex (u_bidx, u_bw, inv) directly into dense (n_v, n_bones) float64."""
+    n_v = int(len(inv))
+    W_full = np.zeros((n_v, int(n_bones)), dtype=np.float64)
+    if n_v == 0 or n_bones <= 0 or u_bidx.size == 0:
+        return W_full
+    step = max(int(vertex_chunk), 1)
+    for s in range(0, n_v, step):
+        e = min(s + step, n_v)
+        u_sl = inv[s:e]
+        b_sl = u_bidx[u_sl]
+        w_sl = u_bw[u_sl]
+        valid = (b_sl >= 0) & (w_sl > 0.0)
+        if np.any(valid):
+            r_loc, slot_loc = np.nonzero(valid)
+            W_full[s + r_loc, b_sl[r_loc, slot_loc]] = w_sl[r_loc, slot_loc]
+    return W_full
+
+
+def solve_intrinsic_geodesic_weights_compact(
+    verts_w: np.ndarray,
+    tris: np.ndarray,
+    bone_names: list[str],
+    bone_parents: list[int],
+    bone_heads: np.ndarray,
+    bone_tails: np.ndarray,
+    *,
+    alpha: float = 14.0,
+    polish_alpha: float = 4.0,
+    max_influences: int = 4,
+    rigid_vert_ratio: float = 0.015,
+    rigid_diag_ratio: float = 0.22,
+    isolate_lr_midline: bool = True,
+    bone_block_size: int | None = None,
+    memory_budget_mb: float = 24.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
+    """Memory-efficient Intrinsic Geodesic Component-Anchor Skinning returning compact (u_bidx, u_bw, inv, report)."""
+    t0 = time.perf_counter()
+    verts = np.asarray(verts_w, dtype=np.float64)
+    tris = np.asarray(tris, dtype=np.int64)
+    b_heads = np.asarray(bone_heads, dtype=np.float64)
+    b_tails = np.asarray(bone_tails, dtype=np.float64)
+    b_mids = 0.5 * (b_heads + b_tails)
+    n_v = len(verts)
+    n_b = len(bone_names)
+    k_store = max(int(max_influences), 1)
+
+    if n_v == 0 or n_b == 0:
+        return (
+            np.full((0, k_store), -1, dtype=np.int32),
+            np.zeros((0, k_store), dtype=np.float64),
+            np.zeros((n_v,), dtype=np.int32),
+            {
+                "method": "geodesic_vnext",
+                "elapsed_sec": 0.0,
+                "n_verts": n_v,
+                "n_unique_verts": 0,
+                "n_components": 0,
+                "n_deform_bones": n_b,
+                "components": [],
+            },
+        )
+
+    bbox_min = verts.min(axis=0)
+    bbox_max = verts.max(axis=0)
+    H = max(float(bbox_max[2] - bbox_min[2]), float(np.linalg.norm(bbox_max - bbox_min)) * 0.25, 1e-4)
+
+    weld_eps = max(H * 1e-4, 1e-5)
+    q = np.round((verts - bbox_min) / weld_eps).astype(np.int64)
+    _, first_idx, inv_raw = np.unique(q, axis=0, return_index=True, return_inverse=True)
+    del q
+    n_u = len(first_idx)
+    del first_idx
+    inv = inv_raw.astype(np.int32, copy=False) if n_u < (1 << 31) else inv_raw
+    del inv_raw
+
+    u_verts = np.zeros((n_u, 3), dtype=np.float64)
+    u_counts = np.bincount(inv, minlength=n_u).astype(np.float64)
+    for d in range(3):
+        u_verts[:, d] = np.bincount(inv, weights=verts[:, d], minlength=n_u) / u_counts
+    del u_counts
+
+    if len(tris) > 0:
+        e0 = np.concatenate([inv[tris[:, 0]], inv[tris[:, 1]], inv[tris[:, 2]]])
+        e1 = np.concatenate([inv[tris[:, 1]], inv[tris[:, 2]], inv[tris[:, 0]]])
+        keep = e0 != e1
+        e0, e1 = e0[keep], e1[keep]
+        del keep
+    else:
+        e0 = np.zeros(0, dtype=np.int64)
+        e1 = np.zeros(0, dtype=np.int64)
+
+    if len(e0) > 0:
+        _require_scipy("mesh connected components and geodesic Laplacian solve")
+        lo = np.minimum(e0, e1).astype(np.int64, copy=False)
+        hi = np.maximum(e0, e1).astype(np.int64, copy=False)
+        del e0, e1
+        if n_u < 3_000_000_000:
+            ukeys = np.unique(lo * np.int64(n_u) + hi)
+            del lo, hi
+            ea = (ukeys // np.int64(n_u)).astype(np.int32, copy=False)
+            eb = (ukeys % np.int64(n_u)).astype(np.int32, copy=False)
+            del ukeys
+        else:
+            edge_pairs = np.unique(np.stack([lo, hi], axis=1), axis=0)
+            del lo, hi
+            ea, eb = edge_pairs[:, 0], edge_pairs[:, 1]
+            del edge_pairs
+        elen = np.linalg.norm(u_verts[ea] - u_verts[eb], axis=1)
+        adj_unw = csr_matrix(
+            (np.ones(len(ea) * 2, dtype=np.int8), (np.concatenate([ea, eb]), np.concatenate([eb, ea]))),
+            shape=(n_u, n_u),
+        )
+        n_comp, comp_u = connected_components(adj_unw, directed=False)
+        del adj_unw
+        med_elen = float(np.median(elen[elen > 1e-6])) if np.any(elen > 1e-6) else 0.01 * H
+        edge_cond = np.clip(med_elen / np.maximum(elen, 1e-5), 0.1, 500.0) ** 1.25
+        del elen
+    else:
+        del e0, e1
+        ea = eb = np.zeros(0, dtype=np.int32)
+        edge_cond = np.zeros(0, dtype=np.float64)
+        n_comp = 1
+        comp_u = np.zeros(n_u, dtype=np.int32)
+
+    # Pre-group vertices by component in a single stable pass (preserves ascending u_ids per component).
+    if n_comp == 1:
+        v_order = np.arange(n_u, dtype=np.int32)
+        comp_offsets = np.array([0, n_u], dtype=np.int64)
+    else:
+        v_order = np.argsort(comp_u, kind="stable").astype(np.int32, copy=False)
+        comp_counts = np.bincount(comp_u, minlength=n_comp)
+        comp_offsets = np.zeros(n_comp + 1, dtype=np.int64)
+        np.cumsum(comp_counts, out=comp_offsets[1:])
+        del comp_counts
+
+    u_bidx = np.full((n_u, k_store), -1, dtype=np.int32)
+    u_bw = np.zeros((n_u, k_store), dtype=np.float64)
+    comp_report: list[dict[str, Any] | None] = [None] * n_comp
+
+    # Phase 1: Identify and directly assign rigid components BEFORE any distance matrix or Laplacian work.
+    geodesic_cids: list[tuple[int, float]] = []
+    is_geodesic_comp = np.zeros(n_comp, dtype=np.bool_)
+    rigid_skipped_components = 0
+    rigid_skipped_verts = 0
+
+    for cid in range(n_comp):
+        u_ids = v_order[comp_offsets[cid] : comp_offsets[cid + 1]]
+        M = len(u_ids)
+        c_verts = u_verts[u_ids]
+        c_diag = float(np.linalg.norm(c_verts.max(axis=0) - c_verts.min(axis=0)))
+        c_ratio = float(M) / max(n_u, 1)
+
+        if n_comp > 1 and c_ratio < rigid_vert_ratio and c_diag < rigid_diag_ratio * H:
+            centroid = c_verts.mean(axis=0)
+            cd = np.array(
+                [point_to_segment_dist_and_t(centroid[None, :], b_heads[bi], b_tails[bi])[0][0] for bi in range(n_b)]
+            )
+            best_b = int(np.argmin(cd))
+            u_bidx[u_ids, 0] = best_b
+            u_bw[u_ids, 0] = 1.0
+            rigid_skipped_components += 1
+            rigid_skipped_verts += int(M)
+            comp_report[cid] = {
+                "cid": int(cid),
+                "u_verts": int(M),
+                "mode": "rigid_lock",
+                "bone": bone_names[best_b],
+                "diag_over_H": round(c_diag / H, 4),
+            }
+        else:
+            is_geodesic_comp[cid] = True
+            geodesic_cids.append((cid, c_diag))
+
+    factorizations_total = 0
+    factorizations_reused = 0
+    near_tie_recomputed_rows = 0
+    colamd_fallback_stages = 0
+    block_widths_used: list[int] = []
+
+    if geodesic_cids:
+        bone_hop = np.full((n_b, n_b), 99, dtype=np.int32)
+        for i in range(n_b):
+            bone_hop[i, i] = 0
+        for i, p in enumerate(bone_parents):
+            if 0 <= p < n_b:
+                bone_hop[i, p] = bone_hop[p, i] = 1
+        for k_hop in range(n_b):
+            bone_hop = np.minimum(bone_hop, bone_hop[:, k_hop : k_hop + 1] + bone_hop[k_hop : k_hop + 1, :])
+
+        b_sides = np.array(
+            [1 if bn.endswith(".L") else (-1 if bn.endswith(".R") else 0) for bn in bone_names],
+            dtype=np.int32,
+        )
+        l_xs = [float(b_mids[i, 0]) for i in range(n_b) if b_sides[i] == 1]
+        l_sign = 1.0 if (not l_xs or float(np.median(l_xs)) >= 0.0) else -1.0
+
+        # Pre-group edges for geodesic components ONCE (avoid per-component full-mesh scans).
+        la_all = lb_all = np.zeros(0, dtype=np.int32)
+        lc_all = np.zeros(0, dtype=np.float64)
+        edge_offsets = np.zeros(n_comp + 1, dtype=np.int64)
+        if len(ea) > 0:
+            if n_comp == 1:
+                la_all, lb_all, lc_all = ea, eb, edge_cond
+                edge_offsets[1] = len(ea)
+            else:
+                local_idx = np.empty(n_u, dtype=np.int32)
+                for cid, _ in geodesic_cids:
+                    u_ids = v_order[comp_offsets[cid] : comp_offsets[cid + 1]]
+                    local_idx[u_ids] = np.arange(len(u_ids), dtype=np.int32)
+                edge_cids = comp_u[ea]
+                gmask = is_geodesic_comp[edge_cids]
+                g_ea = ea[gmask]
+                g_eb = eb[gmask]
+                g_ec = edge_cond[gmask]
+                g_cids = edge_cids[gmask]
+                del edge_cids, gmask
+                e_order = np.argsort(g_cids, kind="stable")
+                la_all = local_idx[g_ea[e_order]]
+                lb_all = local_idx[g_eb[e_order]]
+                lc_all = g_ec[e_order]
+                del local_idx, g_ea, g_eb, g_ec, e_order
+                e_counts = np.bincount(g_cids, minlength=n_comp)
+                del g_cids
+                np.cumsum(e_counts, out=edge_offsets[1:])
+                del e_counts
+        del ea, eb, edge_cond, comp_u
+
+        # Reusable scratch buffers across geodesic components (sized lazily to largest needed).
+        rhs_buf_pool: np.ndarray | None = None
+        top_val_pool: np.ndarray | None = None
+        top_idx_pool: np.ndarray | None = None
+        min_val_pool: np.ndarray | None = None
+        min_slot_pool: np.ndarray | None = None
+
+        for cid, c_diag in geodesic_cids:
+            u_ids = v_order[comp_offsets[cid] : comp_offsets[cid + 1]]
+            M = len(u_ids)
+            c_verts = u_verts[u_ids]
+
+            # Pass 1 & 2 (vertex-chunked <= 4 MiB): nearest bone, min_d, sigma, and baseline-order exp_denom.
+            min_d, nearest_b, sigma, exp_denom, v_side = _compute_component_seed_meta(
+                c_verts, b_heads, b_tails, bone_hop, b_sides, l_sign, H, isolate_lr_midline
+            )
+
+            block_w = _choose_bone_block_width(
+                M, n_b, bone_block_size=bone_block_size, memory_budget_mb=memory_budget_mb
+            )
+            block_widths_used.append(int(block_w))
+
+            if rhs_buf_pool is None or rhs_buf_pool.shape[0] < M or rhs_buf_pool.shape[1] < block_w:
+                rhs_buf_pool = None
+                rhs_buf_pool = np.empty((M, block_w), dtype=np.float64)
+            rhs_buf = rhs_buf_pool[:M, :block_w]
+
+            k_p1 = k_store + 1
+            if n_b > k_store:
+                if top_val_pool is None or top_val_pool.shape[0] < M:
+                    top_val_pool = top_idx_pool = min_val_pool = min_slot_pool = None
+                    top_val_pool = np.empty((M, k_p1), dtype=np.float64)
+                    top_idx_pool = np.empty((M, k_p1), dtype=np.int32)
+                    min_val_pool = np.empty(M, dtype=np.float64)
+                    min_slot_pool = np.empty(M, dtype=np.int32)
+                top_val = top_val_pool[:M]
+                top_idx = top_idx_pool[:M]
+                cur_min_val = min_val_pool[:M]
+                cur_min_slot = min_slot_pool[:M]
+            else:
+                top_val = np.empty((0, k_p1), dtype=np.float64)
+                top_idx = np.empty((0, k_p1), dtype=np.int32)
+                cur_min_val = np.empty(0, dtype=np.float64)
+                cur_min_slot = np.empty(0, dtype=np.int32)
+
+            es = int(edge_offsets[cid])
+            ee = int(edge_offsets[cid + 1])
+            has_edges = ee > es
+
+            def _fill_stage1_rhs(buf: np.ndarray, b0: int, b1: int) -> bool:
+                _fill_seed_rhs_block(
+                    buf,
+                    b0,
+                    b1,
+                    c_verts,
+                    b_heads,
+                    b_tails,
+                    bone_hop,
+                    b_sides,
+                    nearest_b,
+                    min_d,
+                    sigma,
+                    exp_denom,
+                    v_side,
+                    isolate_lr_midline,
+                )
+                return True
+
+            col_sums_exact: np.ndarray | None = None
+            used_colamd_final = False
+
+            if has_edges:
+                la = la_all[es:ee]
+                lb = lb_all[es:ee]
+                lc = lc_all[es:ee]
+                A_loc = csr_matrix(
+                    (np.concatenate([lc, lc]), (np.concatenate([la, lb]), np.concatenate([lb, la]))),
+                    shape=(M, M),
+                )
+                deg = np.asarray(A_loc.sum(axis=1)).ravel()
+                L_loc = (diags(deg) - A_loc).tocsc()
+                del A_loc, deg
+
+                lu_stage1 = _factorize_geodesic_system(M, L_loc, float(alpha)) if float(alpha) != 0.0 else None
+                used_colamd_stage1 = False
+                if lu_stage1 is not None:
+                    factorizations_total += 1
+                    n_blocks = (n_b + block_w - 1) // block_w
+                    if n_blocks > 1:
+                        factorizations_reused += n_blocks - 1
+
+                deferred_ties1: list[np.ndarray] = []
+                c_bidx, c_bw, ties1 = _solve_and_project_blocked_stage(
+                    M,
+                    n_b,
+                    k_store,
+                    lu_stage1,
+                    rhs_buf,
+                    top_val,
+                    top_idx,
+                    cur_min_val,
+                    cur_min_slot,
+                    c_verts,
+                    b_heads,
+                    b_tails,
+                    _fill_stage1_rhs,
+                    block_w=block_w,
+                    memory_budget_mb=memory_budget_mb,
+                    defer_tie_rows_out=deferred_ties1 if lu_stage1 is not None else None,
+                )
+                if deferred_ties1 and lu_stage1 is not None:
+                    # Release MMD factor BEFORE creating baseline COLAMD factor (never hold two LUs).
+                    del lu_stage1
+                    lu_stage1 = _factorize_geodesic_system_colamd(M, L_loc, float(alpha))
+                    used_colamd_stage1 = True
+                    factorizations_total += 1
+                    colamd_fallback_stages += 1
+                    c_bidx, c_bw, ties1, col_sums_exact = _solve_stage_baseline_colamd_forward(
+                        M,
+                        n_b,
+                        k_store,
+                        lu_stage1,
+                        rhs_buf,
+                        top_val,
+                        top_idx,
+                        cur_min_val,
+                        cur_min_slot,
+                        c_verts,
+                        b_heads,
+                        b_tails,
+                        _fill_stage1_rhs,
+                        block_w=block_w,
+                        memory_budget_mb=memory_budget_mb,
+                        partial_out=(c_bidx, c_bw, deferred_ties1[0]),
+                        return_col_sums=(polish_alpha <= 0.0),
+                    )
+                near_tie_recomputed_rows += ties1
+                used_colamd_final = used_colamd_stage1
+
+                # Free stage-1 seed metadata before polish stage.
+                del min_d, nearest_b, sigma, exp_denom, v_side
+
+                if polish_alpha > 0.0:
+                    col_sums_exact = None
+                    # Strict float equality only: never reuse an LU factor across distinct alpha values.
+                    same_alpha = lu_stage1 is not None and float(polish_alpha) == float(alpha)
+                    if same_alpha:
+                        lu_stage2 = lu_stage1
+                        lu_stage1 = None
+                        used_colamd_stage2 = used_colamd_stage1
+                        factorizations_reused += (n_b + block_w - 1) // block_w
+                    else:
+                        del lu_stage1
+                        lu_stage1 = None
+                        if used_colamd_stage1:
+                            lu_stage2 = _factorize_geodesic_system_colamd(M, L_loc, float(polish_alpha))
+                            used_colamd_stage2 = True
+                            colamd_fallback_stages += 1
+                        else:
+                            lu_stage2 = _factorize_geodesic_system(M, L_loc, float(polish_alpha))
+                            used_colamd_stage2 = False
+                        factorizations_total += 1
+                        n_blocks = (n_b + block_w - 1) // block_w
+                        if n_blocks > 1:
+                            factorizations_reused += n_blocks - 1
+
+                    src_bidx, src_bw = c_bidx, c_bw
+
+                    def _fill_stage2_rhs(buf: np.ndarray, b0: int, b1: int) -> bool:
+                        return _fill_compact_rhs_block(buf, b0, b1, src_bidx, src_bw)
+
+                    if used_colamd_stage2:
+                        c_bidx, c_bw, ties2, col_sums_exact = _solve_stage_baseline_colamd_forward(
+                            M,
+                            n_b,
+                            k_store,
+                            lu_stage2,
+                            rhs_buf,
+                            top_val,
+                            top_idx,
+                            cur_min_val,
+                            cur_min_slot,
+                            c_verts,
+                            b_heads,
+                            b_tails,
+                            _fill_stage2_rhs,
+                            block_w=block_w,
+                            memory_budget_mb=memory_budget_mb,
+                            return_col_sums=True,
+                        )
+                    else:
+                        deferred_ties2: list[np.ndarray] = []
+                        c_bidx, c_bw, ties2 = _solve_and_project_blocked_stage(
+                            M,
+                            n_b,
+                            k_store,
+                            lu_stage2,
+                            rhs_buf,
+                            top_val,
+                            top_idx,
+                            cur_min_val,
+                            cur_min_slot,
+                            c_verts,
+                            b_heads,
+                            b_tails,
+                            _fill_stage2_rhs,
+                            block_w=block_w,
+                            memory_budget_mb=memory_budget_mb,
+                            defer_tie_rows_out=deferred_ties2,
+                        )
+                        if deferred_ties2:
+                            del lu_stage2
+                            lu_stage2 = _factorize_geodesic_system_colamd(M, L_loc, float(polish_alpha))
+                            used_colamd_stage2 = True
+                            factorizations_total += 1
+                            colamd_fallback_stages += 1
+                            c_bidx, c_bw, ties2, col_sums_exact = _solve_stage_baseline_colamd_forward(
+                                M,
+                                n_b,
+                                k_store,
+                                lu_stage2,
+                                rhs_buf,
+                                top_val,
+                                top_idx,
+                                cur_min_val,
+                                cur_min_slot,
+                                c_verts,
+                                b_heads,
+                                b_tails,
+                                _fill_stage2_rhs,
+                                block_w=block_w,
+                                memory_budget_mb=memory_budget_mb,
+                                partial_out=(c_bidx, c_bw, deferred_ties2[0]),
+                                return_col_sums=True,
+                            )
+                    near_tie_recomputed_rows += ties2
+                    used_colamd_final = used_colamd_stage2
+                    del src_bidx, src_bw, lu_stage2
+                if lu_stage1 is not None:
+                    del lu_stage1
+
+                # Compute dominant_bones column sums; if symmetric/near-tied at top-4 boundary and solved via MMD,
+                # verify using baseline COLAMD forward path (after releasing MMD LU above) so report matches baseline.
+                if col_sums_exact is not None:
+                    col_sums = col_sums_exact
+                else:
+                    valid_c = (c_bidx >= 0) & (c_bw > 0.0)
+                    col_sums = (
+                        np.bincount(c_bidx[valid_c], weights=c_bw[valid_c], minlength=n_b)
+                        if np.any(valid_c)
+                        else np.zeros(n_b, dtype=np.float64)
+                    )
+                    if not used_colamd_final and (float(alpha) != 0.0 or polish_alpha > 0.0) and _has_dominant_bones_near_tie(col_sums, M):
+                        min_d_r, nearest_b_r, sigma_r, exp_denom_r, v_side_r = _compute_component_seed_meta(
+                            c_verts, b_heads, b_tails, bone_hop, b_sides, l_sign, H, isolate_lr_midline
+                        )
+
+                        def _fill_stage1_retry(buf: np.ndarray, b0: int, b1: int) -> bool:
+                            _fill_seed_rhs_block(
+                                buf,
+                                b0,
+                                b1,
+                                c_verts,
+                                b_heads,
+                                b_tails,
+                                bone_hop,
+                                b_sides,
+                                nearest_b_r,
+                                min_d_r,
+                                sigma_r,
+                                exp_denom_r,
+                                v_side_r,
+                                isolate_lr_midline,
+                            )
+                            return True
+
+                        lu_c1 = _factorize_geodesic_system_colamd(M, L_loc, float(alpha)) if float(alpha) != 0.0 else None
+                        if lu_c1 is not None:
+                            factorizations_total += 1
+                            colamd_fallback_stages += 1
+                            c_bidx, c_bw, _, col_sums_c = _solve_stage_baseline_colamd_forward(
+                                M,
+                                n_b,
+                                k_store,
+                                lu_c1,
+                                rhs_buf,
+                                top_val,
+                                top_idx,
+                                cur_min_val,
+                                cur_min_slot,
+                                c_verts,
+                                b_heads,
+                                b_tails,
+                                _fill_stage1_retry,
+                                block_w=block_w,
+                                memory_budget_mb=memory_budget_mb,
+                                return_col_sums=(polish_alpha <= 0.0),
+                            )
+                        else:
+                            # Restore un-smoothed Stage 1 seed projection when alpha == 0 so polish runs only once.
+                            c_bidx, c_bw, _ = _solve_and_project_blocked_stage(
+                                M,
+                                n_b,
+                                k_store,
+                                None,
+                                rhs_buf,
+                                top_val,
+                                top_idx,
+                                cur_min_val,
+                                cur_min_slot,
+                                c_verts,
+                                b_heads,
+                                b_tails,
+                                _fill_stage1_retry,
+                                block_w=block_w,
+                                memory_budget_mb=memory_budget_mb,
+                            )
+                            col_sums_c = None
+                        del min_d_r, nearest_b_r, sigma_r, exp_denom_r, v_side_r
+
+                        if polish_alpha > 0.0:
+                            if lu_c1 is not None and float(polish_alpha) == float(alpha):
+                                lu_c2 = lu_c1
+                                lu_c1 = None
+                            else:
+                                del lu_c1
+                                lu_c1 = None
+                                lu_c2 = _factorize_geodesic_system_colamd(M, L_loc, float(polish_alpha))
+                                factorizations_total += 1
+                                colamd_fallback_stages += 1
+                            src_bidx_r, src_bw_r = c_bidx, c_bw
+
+                            def _fill_stage2_retry(buf: np.ndarray, b0: int, b1: int) -> bool:
+                                return _fill_compact_rhs_block(buf, b0, b1, src_bidx_r, src_bw_r)
+
+                            c_bidx, c_bw, _, col_sums_c = _solve_stage_baseline_colamd_forward(
+                                M,
+                                n_b,
+                                k_store,
+                                lu_c2,
+                                rhs_buf,
+                                top_val,
+                                top_idx,
+                                cur_min_val,
+                                cur_min_slot,
+                                c_verts,
+                                b_heads,
+                                b_tails,
+                                _fill_stage2_retry,
+                                block_w=block_w,
+                                memory_budget_mb=memory_budget_mb,
+                                return_col_sums=True,
+                            )
+                            del src_bidx_r, src_bw_r, lu_c2
+                        if lu_c1 is not None:
+                            del lu_c1
+                        if col_sums_c is not None:
+                            col_sums = col_sums_c
+                del L_loc
+            else:
+                c_bidx, c_bw, ties1 = _solve_and_project_blocked_stage(
+                    M,
+                    n_b,
+                    k_store,
+                    None,
+                    rhs_buf,
+                    top_val,
+                    top_idx,
+                    cur_min_val,
+                    cur_min_slot,
+                    c_verts,
+                    b_heads,
+                    b_tails,
+                    _fill_stage1_rhs,
+                    block_w=block_w,
+                    memory_budget_mb=memory_budget_mb,
+                )
+                near_tie_recomputed_rows += ties1
+                del min_d, nearest_b, sigma, exp_denom, v_side
+                valid_c = (c_bidx >= 0) & (c_bw > 0.0)
+                col_sums = (
+                    np.bincount(c_bidx[valid_c], weights=c_bw[valid_c], minlength=n_b)
+                    if np.any(valid_c)
+                    else np.zeros(n_b, dtype=np.float64)
+                )
+
+            u_bidx[u_ids] = c_bidx
+            u_bw[u_ids] = c_bw
+
+            dom_bones = [bone_names[i] for i in np.argsort(-col_sums)[:4]]
+            comp_report[cid] = {
+                "cid": int(cid),
+                "u_verts": int(M),
+                "mode": "intrinsic_geodesic_laplacian",
+                "diag_over_H": round(c_diag / H, 4),
+                "dominant_bones": dom_bones,
+            }
+            del c_bidx, c_bw, c_verts
+
+        del rhs_buf_pool, top_val_pool, top_idx_pool, min_val_pool, min_slot_pool
+        del la_all, lb_all, lc_all
+    else:
+        del ea, eb, edge_cond, comp_u
+
+    del u_verts, v_order, comp_offsets
+    elapsed = time.perf_counter() - t0
+    report = {
+        "method": "geodesic_vnext",
+        "skinning_mode": "geodesic_vnext",
+        "elapsed_sec": round(elapsed, 4),
+        "n_verts": int(n_v),
+        "n_unique_verts": int(n_u),
+        "n_components": int(n_comp),
+        "n_deform_bones": int(n_b),
+        "weighted_fraction": 1.0,
+        "direct_coverage": 1.0,
+        "total_vertices": int(n_v),
+        "seam_mismatches": 0,
+        "max_influences": int(max_influences),
+        "components": [c for c in comp_report if c is not None],
+        "solver_stats": {
+            "compact_storage": True,
+            "rigid_skipped_components": int(rigid_skipped_components),
+            "rigid_skipped_verts": int(rigid_skipped_verts),
+            "geodesic_components": int(len(geodesic_cids)),
+            "factorizations_total": int(factorizations_total),
+            "factorizations_reused_solves": int(factorizations_reused),
+            "near_tie_recomputed_rows": int(near_tie_recomputed_rows),
+            "colamd_fallback_stages": int(colamd_fallback_stages),
+            "block_widths_used": block_widths_used,
+        },
+    }
+    return u_bidx, u_bw, inv, report
+
+
 def solve_intrinsic_geodesic_weights_arrays(
     verts_w: np.ndarray,
     tris: np.ndarray,
@@ -360,192 +1595,30 @@ def solve_intrinsic_geodesic_weights_arrays(
     rigid_vert_ratio: float = 0.015,
     rigid_diag_ratio: float = 0.22,
     isolate_lr_midline: bool = True,
+    bone_block_size: int | None = None,
+    memory_budget_mb: float = 24.0,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Pure NumPy/SciPy Intrinsic Geodesic Component-Anchor Skinning solver."""
     t0 = time.perf_counter()
-    verts = np.asarray(verts_w, dtype=np.float64)
-    tris = np.asarray(tris, dtype=np.int64)
-    b_heads = np.asarray(bone_heads, dtype=np.float64)
-    b_tails = np.asarray(bone_tails, dtype=np.float64)
-    b_mids = 0.5 * (b_heads + b_tails)
-    n_v = len(verts)
-    n_b = len(bone_names)
-
-    if n_v == 0 or n_b == 0:
-        return np.zeros((n_v, n_b), dtype=np.float64), {
-            "method": "geodesic_vnext",
-            "elapsed_sec": 0.0,
-            "n_verts": n_v,
-            "n_unique_verts": 0,
-            "n_components": 0,
-            "n_deform_bones": n_b,
-            "components": [],
-        }
-
-    bbox_min = verts.min(axis=0)
-    bbox_max = verts.max(axis=0)
-    H = max(float(bbox_max[2] - bbox_min[2]), float(np.linalg.norm(bbox_max - bbox_min)) * 0.25, 1e-4)
-
-    weld_eps = max(H * 1e-4, 1e-5)
-    q = np.round((verts - bbox_min) / weld_eps).astype(np.int64)
-    _, first_idx, inv = np.unique(q, axis=0, return_index=True, return_inverse=True)
-    n_u = len(first_idx)
-    u_verts = np.zeros((n_u, 3), dtype=np.float64)
-    u_counts = np.bincount(inv).astype(np.float64)
-    for d in range(3):
-        u_verts[:, d] = np.bincount(inv, weights=verts[:, d]) / u_counts
-
-    if len(tris) > 0:
-        e0 = np.concatenate([inv[tris[:, 0]], inv[tris[:, 1]], inv[tris[:, 2]]])
-        e1 = np.concatenate([inv[tris[:, 1]], inv[tris[:, 2]], inv[tris[:, 0]]])
-        keep = e0 != e1
-        e0, e1 = e0[keep], e1[keep]
-    else:
-        e0 = np.zeros(0, dtype=np.int64)
-        e1 = np.zeros(0, dtype=np.int64)
-
-    if len(e0) > 0:
-        lo = np.minimum(e0, e1)
-        hi = np.maximum(e0, e1)
-        edge_pairs = np.unique(np.stack([lo, hi], axis=1), axis=0)
-        ea, eb = edge_pairs[:, 0], edge_pairs[:, 1]
-        elen = np.linalg.norm(u_verts[ea] - u_verts[eb], axis=1)
-        adj_unw = csr_matrix(
-            (np.ones(len(ea) * 2, dtype=np.int8), (np.concatenate([ea, eb]), np.concatenate([eb, ea]))),
-            shape=(n_u, n_u),
-        )
-        n_comp, comp_u = connected_components(adj_unw, directed=False)
-        med_elen = float(np.median(elen[elen > 1e-6])) if np.any(elen > 1e-6) else 0.01 * H
-        edge_cond = np.clip(med_elen / np.maximum(elen, 1e-5), 0.1, 500.0) ** 1.25
-    else:
-        ea = eb = np.zeros(0, dtype=np.int64)
-        edge_cond = np.zeros(0, dtype=np.float64)
-        n_comp = 1
-        comp_u = np.zeros(n_u, dtype=np.int32)
-
-    bone_hop = np.full((n_b, n_b), 99, dtype=np.int32)
-    for i in range(n_b):
-        bone_hop[i, i] = 0
-    for i, p in enumerate(bone_parents):
-        if 0 <= p < n_b:
-            bone_hop[i, p] = bone_hop[p, i] = 1
-    for k in range(n_b):
-        bone_hop = np.minimum(bone_hop, bone_hop[:, k : k + 1] + bone_hop[k : k + 1, :])
-
-    dists = np.empty((n_u, n_b), dtype=np.float64)
-    for bi in range(n_b):
-        dists[:, bi], _ = point_to_segment_dist_and_t(u_verts, b_heads[bi], b_tails[bi])
-
-    b_sides = np.array(
-        [1 if bn.endswith(".L") else (-1 if bn.endswith(".R") else 0) for bn in bone_names],
-        dtype=np.int32,
+    u_bidx, u_bw, inv, report = solve_intrinsic_geodesic_weights_compact(
+        verts_w,
+        tris,
+        bone_names,
+        bone_parents,
+        bone_heads,
+        bone_tails,
+        alpha=alpha,
+        polish_alpha=polish_alpha,
+        max_influences=max_influences,
+        rigid_vert_ratio=rigid_vert_ratio,
+        rigid_diag_ratio=rigid_diag_ratio,
+        isolate_lr_midline=isolate_lr_midline,
+        bone_block_size=bone_block_size,
+        memory_budget_mb=memory_budget_mb,
     )
-    l_xs = [float(b_mids[i, 0]) for i in range(n_b) if b_sides[i] == 1]
-    l_sign = 1.0 if (not l_xs or float(np.median(l_xs)) >= 0.0) else -1.0
-
-    W_u = np.zeros((n_u, n_b), dtype=np.float64)
-    comp_report: list[dict[str, Any]] = []
-
-    for cid in range(n_comp):
-        u_ids = np.where(comp_u == cid)[0]
-        M = len(u_ids)
-        c_verts = u_verts[u_ids]
-        c_diag = float(np.linalg.norm(c_verts.max(axis=0) - c_verts.min(axis=0)))
-        c_ratio = float(M) / max(n_u, 1)
-
-        if n_comp > 1 and c_ratio < rigid_vert_ratio and c_diag < rigid_diag_ratio * H:
-            centroid = c_verts.mean(axis=0)
-            cd = np.array(
-                [point_to_segment_dist_and_t(centroid[None, :], b_heads[bi], b_tails[bi])[0][0] for bi in range(n_b)]
-            )
-            best_b = int(np.argmin(cd))
-            W_u[u_ids, best_b] = 1.0
-            comp_report.append({
-                "cid": int(cid),
-                "u_verts": int(M),
-                "mode": "rigid_lock",
-                "bone": bone_names[best_b],
-                "diag_over_H": round(c_diag / H, 4),
-            })
-            continue
-
-        d_sub = dists[u_ids]
-        min_d = d_sub.min(axis=1)
-        nearest_b = np.argmin(d_sub, axis=1)
-
-        hop_mask = bone_hop[nearest_b] <= 2
-        if isolate_lr_midline:
-            v_side = np.where(
-                c_verts[:, 0] * l_sign > 0.02 * H,
-                1,
-                np.where(c_verts[:, 0] * l_sign < -0.02 * H, -1, 0),
-            )
-            same_or_center = (b_sides[None, :] == 0) | (v_side[:, None] == 0) | (b_sides[None, :] == v_side[:, None])
-            valid_mask = hop_mask & same_or_center
-        else:
-            valid_mask = hop_mask
-        valid_mask[np.arange(M), nearest_b] = True
-
-        sigma = np.maximum(0.022 * H, 0.30 * min_d)[:, None]
-        logits = -((d_sub - min_d[:, None]) / sigma) ** 2
-        logits = np.where(valid_mask, logits, -1e9)
-        exp_l = np.exp(np.clip(logits, -50.0, 0.0))
-        W_seed = exp_l / np.maximum(exp_l.sum(axis=1, keepdims=True), 1e-12)
-
-        if len(ea) > 0:
-            local_idx = np.full(n_u, -1, dtype=np.int32)
-            local_idx[u_ids] = np.arange(M, dtype=np.int32)
-            em = (local_idx[ea] >= 0) & (local_idx[eb] >= 0)
-            la = local_idx[ea[em]]
-            lb = local_idx[eb[em]]
-            lc = edge_cond[em]
-            A_loc = csr_matrix(
-                (np.concatenate([lc, lc]), (np.concatenate([la, lb]), np.concatenate([lb, la]))),
-                shape=(M, M),
-            )
-            deg = np.asarray(A_loc.sum(axis=1)).ravel()
-            L_loc = (diags(deg) - A_loc).tocsc()
-
-            W_diff = spsolve(identity(M, format="csc") + float(alpha) * L_loc, W_seed)
-            if W_diff.ndim == 1:
-                W_diff = W_diff[:, None]
-            W_diff = continuous_top_k_projection(W_diff, k=max_influences, tie_break_dists=d_sub)
-
-            if polish_alpha > 0.0:
-                W_diff = spsolve(identity(M, format="csc") + float(polish_alpha) * L_loc, W_diff)
-                if W_diff.ndim == 1:
-                    W_diff = W_diff[:, None]
-                W_diff = continuous_top_k_projection(W_diff, k=max_influences, tie_break_dists=d_sub)
-        else:
-            W_diff = continuous_top_k_projection(W_seed, k=max_influences, tie_break_dists=d_sub)
-
-        W_u[u_ids] = W_diff
-        dom_bones = [bone_names[i] for i in np.argsort(-W_diff.sum(axis=0))[:4]]
-        comp_report.append({
-            "cid": int(cid),
-            "u_verts": int(M),
-            "mode": "intrinsic_geodesic_laplacian",
-            "diag_over_H": round(c_diag / H, 4),
-            "dominant_bones": dom_bones,
-        })
-
-    W_full = W_u[inv]
-    elapsed = time.perf_counter() - t0
-    return W_full, {
-        "method": "geodesic_vnext",
-        "skinning_mode": "geodesic_vnext",
-        "elapsed_sec": round(elapsed, 4),
-        "n_verts": int(n_v),
-        "n_unique_verts": int(n_u),
-        "n_components": int(n_comp),
-        "n_deform_bones": int(n_b),
-        "weighted_fraction": 1.0,
-        "direct_coverage": 1.0,
-        "total_vertices": int(n_v),
-        "seam_mismatches": 0,
-        "max_influences": int(max_influences),
-        "components": comp_report,
-    }
+    W_full = expand_compact_weights_dense(u_bidx, u_bw, inv, len(bone_names))
+    report["elapsed_sec"] = round(time.perf_counter() - t0, 4)
+    return W_full, report
 
 
 def build_rig_semantics(
@@ -1065,7 +2138,7 @@ def bind_geodesic_vnext_in_blender(
     verts_cat = np.vstack(all_verts)
     tris_cat = np.vstack(all_tris) if all_tris else np.zeros((0, 3), dtype=np.int64)
 
-    W_full, report = solve_intrinsic_geodesic_weights_arrays(
+    u_bidx, u_bw, inv, report = solve_intrinsic_geodesic_weights_compact(
         verts_cat,
         tris_cat,
         bone_names,
@@ -1076,17 +2149,31 @@ def bind_geodesic_vnext_in_blender(
         polish_alpha=polish_alpha,
         max_influences=max_influences,
     )
+    del verts_cat, tris_cat
 
     for obj, start, end in slices:
         obj.vertex_groups.clear()
         vgs = [obj.vertex_groups.new(name=bn) for bn in bone_names]
-        W_slice = W_full[start:end]
-        for bi in range(len(bone_names)):
-            col = W_slice[:, bi]
-            nz = np.where(col > 1e-5)[0]
-            vg = vgs[bi]
-            for vi in nz:
-                vg.add([int(vi)], float(col[vi]), "REPLACE")
+        u_slice = inv[start:end]
+        b_slice = u_bidx[u_slice]
+        w_slice = u_bw[u_slice]
+        mask = (b_slice >= 0) & (w_slice > 1e-5)
+        nz_v, nz_s = np.nonzero(mask)
+        if len(nz_v) > 0:
+            nz_b = b_slice[nz_v, nz_s]
+            nz_w = w_slice[nz_v, nz_s]
+            # Stable sort by bone index keeps vertices in ascending order per vertex group.
+            order = np.argsort(nz_b, kind="stable")
+            nz_b = nz_b[order]
+            nz_v = nz_v[order]
+            nz_w = nz_w[order]
+            splits = np.flatnonzero(np.diff(nz_b)) + 1
+            starts = np.concatenate(([0], splits))
+            ends = np.concatenate((splits, [len(nz_b)]))
+            for gs, ge in zip(starts, ends):
+                vg = vgs[int(nz_b[gs])]
+                for vi, w in zip(nz_v[gs:ge], nz_w[gs:ge]):
+                    vg.add([int(vi)], float(w), "REPLACE")
 
         for mod in list(obj.modifiers):
             if mod.type == "ARMATURE":
