@@ -35,6 +35,8 @@ from vnext_motion_solver import (
 
 DEFAULT_LBS_CHUNK_SIZE = 8
 DEFAULT_LBS_MEMORY_BUDGET_MB = 128.0
+DEFAULT_TRACK_B_MIN_SILHOUETTE_IOU = 0.65
+DEFAULT_TRACK_B_MAX_FLOW_EPE_PX = 6.0
 
 
 def _is_memory_runtime_error(exc: BaseException) -> bool:
@@ -673,7 +675,7 @@ def solve_zero_train_video_to_motion(
     lbs_chunk_size: int | None = DEFAULT_LBS_CHUNK_SIZE,
     lbs_memory_budget_mb: float | None = DEFAULT_LBS_MEMORY_BUDGET_MB,
     out_motion_npz: Path | str | None = None,
-    adaptive_budget: bool = True,
+    adaptive_budget: bool = False,
     physics_gate_thresholds: dict[str, float] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
     """Unified single-view or multi-view Zero-Train Analysis-by-Synthesis 3D motion solver.
@@ -747,6 +749,7 @@ def solve_zero_train_video_to_motion(
     for vw in views:
         has_anc = len(vw["anchor_ids"]) > 0 and T > 1
         c_sub = vw["confs"][1:T] if has_anc else None
+        fg_after_f0 = sum(int((m > 0).sum()) for m in vw["masks"][1:T])
         view_cache.append({
             "vw": vw,
             "W": vw["W"],
@@ -755,6 +758,7 @@ def solve_zero_train_video_to_motion(
             "R": vw["R"],
             "t": vw["t"],
             "has_anc": has_anc,
+            "fg_after_f0": fg_after_f0,
             "anc_verts": vw["anc_verts"],
             "anc_bidx": vw["anc_bidx"],
             "anc_bw": vw["anc_bw"],
@@ -774,18 +778,81 @@ def solve_zero_train_video_to_motion(
                 vw = vc["vw"]
                 vc["flow_vis_bal"] = vw["flow_vis"][: T - 1] * vw["anc_bal"].unsqueeze(0)
 
+    uvt: torch.Tensor | None = None
+    ubit: torch.Tensor | None = None
+    ubwt: torch.Tensor | None = None
+
+    def _ensure_proxy_tensors() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        nonlocal uvt, ubit, ubwt
+        if uvt is None:
+            uvt = torch.tensor(u_verts, dtype=torch.float32, device=device)
+        if ubit is None:
+            ubit = torch.tensor(u_bidx, dtype=torch.long, device=device)
+        if ubwt is None:
+            ubwt = torch.tensor(u_bw, dtype=torch.float32, device=device)
+        return uvt, ubit, ubwt
+
+    min_iou_thresh = float(
+        physics_gate_thresholds.get("min_silhouette_iou", DEFAULT_TRACK_B_MIN_SILHOUETTE_IOU)
+        if physics_gate_thresholds
+        else DEFAULT_TRACK_B_MIN_SILHOUETTE_IOU
+    )
+    max_flow_epe_thresh = float(
+        physics_gate_thresholds.get("max_flow_epe_px", DEFAULT_TRACK_B_MAX_FLOW_EPE_PX)
+        if physics_gate_thresholds
+        else DEFAULT_TRACK_B_MAX_FLOW_EPE_PX
+    )
+    iou_check_frames = list(range(1, T, max(1, T // 8))) if T > 1 else []
+    all_views_have_fg = bool(view_cache) and all(vc["fg_after_f0"] > 0 for vc in view_cache)
+
+    def _compute_multiview_silhouette_iou(wR_cur: torch.Tensor, wt_cur: torch.Tensor) -> tuple[float | None, list[float]]:
+        if not iou_check_frames:
+            return None, []
+        uvt_t, ubit_t, ubwt_t = _ensure_proxy_tensors()
+        per_view_ious: list[list[float]] = [[] for _ in views]
+        with torch.no_grad():
+            for chunk_frames, pu_batch_np in _iter_chunked_lbs_numpy(
+                rig,
+                wR_cur,
+                wt_cur,
+                iou_check_frames,
+                uvt_t,
+                ubit_t,
+                ubwt_t,
+                lbs_chunk_size=lbs_chunk_size,
+                lbs_memory_budget_mb=lbs_memory_budget_mb,
+            ):
+                for local_i, t in enumerate(chunk_frames):
+                    pu = pu_batch_np[local_i]
+                    for vi, vw in enumerate(views):
+                        pm, _, _, _, _ = rasterize_visibility_zbuf(
+                            pu, u_tris, vw["K_np"], vw["R_np"], vw["t_np"], vw["W"], vw["H"]
+                        )
+                        inter = float(np.logical_and(pm > 0, vw["masks"][t] > 0).sum())
+                        union = max(float(np.logical_or(pm > 0, vw["masks"][t] > 0).sum()), 1.0)
+                        per_view_ious[vi].append(inter / union)
+        view_means = [float(np.mean(vs)) if vs else 0.0 for vs in per_view_ious]
+        return (min(view_means) if view_means else None), view_means
+
     last_evidence: dict[str, Any] = {"passed": False}
 
-    def build_loss(stage_scale: float = 1.0, *, collect_evidence: bool = False) -> torch.Tensor:
+    def build_loss(
+        stage_scale: float = 1.0,
+        *,
+        collect_evidence: bool = False,
+        check_visual_iou: bool = False,
+    ) -> torch.Tensor:
         nonlocal last_evidence
         rp = torch.cat([z_r0, root_dyn[: T - 1]], dim=0)
         jo = torch.cat([z_o0, omega_dyn[: T - 1]], dim=0)
         wR, wt, wtail = rig.fk(rp, jo)
-        # Share per-bone skinning matrices (S_R, S_t) across silhouette, per-view anchors, and floor guard.
+        # Share per-bone skinning matrices (S_R, S_t) across silhouette, per-view anchors, pads, and floor guard.
         S_R, S_t = rig.compute_skinning_matrices(wR, wt)
         sil_w = rig.lbs_transform_from_skinning(S_R, S_t, sil_v, sil_bi, sil_bw)
 
         loss_vis = zero_scalar
+        flow_epe_by_view: list[float] = []
+        valid_flow_by_view: list[float] = []
         for vc in view_cache:
             W, H = vc["W"], vc["H"]
             if vc["has_anc"]:
@@ -800,10 +867,20 @@ def solve_zero_train_video_to_motion(
                 obs_f = sample_2d_field(vc["flows_sub"], uv_c_det, W, H)
                 obs_v = sample_2d_field(vc["fvalid_sub"], uv_c_det, W, H).squeeze(-1) * vc["flow_vis_bal"]
                 ferr2 = ((uv_n - uv_c) - obs_f).pow(2).sum(dim=-1)
-                l_flw = (obs_v * (12.0 * torch.log1p(ferr2 / 12.0))).sum() / torch.clamp(obs_v.sum(), min=1.0)
+                obs_v_sum = obs_v.sum()
+                l_flw = (obs_v * (12.0 * torch.log1p(ferr2 / 12.0))).sum() / torch.clamp(obs_v_sum, min=1.0)
+                if collect_evidence:
+                    with torch.no_grad():
+                        vs_val = float(obs_v_sum.item())
+                        valid_flow_by_view.append(vs_val)
+                        if vs_val > 1e-6:
+                            epe_px = float((torch.sqrt(ferr2 + 1e-12) * obs_v).sum().item() / vs_val)
+                            flow_epe_by_view.append(epe_px)
             else:
                 l_trk = zero_scalar
                 l_flw = zero_scalar
+                if collect_evidence:
+                    valid_flow_by_view.append(0.0)
 
             sil_uv, _ = project_points_torch(sil_w, vc["K"], vc["R"], vc["t"])
             l_sf = sample_2d_field(vc["dt_out_sub"], sil_uv[1:T], W, H).squeeze(-1).pow(2).mean() if T > 1 else zero_scalar
@@ -862,24 +939,76 @@ def solve_zero_train_video_to_motion(
 
         if collect_evidence:
             with torch.no_grad():
+                # Full-frame (including frame 0), full-rig (bone heads, tails, ALL contact pads, floor guard) physics check.
+                pads_all_packed, fg_all = rig.eval_contact_pads_and_floor_guard(wR, wt, skinning=(S_R, S_t))
                 z_candidates: list[float] = []
-                if wt.shape[0] > 1 and wt.shape[1] > 1:
-                    z_candidates.append(float(wt[1:, 1:, 2].min().item()))
-                if fg is not None and fg.shape[0] > 1 and fg.shape[1] > 0:
-                    z_candidates.append(float(fg[1:, :, 2].min().item()))
+                if wt.shape[1] > 1:
+                    z_candidates.append(float(wt[:, 1:, 2].min().item()))
+                    z_candidates.append(float(wtail[:, 1:, 2].min().item()))
+                elif wt.shape[1] == 1:
+                    z_candidates.append(float(wt[:, 0, 2].min().item()))
+                    z_candidates.append(float(wtail[:, 0, 2].min().item()))
+                if pads_all_packed is not None and rig._pad_valid_row is not None and bool(rig._pad_valid_row.any().item()):
+                    z_candidates.append(float(pads_all_packed[:, rig._pad_valid_row, :, 2].min().item()))
+                if fg_all is not None and fg_all.numel() > 0:
+                    z_candidates.append(float(fg_all[..., 2].min().item()))
                 min_z = min(z_candidates) if z_candidates else rig.z_floor
                 max_floor_pen_mm = max(0.0, (rig.z_floor - min_z) * 1000.0)
-                max_col_mm = float(pen_col_t.max().item() * 1000.0) if (pen_col_t is not None and pen_col_t.numel() > 0) else 0.0
-                if sw_ex.numel() > 0:
-                    max_anat_deg = float(max(sw_ex.max().item(), tw_ex.max().item()) * 180.0 / math.pi)
+
+                if has_col and col_p is not None and col_q is not None and col_min_dists_u0 is not None:
+                    dists_all = batch_segment_distance(wt[:, col_p], wtail[:, col_p], wt[:, col_q], wtail[:, col_q])
+                    pen_col_all = F.relu(col_min_dists_u0 - dists_all)
+                    max_col_mm = float(pen_col_all.max().item() * 1000.0) if pen_col_all.numel() > 0 else 0.0
+                else:
+                    max_col_mm = 0.0
+
+                sw_all, tw_all, _ = swing_twist_angles_y(jo[:, 1:])
+                sw_ex_all = F.relu(sw_all - swing_max_child)
+                tw_ex_all = F.relu(tw_all - twist_hi) + F.relu(twist_lo - tw_all)
+                if sw_ex_all.numel() > 0:
+                    max_anat_deg = float(max(sw_ex_all.max().item(), tw_ex_all.max().item()) * 180.0 / math.pi)
                 else:
                     max_anat_deg = 0.0
-                _, ev = evaluate_physics_evidence(
+
+                phys_ok, ev = evaluate_physics_evidence(
                     max_floor_pen_mm=max_floor_pen_mm,
                     max_self_collision_mm=max_col_mm,
                     max_anat_limit_viol_deg=max_anat_deg,
                     thresholds=physics_gate_thresholds,
                 )
+
+                # Visual residual gate: require post-frame-0 foreground coverage, flow EPE, and multi-view Silhouette IoU.
+                max_epe_px: float | None = max(flow_epe_by_view) if flow_epe_by_view else None
+                has_valid_flow_obs = any(v > 1e-6 for v in valid_flow_by_view)
+                visual_cov_ok = bool(all_views_have_fg) and (has_valid_flow_obs or T <= 1)
+                flow_epe_ok = (
+                    (max_epe_px is not None and math.isfinite(max_epe_px) and max_epe_px <= max_flow_epe_thresh)
+                    if has_valid_flow_obs
+                    else (T <= 1)
+                )
+
+                min_view_iou: float | None = None
+                view_ious: list[float] = []
+                if check_visual_iou and phys_ok and visual_cov_ok and flow_epe_ok:
+                    min_view_iou, view_ious = _compute_multiview_silhouette_iou(wR, wt)
+                iou_ok = (
+                    (min_view_iou is not None and math.isfinite(min_view_iou) and min_view_iou >= min_iou_thresh)
+                    if check_visual_iou
+                    else False
+                )
+
+                ev["checks"]["visual_coverage"] = bool(visual_cov_ok)
+                ev["checks"]["flow_epe"] = bool(flow_epe_ok)
+                ev["checks"]["silhouette_iou"] = bool(iou_ok)
+                ev["passed"] = bool(phys_ok and visual_cov_ok and flow_epe_ok and iou_ok)
+                ev["max_flow_epe_px"] = round(float(max_epe_px), 4) if max_epe_px is not None else None
+                ev["min_view_silhouette_iou"] = round(float(min_view_iou), 4) if min_view_iou is not None else None
+                ev["per_view_silhouette_iou"] = [round(v, 4) for v in view_ious]
+                ev["thresholds"] = {
+                    **ev["thresholds"],
+                    "min_silhouette_iou": min_iou_thresh,
+                    "max_flow_epe_px": max_flow_epe_thresh,
+                }
                 last_evidence = ev
 
         return loss_vis + loss_smooth + loss_anat + 3000.0 * pen_floor + 2500.0 * pen_col
@@ -900,18 +1029,18 @@ def solve_zero_train_video_to_motion(
         for step_idx in range(stage1_adam_steps):
             check_now = s1_ctrl.should_check(step_idx)
             opt.zero_grad()
-            loss = build_loss(1.0, collect_evidence=check_now)
+            loss = build_loss(1.0, collect_evidence=False)
             loss.backward()
             torch.nn.utils.clip_grad_norm_([root_dyn, omega_dyn], 4.0)
             opt.step()
             sched.step()
             stage1_steps_run = step_idx + 1
-            if check_now and s1_ctrl.observe(step_idx, float(loss.item()), bool(last_evidence.get("passed", False)), last_evidence):
-                break
+            if check_now:
+                with torch.no_grad():
+                    post_loss = float(build_loss(1.0, collect_evidence=True, check_visual_iou=True).item())
+                if s1_ctrl.observe(step_idx, post_loss, bool(last_evidence.get("passed", False)), last_evidence):
+                    break
 
-    uvt: torch.Tensor | None = None
-    ubit: torch.Tensor | None = None
-    ubwt: torch.Tensor | None = None
     rerasterize_stats: dict[str, Any] = {
         "effective_views": sum(1 for vw in views if len(vw["anchor_ids"]) > 0),
         "skipped_zero_anchor_views": sum(1 for vw in views if len(vw["anchor_ids"]) == 0),
@@ -942,9 +1071,7 @@ def solve_zero_train_video_to_motion(
             jo_m = torch.cat([z_o0, omega_dyn[: T - 1]], dim=0)
             wR_m, wt_m, _ = rig.fk(rp_m, jo_m)
             if any(len(vw["anchor_ids"]) > 0 for vw in views):
-                uvt = torch.tensor(u_verts, dtype=torch.float32, device=device)
-                ubit = torch.tensor(u_bidx, dtype=torch.long, device=device)
-                ubwt = torch.tensor(u_bw, dtype=torch.float32, device=device)
+                _ensure_proxy_tensors()
             rerasterize_stats = recompute_multiview_flow_visibility(
                 rig,
                 wR_m,
@@ -969,30 +1096,39 @@ def solve_zero_train_video_to_motion(
         for step_idx in range(stage2_adam_steps):
             check_now = s2_ctrl.should_check(step_idx)
             opt2.zero_grad()
-            loss = build_loss(1.6, collect_evidence=check_now)
+            loss = build_loss(1.6, collect_evidence=False)
             loss.backward()
             torch.nn.utils.clip_grad_norm_([root_dyn, omega_dyn], 3.0)
             opt2.step()
             sched2.step()
             stage2_steps_run = step_idx + 1
-            if check_now and s2_ctrl.observe(step_idx, float(loss.item()), bool(last_evidence.get("passed", False)), last_evidence):
-                break
+            if check_now:
+                with torch.no_grad():
+                    post_loss = float(build_loss(1.6, collect_evidence=True, check_visual_iou=True).item())
+                if s2_ctrl.observe(step_idx, post_loss, bool(last_evidence.get("passed", False)), last_evidence):
+                    break
+
+    def _run_lbfgs_full(max_iters: int) -> None:
+        nonlocal lbfgs_evals_run
+        lbfgs_full = torch.optim.LBFGS([root_dyn, omega_dyn], lr=0.8, max_iter=max_iters, line_search_fn="strong_wolfe")
+
+        def closure_full() -> torch.Tensor:
+            nonlocal lbfgs_evals_run
+            lbfgs_full.zero_grad()
+            loss = build_loss(1.6)
+            loss.backward()
+            lbfgs_evals_run += 1
+            return loss
+
+        lbfgs_full.step(closure_full)
 
     lbfgs_evals_run = 0
     lbfgs_early_stopped = False
+    lbfgs_iters_done = 0
     if T > 1 and lbfgs_steps > 0:
         if not adaptive_budget or not s2_ctrl.converged or lbfgs_steps < 20:
-            lbfgs = torch.optim.LBFGS([root_dyn, omega_dyn], lr=0.8, max_iter=lbfgs_steps, line_search_fn="strong_wolfe")
-
-            def closure() -> torch.Tensor:
-                nonlocal lbfgs_evals_run
-                lbfgs.zero_grad()
-                loss = build_loss(1.6)
-                loss.backward()
-                lbfgs_evals_run += 1
-                return loss
-
-            lbfgs.step(closure)
+            _run_lbfgs_full(lbfgs_steps)
+            lbfgs_iters_done = lbfgs_steps
         else:
             chunk_iter = 10
             lbfgs = torch.optim.LBFGS([root_dyn, omega_dyn], lr=0.8, max_iter=chunk_iter, line_search_fn="strong_wolfe")
@@ -1005,29 +1141,58 @@ def solve_zero_train_video_to_motion(
                 lbfgs_evals_run += 1
                 return loss
 
-            iters_done = 0
             with torch.no_grad():
-                prev_lbfgs_loss = float(build_loss(1.6, collect_evidence=True).item())
-            while iters_done < lbfgs_steps:
-                rem = lbfgs_steps - iters_done
-                lbfgs.param_groups[0]["max_iter"] = min(chunk_iter, rem)
+                prev_lbfgs_loss = float(build_loss(1.6, collect_evidence=True, check_visual_iou=True).item())
+            while lbfgs_iters_done < lbfgs_steps:
+                rem = lbfgs_steps - lbfgs_iters_done
+                step_chunk = min(chunk_iter, rem)
+                lbfgs.param_groups[0]["max_iter"] = step_chunk
                 lbfgs.step(closure_chunk)
-                iters_done += min(chunk_iter, rem)
+                lbfgs_iters_done += step_chunk
                 with torch.no_grad():
-                    cur_lbfgs_loss = float(build_loss(1.6, collect_evidence=True).item())
+                    cur_lbfgs_loss = float(build_loss(1.6, collect_evidence=True, check_visual_iou=True).item())
                 abs_imp = prev_lbfgs_loss - cur_lbfgs_loss
                 rel_imp = abs_imp / max(abs(prev_lbfgs_loss), 1e-6)
                 prev_lbfgs_loss = cur_lbfgs_loss
                 if bool(last_evidence.get("passed", False)) and math.isfinite(cur_lbfgs_loss) and (rel_imp < 0.01 or abs_imp < 5.0e-4):
-                    lbfgs_early_stopped = iters_done < lbfgs_steps
+                    lbfgs_early_stopped = lbfgs_iters_done < lbfgs_steps
                     break
+
+    # Final post-optimization verification & hard invariant: never return early-stopped if evidence fails!
+    if T > 1:
+        with torch.no_grad():
+            build_loss(1.6, collect_evidence=True, check_visual_iou=True)
+        any_early = s1_ctrl.early_stopped or s2_ctrl.early_stopped or lbfgs_early_stopped
+        if adaptive_budget and any_early and not bool(last_evidence.get("passed", False)):
+            rem_s2 = (stage1_adam_steps - stage1_steps_run) + (stage2_adam_steps - stage2_steps_run)
+            if rem_s2 > 0:
+                opt_rem = torch.optim.Adam([root_dyn, omega_dyn], lr=0.012)
+                sched_rem = torch.optim.lr_scheduler.CosineAnnealingLR(opt_rem, T_max=max(1, rem_s2), eta_min=0.001)
+                for _ in range(rem_s2):
+                    opt_rem.zero_grad()
+                    loss = build_loss(1.6, collect_evidence=False)
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_([root_dyn, omega_dyn], 3.0)
+                    opt_rem.step()
+                    sched_rem.step()
+                    if stage1_steps_run < stage1_adam_steps:
+                        stage1_steps_run += 1
+                    else:
+                        stage2_steps_run += 1
+            rem_lbfgs = lbfgs_steps - lbfgs_iters_done
+            if rem_lbfgs > 0:
+                _run_lbfgs_full(rem_lbfgs)
+                lbfgs_iters_done += rem_lbfgs
+            s1_ctrl.early_stopped = False
+            s2_ctrl.early_stopped = False
+            lbfgs_early_stopped = False
+            with torch.no_grad():
+                build_loss(1.6, collect_evidence=True, check_visual_iou=True)
 
     t_opt = time.perf_counter() - t_opt0
     t_total = time.perf_counter() - t0
 
     with torch.no_grad():
-        if T > 1:
-            build_loss(1.6, collect_evidence=True)
         pred_root = torch.cat([z_r0, root_dyn[: T - 1]], dim=0) if T > 1 else z_r0.clone()
         pred_omega = torch.cat([z_o0, omega_dyn[: T - 1]], dim=0) if T > 1 else z_o0.clone()
         pred_wR, pred_wt, _ = rig.fk(pred_root, pred_omega)
@@ -1038,21 +1203,16 @@ def solve_zero_train_video_to_motion(
     vw0 = views[0]
     iou_frames = list(range(1, T, max(1, T // 16)))
     if iou_frames:
-        if uvt is None:
-            uvt = torch.tensor(u_verts, dtype=torch.float32, device=device)
-        if ubit is None:
-            ubit = torch.tensor(u_bidx, dtype=torch.long, device=device)
-        if ubwt is None:
-            ubwt = torch.tensor(u_bw, dtype=torch.float32, device=device)
+        _ensure_proxy_tensors()
         with torch.no_grad():
             for chunk_frames, pu_batch_np in _iter_chunked_lbs_numpy(
                 rig,
                 pred_wR,
                 pred_wt,
                 iou_frames,
-                uvt,
-                ubit,
-                ubwt,
+                uvt,  # type: ignore[arg-type]
+                ubit,  # type: ignore[arg-type]
+                ubwt,  # type: ignore[arg-type]
                 lbs_chunk_size=lbs_chunk_size,
                 lbs_memory_budget_mb=lbs_memory_budget_mb,
             ):
@@ -1074,6 +1234,8 @@ def solve_zero_train_video_to_motion(
         z_tol = max(0.030, 0.025 * float(rig.height))
         v_tol = max(0.25, 0.18 * float(rig.height))
         for ci, pw in enumerate(pads_w):
+            if pw.shape[1] == 0:
+                continue
             min_z = pw[..., 2].min(dim=-1).values.cpu().numpy() - float(rig.z_floor)
             cxy = pw[..., :2].mean(dim=1).cpu().numpy()
             spd = np.zeros(T, dtype=np.float32)
@@ -1120,6 +1282,7 @@ def solve_zero_train_video_to_motion(
         "mean_silhouette_iou_view0": round(float(np.mean(ious)) if ious else 1.0, 4),
         "rerasterize_stats": rerasterize_stats,
         "solver_budget": {
+            "execution_mode": "adaptive" if adaptive_budget else "fixed",
             "fk_mode": "layered" if rig.use_layered_fk else "serial",
             "n_bones": rig.n_bones,
             "n_fk_layers": rig.n_fk_layers,

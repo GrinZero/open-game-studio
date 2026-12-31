@@ -812,95 +812,525 @@ class Stage4B4AdaptiveBudgetAndCacheTests(unittest.TestCase):
         import vnext_motion_solver as vms
         import vnext_retargeting as vret
 
-        rd, pads = _build_custom_rig_dict(n_bones=24, max_depth=8)
-        rig = vms.DifferentiableRig(rd, pads, device="cpu")
-        r_p, o_p, c_p, s_p = vret.build_procedural_quadruped_trot(rig, T=20)
+        # Build a clean stationary passing rig/trajectory so cache stores valid entries.
+        d6 = _build_pure_chain_rig_dict(6)
+        d6["col_pairs"] = [[1, 5]]
+        d6["col_min_dists"] = [0.01]
+        pads6 = {
+            q: {"bone_idx": 0, "pad_local": [[0.0, 0.0, -float(d6["rest_local"][0, 2, 3])]], "quadrant": q}
+            for q in ("FL", "FR", "HL", "HR")
+        }
+        rig = vms.DifferentiableRig(d6, pads6, device="cpu")
+        T = 20
+        r_p = torch.zeros((T, 3), dtype=torch.float32)
+        o_p = torch.zeros((T, 6, 3), dtype=torch.float32)
+        c_p = torch.ones((T, 4), dtype=torch.float32)
         cache = vms.TrajectoryWarmStartCache(max_entries=8)
 
-        # 1. Cold run populates cache
+        # 0. Physically unqualified run MUST NOT be stored in cache (P1-6)
+        rd_dirty, pads_dirty = _build_custom_rig_dict(n_bones=24, max_depth=8)
+        rig_dirty = vms.DifferentiableRig(rd_dirty, pads_dirty, device="cpu")
+        r_d, o_d, c_d, s_d = vret.build_procedural_quadruped_trot(rig_dirty, T=20)
+        r_d[:, 2] = -0.35
+        d_unqual: dict[str, Any] = {}
+        vms.solve_spatiotemporal_trajectory(
+            rig_dirty, r_d, o_d, c_d, is_loop=True, root_motion_stride=s_d,
+            n_harmonics=5, n_adam_steps=3, n_lbfgs_steps=0,
+            weights={"floor": 0.0, "stance_z": 0.0},
+            warm_start_cache=cache, diagnostics_out=d_unqual,
+        )
+        self.assertFalse(d_unqual["physics_evidence"]["passed"])
+        self.assertFalse(d_unqual["cache_stored"])
+        self.assertEqual(len(cache), 0)
+
+        # 1. Cold passing run populates cache
         d0: dict[str, Any] = {}
         vms.solve_spatiotemporal_trajectory(
-            rig, r_p, o_p, c_p, is_loop=True, root_motion_stride=s_p,
-            n_harmonics=5, n_adam_steps=20, n_lbfgs_steps=0,
+            rig, r_p, o_p, c_p, is_loop=True, root_motion_stride=None,
+            n_harmonics=5, n_adam_steps=10, n_lbfgs_steps=0,
             warm_start_cache=cache, diagnostics_out=d0,
         )
         self.assertFalse(d0["cache_hit"])
+        self.assertTrue(d0["physics_evidence"]["passed"])
+        self.assertTrue(d0["cache_stored"])
         self.assertEqual(len(cache), 1)
         key0 = d0["cache_key"]
 
-        # 2. Exact identical call MUST hit cache
+        # 2. Mutating get() return OR put() payload MUST NOT poison cached tensors (P1-6)
+        got = cache.get(key0)
+        self.assertIsNotNone(got)
+        got["c_root"][0, 0] = 123.0  # type: ignore[index]
+        got_again = cache.get(key0)
+        self.assertNotAlmostEqual(float(got_again["c_root"][0, 0].item()), 123.0, places=2)  # type: ignore[index]
+
+        ext_payload = {"x": torch.tensor([1.0])}
+        cache.put(("ext", "a", "b", "c"), ext_payload)
+        ext_payload["x"].add_(9.0)
+        self.assertAlmostEqual(float(cache.get(("ext", "a", "b", "c"))["x"][0].item()), 1.0, places=6)  # type: ignore[index]
+
+        # 3. Exact identical call MUST hit cache (and not be poisoned by step 2)
         d1: dict[str, Any] = {}
-        vms.solve_spatiotemporal_trajectory(
-            rig, r_p, o_p, c_p, is_loop=True, root_motion_stride=s_p,
-            n_harmonics=5, n_adam_steps=20, n_lbfgs_steps=0,
+        rp1, _, _, _ = vms.solve_spatiotemporal_trajectory(
+            rig, r_p, o_p, c_p, is_loop=True, root_motion_stride=None,
+            n_harmonics=5, n_adam_steps=10, n_lbfgs_steps=0,
             warm_start_cache=cache, diagnostics_out=d1,
         )
         self.assertTrue(d1["cache_hit"])
         self.assertEqual(d1["cache_key"], key0)
-        self.assertEqual(cache.hits, 1)
+        self.assertLess(float(rp1.abs().max().item()), 1.0)
 
-        # 3. Mutate Dimension 1: rig_fingerprint (change z_floor by 1mm) -> MUST MISS
-        rd_mod = _copy.deepcopy(rd)
-        rd_mod["z_floor"] = rd_mod["z_floor"] + 0.001
-        rig_mod = vms.DifferentiableRig(rd_mod, pads, device="cpu")
-        d_rig: dict[str, Any] = {}
+        # 4. In-place mutation on SAME rig instance (z_floor / swing_max) MUST MISS (P1-6)
+        rig_mut = vms.DifferentiableRig(d6, pads6, device="cpu")
+        rig_mut.z_floor += 0.05
+        d_same_z: dict[str, Any] = {}
         vms.solve_spatiotemporal_trajectory(
-            rig_mod, r_p, o_p, c_p, is_loop=True, root_motion_stride=s_p,
+            rig_mut, r_p, o_p, c_p, is_loop=True, root_motion_stride=None,
             n_harmonics=5, n_adam_steps=10, n_lbfgs_steps=0,
-            warm_start_cache=cache, diagnostics_out=d_rig,
+            warm_start_cache=cache, diagnostics_out=d_same_z,
         )
-        self.assertFalse(d_rig["cache_hit"])
-        self.assertNotEqual(d_rig["cache_key"][0], key0[0])
+        self.assertFalse(d_same_z["cache_hit"])
+        self.assertNotEqual(d_same_z["cache_key"][0], key0[0])
 
-        # 4. Mutate Dimension 2: input_fingerprint (perturb obs_root_pos by 1e-3) -> MUST MISS
+        rig_mut2 = vms.DifferentiableRig(d6, pads6, device="cpu")
+        rig_mut2.swing_max[2] = 0.01
+        d_same_sw: dict[str, Any] = {}
+        vms.solve_spatiotemporal_trajectory(
+            rig_mut2, r_p, o_p, c_p, is_loop=True, root_motion_stride=None,
+            n_harmonics=5, n_adam_steps=10, n_lbfgs_steps=0,
+            warm_start_cache=cache, diagnostics_out=d_same_sw,
+        )
+        self.assertFalse(d_same_sw["cache_hit"])
+        self.assertNotEqual(d_same_sw["cache_key"][0], key0[0])
+
+        # 5. Mutate input_fingerprint, constraint_version, and ALL solver_fingerprint dimensions -> MUST MISS
         r_mod = r_p.clone()
         r_mod[0, 2] += 1e-3
         d_in: dict[str, Any] = {}
         vms.solve_spatiotemporal_trajectory(
-            rig, r_mod, o_p, c_p, is_loop=True, root_motion_stride=s_p,
+            rig, r_mod, o_p, c_p, is_loop=True, root_motion_stride=None,
             n_harmonics=5, n_adam_steps=10, n_lbfgs_steps=0,
             warm_start_cache=cache, diagnostics_out=d_in,
         )
         self.assertFalse(d_in["cache_hit"])
-        self.assertNotEqual(d_in["cache_key"][1], key0[1])
 
-        # 5. Mutate Dimension 3: constraint_version (change floor weight) -> MUST MISS
         d_con: dict[str, Any] = {}
         vms.solve_spatiotemporal_trajectory(
-            rig, r_p, o_p, c_p, is_loop=True, root_motion_stride=s_p,
+            rig, r_p, o_p, c_p, is_loop=True, root_motion_stride=None,
             n_harmonics=5, n_adam_steps=10, n_lbfgs_steps=0,
             weights={"floor": 3100.0},
             warm_start_cache=cache, diagnostics_out=d_con,
         )
         self.assertFalse(d_con["cache_hit"])
-        self.assertNotEqual(d_con["cache_key"][2], key0[2])
 
-        # 6. Mutate Dimension 4: solver_fingerprint (change n_harmonics) -> MUST MISS
-        d_sol: dict[str, Any] = {}
+        for tag, kw in [
+            ("n_harmonics", dict(n_harmonics=4)),
+            ("n_adam_steps", dict(n_adam_steps=11)),
+            ("n_lbfgs_steps", dict(n_lbfgs_steps=1)),
+            ("adaptive_budget", dict(adaptive_budget=True)),
+            ("spectral_warmup", dict(spectral_warmup=False)),
+            ("fps", dict(fps=60.0)),
+        ]:
+            di: dict[str, Any] = {}
+            base_kw: dict[str, Any] = dict(is_loop=True, root_motion_stride=None, n_harmonics=5, n_adam_steps=10, n_lbfgs_steps=0)
+            base_kw.update(kw)
+            vms.solve_spatiotemporal_trajectory(
+                rig, r_p, o_p, c_p, warm_start_cache=cache, diagnostics_out=di, **base_kw
+            )
+            self.assertFalse(di["cache_hit"], f"Solver config change ({tag}) falsely hit cache")
+
+        rig_lay = vms.DifferentiableRig(d6, pads6, device="cpu", fk_mode="layered")
+        d_fk: dict[str, Any] = {}
         vms.solve_spatiotemporal_trajectory(
-            rig, r_p, o_p, c_p, is_loop=True, root_motion_stride=s_p,
-            n_harmonics=4, n_adam_steps=10, n_lbfgs_steps=0,
-            warm_start_cache=cache, diagnostics_out=d_sol,
+            rig_lay, r_p, o_p, c_p, is_loop=True, root_motion_stride=None,
+            n_harmonics=5, n_adam_steps=10, n_lbfgs_steps=0,
+            warm_start_cache=cache, diagnostics_out=d_fk,
         )
-        self.assertFalse(d_sol["cache_hit"])
-        self.assertNotEqual(d_sol["cache_key"][3], key0[3])
+        self.assertFalse(d_fk["cache_hit"])
 
-        # 7. Retargeting cache key isolation from trajectory solver & hit/miss check
-        clip = vret.create_generic_canine_gallop_clip(T=20, fps=24.0)
+        # 6. Retargeting cache rejects invalid results & isolates by step budget and clip
+        clip_clean = {
+            "source_rig": "stationary_test",
+            "fps": 24.0,
+            "is_loop": True,
+            "stride_norm": 0.0,
+            "root_norm": [[0.0, 0.0, 0.0]] * T,
+            "ee_offsets_norm": {q: [[0.0, 0.0, 0.0]] * T for q in ("FL", "FR", "HL", "HR")},
+            "contacts": {q: [1.0] * T for q in ("FL", "FR", "HL", "HR")},
+            "chain_rotations": {},
+        }
+        cache.clear()
+        # Unconverged 10-step retarget fails strict 2.5mm hover gate -> MUST NOT store
+        _, _, _, _, mr_unconv = vret.retarget_normalized_clip_to_rig(
+            rig, clip_clean, n_harmonics=4, n_adam_steps=10, n_lbfgs_steps=0, warm_start_cache=cache
+        )
+        self.assertFalse(mr_unconv["solver_budget"]["physics_evidence"]["passed"])
+        self.assertFalse(mr_unconv["solver_budget"]["cache_stored"])
+        self.assertEqual(len(cache), 0)
+
+        # Stationary passing retarget (0 steps -> exact 0mm hover/floor/slip) -> MUST store and hit on repeat
         _, _, _, _, mr1 = vret.retarget_normalized_clip_to_rig(
-            rig, clip, n_harmonics=4, n_adam_steps=10, n_lbfgs_steps=0, warm_start_cache=cache
+            rig, clip_clean, n_harmonics=4, n_adam_steps=0, n_lbfgs_steps=0, warm_start_cache=cache
         )
         self.assertFalse(mr1["solver_budget"]["cache_hit"])
+        self.assertTrue(mr1["solver_budget"]["physics_evidence"]["passed"])
+        self.assertTrue(mr1["solver_budget"]["cache_stored"])
         _, _, _, _, mr2 = vret.retarget_normalized_clip_to_rig(
-            rig, clip, n_harmonics=4, n_adam_steps=10, n_lbfgs_steps=0, warm_start_cache=cache
+            rig, clip_clean, n_harmonics=4, n_adam_steps=0, n_lbfgs_steps=0, warm_start_cache=cache
         )
         self.assertTrue(mr2["solver_budget"]["cache_hit"])
-        clip_mod = _copy.deepcopy(clip)
-        clip_mod["stride_norm"] = float(clip_mod["stride_norm"]) + 0.05
+        # Different step count MUST miss
         _, _, _, _, mr3 = vret.retarget_normalized_clip_to_rig(
-            rig, clip_mod, n_harmonics=4, n_adam_steps=10, n_lbfgs_steps=0, warm_start_cache=cache
+            rig, clip_clean, n_harmonics=4, n_adam_steps=1, n_lbfgs_steps=0, warm_start_cache=cache
         )
         self.assertFalse(mr3["solver_budget"]["cache_hit"])
+        clip_mod = _copy.deepcopy(clip_clean)
+        clip_mod["stride_norm"] = 0.05
+        _, _, _, _, mr4 = vret.retarget_normalized_clip_to_rig(
+            rig, clip_mod, n_harmonics=4, n_adam_steps=0, n_lbfgs_steps=0, warm_start_cache=cache
+        )
+        self.assertFalse(mr4["solver_budget"]["cache_hit"])
+
+    def test_p1_1_post_update_violation_never_early_stops(self):
+        import torch
+        import vnext_motion_solver as vms
+
+        d = _build_pure_chain_rig_dict(6)
+        d["col_pairs"] = [[1, 5]]
+        d["col_min_dists"] = [0.01]
+        p = {
+            q: {"bone_idx": 0, "pad_local": [[0.0, 0.0, -float(d["rest_local"][0, 2, 3])]], "quadrant": q}
+            for q in ("FL", "FR", "HL", "HR")
+        }
+        rig = vms.DifferentiableRig(d, p, device="cpu")
+        T = 16
+        N = 80
+        # Scan deterministic initial heights whose pre-step residual passes (<1.5mm) while post-step violates (>1.51mm)
+        z = torch.linspace(0.00001, 0.2, 20000).requires_grad_()
+        opt = torch.optim.Adam([z], lr=0.035, eps=1e-5)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=N, eta_min=0.002)
+        snaps = []
+        for i in range(50):
+            if i in (29, 39, 49):
+                snaps.append(z.detach().clone())
+            opt.zero_grad()
+            (4.0 * z.square().sum() / T).backward()
+            opt.step()
+            sched.step()
+        z1, z2, z3 = snaps
+        cond = (z2.abs() <= 0.006) & (z3.abs() <= 0.006) & (z2 > -0.0015) & (z3 > -0.0015) & (z < -0.00151) & (z2.abs() < z1.abs()) & (z3.abs() < z2.abs())
+        cands = torch.linspace(0.00001, 0.2, 20000)[cond]
+        self.assertGreater(len(cands), 0)
+
+        for start in cands[:5]:
+            x = torch.zeros((T, 3), dtype=torch.float32)
+            x[:, 2] = start
+            y = torch.zeros((T, 6, 3), dtype=torch.float32)
+            c = torch.ones((T, 4), dtype=torch.float32)
+            diag: dict[str, Any] = {}
+            vms.solve_spatiotemporal_trajectory(
+                rig, x, y, c, is_loop=False, n_adam_steps=N, n_lbfgs_steps=0,
+                weights={"floor": 0.0, "obs_pos": 0.0, "stance_z": 1.0},
+                adaptive_budget=True, diagnostics_out=diag,
+            )
+            # Hard invariant: never early_stopped with failing physics_evidence!
+            if diag["adam_early_stopped"]:
+                self.assertTrue(diag["physics_evidence"]["passed"])
+
+    def test_p1_3_delivery_g07_g10_aligned_gates(self):
+        import torch
+        import vnext_motion_solver as vms
+
+        T = 32
+        off = {k: 0.0 for k in "obs_pos obs_rot smooth_vel smooth_acc smooth_jerk spectral_k4 floor stance_z foot_slip torso_z self_col anat hinge_off".split()}
+        for tag in ("clean", "hover4", "rare", "zero", "fps60", "rotation"):
+            with self.subTest(gate_case=tag):
+                d = _build_pure_chain_rig_dict(6)
+                d["col_pairs"] = [[1, 5]]
+                d["col_min_dists"] = [0.01]
+                x = torch.zeros((T, 3), dtype=torch.float32)
+                y = torch.zeros((T, 6, 3), dtype=torch.float32)
+                c = torch.ones((T, 4), dtype=torch.float32)
+                pads: dict[str, Any] = {}
+                for i, q in enumerate(("FL", "FR", "HL", "HR")):
+                    z = 0.004 if tag == "hover4" else 0.0
+                    if tag == "rare" and i == 0:
+                        z = 0.04
+                        c[1:, 0] = 0.0
+                    pads[q] = {"bone_idx": 0, "pad_local": [[0.0, 0.0, z - float(d["rest_local"][0, 2, 3])]], "quadrant": q}
+                if tag == "zero":
+                    c.zero_()
+                if tag == "fps60":
+                    x[:, 0] = torch.arange(T, dtype=torch.float32) * 0.00085
+                if tag == "rotation":
+                    t = torch.arange(T, dtype=torch.float32) + 0.5
+                    for k in range(1, 9):
+                        y[:, 5, 0] += 0.37 * (1.0 + 0.015 * (k ** 4)) * torch.sin(t * k * 2.0 * math.pi / T) / k
+                is_loop = tag == "rotation"
+                rig = vms.DifferentiableRig(d, pads, device="cpu")
+                diag: dict[str, Any] = {}
+                vms.solve_spatiotemporal_trajectory(
+                    rig, x, y, c, is_loop=is_loop, n_harmonics=8, n_adam_steps=80, n_lbfgs_steps=0,
+                    weights=off, fps=60.0 if tag == "fps60" else 24.0,
+                    adaptive_budget=True, diagnostics_out=diag,
+                )
+                if tag == "clean":
+                    self.assertTrue(diag["adam_early_stopped"])
+                    self.assertTrue(diag["physics_evidence"]["passed"])
+                else:
+                    self.assertEqual(diag["adam_steps_executed"], 80)
+                    self.assertFalse(diag["adam_early_stopped"])
+                    self.assertTrue(diag["fallback_to_full_budget"])
+                    self.assertFalse(diag["physics_evidence"]["passed"])
+
+    def test_p1_4_autograd_preserved_on_differentiable_inputs(self):
+        import vnext_motion_solver as vms
+        import vnext_retargeting as vret
+
+        rd, pads = _build_custom_rig_dict(n_bones=24, max_depth=8)
+        rig = vms.DifferentiableRig(rd, pads, device="cpu")
+        for idx in (0, 1, 2):  # obs_root_pos, obs_joint_omega, contact_weights
+            with self.subTest(grad_input_idx=idx):
+                inputs = list(vret.build_procedural_quadruped_trot(rig, T=20))
+                inputs[idx] = inputs[idx].detach().requires_grad_(True)
+                rp, jo, _, loss = vms.solve_spatiotemporal_trajectory(
+                    rig, inputs[0], inputs[1], inputs[2],
+                    root_motion_stride=inputs[3], n_adam_steps=3, n_lbfgs_steps=0,
+                )
+                self.assertTrue(math.isfinite(loss))
+                self.assertEqual(tuple(rp.shape), (20, 3))
+                self.assertEqual(tuple(jo.shape), (20, rig.n_bones, 3))
+
+    def test_p1_5_retarget_true_freeze_independent_adam_and_hard_tracking_guard(self):
+        import torch
+        import vnext_motion_solver as vms
+        import vnext_retargeting as vret
+
+        # 1. Hard-tracking high-frequency signal automatically skips spectral warmup -> zero degradation
+        T = 32
+        rig6 = vms.DifferentiableRig(_build_pure_chain_rig_dict(6), device="cpu")
+        t = torch.arange(T, dtype=torch.float32) / T
+        stride = torch.tensor([0.0, 0.35, 0.0], dtype=torch.float32)
+        x = torch.zeros((T, 3), dtype=torch.float32)
+        x[:, 1] = stride[1] * t
+        x[:, 2] = 0.15 * (1.0 - torch.cos(t * math.pi * 2.0 * 5.0))
+        y = torch.zeros((T, 6, 3), dtype=torch.float32)
+        y[:, 5, 0] = 0.45 * torch.sin(2.0 * math.pi * 5.0 * t)
+        w_hard = {"smooth_vel": 0.0, "smooth_acc": 0.0, "smooth_jerk": 0.0, "spectral_k4": 0.0, "obs_rot": 1000.0, "obs_pos": 50.0}
+        d_no, d_yes = {}, {}
+        _, b_no, _, l_no = vms.solve_spatiotemporal_trajectory(
+            rig6, x, y, is_loop=True, n_adam_steps=100, n_lbfgs_steps=0, n_harmonics=5,
+            root_motion_stride=stride, weights=w_hard, adaptive_budget=True, spectral_warmup=False, diagnostics_out=d_no,
+        )
+        _, b_yes, _, l_yes = vms.solve_spatiotemporal_trajectory(
+            rig6, x, y, is_loop=True, n_adam_steps=100, n_lbfgs_steps=0, n_harmonics=5,
+            root_motion_stride=stride, weights=w_hard, adaptive_budget=True, spectral_warmup=True, diagnostics_out=d_yes,
+        )
+        self.assertFalse(d_yes["spectral_warmup_used"])
+        self.assertAlmostEqual(l_no, l_yes, places=4)
+        self.assertLess((b_no - b_yes).abs().max().item(), 1e-4)
+
+        # 2. Smooth retarget clip activates warmup: high-freq stays strictly frozen before promotion & gets step=1.0 on promotion
+        rd, pads = _build_custom_rig_dict(n_bones=32, max_depth=9)
+        rig32 = vms.DifferentiableRig(rd, pads, device="cpu")
+        clip = vret.create_generic_canine_gallop_clip(T=32)
+        orig_step = torch.optim.Adam.step
+        hi_steps: list[float] = []
+        pre_promo_groups: list[int] = []
+
+        def _spy_step(opt_self, *args, **kwargs):
+            pre_promo_groups.append(len(opt_self.param_groups))
+            res = orig_step(opt_self, *args, **kwargs)
+            if len(opt_self.param_groups) >= 2:
+                p_hi = opt_self.param_groups[1]["params"][1]
+                hi_steps.append(float(opt_self.state[p_hi]["step"].item()))
+            return res
+
+        torch.optim.Adam.step = _spy_step  # type: ignore[method-assign]
+        try:
+            _, _, _, _, m_ret = vret.retarget_normalized_clip_to_rig(
+                rig32, clip, n_harmonics=6, n_adam_steps=100, n_lbfgs_steps=0,
+                adaptive_budget=True, spectral_warmup=True,
+            )
+        finally:
+            torch.optim.Adam.step = orig_step  # type: ignore[method-assign]
+        sb = m_ret["solver_budget"]
+        self.assertTrue(sb["spectral_warmup_used"])
+        self.assertEqual(pre_promo_groups[0], 1)  # high-freq not in Adam during warmup
+        self.assertGreater(len(hi_steps), 0)
+        self.assertEqual(hi_steps[0], 1.0)  # independent fresh Adam step upon promotion
+
+    @unittest.skipUnless(_has_cv2_and_torch(), "cv2/torch not installed")
+    def test_p1_2_track_b_visual_and_full_rig_physics_gates(self):
+        import numpy as np
+        import torch
+        import vnext_motion_solver as vms
+        import vnext_zero_train_video as vz
+
+        def _make_vid(rig_obj, T_len: int = 12, moving: bool = True):
+            gx, gz = np.meshgrid(np.linspace(-0.22, 0.22, 5), np.linspace(0.35, 1.05, 5))
+            u_verts = np.stack([gx.ravel(), np.full(gx.size, 0.15), gz.ravel()], axis=-1).astype(np.float32)
+            tris = []
+            for rr in range(4):
+                for cc in range(4):
+                    i0 = rr * 5 + cc
+                    tris.append([i0, i0 + 1, i0 + 6])
+                    tris.append([i0, i0 + 6, i0 + 5])
+            u_tris = np.array(tris, dtype=np.int32)
+            u_bidx = np.zeros((len(u_verts), 4), dtype=np.int64)
+            u_bidx[:, 0] = 2
+            u_bw = np.zeros((len(u_verts), 4), dtype=np.float32)
+            u_bw[:, 0] = 1.0
+            W, H = 64, 64
+            K = np.array([[85.0, 0.0, W / 2.0], [0.0, 85.0, H / 2.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+            R_cw = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]], dtype=np.float64)
+            t_cw = np.array([0.0, 0.7, 2.2], dtype=np.float64)
+            gt_rp = torch.zeros((T_len, 3))
+            gt_jo = torch.zeros((T_len, rig_obj.n_bones, 3))
+            if moving:
+                gt_rp[:, 0] = 0.22 * torch.sin(torch.linspace(0.0, 1.5, T_len))
+                gt_jo[:, 2, 2] = 0.12 * torch.sin(torch.linspace(0.0, 1.5, T_len))
+            with torch.no_grad():
+                gwR, gwt, _ = rig_obj.fk(gt_rp, gt_jo)
+                gv = rig_obj.lbs_transform(gwR, gwt, torch.tensor(u_verts), torch.tensor(u_bidx), torch.tensor(u_bw)).numpy()
+            frames = []
+            for t_i in range(T_len):
+                mask, _, _, _, _ = vz.rasterize_visibility_zbuf(gv[t_i], u_tris, K, R_cw, t_cw, W, H)
+                im = np.full((H, W, 3), 225, dtype=np.uint8)
+                im[mask > 0] = (55, 90, 145)
+                frames.append(im)
+            proxy = {"u_verts": u_verts, "u_tris": u_tris, "u_bidx": u_bidx, "u_bw": u_bw}
+            specs = [{"camera": {"K": K.tolist(), "R_cw": R_cw.tolist(), "t_cw": t_cw.tolist(), "fps": 24.0}, "frames": frames}]
+            return proxy, specs
+
+        orig_prep = vz.prepare_view_bundle
+        for mode in ("static", "flow", "pad"):
+            with self.subTest(track_b_counterexample=mode):
+                seen = []
+
+                def _inject(*a, **kw):
+                    vw = orig_prep(*a, **kw)
+                    if mode == "flow":
+                        vw["flows"].zero_()
+                        vw["flows"][:, 0].fill_(90.0 if not seen else -90.0)
+                        vw["fvalid"].fill_(1.0)
+                    seen.append(vw)
+                    return vw
+
+                vz.prepare_view_bundle = _inject  # type: ignore[assignment]
+                try:
+                    rd, pads = _build_custom_rig_dict(n_bones=24, max_depth=8)
+                    if mode == "pad":
+                        pads["root_bad_rigid"] = {"bone_idx": 0, "pad_local": [[0.0, 0.0, -0.95]]}
+                    rig = vms.DifferentiableRig(rd, pads, device="cpu")
+                    proxy, specs = _make_vid(rig, T_len=12, moving=(mode != "static"))
+                    _, _, rep = vz.solve_zero_train_video_to_motion(
+                        rig, proxy, specs * (2 if mode == "flow" else 1),
+                        stage1_adam_steps=50, stage2_adam_steps=50, lbfgs_steps=20,
+                        adaptive_budget=True,
+                    )
+                finally:
+                    vz.prepare_view_bundle = orig_prep  # type: ignore[assignment]
+                sb = rep["solver_budget"]
+                self.assertEqual(sb["stage1_steps_executed"], 50)
+                self.assertEqual(sb["stage2_steps_executed"], 50)
+                self.assertFalse(sb["stage1_early_stopped"])
+                self.assertFalse(sb["stage2_early_stopped"])
+                self.assertFalse(sb["lbfgs_early_stopped"])
+                self.assertTrue(sb["fallback_to_full_budget"])
+                self.assertFalse(sb["physics_evidence"]["passed"])
+                if mode == "pad":
+                    self.assertGreater(sb["physics_evidence"]["max_floor_pen_mm"], 200.0)
+                elif mode == "flow":
+                    self.assertGreater(sb["physics_evidence"]["max_flow_epe_px"], 50.0)
+                elif mode == "static":
+                    self.assertFalse(sb["physics_evidence"]["checks"]["visual_coverage"])
+
+    def test_p2_1_extreme_coords_and_empty_pad_zero_leakage(self):
+        import torch
+        import vnext_motion_solver as vms
+
+        zero = torch.tensor(0.0)
+        # 1. Extreme coordinate (1.1e6) on short pad -> exact stance loss & gradient ONLY on bone 1, 0.0 on bone 0
+        d = _build_pure_chain_rig_dict(2)
+        d["z_floor"] = [0.25]
+        p_large = {
+            "long": {"bone_idx": 0, "pad_local": [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]},
+            "short": {"bone_idx": 1, "pad_local": [[0.0, 0.0, 1100000.0]]},
+        }
+        rig_l = vms.DifferentiableRig(d, p_large, device="cpu")
+        U = torch.eye(3).repeat(2, 2, 1, 1)
+        W = torch.zeros((2, 2, 3), requires_grad=True)
+        pack, _ = rig_l.eval_contact_pads_and_floor_guard(U, W)
+        cw = torch.tensor([[0.0, 1.0], [0.0, 1.0]])
+        _, st_loss, _, _, _ = vms.compute_batched_pad_losses(
+            rig_l, pack, cw, None, is_loop=False, stride_pad_xy=None, zero_scalar=zero, compute_evidence=True
+        )
+        gz = torch.autograd.grad(st_loss, W)[0][0, :, 2]
+        self.assertTrue(torch.isfinite(gz).all())
+        self.assertEqual(float(gz[0].item()), 0.0)
+        self.assertAlmostEqual(float(gz[1].item()), 1099999.75, delta=1.0)
+
+        # 2. Mixed empty (zero-vertex) pad -> exact 0.0 loss, [0.0, 0.0] gradient, zero NaN
+        p_empty = {
+            "long": {"bone_idx": 0, "pad_local": [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]},
+            "empty": {"bone_idx": 1, "pad_local": []},
+        }
+        rig_e = vms.DifferentiableRig(d, p_empty, device="cpu")
+        W2 = torch.zeros((2, 2, 3), requires_grad=True)
+        pack_e, _ = rig_e.eval_contact_pads_and_floor_guard(U, W2)
+        _, st_e, _, _, _ = vms.compute_batched_pad_losses(
+            rig_e, pack_e, cw, None, is_loop=False, stride_pad_xy=None, zero_scalar=zero, compute_evidence=True
+        )
+        gz_e = torch.autograd.grad(st_e, W2)[0][0, :, 2]
+        self.assertEqual(float(st_e.item()), 0.0)
+        self.assertEqual(gz_e.tolist(), [0.0, 0.0])
+
+    def test_p2_2_default_cli_fixed_step_semantics_and_explicit_adaptive(self):
+        import torch
+        import vnext_motion_solver as vms
+        import vnext_retargeting as vret
+
+        d = _build_pure_chain_rig_dict(6)
+        d["col_pairs"] = [[1, 5]]
+        d["col_min_dists"] = [0.01]
+        pads = {
+            q: {"bone_idx": 0, "pad_local": [[0.0, 0.0, -float(d["rest_local"][0, 2, 3])]], "quadrant": q}
+            for q in ("FL", "FR", "HL", "HR")
+        }
+        rig = vms.DifferentiableRig(d, pads, device="cpu")
+        T = 24
+        x = torch.zeros((T, 3), dtype=torch.float32)
+        y = torch.zeros((T, 6, 3), dtype=torch.float32)
+        c = torch.ones((T, 4), dtype=torch.float32)
+
+        # Default mode MUST honor exact explicit n_adam_steps=80 without silent reduction
+        diag_fixed: dict[str, Any] = {}
+        vms.solve_spatiotemporal_trajectory(
+            rig, x, y, c, is_loop=False, n_adam_steps=80, n_lbfgs_steps=0, diagnostics_out=diag_fixed
+        )
+        self.assertEqual(diag_fixed["execution_mode"], "fixed")
+        self.assertFalse(diag_fixed["adaptive_budget"])
+        self.assertEqual(diag_fixed["adam_steps_executed"], 80)
+        self.assertFalse(diag_fixed["adam_early_stopped"])
+
+        # Explicit adaptive_budget=True engages early convergence on clean stationary clip
+        diag_adapt: dict[str, Any] = {}
+        vms.solve_spatiotemporal_trajectory(
+            rig, x, y, c, is_loop=False, n_adam_steps=80, n_lbfgs_steps=0,
+            adaptive_budget=True, diagnostics_out=diag_adapt,
+        )
+        self.assertEqual(diag_adapt["execution_mode"], "adaptive")
+        self.assertTrue(diag_adapt["adaptive_budget"])
+        self.assertTrue(diag_adapt["adam_early_stopped"])
+        self.assertLess(diag_adapt["adam_steps_executed"], 80)
+        self.assertTrue(diag_adapt["physics_evidence"]["passed"])
+
+        # Default retargeting MUST also run exact explicit steps
+        clip = vret.create_generic_canine_gallop_clip(T=20)
+        _, _, _, _, m_ret = vret.retarget_normalized_clip_to_rig(rig, clip, n_adam_steps=60, n_lbfgs_steps=0)
+        self.assertEqual(m_ret["solver_budget"]["execution_mode"], "fixed")
+        self.assertEqual(m_ret["solver_budget"]["adam_steps_executed"], 60)
+        self.assertFalse(m_ret["solver_budget"]["adam_early_stopped"])
 
 
 if __name__ == "__main__":

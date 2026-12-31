@@ -29,6 +29,7 @@ from vnext_motion_solver import (
     compute_constraint_version,
     compute_motion_metrics,
     compute_solver_fingerprint,
+    evaluate_loop_continuity_residuals,
     evaluate_physics_evidence,
     swing_twist_angles_y,
 )
@@ -621,7 +622,7 @@ def retarget_normalized_clip_to_rig(
     n_adam_steps: int = 260,
     n_lbfgs_steps: int = 45,
     limb_scale_ratio: float = 0.82,
-    adaptive_budget: bool = True,
+    adaptive_budget: bool = False,
     spectral_warmup: bool = True,
     physics_gate_thresholds: dict[str, float] | None = None,
     warm_start_cache: TrajectoryWarmStartCache | None = None,
@@ -693,7 +694,10 @@ def retarget_normalized_clip_to_rig(
         sk = _resolve_contact_key(cname, quadrant=quad)
         cw = torch.tensor(np.asarray(ext_contacts.get(sk, np.zeros(T)), dtype=np.float32), device=device)
         contacts_list.append(cw)
-        rest_center = rest_pads[ci][0].mean(dim=0)
+        if rest_pads[ci].shape[1] > 0:
+            rest_center = rest_pads[ci][0].mean(dim=0)
+        else:
+            rest_center = torch.zeros((3,), dtype=torch.float32, device=device)
         off_np = np.asarray(ee_offsets.get(sk, np.zeros((T, 3))), dtype=np.float32)
         off = torch.tensor(off_np, dtype=torch.float32, device=device) * scale
         lin_y = torch.zeros((T, 3), dtype=torch.float32, device=device)
@@ -771,20 +775,31 @@ def retarget_normalized_clip_to_rig(
                 n_harmonics=K if is_loop else 0,
                 is_loop=is_loop,
                 device_type=str(device.type),
+                n_adam_steps=n_adam_steps,
+                n_lbfgs_steps=n_lbfgs_steps,
+                adaptive_budget=adaptive_budget,
+                spectral_warmup=spectral_warmup,
+                fk_mode=f"{rig.fk_mode}:{'layered' if rig.use_layered_fk else 'serial'}",
+                fps=fps,
             ),
         )
         cached_entry = warm_start_cache.get(cache_key)
         cache_hit = cached_entry is not None
 
-    use_spectral_warmup = bool(
-        is_loop and adaptive_budget and spectral_warmup and K >= 5 and n_adam_steps >= 100 and not cache_hit
-    )
     m_full = (1 + 2 * K) if is_loop else 0
-    k_low = min(3, K - 1) if use_spectral_warmup else K
+    k_low = min(3, K - 1) if (is_loop and K >= 5) else K
     m_low = (1 + 2 * k_low) if is_loop else 0
-    active_modes = m_low if use_spectral_warmup else m_full
-    warmup_max_steps = max(16, int(round(0.15 * n_adam_steps))) if use_spectral_warmup else 0
+    use_spectral_warmup = False
     promoted_step: int | None = None
+    warmup_max_steps = 0
+
+    split_fourier = False
+    c_root_lo: torch.Tensor | None = None
+    c_root_hi: torch.Tensor | None = None
+    c_joint_lo: torch.Tensor | None = None
+    c_joint_hi: torch.Tensor | None = None
+    c_root: torch.Tensor | None = None
+    c_joint: torch.Tensor | None = None
 
     if is_loop:
         Phi = build_fourier_basis(T, K, device)
@@ -797,24 +812,43 @@ def retarget_normalized_clip_to_rig(
         k4_j = k4_w[:, None, None]
 
         if cache_hit and cached_entry is not None:
-            c_root = cached_entry["c_root"].to(device=device, dtype=torch.float32).clone().detach().requires_grad_(True)
-            c_joint = cached_entry["c_joint"].to(device=device, dtype=torch.float32).clone().detach().requires_grad_(True)
+            c_root_init = cached_entry["c_root"].to(device=device, dtype=torch.float32)
+            c_joint_init = cached_entry["c_joint"].to(device=device, dtype=torch.float32)
         else:
             with torch.no_grad():
                 c_root_init = Phi_pinv @ (init_root - lin_stride)
                 c_joint_init = torch.einsum("mt,tbd->mbd", Phi_pinv, init_omega)
+
+        if adaptive_budget and spectral_warmup and K >= 5 and n_adam_steps >= 100 and not cache_hit:
+            with torch.no_grad():
+                hf_amp_joint = float(c_joint_init[m_low:].abs().max().item()) if c_joint_init.shape[0] > m_low else 0.0
+                hf_amp_root = float(c_root_init[m_low:].abs().max().item()) if c_root_init.shape[0] > m_low else 0.0
+                hf_energy = float(c_joint_init[m_low:].pow(2).sum().item() + c_root_init[m_low:].pow(2).sum().item())
+                tot_energy = float(c_joint_init[1:].pow(2).sum().item() + c_root_init[1:].pow(2).sum().item())
+                hf_ratio = hf_energy / max(tot_energy, 1e-8)
+                use_spectral_warmup = not (hf_amp_joint > 0.08 or hf_amp_root > 0.05 or hf_ratio > 0.12)
+
+        warmup_max_steps = max(16, int(round(0.15 * n_adam_steps))) if use_spectral_warmup else 0
+        if use_spectral_warmup and m_low < m_full:
+            split_fourier = True
+            c_root_lo = c_root_init[:m_low].clone().detach().requires_grad_(True)
+            c_root_hi = c_root_init[m_low:].clone().detach().requires_grad_(False)
+            c_joint_lo = c_joint_init[:m_low].clone().detach().requires_grad_(True)
+            c_joint_hi = c_joint_init[m_low:].clone().detach().requires_grad_(False)
+            opt_params = [c_root_lo, c_joint_lo]
+        else:
             c_root = c_root_init.clone().detach().requires_grad_(True)
             c_joint = c_joint_init.clone().detach().requires_grad_(True)
-        opt_params = [c_root, c_joint]
+            opt_params = [c_root, c_joint]
 
-        def decode(modes: int | None = None) -> tuple[torch.Tensor, torch.Tensor, int]:
-            m_use = active_modes if modes is None else modes
-            if m_use >= m_full:
-                return (Phi @ c_root) + lin_stride, torch.einsum("tm,mbd->tbd", Phi, c_joint), m_full
-            # Low-order warmup: optimize low-frequency modes while holding high-order init frozen (zero jump on promotion).
-            cr = torch.cat([c_root[:m_use], c_root[m_use:].detach()], dim=0)
-            cj = torch.cat([c_joint[:m_use], c_joint[m_use:].detach()], dim=0)
-            return (Phi @ cr) + lin_stride, torch.einsum("tm,mbd->tbd", Phi, cj), m_full
+        def decode() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            if split_fourier and c_root_lo is not None and c_root_hi is not None and c_joint_lo is not None and c_joint_hi is not None:
+                c_r = torch.cat([c_root_lo, c_root_hi], dim=0)
+                c_j = torch.cat([c_joint_lo, c_joint_hi], dim=0)
+            else:
+                c_r = c_root  # type: ignore[assignment]
+                c_j = c_joint  # type: ignore[assignment]
+            return (Phi @ c_r) + lin_stride, torch.einsum("tm,mbd->tbd", Phi, c_j), c_r, c_j
     else:
         if cache_hit and cached_entry is not None:
             c_root = cached_entry["c_root"].to(device=device, dtype=torch.float32).clone().detach().requires_grad_(True)
@@ -826,15 +860,15 @@ def retarget_normalized_clip_to_rig(
         k4_j = None
         opt_params = [c_root, c_joint]
 
-        def decode(modes: int | None = None) -> tuple[torch.Tensor, torch.Tensor, int]:
-            del modes
-            return c_root, c_joint, 0
+        def decode() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            return c_root, c_joint, zero_scalar, zero_scalar  # type: ignore[return-value]
 
+    require_contact_evidence = bool(rig.n_contacts > 0)
     last_evidence: dict[str, Any] = {"passed": False}
 
     def compute_loss(*, collect_evidence: bool = False) -> torch.Tensor:
         nonlocal last_evidence
-        rp, jo, m_use = decode()
+        rp, jo, cr_cur, cj_cur = decode()
         wR, wt, wtail = rig.fk(rp, jo)
         pads_packed, fg = rig.eval_contact_pads_and_floor_guard(wR, wt)
 
@@ -865,9 +899,8 @@ def retarget_normalized_clip_to_rig(
             qv = torch.roll(jo, -1, 0) - jo
             qa = torch.roll(qv, -1, 0) - qv
             qj = torch.roll(qa, -1, 0) - qa
-            l_sp = 0.004 * (
-                (k4_r[:m_use] * c_root[:m_use].pow(2)).mean() + (k4_j[:m_use] * c_joint[:m_use].pow(2)).mean()  # type: ignore[index]
-            )
+            # Spectral regularizer uses the exact decoded (frozen high-freq during warmup) coefficients.
+            l_sp = 0.004 * ((k4_r * cr_cur.pow(2)).mean() + (k4_j * cj_cur.pow(2)).mean())  # type: ignore[operator]
         else:
             rv = rp[1:] - rp[:-1]
             ra = rv[1:] - rv[:-1]
@@ -906,6 +939,9 @@ def retarget_normalized_clip_to_rig(
                 if wt.shape[1] > 1:
                     z_candidates.append(float(wt[:, 1:, 2].min().item()))
                     z_candidates.append(float(wtail[:, 1:, 2].min().item()))
+                elif wt.shape[1] == 1:
+                    z_candidates.append(float(wt[:, 0, 2].min().item()))
+                    z_candidates.append(float(wtail[:, 0, 2].min().item()))
                 if pad_ev["pad_min_z"] is not None:
                     z_candidates.append(float(pad_ev["pad_min_z"]))
                 if fg is not None and fg.numel() > 0:
@@ -917,14 +953,26 @@ def retarget_normalized_clip_to_rig(
                     max_anat_deg = float(max(sw_ex.max().item(), tw_ex.max().item()) * 180.0 / math.pi)
                 else:
                     max_anat_deg = 0.0
-                wrap_acc_mm = float(torch.norm(rv[0] - rv[-1]).item() * 1000.0) if (is_loop and rv.shape[0] >= 2) else None
+                if is_loop:
+                    loop_ev = evaluate_loop_continuity_residuals(rp, jo, root_motion_stride=stride_vec)
+                    wrap_acc_mm: float | None = loop_ev["wrap_root_acc_mm"]
+                    wrap_rot_deg: float | None = loop_ev["wrap_rot_step_max_deg"]
+                    wrap_rot_lim: float | None = loop_ev["wrap_rot_limit_deg"]
+                else:
+                    wrap_acc_mm = None
+                    wrap_rot_deg = None
+                    wrap_rot_lim = None
                 _, ev = evaluate_physics_evidence(
                     max_floor_pen_mm=max_floor_pen_mm,
                     max_self_collision_mm=max_col_mm,
                     max_anat_limit_viol_deg=max_anat_deg,
                     mean_stance_hover_mm=pad_ev["mean_stance_hover_mm"],
                     p95_foot_slip_mms=pad_ev["p95_foot_slip_mms"],
+                    contact_coverage_complete=pad_ev["contact_coverage_complete"],
+                    require_contact_evidence=require_contact_evidence,
                     wrap_root_acc_mm=wrap_acc_mm,
+                    wrap_rot_step_max_deg=wrap_rot_deg,
+                    wrap_rot_limit_deg=wrap_rot_lim,
                     thresholds=physics_gate_thresholds,
                 )
                 last_evidence = ev
@@ -951,56 +999,83 @@ def retarget_normalized_clip_to_rig(
     )
 
     adam_steps_run = 0
+    high_modes_active = not split_fourier
+
+    def _promote_high_modes(opt_ref: torch.optim.Optimizer, sched_ref: torch.optim.lr_scheduler.CosineAnnealingLR, step_mark: int) -> None:
+        nonlocal high_modes_active, promoted_step
+        if high_modes_active:
+            return
+        if c_root_hi is not None and c_joint_hi is not None:
+            c_root_hi.requires_grad_(True)
+            c_joint_hi.requires_grad_(True)
+            cur_lr = float(opt_ref.param_groups[0]["lr"])
+            opt_ref.add_param_group({"params": [c_root_hi, c_joint_hi], "lr": cur_lr})
+            sched_ref.base_lrs.append(float(sched_ref.base_lrs[0]))
+            opt_params.extend([c_root_hi, c_joint_hi])
+        high_modes_active = True
+        promoted_step = step_mark
+        controller.min_steps = step_mark + min_full_adam_steps
+
     if n_adam_steps > 0:
         opt = torch.optim.Adam(opt_params, lr=0.04)
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=n_adam_steps, eta_min=0.002)
         warmup_prev_loss: float | None = None
         for step_idx in range(n_adam_steps):
-            if use_spectral_warmup and active_modes < m_full and step_idx >= warmup_max_steps:
-                active_modes = m_full
-                promoted_step = step_idx
-                controller.min_steps = step_idx + min_full_adam_steps
+            if split_fourier and not high_modes_active and step_idx >= warmup_max_steps:
+                _promote_high_modes(opt, sched, step_idx)
 
-            check_now = (active_modes >= m_full) and controller.should_check(step_idx)
+            check_now = high_modes_active and controller.should_check(step_idx)
             opt.zero_grad()
-            loss = compute_loss(collect_evidence=check_now)
+            loss = compute_loss(collect_evidence=False)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(opt_params, 5.0)
             opt.step()
             sched.step()
             adam_steps_run = step_idx + 1
 
-            if use_spectral_warmup and active_modes < m_full and (step_idx + 1) >= 20 and ((step_idx + 1) % 10 == 0):
+            if split_fourier and not high_modes_active and adam_steps_run >= 20 and (adam_steps_run % 10 == 0):
                 lv = float(loss.item())
                 if warmup_prev_loss is not None and math.isfinite(lv):
                     rel_w = (warmup_prev_loss - lv) / max(abs(warmup_prev_loss), 1e-6)
                     if rel_w < 3.0e-3:
-                        active_modes = m_full
-                        promoted_step = step_idx + 1
-                        controller.min_steps = (step_idx + 1) + min_full_adam_steps
+                        _promote_high_modes(opt, sched, adam_steps_run)
                 warmup_prev_loss = lv
             elif check_now:
-                if controller.observe(step_idx, float(loss.item()), bool(last_evidence.get("passed", False)), last_evidence):
+                with torch.no_grad():
+                    post_loss = float(compute_loss(collect_evidence=True).item())
+                if controller.observe(step_idx, post_loss, bool(last_evidence.get("passed", False)), last_evidence):
                     break
 
-        if active_modes < m_full:
-            active_modes = m_full
+        if split_fourier and not high_modes_active:
+            _promote_high_modes(opt, sched, adam_steps_run)
+
+    if split_fourier and c_root_lo is not None and c_root_hi is not None and c_joint_lo is not None and c_joint_hi is not None:
+        c_root = torch.cat([c_root_lo.detach(), c_root_hi.detach()], dim=0).requires_grad_(True)
+        c_joint = torch.cat([c_joint_lo.detach(), c_joint_hi.detach()], dim=0).requires_grad_(True)
+        split_fourier = False
+        opt_params = [c_root, c_joint]
+
+    def _run_lbfgs_full(max_iters: int) -> None:
+        nonlocal lbfgs_evals_run
+        lbfgs_full = torch.optim.LBFGS(opt_params, lr=0.9, max_iter=max_iters, line_search_fn="strong_wolfe")
+
+        def closure_full() -> torch.Tensor:
+            nonlocal lbfgs_evals_run
+            lbfgs_full.zero_grad()
+            loss = compute_loss()
+            loss.backward()
+            lbfgs_evals_run += 1
+            return loss
+
+        lbfgs_full.step(closure_full)
 
     lbfgs_evals_run = 0
     lbfgs_early_stopped = False
+    lbfgs_iters_done = 0
     if n_lbfgs_steps > 0:
         if not adaptive_budget or not controller.converged or n_lbfgs_steps < 20:
-            lbfgs = torch.optim.LBFGS(opt_params, lr=0.9, max_iter=n_lbfgs_steps, line_search_fn="strong_wolfe")
-
-            def closure() -> torch.Tensor:
-                nonlocal lbfgs_evals_run
-                lbfgs.zero_grad()
-                loss = compute_loss()
-                loss.backward()
-                lbfgs_evals_run += 1
-                return loss
-
-            lbfgs.step(closure)
+            _run_lbfgs_full(n_lbfgs_steps)
+            lbfgs_iters_done = n_lbfgs_steps
         else:
             chunk_iter = 10
             lbfgs = torch.optim.LBFGS(opt_params, lr=0.9, max_iter=chunk_iter, line_search_fn="strong_wolfe")
@@ -1013,29 +1088,61 @@ def retarget_normalized_clip_to_rig(
                 lbfgs_evals_run += 1
                 return loss
 
-            iters_done = 0
             with torch.no_grad():
                 prev_lbfgs_loss = float(compute_loss(collect_evidence=True).item())
-            while iters_done < n_lbfgs_steps:
-                rem = n_lbfgs_steps - iters_done
-                lbfgs.param_groups[0]["max_iter"] = min(chunk_iter, rem)
+            while lbfgs_iters_done < n_lbfgs_steps:
+                rem = n_lbfgs_steps - lbfgs_iters_done
+                step_chunk = min(chunk_iter, rem)
+                lbfgs.param_groups[0]["max_iter"] = step_chunk
                 lbfgs.step(closure_chunk)
-                iters_done += min(chunk_iter, rem)
+                lbfgs_iters_done += step_chunk
                 with torch.no_grad():
                     cur_lbfgs_loss = float(compute_loss(collect_evidence=True).item())
                 abs_imp = prev_lbfgs_loss - cur_lbfgs_loss
                 rel_imp = abs_imp / max(abs(prev_lbfgs_loss), 1e-6)
                 prev_lbfgs_loss = cur_lbfgs_loss
                 if bool(last_evidence.get("passed", False)) and math.isfinite(cur_lbfgs_loss) and (rel_imp < 0.01 or abs_imp < 5.0e-4):
-                    lbfgs_early_stopped = iters_done < n_lbfgs_steps
+                    lbfgs_early_stopped = lbfgs_iters_done < n_lbfgs_steps
                     break
+
+    with torch.no_grad():
+        final_loss = float(compute_loss(collect_evidence=True).item())
+
+    if adaptive_budget and (controller.early_stopped or lbfgs_early_stopped) and not bool(last_evidence.get("passed", False)):
+        rem_adam = n_adam_steps - adam_steps_run
+        if rem_adam > 0:
+            opt_rem = torch.optim.Adam(opt_params, lr=0.015)
+            sched_rem = torch.optim.lr_scheduler.CosineAnnealingLR(opt_rem, T_max=max(1, rem_adam), eta_min=0.002)
+            for _ in range(rem_adam):
+                opt_rem.zero_grad()
+                loss = compute_loss(collect_evidence=False)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(opt_params, 5.0)
+                opt_rem.step()
+                sched_rem.step()
+                adam_steps_run += 1
+        rem_lbfgs = n_lbfgs_steps - lbfgs_iters_done
+        if rem_lbfgs > 0:
+            _run_lbfgs_full(rem_lbfgs)
+            lbfgs_iters_done += rem_lbfgs
+        controller.early_stopped = False
+        lbfgs_early_stopped = False
+        with torch.no_grad():
+            final_loss = float(compute_loss(collect_evidence=True).item())
 
     elapsed = round(time.perf_counter() - t0, 3)
     with torch.no_grad():
-        rp_out, jo_out, _ = decode(m_full if is_loop else None)
-        final_loss = float(compute_loss(collect_evidence=True).item())
+        rp_out, jo_out, _, _ = decode()
 
-    if warm_start_cache is not None and cache_key is not None and math.isfinite(final_loss):
+    cache_stored = False
+    if (
+        warm_start_cache is not None
+        and cache_key is not None
+        and math.isfinite(final_loss)
+        and bool(last_evidence.get("passed", False))
+        and c_root is not None
+        and c_joint is not None
+    ):
         warm_start_cache.put(
             cache_key,
             {
@@ -1044,6 +1151,7 @@ def retarget_normalized_clip_to_rig(
                 "final_loss": final_loss,
             },
         )
+        cache_stored = True
 
     metrics = compute_motion_metrics(
         rig,
@@ -1059,9 +1167,11 @@ def retarget_normalized_clip_to_rig(
     metrics["target_leg_len_m"] = round(tgt_leg_len, 3)
     metrics["retargeted_stride_m"] = round(stride_y, 3)
     metrics["solver_budget"] = {
+        "execution_mode": "adaptive" if adaptive_budget else "fixed",
         "fk_mode": "layered" if rig.use_layered_fk else "serial",
         "n_bones": rig.n_bones,
         "n_fk_layers": rig.n_fk_layers,
+        "fps": float(fps),
         "adaptive_budget": bool(adaptive_budget),
         "spectral_warmup_used": bool(use_spectral_warmup),
         "spectral_promoted_step": promoted_step,
@@ -1076,5 +1186,6 @@ def retarget_normalized_clip_to_rig(
         ),
         "physics_evidence": dict(last_evidence),
         "cache_hit": bool(cache_hit),
+        "cache_stored": bool(cache_stored),
     }
     return rp_out.detach(), jo_out.detach(), stride_vec, contacts.detach(), metrics
