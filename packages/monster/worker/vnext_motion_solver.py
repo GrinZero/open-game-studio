@@ -376,7 +376,7 @@ class DifferentiableRig:
                 low = k.lower()
                 is_l = (".l" in low) or ("_l" in low)
                 is_r = (".r" in low) or ("_r" in low)
-                if self.archetype == "biped":
+                if (self.archetype or "").lower() in ("biped", "winged"):
                     q_label = "L" if is_l else ("R" if is_r else "C")
                 else:
                     is_f = any(tok in low for tok in ("hand", "front", "arm", "paw_f"))
@@ -555,8 +555,11 @@ class DifferentiableRig:
         self._pad_fg_bw: torch.Tensor | None = None
         self._n_pad_lbs_verts: int = 0
         self._n_pad_rigid_verts: int = 0
+        self.n_contacts = len(self.contact_pads_lbs)
 
         if self.n_contacts == 0:
+            self._pad_fast_state, self._pad_snapshot_refs = self._capture_contact_pads_fast_state()
+            self._pad_content_digest = self._compute_contact_pads_digest()
             return
 
         lbs_v_list: list[torch.Tensor] = []
@@ -575,7 +578,7 @@ class DifferentiableRig:
 
         for pad in self.contact_pads_lbs:
             if pad["mode"] == "lbs":
-                v = pad["verts_w"]
+                v = pad["verts_w"].reshape(-1, 3)
                 bi = pad["bidx"]
                 bw = pad["bw"]
                 m = int(v.shape[0])
@@ -594,7 +597,7 @@ class DifferentiableRig:
                 lbs_off += m
                 self._pad_counts_list.append(m)
             else:
-                v = pad["pad_local"]
+                v = pad["pad_local"].reshape(-1, 3)
                 m = int(v.shape[0])
                 if m > 0:
                     bi_r = torch.full((m,), int(pad["bone_idx"]), dtype=torch.long, device=self.device)  # type: ignore[arg-type]
@@ -664,8 +667,81 @@ class DifferentiableRig:
             self._pad_inv_counts = (1.0 / counts_t).unsqueeze(0).contiguous()
             self._pad_gather_idx = gather_idx.reshape(-1).contiguous()
 
+        self._pad_fast_state, self._pad_snapshot_refs = self._capture_contact_pads_fast_state()
+        self._pad_content_digest = self._compute_contact_pads_digest()
+
+    def _capture_contact_pads_fast_state(self) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
+        """Capture lightweight identity + PyTorch tensor._version snapshot of contact pads and floor guard."""
+        pad_items: list[tuple[Any, ...]] = []
+        refs: list[Any] = []
+        for pad in self.contact_pads_lbs:
+            mode = pad.get("mode")
+            if mode == "lbs":
+                v = pad["verts_w"]
+                bi = pad["bidx"]
+                bw = pad["bw"]
+                refs.extend((v, bi, bw))
+                pad_items.append((
+                    "lbs",
+                    id(v), getattr(v, "_version", None), tuple(v.shape) if isinstance(v, torch.Tensor) else None,
+                    id(bi), getattr(bi, "_version", None), tuple(bi.shape) if isinstance(bi, torch.Tensor) else None,
+                    id(bw), getattr(bw, "_version", None), tuple(bw.shape) if isinstance(bw, torch.Tensor) else None,
+                ))
+            else:
+                pl = pad["pad_local"]
+                refs.append(pl)
+                pad_items.append((
+                    "rigid",
+                    int(pad["bone_idx"]),  # type: ignore[arg-type]
+                    id(pl), getattr(pl, "_version", None), tuple(pl.shape) if isinstance(pl, torch.Tensor) else None,
+                ))
+        if self.has_lbs_floor_guard:
+            refs.extend((self.fg_verts, self.fg_bidx, self.fg_bw))
+            fg_state: tuple[Any, ...] = (
+                True,
+                id(self.fg_verts), getattr(self.fg_verts, "_version", None), tuple(self.fg_verts.shape),
+                id(self.fg_bidx), getattr(self.fg_bidx, "_version", None), tuple(self.fg_bidx.shape),
+                id(self.fg_bw), getattr(self.fg_bw, "_version", None), tuple(self.fg_bw.shape),
+            )
+        else:
+            fg_state = (False,)
+        return (len(self.contact_pads_lbs), tuple(pad_items), fg_state), tuple(refs)
+
+    def _compute_contact_pads_digest(self) -> str:
+        """Compute exact content SHA-256 over live contact_pads_lbs and floor_guard tensors."""
+        h = hashlib.sha256()
+        h.update(f"fg={int(bool(self.has_lbs_floor_guard))}".encode("utf-8"))
+        if self.has_lbs_floor_guard:
+            _hash_array_into(h, "fg_verts", self.fg_verts)
+            _hash_array_into(h, "fg_bidx", self.fg_bidx)
+            _hash_array_into(h, "fg_bw", self.fg_bw)
+        for ci, pad in enumerate(self.contact_pads_lbs):
+            h.update(f"pad_{ci}_{pad['mode']}".encode("utf-8"))
+            if pad["mode"] == "lbs":
+                _hash_array_into(h, "v", pad["verts_w"])
+                _hash_array_into(h, "bi", pad["bidx"])
+                _hash_array_into(h, "bw", pad["bw"])
+            else:
+                h.update(str(int(pad["bone_idx"])).encode("utf-8"))  # type: ignore[arg-type]
+                _hash_array_into(h, "pl", pad["pad_local"])
+        return h.hexdigest()
+
+    def sync_contact_pads(self, *, verify_content: bool = False) -> bool:
+        """Rebuild packed pad & floor-guard buffers if contact_pads_lbs or floor_guard changed since snapshot."""
+        fast_state, _ = self._capture_contact_pads_fast_state()
+        if fast_state != getattr(self, "_pad_fast_state", None):
+            self._build_packed_contact_pads()
+            return True
+        if verify_content:
+            digest = self._compute_contact_pads_digest()
+            if digest != getattr(self, "_pad_content_digest", None):
+                self._build_packed_contact_pads()
+                return True
+        return False
+
     def rig_fingerprint(self) -> str:
         """Live SHA-256 fingerprint binding current rig topology, geometry, limits, floor guard, and contact pads."""
+        self.sync_contact_pads(verify_content=True)
         h = hashlib.sha256()
         meta = {
             "bone_names": list(self.bone_names),
@@ -847,6 +923,7 @@ class DifferentiableRig:
         include_fg: bool = True,
         skinning: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        self.sync_contact_pads(verify_content=False)
         need_skinning = (self._pad_lbs_verts is not None) or (include_fg and self.has_lbs_floor_guard)
         if need_skinning:
             S_R, S_t = self.compute_skinning_matrices(world_R, world_t) if skinning is None else skinning
@@ -903,6 +980,7 @@ class DifferentiableRig:
         return packed, fg_pts
 
     def contact_pad_world_points(self, world_R: torch.Tensor, world_t: torch.Tensor) -> list[torch.Tensor]:
+        self.sync_contact_pads(verify_content=False)
         if self.n_contacts == 0:
             return []
         flat_pads, _ = self._eval_flat_pads_and_fg(world_R, world_t, include_fg=False)
@@ -949,6 +1027,45 @@ def evaluate_loop_continuity_residuals(
             "interior_rot_step_max_deg": interior_rot_step_max_deg,
             "wrap_rot_limit_deg": wrap_rot_limit_deg,
         }
+
+
+def required_contact_quadrants(archetype: str | None) -> tuple[str, ...]:
+    """Required ground-contact quadrants aligned strictly with vnext_glb_delivery.py G10 contract."""
+    arch = (archetype or "").lower()
+    if arch in ("biped", "winged"):
+        return ("L", "R")
+    if arch in ("quadruped", "manylegs"):
+        return ("FL", "FR", "HL", "HR")
+    return ()
+
+
+def evaluate_contact_coverage(
+    archetype: str | None,
+    per_pad_stance_frames: dict[str, int],
+) -> dict[str, Any]:
+    """Compute exact G10-aligned contact pad coverage from real per-quadrant stance frame counts."""
+    req = list(required_contact_quadrants(archetype))
+    present_set = {str(k) for k, v in per_pad_stance_frames.items() if int(v) > 0}
+    stance_samples = sum(int(v) for v in per_pad_stance_frames.values() if int(v) > 0)
+    if not req:
+        return {
+            "archetype": archetype,
+            "required": [],
+            "present": sorted(present_set),
+            "missing": ["unknown_archetype"],
+            "stance_sample_count": int(stance_samples),
+            "complete": False,
+        }
+    missing = [q for q in req if q not in present_set]
+    complete = (len(missing) == 0) and (stance_samples > 0)
+    return {
+        "archetype": archetype,
+        "required": req,
+        "present": sorted(present_set),
+        "missing": missing,
+        "stance_sample_count": int(stance_samples),
+        "complete": bool(complete),
+    }
 
 
 def evaluate_physics_evidence(
@@ -1043,7 +1160,7 @@ def compute_batched_pad_losses(
         "pad_min_z": None,
         "mean_stance_hover_mm": None,
         "p95_foot_slip_mms": None,
-        "contact_coverage_complete": False if rig.n_contacts > 0 else None,
+        "contact_coverage_complete": False,
         "stance_sample_count": 0,
         "pair_contact_count": 0,
     }
@@ -1166,29 +1283,10 @@ def compute_batched_pad_losses(
                     all_slips = torch.cat(slip_chunks)
                     evidence["p95_foot_slip_mms"] = float(torch.quantile(all_slips, 0.95).item())
 
-                req_quads = (
-                    ["L", "R"]
-                    if rig.archetype == "biped"
-                    else (["FL", "FR", "HL", "HR"] if rig.archetype in ("quadruped", "manylegs") else [])
-                )
-                present_quads = sorted(k for k, v in per_pad_stance_frames.items() if v > 0)
-                if req_quads == ["L", "R"]:
-                    pres_set = set()
-                    for q in present_quads:
-                        if q in ("L", "FL", "HL"):
-                            pres_set.add("L")
-                        elif q in ("R", "FR", "HR"):
-                            pres_set.add("R")
-                    present_quads = sorted(pres_set)
-                missing_quads = [q for q in req_quads if q not in present_quads]
-                cov_complete = (
-                    (len(missing_quads) == 0 and stance_sample_count > 0)
-                    if req_quads
-                    else (stance_sample_count > 0)
-                )
-                evidence["stance_sample_count"] = stance_sample_count
+                cov = evaluate_contact_coverage(rig.archetype, per_pad_stance_frames)
+                evidence["stance_sample_count"] = int(cov["stance_sample_count"])
                 evidence["pair_contact_count"] = pair_contact_count
-                evidence["contact_coverage_complete"] = bool(cov_complete)
+                evidence["contact_coverage_complete"] = bool(cov["complete"])
     elif compute_evidence:
         with torch.no_grad():
             if bool(valid_row.any().item()):
@@ -1277,14 +1375,21 @@ def compute_motion_metrics(
 ) -> dict[str, Any]:
     """Compute strict production physics & continuity metrics."""
     with torch.no_grad():
+        rig.sync_contact_pads(verify_content=True)
         wR, wt, wtail = rig.fk(root_pos, joint_omega)
         pads = rig.contact_pad_world_points(wR, wt)
         fg = rig.global_floor_guard_points(wR, wt)
 
-        all_z = [wt[:, 1:, 2], wtail[:, 1:, 2]] + [p[..., 2] for p in pads]
-        if fg is not None:
+        all_z: list[torch.Tensor] = []
+        if wt.shape[1] > 1:
+            all_z.extend([wt[:, 1:, 2], wtail[:, 1:, 2]])
+        elif wt.shape[1] == 1:
+            all_z.extend([wt[:, 0, 2], wtail[:, 0, 2]])
+        all_z.extend([p[..., 2] for p in pads if p.numel() > 0])
+        if fg is not None and fg.numel() > 0:
             all_z.append(fg[..., 2])
-        min_z = min(float(z.min().item()) for z in all_z)
+        all_z = [z for z in all_z if z.numel() > 0]
+        min_z = min((float(z.min().item()) for z in all_z), default=float(rig.z_floor))
         max_pen_mm = max(0.0, (rig.z_floor - min_z) * 1000.0)
 
         dt = 1.0 / max(fps, 1e-3)
@@ -1294,7 +1399,11 @@ def compute_motion_metrics(
         per_pad_stance_frames: dict[str, int] = {}
         stance_sample_count = 0
         if contact_weights is not None and len(pads) > 0:
-            for ci, p in enumerate(pads):
+            c_act = min(len(pads), int(contact_weights.shape[1])) if contact_weights.ndim >= 2 else 0
+            for ci in range(c_act):
+                p = pads[ci]
+                if p.numel() == 0 or p.shape[1] == 0:
+                    continue
                 cw = contact_weights[:, ci]
                 quad = rig.contact_quadrants[ci] if ci < len(rig.contact_quadrants) else rig.contact_names[ci]
                 pad_z = p[..., 2]
@@ -1341,18 +1450,8 @@ def compute_motion_metrics(
 
         hover_out: float | None = round(float(np.mean(contact_hover_mm)), 2) if contact_hover_mm else None
 
-        req_quads = ["L", "R"] if rig.archetype == "biped" else (["FL", "FR", "HL", "HR"] if rig.archetype in ("quadruped", "manylegs") else [])
-        present_quads = sorted(k for k, v in per_pad_stance_frames.items() if v > 0)
-        if req_quads == ["L", "R"]:
-            pres_set = set()
-            for q in present_quads:
-                if q in ("L", "FL", "HL"):
-                    pres_set.add("L")
-                elif q in ("R", "FR", "HR"):
-                    pres_set.add("R")
-            present_quads = sorted(pres_set)
-        missing_quads = [q for q in req_quads if q not in present_quads]
-        cov_complete = (len(missing_quads) == 0 and stance_sample_count > 0) if req_quads else (stance_sample_count > 0)
+        cov = evaluate_contact_coverage(rig.archetype, per_pad_stance_frames)
+        stance_sample_count = int(cov["stance_sample_count"])
 
         if len(rig.col_pairs) > 0:
             p_idx, q_idx = rig.col_pairs[:, 0], rig.col_pairs[:, 1]
@@ -1367,7 +1466,11 @@ def compute_motion_metrics(
         sw, tw, _ = swing_twist_angles_y(joint_omega[:, 1:])
         sw_viol = F.relu(sw - rig.swing_max[1:].unsqueeze(0))
         tw_viol = F.relu(tw - rig.twist_lim[1:, 1].unsqueeze(0)) + F.relu(rig.twist_lim[1:, 0].unsqueeze(0) - tw)
-        max_anat_viol_deg = float(max(sw_viol.max().item(), tw_viol.max().item()) * 180.0 / math.pi)
+        max_anat_viol_deg = (
+            float(max(sw_viol.max().item(), tw_viol.max().item()) * 180.0 / math.pi)
+            if sw_viol.numel() > 0
+            else 0.0
+        )
 
         r_next = torch.roll(root_pos, shifts=-1, dims=0)
         if root_motion_stride is not None:
@@ -1405,14 +1508,7 @@ def compute_motion_metrics(
             "stance_sample_count": int(stance_sample_count),
             "per_pad_stance_frames": per_pad_stance_frames,
             "contact_pad_quadrants": list(rig.contact_quadrants),
-            "contact_pad_coverage": {
-                "archetype": rig.archetype,
-                "required": req_quads,
-                "present": present_quads,
-                "missing": missing_quads,
-                "stance_sample_count": int(stance_sample_count),
-                "complete": bool(cov_complete),
-            },
+            "contact_pad_coverage": cov,
             "max_self_collision_mm": round(max_col_mm, 3),
             "max_self_collision_mm_raw": max_col_mm,
             "self_collision_frames": col_frames,
@@ -1446,6 +1542,7 @@ def solve_spatiotemporal_trajectory(
 ) -> tuple[torch.Tensor, torch.Tensor, float, float]:
     """Single Unified Differentiable Spatio-Temporal Trajectory Optimizer."""
     t0 = time.perf_counter()
+    rig.sync_contact_pads(verify_content=True)
     w: dict[str, float] = {
         "obs_pos": 10.0,
         "obs_rot": 2.0,
@@ -1653,7 +1750,7 @@ def solve_spatiotemporal_trajectory(
         def decode_traj() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
             return root_pos_var, joint_omega_var, zero_scalar, zero_scalar  # type: ignore[return-value]
 
-    require_contact_evidence = bool(rig.n_contacts > 0)
+    require_contact_evidence = True
     last_evidence: dict[str, Any] = {"passed": False}
 
     def compute_loss(*, collect_evidence: bool = False) -> torch.Tensor:

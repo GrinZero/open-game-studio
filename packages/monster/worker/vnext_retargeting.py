@@ -680,6 +680,7 @@ def retarget_normalized_clip_to_rig(
 
     contacts_list: list[torch.Tensor] = []
     target_ee_world: list[torch.Tensor] = []
+    rig.sync_contact_pads(verify_content=True)
     with torch.no_grad():
         wR0, wt0, _ = rig.fk(
             torch.zeros((1, 3), device=device),
@@ -863,7 +864,7 @@ def retarget_normalized_clip_to_rig(
         def decode() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
             return c_root, c_joint, zero_scalar, zero_scalar  # type: ignore[return-value]
 
-    require_contact_evidence = bool(rig.n_contacts > 0)
+    require_contact_evidence = True
     last_evidence: dict[str, Any] = {"passed": False}
 
     def compute_loss(*, collect_evidence: bool = False) -> torch.Tensor:

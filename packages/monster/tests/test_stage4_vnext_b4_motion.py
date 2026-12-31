@@ -1332,6 +1332,320 @@ class Stage4B4AdaptiveBudgetAndCacheTests(unittest.TestCase):
         self.assertEqual(m_ret["solver_budget"]["adam_steps_executed"], 60)
         self.assertFalse(m_ret["solver_budget"]["adam_early_stopped"])
 
+    def test_r2_p1_6_inplace_pad_and_floor_guard_mutation_syncs_and_matches_fresh_rig(self):
+        import numpy as np
+        import torch
+        import vnext_motion_solver as vms
+
+        d = _build_pure_chain_rig_dict(6)
+        d["col_pairs"] = np.array([[1, 5]], dtype=np.int64)
+        d["col_min_dists"] = np.array([0.01], dtype=np.float32)
+        pads = {
+            q: {"bone_idx": 0, "pad_local": [[0.0, 0.0, -float(d["rest_local"][0, 2, 3])]], "quadrant": q}
+            for q in ("FL", "FR", "HL", "HR")
+        }
+        x = torch.zeros((24, 3), dtype=torch.float32)
+        y = torch.zeros((24, 6, 3), dtype=torch.float32)
+        c = torch.ones((24, 4), dtype=torch.float32)
+        cache = vms.TrajectoryWarmStartCache(16)
+
+        rig = vms.DifferentiableRig(d, pads, device="cpu")
+        d_orig: dict[str, Any] = {}
+        _, _, _, loss_orig = vms.solve_spatiotemporal_trajectory(
+            rig, x, y, c, is_loop=False, n_adam_steps=80, n_lbfgs_steps=0,
+            adaptive_budget=True, warm_start_cache=cache, diagnostics_out=d_orig,
+        )
+        self.assertTrue(d_orig["physics_evidence"]["passed"])
+        self.assertTrue(d_orig["cache_stored"])
+        self.assertLess(d_orig["adam_steps_executed"], 80)
+        self.assertAlmostEqual(loss_orig, 0.0, places=5)
+
+        # Mutate rigid pad_local in-place by -0.04m: solver, metrics, and cache MUST match a freshly built rig.
+        rig.contact_pads_lbs[0]["pad_local"][0, 2] -= 0.04
+        d_mut: dict[str, Any] = {}
+        rp_mut, jo_mut, _, loss_mut = vms.solve_spatiotemporal_trajectory(
+            rig, x, y, c, is_loop=False, n_adam_steps=80, n_lbfgs_steps=0,
+            adaptive_budget=True, warm_start_cache=cache, diagnostics_out=d_mut,
+        )
+        wR_m, wt_m, _ = rig.fk(rp_mut, jo_mut)
+        actual_pen_mm = max(0.0, -float((wR_m[:, 0] @ rig.contact_pads_lbs[0]["pad_local"][0] + wt_m[:, 0])[:, 2].min().item()) * 1000.0)
+        self.assertNotEqual(d_mut["cache_key"][0], d_orig["cache_key"][0])
+        self.assertFalse(d_mut["cache_hit"])
+        self.assertFalse(d_mut["physics_evidence"]["passed"])
+        self.assertFalse(d_mut["cache_stored"])
+        self.assertEqual(d_mut["adam_steps_executed"], 80)
+        self.assertAlmostEqual(d_mut["physics_evidence"]["max_floor_pen_mm"], actual_pen_mm, delta=0.05)
+        self.assertGreater(actual_pen_mm, 5.0)
+
+        pads_fresh = copy.deepcopy(pads)
+        pads_fresh["FL"]["pad_local"][0][2] -= 0.04
+        rig_fresh = vms.DifferentiableRig(d, pads_fresh, device="cpu")
+        self.assertEqual(rig_fresh.rig_fingerprint(), rig.rig_fingerprint())
+        d_fresh: dict[str, Any] = {}
+        rp_fresh, jo_fresh, _, loss_fresh = vms.solve_spatiotemporal_trajectory(
+            rig_fresh, x, y, c, is_loop=False, n_adam_steps=80, n_lbfgs_steps=0,
+            adaptive_budget=True, warm_start_cache=cache, diagnostics_out=d_fresh,
+        )
+        self.assertFalse(d_fresh["cache_hit"])
+        self.assertEqual(d_mut["cache_stored"], d_fresh["cache_stored"])
+        self.assertEqual(d_mut["adam_steps_executed"], d_fresh["adam_steps_executed"])
+        self.assertEqual(d_mut["physics_evidence"]["passed"], d_fresh["physics_evidence"]["passed"])
+        self.assertAlmostEqual(d_mut["physics_evidence"]["max_floor_pen_mm"], d_fresh["physics_evidence"]["max_floor_pen_mm"], places=3)
+        self.assertAlmostEqual(loss_mut, loss_fresh, places=5)
+        self.assertLess((rp_mut - rp_fresh).abs().max().item(), 1e-5)
+        self.assertLess((jo_mut - jo_fresh).abs().max().item(), 1e-5)
+
+        # Also verify LBS pad & floor_guard combined buffer refreshes on in-place mutation.
+        rd_lbs, pads_lbs = _build_custom_rig_dict(n_bones=24, max_depth=8)
+        rig_lbs = vms.DifferentiableRig(rd_lbs, pads_lbs, device="cpu")
+        self.assertTrue(rig_lbs._pad_combined_fg_lbs)
+        z0 = torch.zeros((2, 3), dtype=torch.float32)
+        o0 = torch.zeros((2, rig_lbs.n_bones, 3), dtype=torch.float32)
+        wR0, wt0, _ = rig_lbs.fk(z0, o0)
+        p_before, fg_before = rig_lbs.eval_contact_pads_and_floor_guard(wR0, wt0)
+        self.assertIsNotNone(p_before)
+        self.assertIsNotNone(fg_before)
+        rig_lbs.contact_pads_lbs[0]["verts_w"][0, 2] -= 0.05
+        rig_lbs.fg_verts[0, 2] -= 0.07
+        p_after, fg_after = rig_lbs.eval_contact_pads_and_floor_guard(wR0, wt0)
+        self.assertAlmostEqual(float((p_before[0, 0, 0, 2] - p_after[0, 0, 0, 2]).item()), 0.05, places=4)
+        self.assertAlmostEqual(float((fg_before[0, 0, 2] - fg_after[0, 0, 2]).item()), 0.07, places=4)
+
+    def test_r2_p1_3_g10_coverage_blocks_missing_winged_and_padless_quadruped(self):
+        import numpy as np
+        import torch
+        import vnext_glb_delivery as vgd
+        import vnext_motion_solver as vms
+        import vnext_retargeting as vret
+
+        d = _build_pure_chain_rig_dict(6)
+        d["col_pairs"] = np.array([[1, 5]], dtype=np.int64)
+        d["col_min_dists"] = np.array([0.01], dtype=np.float32)
+        base_pad = {"bone_idx": 0, "pad_local": [[0.0, 0.0, -float(d["rest_local"][0, 2, 3])]]}
+        x = torch.zeros((24, 3), dtype=torch.float32)
+        y = torch.zeros((24, 6, 3), dtype=torch.float32)
+        c_full = torch.ones((24, 4), dtype=torch.float32)
+
+        cases = [
+            ("quadruped_empty", "quadruped", [], False, False),
+            ("quadruped_full", "quadruped", ["FL", "FR", "HL", "HR"], False, True),
+            ("winged_missing_R", "winged", ["L", "R"], True, False),
+            ("biped_full", "biped", ["L", "R"], False, True),
+            ("winged_full", "winged", ["L", "R"], False, True),
+            ("unknown_arch", "mystery_blob", ["L", "R"], False, False),
+        ]
+        for tag, arch, qs, drop_r, expect_pass in cases:
+            with self.subTest(case=tag):
+                d_case = dict(d)
+                d_case["archetype"] = np.array([arch])
+                pads_case = {q: dict(base_pad, quadrant=q) for q in qs}
+                rig = vms.DifferentiableRig(d_case, pads_case, device="cpu")
+                cw = c_full[:, :len(qs)].clone() if qs else None
+                if drop_r and cw is not None:
+                    cw[:, 1] = 0.0
+                cache = vms.TrajectoryWarmStartCache(4)
+                diag: dict[str, Any] = {}
+                rp, jo, _, _ = vms.solve_spatiotemporal_trajectory(
+                    rig, x, y, cw, is_loop=False, n_adam_steps=80, n_lbfgs_steps=0,
+                    adaptive_budget=True, warm_start_cache=cache, diagnostics_out=diag,
+                )
+                metrics = vms.compute_motion_metrics(rig, rp, jo, cw, is_loop=False)
+                deliv_cov = vgd.evaluate_contact_pad_coverage(metrics, archetype=arch)
+                self.assertEqual(bool(deliv_cov["complete"]), expect_pass)
+                self.assertEqual(bool(diag["physics_evidence"]["passed"]), expect_pass)
+                self.assertEqual(bool(diag["cache_stored"]), expect_pass)
+                if expect_pass:
+                    self.assertTrue(diag["adam_early_stopped"])
+                    self.assertLess(diag["adam_steps_executed"], 80)
+                else:
+                    self.assertFalse(diag["adam_early_stopped"])
+                    self.assertEqual(diag["adam_steps_executed"], 80)
+                    self.assertEqual(len(cache), 0)
+
+        # Padless quadruped in retargeting MUST also refuse early stop & cache storage.
+        d_quad = dict(d)
+        d_quad["archetype"] = np.array(["quadruped"])
+        rig_nopad = vms.DifferentiableRig(d_quad, {}, device="cpu")
+        clip_stat = {
+            "source_rig": "stationary_nopad",
+            "fps": 24.0,
+            "is_loop": False,
+            "stride_norm": 0.0,
+            "root_norm": [[0.0, 0.0, 0.0]] * 24,
+            "ee_offsets_norm": {},
+            "contacts": {},
+            "chain_rotations": {},
+        }
+        cache_ret = vms.TrajectoryWarmStartCache(4)
+        _, _, _, _, m_ret = vret.retarget_normalized_clip_to_rig(
+            rig_nopad, clip_stat, n_adam_steps=80, n_lbfgs_steps=0,
+            adaptive_budget=True, warm_start_cache=cache_ret,
+        )
+        sb = m_ret["solver_budget"]
+        self.assertEqual(sb["adam_steps_executed"], 80)
+        self.assertFalse(sb["adam_early_stopped"])
+        self.assertFalse(sb["physics_evidence"]["passed"])
+        self.assertFalse(sb["cache_stored"])
+        self.assertEqual(len(cache_ret), 0)
+
+    def test_r2_p2_1_mixed_empty_pad_metrics_and_retargeting_no_crash(self):
+        import numpy as np
+        import torch
+        import vnext_motion_solver as vms
+        import vnext_retargeting as vret
+
+        d = _build_pure_chain_rig_dict(6)
+        d["col_pairs"] = np.array([[1, 5]], dtype=np.int64)
+        d["col_min_dists"] = np.array([0.01], dtype=np.float32)
+        pads = {
+            q: {"bone_idx": 0, "pad_local": [[0.0, 0.0, -float(d["rest_local"][0, 2, 3])]], "quadrant": q}
+            for q in ("FL", "FR", "HL", "HR")
+        }
+        pads["FL"]["pad_local"] = []
+        rig = vms.DifferentiableRig(d, pads, device="cpu")
+        x = torch.zeros((24, 3), dtype=torch.float32)
+        y = torch.zeros((24, 6, 3), dtype=torch.float32)
+        c = torch.ones((24, 4), dtype=torch.float32)
+
+        diag: dict[str, Any] = {}
+        rp, jo, _, loss = vms.solve_spatiotemporal_trajectory(
+            rig, x, y, c, is_loop=False, n_adam_steps=2, n_lbfgs_steps=0,
+            adaptive_budget=True, diagnostics_out=diag,
+        )
+        self.assertTrue(math.isfinite(loss))
+        self.assertFalse(diag["physics_evidence"]["passed"])
+        self.assertFalse(diag["physics_evidence"]["checks"]["contact_coverage"])
+
+        # compute_motion_metrics MUST NOT crash on empty pad, must skip FL without shifting FR/HL/HR columns.
+        metrics = vms.compute_motion_metrics(rig, rp, jo, c, is_loop=False)
+        self.assertEqual(metrics["per_pad_stance_frames"], {"FR": 24, "HL": 24, "HR": 24})
+        self.assertEqual(metrics["stance_sample_count"], 72)
+        self.assertFalse(metrics["contact_pad_coverage"]["complete"])
+        self.assertEqual(metrics["contact_pad_coverage"]["missing"], ["FL"])
+
+        # Retargeting with the same mixed-empty-pad rig MUST return cleanly without RuntimeError.
+        clip = vret.create_generic_canine_gallop_clip(T=24)
+        rp_r, jo_r, _, contacts_r, m_r = vret.retarget_normalized_clip_to_rig(
+            rig, clip, n_adam_steps=2, n_lbfgs_steps=0
+        )
+        self.assertEqual(tuple(rp_r.shape), (24, 3))
+        self.assertEqual(tuple(jo_r.shape), (24, 6, 3))
+        self.assertEqual(tuple(contacts_r.shape), (24, 4))
+        self.assertFalse(m_r["contact_pad_coverage"]["complete"])
+        self.assertIn("FL", m_r["contact_pad_coverage"]["missing"])
+
+    @unittest.skipUnless(_has_cv2_and_torch(), "cv2/torch not installed")
+    def test_r2_p1_2_and_p2_track_b_full_frame_gate_multiview_all_and_stage_accounting(self):
+        import numpy as np
+        import torch
+        import vnext_motion_solver as vms
+        import vnext_zero_train_video as vz
+
+        def _make_16f_video(shift: int = 10):
+            V = np.array([[-0.2, 0.15, 0.55], [0.2, 0.15, 0.55], [0.2, 0.45, 0.95], [-0.2, 0.45, 0.95]], dtype=np.float32)
+            F = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int32)
+            proxy = {
+                "u_verts": V,
+                "u_tris": F,
+                "u_bidx": np.array([[2, 0, 0, 0]] * 4, dtype=np.int64),
+                "u_bw": np.array([[1.0, 0.0, 0.0, 0.0]] * 4, dtype=np.float32),
+            }
+            K = np.array([[85.0, 0.0, 32.0], [0.0, 85.0, 32.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+            R = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]], dtype=np.float64)
+            t = np.array([0.0, 0.75, 2.2], dtype=np.float64)
+            mask = vz.rasterize_visibility_zbuf(V, F, K, R, t, 64, 64)[0]
+            frames = []
+            for i in range(16):
+                im = np.full((64, 64, 3), 220, dtype=np.uint8)
+                im[np.roll(mask, round(shift * math.sin(i)), axis=1) > 0] = (60, 90, 140)
+                frames.append(im)
+            spec = {"camera": {"K": K.tolist(), "R_cw": R.tolist(), "t_cw": t.tolist(), "fps": 24.0}, "frames": frames}
+            return proxy, [spec]
+
+        rd, pads = _build_custom_rig_dict(n_bones=24, max_depth=8)
+        rig = vms.DifferentiableRig(rd, pads, device="cpu")
+
+        # 1. Intermittent dropout on even frames [2,4,6,8]: odd frames IoU >= 0.65, full 1..15 frames IoU < 0.65.
+        # Final gate MUST evaluate all 15 frames, block early stop, trigger fallback, and report truthful stage counts!
+        proxy, specs = _make_16f_video(shift=10)
+        for fi in (2, 4, 6, 8):
+            specs[0]["frames"][fi].fill(220)
+
+        counts: dict[float, int] = {}
+        orig_step = torch.optim.Adam.step
+
+        def _count_step(opt_self, *args, **kwargs):
+            lr_key = round(float(opt_self.defaults["lr"]), 4)
+            counts[lr_key] = counts.get(lr_key, 0) + 1
+            return orig_step(opt_self, *args, **kwargs)
+
+        torch.optim.Adam.step = _count_step  # type: ignore[method-assign]
+        try:
+            _, _, rep = vz.solve_zero_train_video_to_motion(
+                rig, proxy, specs,
+                stage1_adam_steps=120, stage2_adam_steps=80, lbfgs_steps=25,
+                adaptive_budget=True,
+            )
+        finally:
+            torch.optim.Adam.step = orig_step  # type: ignore[method-assign]
+
+        sb = rep["solver_budget"]
+        ev = sb["physics_evidence"]
+        self.assertEqual(ev["iou_frames_evaluated"], 15)
+        self.assertLess(rep["mean_silhouette_iou_view0"], 0.65)
+        self.assertAlmostEqual(ev["min_view_silhouette_iou"], rep["mean_silhouette_iou_view0"], places=4)
+        self.assertFalse(ev["checks"]["silhouette_iou"])
+        self.assertFalse(ev["passed"])
+        self.assertFalse(sb["stage1_early_stopped"])
+        self.assertFalse(sb["stage2_early_stopped"])
+        self.assertFalse(sb["lbfgs_early_stopped"])
+        self.assertTrue(sb["fallback_to_full_budget"])
+        # Truthful per-stage & fallback step accounting (must match actual optimizer invocations per lr!)
+        self.assertEqual(sb["stage1_steps_executed"], counts.get(0.03, 0))
+        self.assertEqual(sb["stage2_steps_executed"], counts.get(0.015, 0))
+        self.assertEqual(sb["fallback_extra_adam_steps"], counts.get(0.012, 0))
+        self.assertGreater(sb["fallback_extra_adam_steps"], 0)
+        self.assertLess(sb["stage1_steps_executed"], 120)
+        self.assertEqual(sb["total_adam_steps_budget"], 200)
+        self.assertEqual(sb["total_adam_steps_executed"], 200)
+        self.assertEqual(
+            sb["stage1_steps_executed"] + sb["stage2_steps_executed"] + sb["fallback_extra_adam_steps"],
+            sb["total_adam_steps_executed"],
+        )
+
+        # 2. Multi-view ALL-flow semantics: view 0 has valid flow, view 1 has zero valid flow -> MUST fail visual_coverage!
+        proxy2, specs2 = _make_16f_video(shift=10)
+        spec_v1 = copy.deepcopy(specs2[0])
+        orig_prep = vz.prepare_view_bundle
+        view_idx = [0]
+
+        def _zero_v1_flow(*a, **kw):
+            vw = orig_prep(*a, **kw)
+            if view_idx[0] == 1:
+                vw["fvalid"].zero_()
+            view_idx[0] += 1
+            return vw
+
+        vz.prepare_view_bundle = _zero_v1_flow  # type: ignore[assignment]
+        try:
+            _, _, rep_mv = vz.solve_zero_train_video_to_motion(
+                rig, proxy2, [specs2[0], spec_v1],
+                stage1_adam_steps=45, stage2_adam_steps=40, lbfgs_steps=0,
+                adaptive_budget=True,
+            )
+        finally:
+            vz.prepare_view_bundle = orig_prep  # type: ignore[assignment]
+        sb_mv = rep_mv["solver_budget"]
+        ev_mv = sb_mv["physics_evidence"]
+        self.assertEqual(ev_mv["total_views"], 2)
+        self.assertEqual(ev_mv["valid_flow_views"], 1)
+        self.assertFalse(ev_mv["checks"]["visual_coverage"])
+        self.assertFalse(ev_mv["passed"])
+        self.assertTrue(sb_mv["fallback_to_full_budget"])
+        self.assertEqual(sb_mv["stage1_steps_executed"], 45)
+        self.assertEqual(sb_mv["stage2_steps_executed"], 40)
+        self.assertEqual(sb_mv["fallback_extra_adam_steps"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
