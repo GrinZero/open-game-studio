@@ -12,6 +12,7 @@ Eliminates the legacy 5,000-frame synthetic rendering + 15-epoch DINOv2 retraini
 from __future__ import annotations
 
 import json
+import math
 import time
 from pathlib import Path
 from typing import Any
@@ -22,9 +23,11 @@ import torch
 import torch.nn.functional as F
 
 from vnext_motion_solver import (
+    AdaptiveConvergenceController,
     DifferentiableRig,
     axis_angle_to_quat,
     batch_segment_distance,
+    evaluate_physics_evidence,
     export_hemisphere_continuous_motion_npz,
     load_npz_strict,
     swing_twist_angles_y,
@@ -32,6 +35,8 @@ from vnext_motion_solver import (
 
 DEFAULT_LBS_CHUNK_SIZE = 8
 DEFAULT_LBS_MEMORY_BUDGET_MB = 128.0
+DEFAULT_TRACK_B_MIN_SILHOUETTE_IOU = 0.65
+DEFAULT_TRACK_B_MAX_FLOW_EPE_PX = 6.0
 
 
 def _is_memory_runtime_error(exc: BaseException) -> bool:
@@ -670,6 +675,8 @@ def solve_zero_train_video_to_motion(
     lbs_chunk_size: int | None = DEFAULT_LBS_CHUNK_SIZE,
     lbs_memory_budget_mb: float | None = DEFAULT_LBS_MEMORY_BUDGET_MB,
     out_motion_npz: Path | str | None = None,
+    adaptive_budget: bool = False,
+    physics_gate_thresholds: dict[str, float] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
     """Unified single-view or multi-view Zero-Train Analysis-by-Synthesis 3D motion solver.
 
@@ -678,6 +685,7 @@ def solve_zero_train_video_to_motion(
       - `frames`: list of BGR np.ndarray OR path to video / frame directory (`video_path`).
     """
     t0 = time.perf_counter()
+    rig.sync_contact_pads(verify_content=True)
     device = rig.device
     proxy = (
         load_npz_strict(proxy_mesh_npz, required_keys=("u_verts", "u_tris", "u_bidx", "u_bw"))
@@ -725,47 +733,183 @@ def solve_zero_train_video_to_motion(
     omega_dyn = torch.zeros((max(T - 1, 1), rig.n_bones, 3), dtype=torch.float32, device=device, requires_grad=True)
     z_r0 = torch.zeros((1, 3), dtype=torch.float32, device=device)
     z_o0 = torch.zeros((1, rig.n_bones, 3), dtype=torch.float32, device=device)
-    col_p = rig.col_pairs[:, 0] if len(rig.col_pairs) > 0 else None
-    col_q = rig.col_pairs[:, 1] if len(rig.col_pairs) > 0 else None
-    hinge_mask = rig.is_hinge[1:]
 
-    def build_loss(stage_scale: float = 1.0) -> torch.Tensor:
+    # Hoist static rig & per-view sliced tensors outside build_loss().
+    zero_scalar = torch.zeros((), dtype=torch.float32, device=device)
+    has_col = len(rig.col_pairs) > 0
+    col_p = rig.col_pairs[:, 0] if has_col else None
+    col_q = rig.col_pairs[:, 1] if has_col else None
+    col_min_dists_u0 = rig.col_min_dists.unsqueeze(0) if has_col else None
+    hinge_mask = rig.is_hinge[1:]
+    has_hinge = bool(hinge_mask.any().item())
+    swing_max_child = rig.swing_max[1:].unsqueeze(0)
+    twist_hi = rig.twist_lim[1:, 1].unsqueeze(0)
+    twist_lo = rig.twist_lim[1:, 0].unsqueeze(0)
+
+    view_cache: list[dict[str, Any]] = []
+    for vw in views:
+        has_anc = len(vw["anchor_ids"]) > 0 and T > 1
+        c_sub = vw["confs"][1:T] if has_anc else None
+        fg_after_f0 = sum(int((m > 0).sum()) for m in vw["masks"][1:T])
+        view_cache.append({
+            "vw": vw,
+            "W": vw["W"],
+            "H": vw["H"],
+            "K": vw["K"],
+            "R": vw["R"],
+            "t": vw["t"],
+            "has_anc": has_anc,
+            "fg_after_f0": fg_after_f0,
+            "anc_verts": vw["anc_verts"],
+            "anc_bidx": vw["anc_bidx"],
+            "anc_bw": vw["anc_bw"],
+            "tracks_sub": vw["tracks"][1:T] if has_anc else None,
+            "c_sub": c_sub,
+            "c_sub_denom": torch.clamp(c_sub.sum(), min=1.0) if c_sub is not None else None,
+            "flows_sub": vw["flows"][: T - 1] if has_anc else None,
+            "fvalid_sub": vw["fvalid"][: T - 1] if has_anc else None,
+            "flow_vis_bal": (vw["flow_vis"][: T - 1] * vw["anc_bal"].unsqueeze(0)) if has_anc else None,
+            "dt_out_sub": vw["dt_out"][1:T] if T > 1 else None,
+            "contours_sub": vw["contours"][1:T:2] if T > 2 else None,
+        })
+
+    def _refresh_view_flow_vis_cache() -> None:
+        for vc in view_cache:
+            if vc["has_anc"]:
+                vw = vc["vw"]
+                vc["flow_vis_bal"] = vw["flow_vis"][: T - 1] * vw["anc_bal"].unsqueeze(0)
+
+    uvt: torch.Tensor | None = None
+    ubit: torch.Tensor | None = None
+    ubwt: torch.Tensor | None = None
+
+    def _ensure_proxy_tensors() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        nonlocal uvt, ubit, ubwt
+        if uvt is None:
+            uvt = torch.tensor(u_verts, dtype=torch.float32, device=device)
+        if ubit is None:
+            ubit = torch.tensor(u_bidx, dtype=torch.long, device=device)
+        if ubwt is None:
+            ubwt = torch.tensor(u_bw, dtype=torch.float32, device=device)
+        return uvt, ubit, ubwt
+
+    min_iou_thresh = float(
+        physics_gate_thresholds.get("min_silhouette_iou", DEFAULT_TRACK_B_MIN_SILHOUETTE_IOU)
+        if physics_gate_thresholds
+        else DEFAULT_TRACK_B_MIN_SILHOUETTE_IOU
+    )
+    max_flow_epe_thresh = float(
+        physics_gate_thresholds.get("max_flow_epe_px", DEFAULT_TRACK_B_MAX_FLOW_EPE_PX)
+        if physics_gate_thresholds
+        else DEFAULT_TRACK_B_MAX_FLOW_EPE_PX
+    )
+    iou_check_frames_sparse = list(range(1, T, max(1, T // 8))) if T > 1 else []
+    iou_check_frames_full = list(range(1, T)) if T > 1 else []
+    iou_report_frames = list(range(1, T, max(1, T // 16))) if T > 1 else []
+    all_views_have_fg = bool(view_cache) and all(vc["fg_after_f0"] > 0 for vc in view_cache)
+    final_view0_frame_ious: dict[int, float] | None = None
+
+    def _compute_multiview_silhouette_iou(
+        wR_cur: torch.Tensor,
+        wt_cur: torch.Tensor,
+        *,
+        full_check: bool = False,
+    ) -> tuple[float | None, list[float], list[dict[int, float]]]:
+        eval_frames = iou_check_frames_full if full_check else iou_check_frames_sparse
+        if not eval_frames:
+            return None, [], [{} for _ in views]
+        uvt_t, ubit_t, ubwt_t = _ensure_proxy_tensors()
+        per_view_frame_ious: list[dict[int, float]] = [{} for _ in views]
+        with torch.no_grad():
+            for chunk_frames, pu_batch_np in _iter_chunked_lbs_numpy(
+                rig,
+                wR_cur,
+                wt_cur,
+                eval_frames,
+                uvt_t,
+                ubit_t,
+                ubwt_t,
+                lbs_chunk_size=lbs_chunk_size,
+                lbs_memory_budget_mb=lbs_memory_budget_mb,
+            ):
+                for local_i, t in enumerate(chunk_frames):
+                    pu = pu_batch_np[local_i]
+                    for vi, vw in enumerate(views):
+                        pm, _, _, _, _ = rasterize_visibility_zbuf(
+                            pu, u_tris, vw["K_np"], vw["R_np"], vw["t_np"], vw["W"], vw["H"]
+                        )
+                        inter = float(np.logical_and(pm > 0, vw["masks"][t] > 0).sum())
+                        union = max(float(np.logical_or(pm > 0, vw["masks"][t] > 0).sum()), 1.0)
+                        per_view_frame_ious[vi][int(t)] = inter / union
+        view_means: list[float] = []
+        for fdict in per_view_frame_ious:
+            if not fdict:
+                view_means.append(0.0)
+                continue
+            mean_eval = float(np.mean([fdict[t] for t in eval_frames]))
+            if full_check and iou_report_frames:
+                mean_report = float(np.mean([fdict[t] for t in iou_report_frames]))
+                view_means.append(min(mean_eval, mean_report))
+            else:
+                view_means.append(mean_eval)
+        return (min(view_means) if view_means else None), view_means, per_view_frame_ious
+
+    last_evidence: dict[str, Any] = {"passed": False}
+
+    def build_loss(
+        stage_scale: float = 1.0,
+        *,
+        collect_evidence: bool = False,
+        check_visual_iou: bool = False,
+        full_visual_check: bool = False,
+    ) -> torch.Tensor:
+        nonlocal last_evidence, final_view0_frame_ious
         rp = torch.cat([z_r0, root_dyn[: T - 1]], dim=0)
         jo = torch.cat([z_o0, omega_dyn[: T - 1]], dim=0)
         wR, wt, wtail = rig.fk(rp, jo)
-        sil_w = rig.lbs_transform(wR, wt, sil_v, sil_bi, sil_bw)
+        # Share per-bone skinning matrices (S_R, S_t) across silhouette, per-view anchors, pads, and floor guard.
+        S_R, S_t = rig.compute_skinning_matrices(wR, wt)
+        sil_w = rig.lbs_transform_from_skinning(S_R, S_t, sil_v, sil_bi, sil_bw)
 
-        loss_vis = torch.tensor(0.0, device=device)
-        for vw in views:
-            W, H = vw["W"], vw["H"]
-            if len(vw["anchor_ids"]) > 0 and T > 1:
-                anc_w = rig.lbs_transform(wR, wt, vw["anc_verts"], vw["anc_bidx"], vw["anc_bw"])
-                anc_uv, _ = project_points_torch(anc_w, vw["K"], vw["R"], vw["t"])
+        loss_vis = zero_scalar
+        flow_epe_by_view: list[float] = []
+        valid_flow_by_view: list[float] = []
+        for vc in view_cache:
+            W, H = vc["W"], vc["H"]
+            if vc["has_anc"]:
+                anc_w = rig.lbs_transform_from_skinning(S_R, S_t, vc["anc_verts"], vc["anc_bidx"], vc["anc_bw"])
+                anc_uv, _ = project_points_torch(anc_w, vc["K"], vc["R"], vc["t"])
 
-                err2 = (anc_uv[1:T] - vw["tracks"][1:T]).pow(2).sum(dim=-1)
-                c_sub = vw["confs"][1:T]
-                l_trk = (c_sub * (36.0 * torch.log1p(err2 / 36.0))).sum() / torch.clamp(c_sub.sum(), min=1.0)
+                err2 = (anc_uv[1:T] - vc["tracks_sub"]).pow(2).sum(dim=-1)
+                l_trk = (vc["c_sub"] * (36.0 * torch.log1p(err2 / 36.0))).sum() / vc["c_sub_denom"]
 
                 uv_c, uv_n = anc_uv[: T - 1], anc_uv[1:T]
-                obs_f = sample_2d_field(vw["flows"][: T - 1], uv_c.detach(), W, H)
-                obs_v = (
-                    sample_2d_field(vw["fvalid"][: T - 1], uv_c.detach(), W, H).squeeze(-1)
-                    * vw["flow_vis"][: T - 1]
-                    * vw["anc_bal"].unsqueeze(0)
-                )
+                uv_c_det = uv_c.detach()
+                obs_f = sample_2d_field(vc["flows_sub"], uv_c_det, W, H)
+                obs_v = sample_2d_field(vc["fvalid_sub"], uv_c_det, W, H).squeeze(-1) * vc["flow_vis_bal"]
                 ferr2 = ((uv_n - uv_c) - obs_f).pow(2).sum(dim=-1)
-                l_flw = (obs_v * (12.0 * torch.log1p(ferr2 / 12.0))).sum() / torch.clamp(obs_v.sum(), min=1.0)
+                obs_v_sum = obs_v.sum()
+                l_flw = (obs_v * (12.0 * torch.log1p(ferr2 / 12.0))).sum() / torch.clamp(obs_v_sum, min=1.0)
+                if collect_evidence:
+                    with torch.no_grad():
+                        vs_val = float(obs_v_sum.item())
+                        valid_flow_by_view.append(vs_val)
+                        if vs_val > 1e-6:
+                            epe_px = float((torch.sqrt(ferr2 + 1e-12) * obs_v).sum().item() / vs_val)
+                            flow_epe_by_view.append(epe_px)
             else:
-                l_trk = torch.tensor(0.0, device=device)
-                l_flw = torch.tensor(0.0, device=device)
+                l_trk = zero_scalar
+                l_flw = zero_scalar
+                if collect_evidence:
+                    valid_flow_by_view.append(0.0)
 
-            sil_uv, _ = project_points_torch(sil_w, vw["K"], vw["R"], vw["t"])
-            l_sf = sample_2d_field(vw["dt_out"][1:T], sil_uv[1:T], W, H).squeeze(-1).pow(2).mean() if T > 1 else torch.tensor(0.0, device=device)
+            sil_uv, _ = project_points_torch(sil_w, vc["K"], vc["R"], vc["t"])
+            l_sf = sample_2d_field(vc["dt_out_sub"], sil_uv[1:T], W, H).squeeze(-1).pow(2).mean() if T > 1 else zero_scalar
             if T > 2:
-                dmat2 = torch.cdist(vw["contours"][1:T:2], sil_uv[1:T:2], p=2.0).pow(2)
+                dmat2 = torch.cdist(vc["contours_sub"], sil_uv[1:T:2], p=2.0).pow(2)
                 l_sb = (2500.0 * torch.log1p(dmat2.min(dim=-1).values / 2500.0)).mean()
             else:
-                l_sb = torch.tensor(0.0, device=device)
+                l_sb = zero_scalar
             loss_vis = loss_vis + (5.5 * l_trk + 8.0 * stage_scale * l_flw + 0.55 * l_sf + 0.45 * l_sb)
 
         if T >= 4:
@@ -785,45 +929,158 @@ def solve_zero_train_video_to_motion(
             qv = jo[1:] - jo[:-1]
             loss_smooth = 1.0 * (rv.pow(2).mean() + qv.pow(2).mean())
         else:
-            loss_smooth = torch.tensor(0.0, device=device)
+            loss_smooth = zero_scalar
 
         sw, tw, sw_xz = swing_twist_angles_y(jo[1:, 1:])
-        sw_ex = F.relu(sw - rig.swing_max[1:].unsqueeze(0))
-        tw_ex = F.relu(tw - rig.twist_lim[1:, 1].unsqueeze(0)) + F.relu(rig.twist_lim[1:, 0].unsqueeze(0) - tw)
+        sw_ex = F.relu(sw - swing_max_child)
+        tw_ex = F.relu(tw - twist_hi) + F.relu(twist_lo - tw)
         loss_anat = (
             600.0 * (sw_ex.pow(2).sum(dim=-1).mean() + tw_ex.pow(2).sum(dim=-1).mean())
             + 0.5 * tw.pow(2).mean()
             + 0.04 * jo[1:, 1:].pow(2).mean()
         )
-        if hinge_mask.any():
+        if has_hinge:
             loss_anat = loss_anat + 100.0 * sw_xz[:, hinge_mask, 1].pow(2).sum(dim=-1).mean()
 
-        fg = rig.global_floor_guard_points(wR, wt)
+        fg = (
+            rig.lbs_transform_from_skinning(S_R, S_t, rig.fg_verts, rig.fg_bidx, rig.fg_bw)
+            if rig.has_lbs_floor_guard
+            else None
+        )
         pen_floor = F.relu(rig.z_floor - wt[1:, 1:, 2]).pow(2).sum(dim=-1).mean()
         if fg is not None and fg.shape[1] > 0:
             pen_floor = pen_floor + F.relu(rig.z_floor - fg[1:, :, 2]).pow(2).sum(dim=-1).mean()
-        if col_p is not None and col_q is not None:
+        if has_col and col_p is not None and col_q is not None and col_min_dists_u0 is not None:
             dists = batch_segment_distance(wt[1:, col_p], wtail[1:, col_p], wt[1:, col_q], wtail[1:, col_q])
-            pen_col = F.relu(rig.col_min_dists.unsqueeze(0) - dists).pow(2).sum(dim=-1).mean()
+            pen_col_t = F.relu(col_min_dists_u0 - dists)
+            pen_col = pen_col_t.pow(2).sum(dim=-1).mean()
         else:
-            pen_col = torch.tensor(0.0, device=device)
+            pen_col_t = None
+            pen_col = zero_scalar
+
+        if collect_evidence:
+            with torch.no_grad():
+                # Full-frame (including frame 0), full-rig (bone heads, tails, ALL contact pads, floor guard) physics check.
+                pads_all_packed, fg_all = rig.eval_contact_pads_and_floor_guard(wR, wt, skinning=(S_R, S_t))
+                z_candidates: list[float] = []
+                if wt.shape[1] > 1:
+                    z_candidates.append(float(wt[:, 1:, 2].min().item()))
+                    z_candidates.append(float(wtail[:, 1:, 2].min().item()))
+                elif wt.shape[1] == 1:
+                    z_candidates.append(float(wt[:, 0, 2].min().item()))
+                    z_candidates.append(float(wtail[:, 0, 2].min().item()))
+                if pads_all_packed is not None and rig._pad_valid_row is not None and bool(rig._pad_valid_row.any().item()):
+                    z_candidates.append(float(pads_all_packed[:, rig._pad_valid_row, :, 2].min().item()))
+                if fg_all is not None and fg_all.numel() > 0:
+                    z_candidates.append(float(fg_all[..., 2].min().item()))
+                min_z = min(z_candidates) if z_candidates else rig.z_floor
+                max_floor_pen_mm = max(0.0, (rig.z_floor - min_z) * 1000.0)
+
+                if has_col and col_p is not None and col_q is not None and col_min_dists_u0 is not None:
+                    dists_all = batch_segment_distance(wt[:, col_p], wtail[:, col_p], wt[:, col_q], wtail[:, col_q])
+                    pen_col_all = F.relu(col_min_dists_u0 - dists_all)
+                    max_col_mm = float(pen_col_all.max().item() * 1000.0) if pen_col_all.numel() > 0 else 0.0
+                else:
+                    max_col_mm = 0.0
+
+                sw_all, tw_all, _ = swing_twist_angles_y(jo[:, 1:])
+                sw_ex_all = F.relu(sw_all - swing_max_child)
+                tw_ex_all = F.relu(tw_all - twist_hi) + F.relu(twist_lo - tw_all)
+                if sw_ex_all.numel() > 0:
+                    max_anat_deg = float(max(sw_ex_all.max().item(), tw_ex_all.max().item()) * 180.0 / math.pi)
+                else:
+                    max_anat_deg = 0.0
+
+                phys_ok, ev = evaluate_physics_evidence(
+                    max_floor_pen_mm=max_floor_pen_mm,
+                    max_self_collision_mm=max_col_mm,
+                    max_anat_limit_viol_deg=max_anat_deg,
+                    thresholds=physics_gate_thresholds,
+                )
+
+                # Visual residual gate: require post-frame-0 foreground coverage, per-view valid flow EPE, and multi-view Silhouette IoU.
+                final_view0_frame_ious = None
+                max_epe_px: float | None = max(flow_epe_by_view) if flow_epe_by_view else None
+                all_views_have_valid_flow = (
+                    bool(valid_flow_by_view)
+                    and len(valid_flow_by_view) == len(view_cache)
+                    and all(v > 1e-6 for v in valid_flow_by_view)
+                )
+                visual_cov_ok = bool(all_views_have_fg) and (all_views_have_valid_flow or T <= 1)
+                flow_epe_ok = (
+                    (
+                        len(flow_epe_by_view) == len(view_cache)
+                        and max_epe_px is not None
+                        and math.isfinite(max_epe_px)
+                        and max_epe_px <= max_flow_epe_thresh
+                    )
+                    if all_views_have_valid_flow
+                    else (T <= 1)
+                )
+
+                min_view_iou: float | None = None
+                view_ious: list[float] = []
+                eval_frames_count = 0
+                if check_visual_iou and phys_ok and visual_cov_ok and flow_epe_ok:
+                    min_view_iou, view_ious, per_view_frame_ious = _compute_multiview_silhouette_iou(
+                        wR, wt, full_check=full_visual_check
+                    )
+                    eval_frames_count = len(iou_check_frames_full if full_visual_check else iou_check_frames_sparse)
+                    if full_visual_check and per_view_frame_ious:
+                        final_view0_frame_ious = per_view_frame_ious[0]
+                iou_ok = (
+                    (min_view_iou is not None and math.isfinite(min_view_iou) and min_view_iou >= min_iou_thresh)
+                    if check_visual_iou
+                    else False
+                )
+
+                ev["checks"]["visual_coverage"] = bool(visual_cov_ok)
+                ev["checks"]["flow_epe"] = bool(flow_epe_ok)
+                ev["checks"]["silhouette_iou"] = bool(iou_ok)
+                ev["passed"] = bool(phys_ok and visual_cov_ok and flow_epe_ok and iou_ok)
+                ev["max_flow_epe_px"] = round(float(max_epe_px), 4) if max_epe_px is not None else None
+                ev["valid_flow_views"] = int(sum(1 for v in valid_flow_by_view if v > 1e-6))
+                ev["total_views"] = int(len(view_cache))
+                ev["iou_frames_evaluated"] = int(eval_frames_count)
+                ev["min_view_silhouette_iou"] = round(float(min_view_iou), 4) if min_view_iou is not None else None
+                ev["per_view_silhouette_iou"] = [round(v, 4) for v in view_ious]
+                ev["thresholds"] = {
+                    **ev["thresholds"],
+                    "min_silhouette_iou": min_iou_thresh,
+                    "max_flow_epe_px": max_flow_epe_thresh,
+                }
+                last_evidence = ev
 
         return loss_vis + loss_smooth + loss_anat + 3000.0 * pen_floor + 2500.0 * pen_col
 
+    s1_ctrl = AdaptiveConvergenceController(
+        enabled=adaptive_budget and T > 1,
+        total_steps=stage1_adam_steps,
+        min_steps=max(35, int(round(0.35 * stage1_adam_steps))),
+        check_interval=10,
+        rel_tol=0.025,
+        abs_tol=2.0e-3,
+        patience=2,
+    )
+    stage1_steps_run = 0
     if T > 1 and stage1_adam_steps > 0:
         opt = torch.optim.Adam([root_dyn, omega_dyn], lr=0.030)
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=stage1_adam_steps, eta_min=0.002)
-        for _ in range(stage1_adam_steps):
+        for step_idx in range(stage1_adam_steps):
+            check_now = s1_ctrl.should_check(step_idx)
             opt.zero_grad()
-            loss = build_loss(1.0)
+            loss = build_loss(1.0, collect_evidence=False)
             loss.backward()
             torch.nn.utils.clip_grad_norm_([root_dyn, omega_dyn], 4.0)
             opt.step()
             sched.step()
+            stage1_steps_run = step_idx + 1
+            if check_now:
+                with torch.no_grad():
+                    post_loss = float(build_loss(1.0, collect_evidence=True, check_visual_iou=True).item())
+                if s1_ctrl.observe(step_idx, post_loss, bool(last_evidence.get("passed", False)), last_evidence):
+                    break
 
-    uvt: torch.Tensor | None = None
-    ubit: torch.Tensor | None = None
-    ubwt: torch.Tensor | None = None
     rerasterize_stats: dict[str, Any] = {
         "effective_views": sum(1 for vw in views if len(vw["anchor_ids"]) > 0),
         "skipped_zero_anchor_views": sum(1 for vw in views if len(vw["anchor_ids"]) == 0),
@@ -838,15 +1095,23 @@ def solve_zero_train_video_to_motion(
         "host_transfer_mode": "cpu_array_view" if device.type == "cpu" else "device_to_host_copy",
     }
 
+    s2_ctrl = AdaptiveConvergenceController(
+        enabled=adaptive_budget and T > 1,
+        total_steps=stage2_adam_steps,
+        min_steps=max(30, int(round(0.35 * stage2_adam_steps))),
+        check_interval=10,
+        rel_tol=0.02 if lbfgs_steps > 0 else 0.01,
+        abs_tol=2.0e-3 if lbfgs_steps > 0 else 5.0e-4,
+        patience=2,
+    )
+    stage2_steps_run = 0
     if T > 1 and stage2_adam_steps > 0:
         with torch.no_grad():
             rp_m = torch.cat([z_r0, root_dyn[: T - 1]], dim=0)
             jo_m = torch.cat([z_o0, omega_dyn[: T - 1]], dim=0)
             wR_m, wt_m, _ = rig.fk(rp_m, jo_m)
             if any(len(vw["anchor_ids"]) > 0 for vw in views):
-                uvt = torch.tensor(u_verts, dtype=torch.float32, device=device)
-                ubit = torch.tensor(u_bidx, dtype=torch.long, device=device)
-                ubwt = torch.tensor(u_bw, dtype=torch.float32, device=device)
+                _ensure_proxy_tensors()
             rerasterize_stats = recompute_multiview_flow_visibility(
                 rig,
                 wR_m,
@@ -864,27 +1129,103 @@ def solve_zero_train_video_to_motion(
                 ubit=ubit,
                 ubwt=ubwt,
             )
+        _refresh_view_flow_vis_cache()
 
         opt2 = torch.optim.Adam([root_dyn, omega_dyn], lr=0.015)
         sched2 = torch.optim.lr_scheduler.CosineAnnealingLR(opt2, T_max=stage2_adam_steps, eta_min=0.001)
-        for _ in range(stage2_adam_steps):
+        for step_idx in range(stage2_adam_steps):
+            check_now = s2_ctrl.should_check(step_idx)
             opt2.zero_grad()
-            loss = build_loss(1.6)
+            loss = build_loss(1.6, collect_evidence=False)
             loss.backward()
             torch.nn.utils.clip_grad_norm_([root_dyn, omega_dyn], 3.0)
             opt2.step()
             sched2.step()
+            stage2_steps_run = step_idx + 1
+            if check_now:
+                with torch.no_grad():
+                    post_loss = float(build_loss(1.6, collect_evidence=True, check_visual_iou=True).item())
+                if s2_ctrl.observe(step_idx, post_loss, bool(last_evidence.get("passed", False)), last_evidence):
+                    break
 
-    if T > 1 and lbfgs_steps > 0:
-        lbfgs = torch.optim.LBFGS([root_dyn, omega_dyn], lr=0.8, max_iter=lbfgs_steps, line_search_fn="strong_wolfe")
+    def _run_lbfgs_full(max_iters: int) -> None:
+        nonlocal lbfgs_evals_run
+        lbfgs_full = torch.optim.LBFGS([root_dyn, omega_dyn], lr=0.8, max_iter=max_iters, line_search_fn="strong_wolfe")
 
-        def closure() -> torch.Tensor:
-            lbfgs.zero_grad()
+        def closure_full() -> torch.Tensor:
+            nonlocal lbfgs_evals_run
+            lbfgs_full.zero_grad()
             loss = build_loss(1.6)
             loss.backward()
+            lbfgs_evals_run += 1
             return loss
 
-        lbfgs.step(closure)
+        lbfgs_full.step(closure_full)
+
+    lbfgs_evals_run = 0
+    lbfgs_early_stopped = False
+    lbfgs_iters_done = 0
+    if T > 1 and lbfgs_steps > 0:
+        if not adaptive_budget or not s2_ctrl.converged or lbfgs_steps < 20:
+            _run_lbfgs_full(lbfgs_steps)
+            lbfgs_iters_done = lbfgs_steps
+        else:
+            chunk_iter = 10
+            lbfgs = torch.optim.LBFGS([root_dyn, omega_dyn], lr=0.8, max_iter=chunk_iter, line_search_fn="strong_wolfe")
+
+            def closure_chunk() -> torch.Tensor:
+                nonlocal lbfgs_evals_run
+                lbfgs.zero_grad()
+                loss = build_loss(1.6)
+                loss.backward()
+                lbfgs_evals_run += 1
+                return loss
+
+            with torch.no_grad():
+                prev_lbfgs_loss = float(build_loss(1.6, collect_evidence=True, check_visual_iou=True).item())
+            while lbfgs_iters_done < lbfgs_steps:
+                rem = lbfgs_steps - lbfgs_iters_done
+                step_chunk = min(chunk_iter, rem)
+                lbfgs.param_groups[0]["max_iter"] = step_chunk
+                lbfgs.step(closure_chunk)
+                lbfgs_iters_done += step_chunk
+                with torch.no_grad():
+                    cur_lbfgs_loss = float(build_loss(1.6, collect_evidence=True, check_visual_iou=True).item())
+                abs_imp = prev_lbfgs_loss - cur_lbfgs_loss
+                rel_imp = abs_imp / max(abs(prev_lbfgs_loss), 1e-6)
+                prev_lbfgs_loss = cur_lbfgs_loss
+                if bool(last_evidence.get("passed", False)) and math.isfinite(cur_lbfgs_loss) and (rel_imp < 0.01 or abs_imp < 5.0e-4):
+                    lbfgs_early_stopped = lbfgs_iters_done < lbfgs_steps
+                    break
+
+    # Final post-optimization verification & hard invariant: never return early-stopped if full-frame evidence fails!
+    fallback_extra_adam_steps = 0
+    if T > 1:
+        with torch.no_grad():
+            build_loss(1.6, collect_evidence=True, check_visual_iou=True, full_visual_check=True)
+        any_early = s1_ctrl.early_stopped or s2_ctrl.early_stopped or lbfgs_early_stopped
+        if adaptive_budget and any_early and not bool(last_evidence.get("passed", False)):
+            rem_adam = (stage1_adam_steps - stage1_steps_run) + (stage2_adam_steps - stage2_steps_run)
+            if rem_adam > 0:
+                opt_rem = torch.optim.Adam([root_dyn, omega_dyn], lr=0.012)
+                sched_rem = torch.optim.lr_scheduler.CosineAnnealingLR(opt_rem, T_max=max(1, rem_adam), eta_min=0.001)
+                for _ in range(rem_adam):
+                    opt_rem.zero_grad()
+                    loss = build_loss(1.6, collect_evidence=False)
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_([root_dyn, omega_dyn], 3.0)
+                    opt_rem.step()
+                    sched_rem.step()
+                    fallback_extra_adam_steps += 1
+            rem_lbfgs = lbfgs_steps - lbfgs_iters_done
+            if rem_lbfgs > 0:
+                _run_lbfgs_full(rem_lbfgs)
+                lbfgs_iters_done += rem_lbfgs
+            s1_ctrl.early_stopped = False
+            s2_ctrl.early_stopped = False
+            lbfgs_early_stopped = False
+            with torch.no_grad():
+                build_loss(1.6, collect_evidence=True, check_visual_iou=True, full_visual_check=True)
 
     t_opt = time.perf_counter() - t_opt0
     t_total = time.perf_counter() - t0
@@ -895,36 +1236,34 @@ def solve_zero_train_video_to_motion(
         pred_wR, pred_wt, _ = rig.fk(pred_root, pred_omega)
         pred_q = axis_angle_to_quat(pred_omega).cpu().numpy()
 
-    # Silhouette IoU check on View 0 (reusing shared chunked LBS helper)
+    # Silhouette IoU check on View 0 (reusing full-frame final verification when available)
     ious: list[float] = []
     vw0 = views[0]
-    iou_frames = list(range(1, T, max(1, T // 16)))
+    iou_frames = iou_report_frames
     if iou_frames:
-        if uvt is None:
-            uvt = torch.tensor(u_verts, dtype=torch.float32, device=device)
-        if ubit is None:
-            ubit = torch.tensor(u_bidx, dtype=torch.long, device=device)
-        if ubwt is None:
-            ubwt = torch.tensor(u_bw, dtype=torch.float32, device=device)
-        with torch.no_grad():
-            for chunk_frames, pu_batch_np in _iter_chunked_lbs_numpy(
-                rig,
-                pred_wR,
-                pred_wt,
-                iou_frames,
-                uvt,
-                ubit,
-                ubwt,
-                lbs_chunk_size=lbs_chunk_size,
-                lbs_memory_budget_mb=lbs_memory_budget_mb,
-            ):
-                for local_i, t in enumerate(chunk_frames):
-                    pm, _, _, _, _ = rasterize_visibility_zbuf(
-                        pu_batch_np[local_i], u_tris, vw0["K_np"], vw0["R_np"], vw0["t_np"], vw0["W"], vw0["H"]
-                    )
-                    inter = float(np.logical_and(pm > 0, vw0["masks"][t] > 0).sum())
-                    union = max(float(np.logical_or(pm > 0, vw0["masks"][t] > 0).sum()), 1.0)
-                    ious.append(inter / union)
+        if final_view0_frame_ious is not None and all(int(t) in final_view0_frame_ious for t in iou_frames):
+            ious = [final_view0_frame_ious[int(t)] for t in iou_frames]
+        else:
+            _ensure_proxy_tensors()
+            with torch.no_grad():
+                for chunk_frames, pu_batch_np in _iter_chunked_lbs_numpy(
+                    rig,
+                    pred_wR,
+                    pred_wt,
+                    iou_frames,
+                    uvt,  # type: ignore[arg-type]
+                    ubit,  # type: ignore[arg-type]
+                    ubwt,  # type: ignore[arg-type]
+                    lbs_chunk_size=lbs_chunk_size,
+                    lbs_memory_budget_mb=lbs_memory_budget_mb,
+                ):
+                    for local_i, t in enumerate(chunk_frames):
+                        pm, _, _, _, _ = rasterize_visibility_zbuf(
+                            pu_batch_np[local_i], u_tris, vw0["K_np"], vw0["R_np"], vw0["t_np"], vw0["W"], vw0["H"]
+                        )
+                        inter = float(np.logical_and(pm > 0, vw0["masks"][t] > 0).sum())
+                        union = max(float(np.logical_or(pm > 0, vw0["masks"][t] > 0).sum()), 1.0)
+                        ious.append(inter / union)
 
     # Infer physically grounded contact probabilities from predicted FK/LBS pad height + XY velocity
     inferred_contacts = np.zeros((T, len(rig.contact_names)), dtype=np.float32)
@@ -936,6 +1275,8 @@ def solve_zero_train_video_to_motion(
         z_tol = max(0.030, 0.025 * float(rig.height))
         v_tol = max(0.25, 0.18 * float(rig.height))
         for ci, pw in enumerate(pads_w):
+            if pw.shape[1] == 0:
+                continue
             min_z = pw[..., 2].min(dim=-1).values.cpu().numpy() - float(rig.z_floor)
             cxy = pw[..., :2].mean(dim=1).cpu().numpy()
             spd = np.zeros(T, dtype=np.float32)
@@ -981,5 +1322,28 @@ def solve_zero_train_video_to_motion(
         "total_elapsed_sec": round(t_total, 3),
         "mean_silhouette_iou_view0": round(float(np.mean(ious)) if ious else 1.0, 4),
         "rerasterize_stats": rerasterize_stats,
+        "solver_budget": {
+            "execution_mode": "adaptive" if adaptive_budget else "fixed",
+            "fk_mode": "layered" if rig.use_layered_fk else "serial",
+            "n_bones": rig.n_bones,
+            "n_fk_layers": rig.n_fk_layers,
+            "adaptive_budget": bool(adaptive_budget),
+            "stage1_steps_budget": int(stage1_adam_steps),
+            "stage1_steps_executed": int(stage1_steps_run),
+            "stage1_early_stopped": bool(s1_ctrl.early_stopped),
+            "stage2_steps_budget": int(stage2_adam_steps),
+            "stage2_steps_executed": int(stage2_steps_run),
+            "stage2_early_stopped": bool(s2_ctrl.early_stopped),
+            "fallback_extra_adam_steps": int(fallback_extra_adam_steps),
+            "total_adam_steps_budget": int(stage1_adam_steps + stage2_adam_steps),
+            "total_adam_steps_executed": int(stage1_steps_run + stage2_steps_run + fallback_extra_adam_steps),
+            "lbfgs_steps_budget": int(lbfgs_steps),
+            "lbfgs_evals_executed": int(lbfgs_evals_run),
+            "lbfgs_early_stopped": bool(lbfgs_early_stopped),
+            "fallback_to_full_budget": bool(
+                adaptive_budget and not s1_ctrl.early_stopped and not s2_ctrl.early_stopped and not lbfgs_early_stopped
+            ),
+            "physics_evidence": dict(last_evidence),
+        },
     }
     return pred_root.detach(), pred_omega.detach(), report
