@@ -6,35 +6,65 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
+  rmdirSync,
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { isIgnoredSkillEntry } from "./runtime-copy.mjs";
 
 export const SKILLS_MANIFEST_RELATIVE_PATH = "dist/skills-manifest.json";
 export const SKILL_MARKER_FILE = ".package-skill.json";
+
+export const EXPECTED_ROOT_SKILLS = Object.freeze([
+  "asset-curation",
+  "canvas-authoring",
+  "character-reference",
+  "character-refinement",
+  "character-workflow",
+  "frame-overlay-review",
+  "game-asset-delivery",
+  "game-studio",
+  "glb-compress",
+  "resource-creation",
+  "setup",
+  "studio-project",
+]);
+
+export const EXPECTED_PACKAGE_SKILLS = Object.freeze({
+  "monster-workflow": "packages/monster/skills/monster-workflow",
+});
+
+const BUILTIN_BASELINES_PATH = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "legacy-skill-baselines.json",
+);
+
+function codepointSort(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
 
 function sha256Buffer(buf) {
   return createHash("sha256").update(buf).digest("hex");
 }
 
-function isIgnoredSkillEntry(name) {
-  return (
-    name === SKILL_MARKER_FILE ||
-    name === "__pycache__" ||
-    name === ".venv" ||
-    name === ".blender-venv" ||
-    name === "node_modules" ||
-    name === ".DS_Store" ||
-    name.endsWith(".pyc") ||
-    name.endsWith(".pyo")
-  );
+export function loadBuiltInLegacySkillBaselines() {
+  if (!existsSync(BUILTIN_BASELINES_PATH)) return {};
+  try {
+    const parsed = JSON.parse(readFileSync(BUILTIN_BASELINES_PATH, "utf8"));
+    return parsed && typeof parsed.skills === "object" && !Array.isArray(parsed.skills)
+      ? parsed.skills
+      : {};
+  } catch {
+    return {};
+  }
 }
 
 export function collectSkillFiles(skillDir, prefix = "", out = {}) {
   const entries = readdirSync(skillDir, { withFileTypes: true }).sort((a, b) =>
-    a.name.localeCompare(b.name),
+    codepointSort(a.name, b.name),
   );
   for (const entry of entries) {
     if (isIgnoredSkillEntry(entry.name)) continue;
@@ -55,7 +85,7 @@ export function collectSkillFiles(skillDir, prefix = "", out = {}) {
 
 export function computeFilesDigest(filesMap) {
   const hash = createHash("sha256");
-  for (const rel of Object.keys(filesMap).sort()) {
+  for (const rel of Object.keys(filesMap).sort(codepointSort)) {
     hash.update(`${rel}\0${filesMap[rel]}\n`);
   }
   return hash.digest("hex");
@@ -70,19 +100,76 @@ function readPackageSkillMarker(dir) {
     : null;
 }
 
+function mapsEqual(a, b) {
+  const keysA = Object.keys(a).sort(codepointSort);
+  const keysB = Object.keys(b).sort(codepointSort);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i += 1) {
+    if (keysA[i] !== keysB[i]) return false;
+    if (a[keysA[i]] !== b[keysB[i]]) return false;
+  }
+  return true;
+}
+
+function removeEmptyParentDirs(dirPath, stopAtDir) {
+  let cur = path.resolve(dirPath);
+  const stop = path.resolve(stopAtDir);
+  while (cur !== stop) {
+    const rel = path.relative(stop, cur);
+    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) break;
+    if (!existsSync(cur)) break;
+    const st = lstatSync(cur);
+    if (st.isSymbolicLink() || !st.isDirectory()) break;
+    if (readdirSync(cur).length > 0) break;
+    rmdirSync(cur);
+    cur = path.dirname(cur);
+  }
+}
+
+function atomicCopyFile(srcPath, dstPath) {
+  mkdirSync(path.dirname(dstPath), { recursive: true });
+  const tmpPath = path.join(
+    path.dirname(dstPath),
+    `.${path.basename(dstPath)}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
+  );
+  try {
+    cpSync(srcPath, tmpPath);
+    renameSync(tmpPath, dstPath);
+  } catch (error) {
+    rmSync(tmpPath, { force: true });
+    throw error;
+  }
+}
+
+function atomicWriteText(dstPath, text) {
+  mkdirSync(path.dirname(dstPath), { recursive: true });
+  const tmpPath = path.join(
+    path.dirname(dstPath),
+    `.${path.basename(dstPath)}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
+  );
+  try {
+    writeFileSync(tmpPath, text);
+    renameSync(tmpPath, dstPath);
+  } catch (error) {
+    rmSync(tmpPath, { force: true });
+    throw error;
+  }
+}
+
 // Packages own their skills; the plugin's root skills directory is the install surface.
+// Performs diff-only updates so repeated invocations rewrite 0 files when unchanged.
 export function exportPackageSkills(repo = process.cwd(), options = {}) {
   const packages = path.join(repo, "packages");
   const exported = [];
   if (existsSync(packages)) {
     for (const pkg of readdirSync(packages, { withFileTypes: true }).sort((a, b) =>
-      a.name.localeCompare(b.name),
+      codepointSort(a.name, b.name),
     )) {
       if (!pkg.isDirectory()) continue;
       const sourceRoot = path.join(packages, pkg.name, "skills");
       if (!existsSync(sourceRoot)) continue;
       for (const skill of readdirSync(sourceRoot, { withFileTypes: true }).sort((a, b) =>
-        a.name.localeCompare(b.name),
+        codepointSort(a.name, b.name),
       )) {
         if (!skill.isDirectory()) continue;
         const source = path.join(sourceRoot, skill.name);
@@ -92,28 +179,10 @@ export function exportPackageSkills(repo = process.cwd(), options = {}) {
         const target = path.join(repo, "skills", skill.name);
         const relative = path.relative(repo, source).split(path.sep).join("/");
         const marker = path.join(target, SKILL_MARKER_FILE);
-        if (existsSync(target)) {
-          if (
-            !existsSync(marker) ||
-            JSON.parse(readFileSync(marker, "utf8")).source !== relative
-          )
-            throw new Error(
-              `Package skill conflicts with an existing skill: ${skill.name}`,
-            );
-          rmSync(target, { recursive: true });
-        }
-        mkdirSync(path.dirname(target), { recursive: true });
-        cpSync(source, target, {
-          recursive: true,
-          filter: (srcPath) => {
-            const base = path.basename(srcPath);
-            return !isIgnoredSkillEntry(base);
-          },
-        });
-        const managedFiles = collectSkillFiles(target);
-        const contentDigest = computeFilesDigest(managedFiles);
-        writeFileSync(
-          marker,
+
+        const sourceFiles = collectSkillFiles(source);
+        const contentDigest = computeFilesDigest(sourceFiles);
+        const nextMarkerJson =
           JSON.stringify(
             {
               schemaVersion: 1,
@@ -121,13 +190,66 @@ export function exportPackageSkills(repo = process.cwd(), options = {}) {
               kind: "package",
               source: relative,
               contentDigest,
-              managedFiles,
+              managedFiles: sourceFiles,
             },
             null,
             2,
-          ) + "\n",
-        );
-        exported.push({ name: skill.name, source: relative, contentDigest });
+          ) + "\n";
+
+        if (existsSync(target)) {
+          if (
+            !existsSync(marker) ||
+            JSON.parse(readFileSync(marker, "utf8")).source !== relative
+          ) {
+            throw new Error(
+              `Package skill conflicts with an existing skill: ${skill.name}`,
+            );
+          }
+          const targetFiles = collectSkillFiles(target);
+          const existingMarkerRaw = readFileSync(marker, "utf8");
+          if (
+            mapsEqual(sourceFiles, targetFiles) &&
+            existingMarkerRaw === nextMarkerJson
+          ) {
+            // Exact match: 0 rewrites, preserve all inodes & mtimes
+            exported.push({
+              name: skill.name,
+              source: relative,
+              contentDigest,
+              unchanged: true,
+            });
+            continue;
+          }
+
+          // Diff-based update: remove stale files, copy only changed/added files
+          for (const rel of Object.keys(targetFiles).sort(codepointSort)) {
+            if (!(rel in sourceFiles)) {
+              const stalePath = path.join(target, rel);
+              rmSync(stalePath, { force: true });
+              removeEmptyParentDirs(path.dirname(stalePath), target);
+            }
+          }
+          for (const rel of Object.keys(sourceFiles).sort(codepointSort)) {
+            if (targetFiles[rel] === sourceFiles[rel]) continue;
+            atomicCopyFile(path.join(source, rel), path.join(target, rel));
+          }
+          if (existingMarkerRaw !== nextMarkerJson) {
+            atomicWriteText(marker, nextMarkerJson);
+          }
+        } else {
+          mkdirSync(target, { recursive: true });
+          for (const rel of Object.keys(sourceFiles).sort(codepointSort)) {
+            atomicCopyFile(path.join(source, rel), path.join(target, rel));
+          }
+          atomicWriteText(marker, nextMarkerJson);
+        }
+
+        exported.push({
+          name: skill.name,
+          source: relative,
+          contentDigest,
+          unchanged: false,
+        });
       }
     }
   }
@@ -150,7 +272,7 @@ export function buildControlledSkillsManifest(repo = process.cwd()) {
 
   if (existsSync(skillsRoot)) {
     const entries = readdirSync(skillsRoot, { withFileTypes: true }).sort((a, b) =>
-      a.name.localeCompare(b.name),
+      codepointSort(a.name, b.name),
     );
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
@@ -185,7 +307,7 @@ export function buildControlledSkillsManifest(repo = process.cwd()) {
     }
   }
 
-  const names = Object.keys(skills).sort();
+  const names = Object.keys(skills).sort(codepointSort);
   const aggHash = createHash("sha256");
   for (const name of names) {
     const item = skills[name];
@@ -211,7 +333,7 @@ export function writeControlledSkillsManifest(
   mkdirSync(path.dirname(outputPath), { recursive: true });
   const serialized = JSON.stringify(manifest, null, 2) + "\n";
   if (!existsSync(outputPath) || readFileSync(outputPath, "utf8") !== serialized) {
-    writeFileSync(outputPath, serialized);
+    atomicWriteText(outputPath, serialized);
   }
   return manifest;
 }

@@ -17,13 +17,17 @@ import {
   isProtectedRuntimeRelativePath,
   runtimeCopyFilter,
 } from "./runtime-copy.mjs";
-import { buildControlledSkillsManifest } from "./export-package-skills.mjs";
+import {
+  buildControlledSkillsManifest,
+  loadBuiltInLegacySkillBaselines,
+} from "./export-package-skills.mjs";
 import { syncSkillsRoot } from "./sync-skill-mirror.mjs";
 import {
   RUNTIME_DEPS_STATE_FILE,
   RUNTIME_MANIFEST_FILE,
   collectManagedRuntimeManifest,
   computeDependencyFingerprint,
+  mergeLegacyBaselines,
 } from "./sync-runtime.mjs";
 
 // The plugin cache contains only skills and configuration. Its runtime lives
@@ -75,6 +79,8 @@ for (const entry of [
   "node_modules",
   "package.json",
   "package-lock.json",
+  "plugin.json",
+  "mcp.json",
   ...readdirSync(repo).filter((file) => /^README(?:\.[\w-]+)?\.md$/.test(file)),
   "CONTRIBUTING.md",
   "LICENSE",
@@ -83,7 +89,6 @@ for (const entry of [
   "AGENTS.md",
   "samples",
   "scripts",
-  "skills",
 ]) {
   const destination = path.join(stagedRuntime, entry);
   mkdirSync(path.dirname(destination), { recursive: true });
@@ -134,14 +139,71 @@ if (existsSync(previousRuntime)) {
   rmSync(previousRuntime, { recursive: true, force: true });
 }
 const controlledSkillsManifest = buildControlledSkillsManifest(repo);
+const builtInBaselines = mergeLegacyBaselines(
+  null,
+  null,
+  loadBuiltInLegacySkillBaselines(),
+);
 mkdirSync(path.join(plugin, "skills"), { recursive: true });
-syncSkillsRoot(path.join(repo, "skills"), path.join(plugin, "skills"), {
-  allowedRoot: plugin,
-  manifest: controlledSkillsManifest,
-  allowLegacyAdoption: true,
-  onConflict: "preserve",
-  reportAll: true,
-});
+const pluginSkillsReport = syncSkillsRoot(
+  path.join(repo, "skills"),
+  path.join(plugin, "skills"),
+  {
+    allowedRoot: plugin,
+    manifest: controlledSkillsManifest,
+    knownLegacyBaselines: builtInBaselines,
+    allowLegacyAdoption: true,
+    onConflict: "preserve",
+    reportAll: true,
+  },
+);
+const runtimeSkillsReport = syncSkillsRoot(
+  path.join(repo, "skills"),
+  path.join(runtime, "skills"),
+  {
+    allowedRoot: runtime,
+    manifest: controlledSkillsManifest,
+    knownLegacyBaselines: builtInBaselines,
+    allowLegacyAdoption: true,
+    onConflict: "preserve",
+    reportAll: true,
+  },
+);
+const installSkillsReport = {
+  installedAt: new Date().toISOString(),
+  skillsManifestDigest: controlledSkillsManifest.digest,
+  targets: {
+    [path.join(plugin, "skills")]: pluginSkillsReport,
+    [path.join(runtime, "skills")]: runtimeSkillsReport,
+  },
+  unresolvedConflicts: [
+    ...pluginSkillsReport
+      .filter((item) => item.status === "conflict_preserved")
+      .map((item) => ({
+        target: path.join(plugin, "skills"),
+        skill: item.skill,
+        conflicts: item.conflicts,
+      })),
+    ...runtimeSkillsReport
+      .filter((item) => item.status === "conflict_preserved")
+      .map((item) => ({
+        target: path.join(runtime, "skills"),
+        skill: item.skill,
+        conflicts: item.conflicts,
+      })),
+  ],
+};
+json(path.join(runtime, "install-skills-report.json"), installSkillsReport);
+console.log(
+  `Skills synced (${controlledSkillsManifest.skillCount}): ${pluginSkillsReport
+    .map((item) => `${item.skill}=${item.status}`)
+    .join(", ")}`,
+);
+if (installSkillsReport.unresolvedConflicts.length > 0) {
+  console.warn(
+    `Preserved conflicting skills: ${JSON.stringify(installSkillsReport.unresolvedConflicts)}`,
+  );
+}
 mkdirSync(path.join(plugin, "assets"), { recursive: true });
 cpSync(
   path.join(repo, "assets/icon.svg"),

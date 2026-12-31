@@ -29,10 +29,13 @@ export interface RuntimeDriftReport {
   expectedBuild: string | null;
   installedBuild: string | null;
   sameVersionMarker: boolean;
+  targetDrift: boolean;
+  unbuiltSourceDrift: boolean;
   sameVersionContentDrift: boolean;
   hasContentDrift: boolean;
   driftedRuntimeFiles: string[];
   missingRuntimeFiles: string[];
+  staleRemovedRuntimeFiles: string[];
   runtimeSkillsDrift: SkillsDriftReport;
 }
 
@@ -44,6 +47,13 @@ export interface SyncRuntimeOptions {
   pluginDirs?: string[];
   globalAgentSkills?: string | null;
   skipDependencySync?: boolean;
+  skipDistributionCheck?: boolean;
+  expectedSkillCount?: number | null;
+  expectedRootSkillCount?: number | null;
+  expectedPackageSkillCount?: number | null;
+  expectedRootSkillNames?: readonly string[] | null;
+  expectedPackageSkills?: Readonly<Record<string, string>> | null;
+  checkMonsterArchives?: boolean;
   knownLegacyBaselines?: Record<
     string,
     Array<Record<string, string> | { files: Record<string, string> }>
@@ -76,10 +86,19 @@ export interface SyncRuntimeResult {
   preSyncDrift: {
     sameVersionContentDrift: boolean;
     hasContentDrift: boolean;
+    targetDrift: boolean;
+    unbuiltSourceDrift: boolean;
     driftedRuntimeFiles: string[];
     missingRuntimeFiles: string[];
+    staleRemovedRuntimeFiles: string[];
     driftedSkillCount: number;
   };
+  unresolvedConflicts: Array<{
+    target: string;
+    skill: string;
+    status: string;
+    conflicts: string[];
+  }>;
   skills: Record<string, Array<MirrorSkillResult & { skill: string }>>;
   syncedAt: string;
 }
@@ -98,4 +117,9 @@ export function detectRuntimeDrift(
   runtime: string,
   skillsManifest?: ControlledSkillsManifest | null,
 ): RuntimeDriftReport;
+export function mergeLegacyBaselines(
+  userBaselines?: Record<string, unknown>,
+  runtimeSkillsManifest?: ControlledSkillsManifest | null,
+  builtInBaselines?: Record<string, unknown>,
+): Record<string, Array<Record<string, string>>>;
 export function syncRuntime(options?: SyncRuntimeOptions): SyncRuntimeResult;

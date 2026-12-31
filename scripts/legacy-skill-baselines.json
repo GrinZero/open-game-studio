@@ -1,0 +1,383 @@
+{
+  "schemaVersion": 1,
+  "description": "Verified historical root-skill SHA-256 baselines for safe first-time migration of unmarked plugin installs.",
+  "commits": [
+    "146c3c88917396f8eddc667339258507c52bc15f",
+    "37b4cfb8f2667833640cfec786aaea054615ab85",
+    "88def00ce0fe6dc28145c39573d4c2e55b99edea",
+    "6f454a7ccb174153a1c4a56aa910c61475399955",
+    "766b7658636d9bbd6f9ed7ddae6f07663e83569b",
+    "71463e064c917fc88a976cb0fb659be64b1a9630",
+    "a4815605a2b992d2f31ff4249c67e2b2e1b005b4",
+    "35a2ce164893d2c6f3a53af0dfe62d9972c55cec",
+    "f1c386b97b80823956585a1c08dd551b3facab39",
+    "393185551b333e31903a6470130433de19e1843d"
+  ],
+  "skills": {
+    "asset-curation": [
+      {
+        "commit": "146c3c88917396f8eddc667339258507c52bc15f",
+        "contentDigest": "0ed73a187962c8f8b8e1414e7adcae64db4dbfa710685d7f830503acba57d873",
+        "files": {
+          "SKILL.md": "a84df3c58ec7a210f07a50c83d1b479a5da05ca0995e13bc69b9a75b6f5110ac"
+        }
+      },
+      {
+        "commit": "766b7658636d9bbd6f9ed7ddae6f07663e83569b",
+        "contentDigest": "5553f0c87deb10d5bf1dcf89e8b3b23b73e0815282efca98b13493fa689518c6",
+        "files": {
+          "SKILL.md": "8907f8ba9e1b272f087a66b88a6b69915fdbfdf2fb8b61cc70f0f3037446e6e8"
+        }
+      }
+    ],
+    "canvas-authoring": [
+      {
+        "commit": "146c3c88917396f8eddc667339258507c52bc15f",
+        "contentDigest": "9db12033dad9436a4053cc3b835f9ce28b27d5abdd756290c37ce2d3b7d73c5e",
+        "files": {
+          "SKILL.md": "88cd9b4238fa357d3f6ec470893c452a36aa0de4f180a2ccc20fd4708ae8d9a8"
+        }
+      }
+    ],
+    "character-reference": [
+      {
+        "commit": "146c3c88917396f8eddc667339258507c52bc15f",
+        "contentDigest": "d2f90e47ac42b79025e441df84e5ae51e6e654504edee2ab52a7500b54407f0d",
+        "files": {
+          "SKILL.md": "f4427f2373da3ff5bdf4695495f921f3ce3c698aa83f4c9009d399262de16ea7"
+        }
+      }
+    ],
+    "character-refinement": [
+      {
+        "commit": "146c3c88917396f8eddc667339258507c52bc15f",
+        "contentDigest": "7fd7dc7b525a3940de69c3941cf9bd1e75124edcc0a27563a989dec9d0ab07a9",
+        "files": {
+          "SKILL.md": "46b929421bf783c249a46ad8a0f29f8e42f7f655fbc856fe6253c214f6d4839c"
+        }
+      },
+      {
+        "commit": "6f454a7ccb174153a1c4a56aa910c61475399955",
+        "contentDigest": "5286774b083ed3f19bcfd2a2a8ce56219da70242786a1ee8f683d1c6d21357bf",
+        "files": {
+          "SKILL.md": "c08294bb8d38ae3de5d73f2344760a577faeba7cb0d731f2ccdac2b54430df83"
+        }
+      },
+      {
+        "commit": "71463e064c917fc88a976cb0fb659be64b1a9630",
+        "contentDigest": "6f0b391a3aa9680da8ae9fc5346f838bc4d930ad6f97515d644dcfe2ae901bc3",
+        "files": {
+          "SKILL.md": "f3c143e86d087ce2084f1b40e2e9d390a493f3d623683edf67bcf41deacf0a81"
+        }
+      },
+      {
+        "commit": "a4815605a2b992d2f31ff4249c67e2b2e1b005b4",
+        "contentDigest": "00f46494b556fbfc478536aace0bcdfb624b13086512aeccb274af259521023a",
+        "files": {
+          "SKILL.md": "2998b6d7600dff50434eef92914276b394fa68ab1d5350ff82a9109af62fba83"
+        }
+      },
+      {
+        "commit": "35a2ce164893d2c6f3a53af0dfe62d9972c55cec",
+        "contentDigest": "846c479fefbebc43c8b2b38bc2934919d101655ccb6f802d16baa0dc02e4c423",
+        "files": {
+          "SKILL.md": "9b8d8b599baccdbb3e691115397a74e6811530150d04dc6942103f6b035b5bd6"
+        }
+      }
+    ],
+    "character-workflow": [
+      {
+        "commit": "146c3c88917396f8eddc667339258507c52bc15f",
+        "contentDigest": "6c064ee5d6efeb6f39aa454df456d6b6488c4a26f6753792659f2f8c12654063",
+        "files": {
+          "SKILL.md": "453e5eb9fe381c9badba9115c9b4be1335becbc4f693d53263d2b0af8e59a279"
+        }
+      },
+      {
+        "commit": "71463e064c917fc88a976cb0fb659be64b1a9630",
+        "contentDigest": "6471833503fe08cec2161eae045479cb2ae2d14ab50fe51d61f0ee87d5d71513",
+        "files": {
+          "SKILL.md": "92445f62a53a9b78e40e2a1c735a6b714e4ef2c8cca70b777e0db49d158f961f"
+        }
+      },
+      {
+        "commit": "a4815605a2b992d2f31ff4249c67e2b2e1b005b4",
+        "contentDigest": "c391f2868d4ee133f39f56d375f0498599107c1d820ce3bf030c6c32ba253c7d",
+        "files": {
+          "SKILL.md": "c7d3af63608d8c1992b76fcacc1741c13878ee2747432db7a4e12685ce9a05db"
+        }
+      },
+      {
+        "commit": "35a2ce164893d2c6f3a53af0dfe62d9972c55cec",
+        "contentDigest": "e082bda078dd287a123cd328515dd180f5fbbbe32c5d6c4234f9252953ff5732",
+        "files": {
+          "SKILL.md": "c3670c90d8defc155f5aefff48eff414d29664558547dfbd1c52ae1311d12435"
+        }
+      }
+    ],
+    "frame-overlay-review": [
+      {
+        "commit": "6f454a7ccb174153a1c4a56aa910c61475399955",
+        "contentDigest": "7367f3bbf78b365956648629e138b6f3df0c0761ec071cfc7b8e4b1740479b86",
+        "files": {
+          "SKILL.md": "85ad2a2a06355c24bd634fe43ca5c03a6c6918308b8af2c54bbeeabf04e28e1c",
+          "agents/openai.yaml": "65c21b0071178ed837618ca806dc0c4dcdd466001005ebc30eda00e2656f843c",
+          "assets/report.html": "d2a1b6e3b26f2a4674a9d8903ed38c06e5d9c29e0c867ae347cf023afa8ed36f",
+          "references/inputs.md": "f512485bd0235537e0461451795ddb67ed79f7eea570cfbd06d4ef5ac280d4c9",
+          "scripts/requirements.txt": "15f5f1f61a40c781d6ba64451ce9be3fc90c141d83514aebc21f98eceb81d87b",
+          "scripts/review.py": "9e5e13a010a12770e401b4a5cd13ebd946692f4b7147e7217fce2cbe1f94e842",
+          "scripts/test_review.py": "0b0d0d45f2c271e05f157909e37a260acf22fd21fe5cbe6a666494565d9d3d18"
+        }
+      },
+      {
+        "commit": "766b7658636d9bbd6f9ed7ddae6f07663e83569b",
+        "contentDigest": "542f02d4ff62a277ed0f8ac5bd4aa473c1c23c65cdc0217fa679af8b85beef08",
+        "files": {
+          "SKILL.md": "f54d0e750995e612f7a477055f14faac8c693585f970077f4de7281b3a64f13f",
+          "agents/openai.yaml": "65c21b0071178ed837618ca806dc0c4dcdd466001005ebc30eda00e2656f843c",
+          "assets/report.html": "660b41735d05656ad4c6b62b5d6b0100ee4947ccdc7e1c3c480f660fa675324b",
+          "references/inputs.md": "805f895719a3353c443dea2ab6ae67f98b7527806518eaad96940268e5382e82",
+          "scripts/pose_bridge.py": "b66a96a6c005adc99f6969c3eff0955fc3a225dd58347aee0605c978e7c904a3",
+          "scripts/requirements.txt": "15f5f1f61a40c781d6ba64451ce9be3fc90c141d83514aebc21f98eceb81d87b",
+          "scripts/review.py": "cca04ca8034754fe2fe39ec7708c0580653fc2d61cd717989e7c2a3b8f4b83c0",
+          "scripts/test_review.py": "3ae8440ab902c5755281490bccdb9c868c5df0673df66f3b5fd82593185f68c3"
+        }
+      }
+    ],
+    "game-asset-delivery": [
+      {
+        "commit": "146c3c88917396f8eddc667339258507c52bc15f",
+        "contentDigest": "8246e52d15b9dbdabe63e8c13409a6654b1b857988e0a9eb5253d186119d8814",
+        "files": {
+          "SKILL.md": "3ff684b7f28bc73b3cad644fb831f5ee39cdb41db519cf7ee295a1c0acbace6e"
+        }
+      },
+      {
+        "commit": "71463e064c917fc88a976cb0fb659be64b1a9630",
+        "contentDigest": "595444df5e4dcd0a625f3328dfb6453c6f92d59459aa6695c8e92f941a285198",
+        "files": {
+          "SKILL.md": "06f7c63f74bbf882785e04f455ab32b0dea4d23850b554f0fabe47b3fdc9b7ed"
+        }
+      },
+      {
+        "commit": "a4815605a2b992d2f31ff4249c67e2b2e1b005b4",
+        "contentDigest": "967c5b7c231ad6f74aeac244ab5ff54ce59fae0977508221d4077b848553279e",
+        "files": {
+          "SKILL.md": "e0fcac0129fda2afb7c55f577d6df07ed285e1c92585b3fe959d740897e689b2"
+        }
+      },
+      {
+        "commit": "35a2ce164893d2c6f3a53af0dfe62d9972c55cec",
+        "contentDigest": "5bbedfd05ff2b22670f2512f57431e72fa013f66f327e2d2cb1a9d62bc2b2163",
+        "files": {
+          "SKILL.md": "641b378b66fb102d84d374dcebc545ca72d8814022dbc4b410b9ee06c79d70fc"
+        }
+      }
+    ],
+    "game-studio": [
+      {
+        "commit": "146c3c88917396f8eddc667339258507c52bc15f",
+        "contentDigest": "644f3bd5e3837da0b6fca576430e3110a122a2b71d4575987ace333198996395",
+        "files": {
+          "SKILL.md": "ca83b0beac4c8d6d3e6ac27e95b00fa2ebaa860c863714da3a70806830429d00"
+        }
+      },
+      {
+        "commit": "37b4cfb8f2667833640cfec786aaea054615ab85",
+        "contentDigest": "7555c403d0ec4cd419857db0451523820ed83a0e29da49bd2b516ac0533d3542",
+        "files": {
+          "SKILL.md": "e8f2d2c0e9348be8c90f827c8f81113470373547d9fb481a17bc444960864550"
+        }
+      },
+      {
+        "commit": "88def00ce0fe6dc28145c39573d4c2e55b99edea",
+        "contentDigest": "12ce92dd82972cf5a3875227fa92a143a5bbcefaae2bc56edb822d47c1d6c842",
+        "files": {
+          "SKILL.md": "ffbdf110d8da314827e5f26dfac5a2a06db2075b961193b16d65b9a8c8ffc31d"
+        }
+      },
+      {
+        "commit": "393185551b333e31903a6470130433de19e1843d",
+        "contentDigest": "2568b5bf972b5475a874e981b22d541b7fd6ca47e5d1485ae05a7c474989e006",
+        "files": {
+          "SKILL.md": "f79036622b373cfd94986c4e95cbbd79e192913f8d056a9059cd400ebc426132"
+        }
+      }
+    ],
+    "glb-compress": [
+      {
+        "commit": "71463e064c917fc88a976cb0fb659be64b1a9630",
+        "contentDigest": "e0dc65e3a7d20fd5575a35ebd0197412b730270a0579424304cb9e328beb37c3",
+        "files": {
+          "LICENSE": "27f382cf8e7ac073a13d009c8fb2fb1cfa5885ab60fa02940b1cd2fc1d8f5069",
+          "SKILL.md": "1dd0f78b18bb0d72a32087f55cde1766848610c9b0c1a8b8a34ab6299e130484",
+          "package-lock.json": "998e5b8e77202977a0ea34bc2a27c52e54a6e1200ad4380c36a317fc065ad977",
+          "package.json": "960f07258bee5d15f30100ad8745ad5333653a86fc9bfac28960d0d7b8817f8f",
+          "references/balanced.json": "e35d7636a21f28b84f0230dfcbd908b271df8e64fa1b8bf9c45b0df843d476fe",
+          "references/compression-policy.md": "4a74d621f1160063ebaf274c181600e093b2a47ed118ae9060672a2ec60768b2",
+          "references/options.md": "af255f03727a254000e11dd777f31a3452e6b258cb72099ab6034412f1a00933",
+          "references/policy-study.json": "cc1c969dc973d2c869b3c0841c3927a2402c069d0b240d03db34049cd6cd2c05",
+          "references/policy-study.md": "7df7662d394e4185ed93df00fd4d32cff24b3527af903f59176252f09bf2e37f",
+          "references/third-party.md": "30c4d3be47812831f30b6503c0a39acff3a2dd3bc597ea9dff7225c7a66c6318",
+          "references/verification.md": "899aa398da6e001a06ca8628a8689e44e53eb01f9820ffcacfeac9af9d7103d4",
+          "scripts/compare.mjs": "b692c861354811967fcc29f708e03fdeb3f4884295a3f29391c6249124f3f5c1",
+          "scripts/compress.mjs": "d5baf6e2586823bddf70a3a63723c4ef5623192cfae30c31aa608130cbce1680",
+          "scripts/compress.test.mjs": "c8673f69c1d735b4059187da0b37fdc22ad59a5cc73949b84e43529ecea9e950",
+          "scripts/engine.mjs": "32afa08355f0a3bd460ac195cbaa761453373c871c906b19bf576423047d75b2",
+          "scripts/options.mjs": "650598d7501f882e5b8b3b8f0f53bade3f444d37a2ae0dacd3214201882a88bc",
+          "scripts/package.mjs": "dcf00683abd49f913a03caf2d352eb819233aee17c736dc12f1dace2c7da505b",
+          "scripts/policy.mjs": "b72eed79aa8906170a4ee6ab3c51b039fcf8eb2b6d5974d4e0ff1c3f0995a515",
+          "scripts/policy.test.mjs": "4f1122cd2b7c8ba227207c2d7546feb4b33f9034e2e2853c900fb5636f04f720",
+          "scripts/recommend.mjs": "100b563ceb60b594cbb0273c5c911ec6841d4f3f1369be6378532f62cdc955b2",
+          "scripts/weld.mjs": "ec1a9bbb44a9e1041f7b3d25810126975971fde5d51d64ef7494bbf43844eac5"
+        }
+      },
+      {
+        "commit": "a4815605a2b992d2f31ff4249c67e2b2e1b005b4",
+        "contentDigest": "64a0c93bad66daff12f9be947cb8c534852f3df6b97408b66cb4ddffdab7678a",
+        "files": {
+          "LICENSE": "27f382cf8e7ac073a13d009c8fb2fb1cfa5885ab60fa02940b1cd2fc1d8f5069",
+          "SKILL.md": "11f3e3813c7cb8ae609d70d91177c3cb9ffa851b55a6217cef8b8b625e6b9de7",
+          "package-lock.json": "998e5b8e77202977a0ea34bc2a27c52e54a6e1200ad4380c36a317fc065ad977",
+          "package.json": "960f07258bee5d15f30100ad8745ad5333653a86fc9bfac28960d0d7b8817f8f",
+          "references/balanced.json": "da72bbb78628bcb2996da489847d4174939182c410ecd63a9ca8119c122d78db",
+          "references/compression-policy.md": "38480ffe93b0e5575f3d39a5da9d929b8fc2a6b3347362225ce7dcbac96d9ce7",
+          "references/godot-ktx2-loading.md": "af90570b0f539105f884eff546c6b8c5bede4a8ddb18f0c43adab3ab678e83c0",
+          "references/godot-ktx2-validation.json": "9ee0f5f4c26fc4a44523e27dfbf4bba3659c144adc18c5354472ae6b56f6a7f7",
+          "references/harbor-pbr-study.json": "2bb85f502c0de39300f8ab56549bf2efbc73e4cb3701a00c4abb4ec9c680730d",
+          "references/harbor-pbr-study.md": "0c6a7bcf74c2f8f08c428d903ce494ab71e8be53f13b763e43541f71df42d5a1",
+          "references/ktx2-human-review.md": "2a9f590b6e5d44f97264f5fdc3ba186ead6907cc42f65029fb3a0780fc678e20",
+          "references/options.md": "5c782172dac500def4d966b4f6c10f2aabad53e6ea9f850dab2e94ce7add6007",
+          "references/pbr-study.json": "27af01349fb80c9b695fdcceae6c13c7356911a94600f7a8dd5252dfd12629c9",
+          "references/pbr-study.md": "b32142c73ba18cb5a298442da78dea5dee1bc7aa7ed936c4b6e2ad0d052a408f",
+          "references/policy-study.json": "cc1c969dc973d2c869b3c0841c3927a2402c069d0b240d03db34049cd6cd2c05",
+          "references/policy-study.md": "9eec144ac269fb4def6a7bd48bb405af278b118fb757dcd2c5614f2a4448bf60",
+          "references/third-party.md": "30c4d3be47812831f30b6503c0a39acff3a2dd3bc597ea9dff7225c7a66c6318",
+          "references/verification.md": "5b08b5963fef6bbf767b4d97aaf402bddd87a0b5893994cfb6ca0da2528e5436",
+          "scripts/compare.mjs": "b692c861354811967fcc29f708e03fdeb3f4884295a3f29391c6249124f3f5c1",
+          "scripts/compress.mjs": "aaabafe24c0b2b01cbd13a8353e539ac3b760083867559af454c8c809acf5fde",
+          "scripts/compress.test.mjs": "e61552942e55a9dca557bfed059d94753614043827057c2bdefb74fe51ca7bd4",
+          "scripts/engine.mjs": "943798ce88381f81bfb1354480b117458b5c27374a689f4642536731f0cc5e4d",
+          "scripts/godot_ktx2_loader.gd": "ac0cceaf188ecc4f25e5a9bba9ec80d09d9e598896c0c309797cdacfee1cae47",
+          "scripts/options.mjs": "fddede6e7e447c28bad7183927b6808330c7e8b246c4a32a8fb27c4186064e61",
+          "scripts/package.mjs": "dcf00683abd49f913a03caf2d352eb819233aee17c736dc12f1dace2c7da505b",
+          "scripts/policy.mjs": "235fd530fe4760ee66e0388829052ce2cfb4d4da9472f7f57f960c979631cfeb",
+          "scripts/policy.test.mjs": "1ae66641f346422310c4da09d8bdfb16868fcae0ae67872f1f3dfd505b7aff1d",
+          "scripts/recommend.mjs": "100b563ceb60b594cbb0273c5c911ec6841d4f3f1369be6378532f62cdc955b2",
+          "scripts/weld.mjs": "ec1a9bbb44a9e1041f7b3d25810126975971fde5d51d64ef7494bbf43844eac5"
+        }
+      },
+      {
+        "commit": "35a2ce164893d2c6f3a53af0dfe62d9972c55cec",
+        "contentDigest": "7cac30b81e97a422590f01d29679a29daebd45297d1a48c739e8418d495bd9c6",
+        "files": {
+          "LICENSE": "27f382cf8e7ac073a13d009c8fb2fb1cfa5885ab60fa02940b1cd2fc1d8f5069",
+          "SKILL.md": "28e1062a9f9226419e11f7dfa860e8f26977de5281fba3a6744395228134b042",
+          "package-lock.json": "998e5b8e77202977a0ea34bc2a27c52e54a6e1200ad4380c36a317fc065ad977",
+          "package.json": "960f07258bee5d15f30100ad8745ad5333653a86fc9bfac28960d0d7b8817f8f",
+          "references/balanced.json": "da72bbb78628bcb2996da489847d4174939182c410ecd63a9ca8119c122d78db",
+          "references/compression-policy.md": "bc7935e4bf5ddf00d4647a61bfcc20a3ae549d44c27a41d5f0c6a008a2d8aa40",
+          "references/godot-ktx2-loading.md": "af90570b0f539105f884eff546c6b8c5bede4a8ddb18f0c43adab3ab678e83c0",
+          "references/godot-ktx2-validation.json": "9ee0f5f4c26fc4a44523e27dfbf4bba3659c144adc18c5354472ae6b56f6a7f7",
+          "references/harbor-pbr-study.json": "2bb85f502c0de39300f8ab56549bf2efbc73e4cb3701a00c4abb4ec9c680730d",
+          "references/harbor-pbr-study.md": "0c6a7bcf74c2f8f08c428d903ce494ab71e8be53f13b763e43541f71df42d5a1",
+          "references/ktx2-human-review.md": "58b18017c6566aa9d634898a36e56a5c28c0053ad3b22fee7c30c3d1dec2c673",
+          "references/options.md": "89d16d85815ad49c77bf8baa758ec374bc2d1cafeb29729ee586f7aec8bac110",
+          "references/pbr-study.json": "27af01349fb80c9b695fdcceae6c13c7356911a94600f7a8dd5252dfd12629c9",
+          "references/pbr-study.md": "b32142c73ba18cb5a298442da78dea5dee1bc7aa7ed936c4b6e2ad0d052a408f",
+          "references/policy-study.json": "cc1c969dc973d2c869b3c0841c3927a2402c069d0b240d03db34049cd6cd2c05",
+          "references/policy-study.md": "9eec144ac269fb4def6a7bd48bb405af278b118fb757dcd2c5614f2a4448bf60",
+          "references/third-party.md": "30c4d3be47812831f30b6503c0a39acff3a2dd3bc597ea9dff7225c7a66c6318",
+          "references/verification.md": "145fd645806fe777ae6347ac47dd609c404253581b5b96c01f3da63f9cc44e4c",
+          "scripts/compare.mjs": "b692c861354811967fcc29f708e03fdeb3f4884295a3f29391c6249124f3f5c1",
+          "scripts/compress.mjs": "aaabafe24c0b2b01cbd13a8353e539ac3b760083867559af454c8c809acf5fde",
+          "scripts/compress.test.mjs": "e61552942e55a9dca557bfed059d94753614043827057c2bdefb74fe51ca7bd4",
+          "scripts/engine.mjs": "943798ce88381f81bfb1354480b117458b5c27374a689f4642536731f0cc5e4d",
+          "scripts/godot_ktx2_loader.gd": "ac0cceaf188ecc4f25e5a9bba9ec80d09d9e598896c0c309797cdacfee1cae47",
+          "scripts/options.mjs": "fddede6e7e447c28bad7183927b6808330c7e8b246c4a32a8fb27c4186064e61",
+          "scripts/package.mjs": "dcf00683abd49f913a03caf2d352eb819233aee17c736dc12f1dace2c7da505b",
+          "scripts/policy.mjs": "cb10f6d96540ff7fda69151b84c9f017c79c0c63323d7e56171cdabc49aafef8",
+          "scripts/policy.test.mjs": "2d54d350b41e5388edc1594b420022d91c9fa9b0944098f3738005a7fad6d8ff",
+          "scripts/recommend.mjs": "100b563ceb60b594cbb0273c5c911ec6841d4f3f1369be6378532f62cdc955b2",
+          "scripts/weld.mjs": "ec1a9bbb44a9e1041f7b3d25810126975971fde5d51d64ef7494bbf43844eac5"
+        }
+      }
+    ],
+    "resource-creation": [
+      {
+        "commit": "146c3c88917396f8eddc667339258507c52bc15f",
+        "contentDigest": "418712a8219dbeaee248f5a780bf1b039dc47ca48327682f576fecd4f7a1e0dc",
+        "files": {
+          "SKILL.md": "859206d13220769e9ec1328142130f946ea347257ba326f384469866700a3677"
+        }
+      },
+      {
+        "commit": "71463e064c917fc88a976cb0fb659be64b1a9630",
+        "contentDigest": "89875323152c906093ae1fd962355c8d235916ef4e5aa49fd9ae8f268906b13c",
+        "files": {
+          "SKILL.md": "47245a9b1fbe5498a2cb5d9fc14522750bcf776e00472ec5993afd1a40f13279"
+        }
+      },
+      {
+        "commit": "a4815605a2b992d2f31ff4249c67e2b2e1b005b4",
+        "contentDigest": "1d780fa4a9fcd693823b40e39d6398b67015c4d9672e315148eac1d58053c3fa",
+        "files": {
+          "SKILL.md": "90d8a4afc95409e51234df9c089fe202e484bef7717bad763aee93b68f6ec638"
+        }
+      },
+      {
+        "commit": "35a2ce164893d2c6f3a53af0dfe62d9972c55cec",
+        "contentDigest": "936aac14ab2effece0a4b0fcf5eace768f9ec2c5b3b0c45553a837b516b73313",
+        "files": {
+          "SKILL.md": "7977d321b483d0b6f55aa678fdaebf7832ac9eb5f4837ab5c8de11e761dbc45c"
+        }
+      }
+    ],
+    "setup": [
+      {
+        "commit": "146c3c88917396f8eddc667339258507c52bc15f",
+        "contentDigest": "2a5f97b14514418e18a95159cabe5bf600603dde534aa1553ad9f9051287bbd0",
+        "files": {
+          "SKILL.md": "413d2cd235ebce832fb6854835d2317bddee700f0933e30639c28012548cfc71"
+        }
+      }
+    ],
+    "studio-project": [
+      {
+        "commit": "146c3c88917396f8eddc667339258507c52bc15f",
+        "contentDigest": "c4c05a599f00f8e6056ddb449f54ee9798faf28bf5d74b9de7b2aea83b6380ad",
+        "files": {
+          "SKILL.md": "fe6a1d0071f126918c97087a7463aff82de4492590170d3f524c8a19baa2b02f"
+        }
+      },
+      {
+        "commit": "37b4cfb8f2667833640cfec786aaea054615ab85",
+        "contentDigest": "906abbf4e254ba7425187a8b6e12d5bf2a37e47116889e5c4788ad110c8aac16",
+        "files": {
+          "SKILL.md": "4c0d09eeb8f67ace464894c5ab2658fd48ee5def45d0c3b513311bfc344b58d7",
+          "references/asset-naming.md": "c6896b8129e93a3eb453c36384dddc925b42e03aae320d91eaf3c068c92e4e24",
+          "references/engine-profiles.md": "81ff86c81fc2f92993678756033e25df975f7658bc570087ff899161c244614b",
+          "references/guide-sources.md": "9a09f97cea3f46e4d8d2f73b6de898b327b1a6c7484e7953c482d6785e345a41",
+          "references/project-file-guide.md": "4f466bc8c4a1f1b5e5efa4de6af5b0e62d71dd4abd23641f22d83a798918cd31",
+          "references/third-party/allar-MIT.txt": "f03ea44889442d9c7bebd457060b33442d735a5ff76e2280d85736a9a6c65304",
+          "references/third-party/bakneko-MIT.txt": "25c761c6a51aa51dc51ade50ed0fde9bbdd8a65d0cc8c4b643bf72e9b529ba0f",
+          "references/version-control.md": "0614104d2f4aa951ad15d547aa25e6870a73f6fdf8e50a5d9b3ac1945bb5983d"
+        }
+      },
+      {
+        "commit": "766b7658636d9bbd6f9ed7ddae6f07663e83569b",
+        "contentDigest": "dc47d2b5379818d0bb598d30632dc818d6d2d27b4a86967bb601cd934b134363",
+        "files": {
+          "SKILL.md": "9651fc90e7be322f780d8679bdc189ff495dd8c67e2feaff0676fb2a5243b8e6",
+          "references/asset-naming.md": "c6896b8129e93a3eb453c36384dddc925b42e03aae320d91eaf3c068c92e4e24",
+          "references/engine-profiles.md": "81ff86c81fc2f92993678756033e25df975f7658bc570087ff899161c244614b",
+          "references/guide-sources.md": "9a09f97cea3f46e4d8d2f73b6de898b327b1a6c7484e7953c482d6785e345a41",
+          "references/project-file-guide.md": "803df210e5efac27444016a8bd91881fc9faa1cfd021fca9bd271733f73930be",
+          "references/third-party/allar-MIT.txt": "f03ea44889442d9c7bebd457060b33442d735a5ff76e2280d85736a9a6c65304",
+          "references/third-party/bakneko-MIT.txt": "25c761c6a51aa51dc51ade50ed0fde9bbdd8a65d0cc8c4b643bf72e9b529ba0f",
+          "references/version-control.md": "cf2f0dcd5ddc852aaf1ea2e2c272621c77e50c67fa0d90915576b48af62c320a"
+        }
+      }
+    ]
+  }
+}

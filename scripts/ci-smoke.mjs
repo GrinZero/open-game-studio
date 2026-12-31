@@ -14,6 +14,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import {
   RELEASE_MANIFEST_RELATIVE_PATH,
   extractHtmlScriptSrcs,
+  extractHtmlStylesheetHrefs,
   sha256Bytes,
   verifyReleaseSurfaces,
 } from "./release-manifest.mjs";
@@ -49,6 +50,12 @@ async function waitForHealth(baseUrl, timeoutMs = 15000) {
     await new Promise((r) => setTimeout(r, 150));
   }
   throw new Error(`HTTP server did not become healthy: ${String(lastError)}`);
+}
+
+async function fetchOkBytes(url) {
+  const res = await fetch(url);
+  assert.equal(res.status, 200, `Expected HTTP 200 for ${url}, got ${res.status}`);
+  return Buffer.from(await res.arrayBuffer());
 }
 
 const startedAt = Date.now();
@@ -112,7 +119,7 @@ try {
   const health = await waitForHealth(baseUrl);
   assert.equal(health.status, "ok");
 
-  const indexBytes = Buffer.from(await (await fetch(`${baseUrl}/`)).arrayBuffer());
+  const indexBytes = await fetchOkBytes(`${baseUrl}/`);
   const indexHtml = indexBytes.toString("utf8");
   assert.ok(
     indexHtml.includes('<div id="root"></div>'),
@@ -128,7 +135,7 @@ try {
     const scriptUrl = scriptSrc.startsWith("http")
       ? scriptSrc
       : `${baseUrl}${scriptSrc.startsWith("/") ? "" : "/"}${scriptSrc}`;
-    const scriptBytes = Buffer.from(await (await fetch(scriptUrl)).arrayBuffer());
+    const scriptBytes = await fetchOkBytes(scriptUrl);
     const scriptText = scriptBytes.toString("utf8");
     observedScripts.push({
       src: scriptSrc,
@@ -139,6 +146,37 @@ try {
   assert.ok(
     observedScripts.some((s) => s.containsVersionMarker),
     `HTTP served JS bundle must contain ${versionMarker}`,
+  );
+
+  // Verify stylesheets referenced by index.html return HTTP 200 with exact SHA-256
+  const styleHrefs = extractHtmlStylesheetHrefs(indexHtml);
+  const observedStyles = [];
+  for (const href of styleHrefs) {
+    const styleUrl = href.startsWith("http")
+      ? href
+      : `${baseUrl}${href.startsWith("/") ? "" : "/"}${href}`;
+    const styleBytes = await fetchOkBytes(styleUrl);
+    observedStyles.push({
+      href,
+      sha256: sha256Bytes(styleBytes),
+    });
+  }
+
+  // Verify every registered JS & CSS asset (including lazy-loaded chunks like GLTFLoader / vrm-stage)
+  const observedAssets = [];
+  const manifestAssets = releaseManifest.artifacts?.http?.assets || {};
+  for (const rel of Object.keys(manifestAssets).sort()) {
+    if (!rel.endsWith(".js") && !rel.endsWith(".css")) continue;
+    const assetUrl = `${baseUrl}/${rel.replace(/^\/+/, "")}`;
+    const assetBytes = await fetchOkBytes(assetUrl);
+    observedAssets.push({
+      rel,
+      sha256: sha256Bytes(assetBytes),
+    });
+  }
+  assert.ok(
+    observedAssets.length >= observedScripts.length + observedStyles.length,
+    "CI smoke must verify all registered JS/CSS chunks",
   );
 
   await client.connect(transport);
@@ -158,6 +196,8 @@ try {
       http: {
         indexHtmlSha256: sha256Bytes(indexBytes),
         scripts: observedScripts,
+        styles: observedStyles,
+        assets: observedAssets,
       },
       mcp: {
         sha256: mcpSha256,
@@ -216,7 +256,7 @@ try {
 
   const elapsedMs = Date.now() - startedAt;
   console.log(
-    `CI smoke OK: HTTP + MCP shared project ${project.id}, version ${versionMarker}, release ${releaseManifest.source.releaseIdentity}, duration ${elapsedMs}ms`,
+    `CI smoke OK: HTTP + MCP shared project ${project.id}, version ${versionMarker}, release ${releaseManifest.source.releaseIdentity}, verified ${observedAssets.length} HTTP assets (${observedStyles.length} CSS), duration ${elapsedMs}ms`,
   );
 } catch (error) {
   console.error("CI smoke failed. HTTP server logs:\n", httpLogs);

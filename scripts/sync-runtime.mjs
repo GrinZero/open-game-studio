@@ -1,4 +1,4 @@
-// Manifest-driven, filtered-backup, atomic & rollback-capable hot sync for the owned runtime.
+// Manifest-driven, pre-flighted, single-file-backup, atomic & rollback-capable hot sync.
 import { createHash } from "node:crypto";
 import {
   cpSync,
@@ -17,22 +17,34 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
+  assertSafePathWithin,
   isProtectedRuntimeRelativePath,
   runtimeCopyFilter,
 } from "./runtime-copy.mjs";
 import {
   SKILLS_MANIFEST_RELATIVE_PATH,
   buildControlledSkillsManifest,
-  exportPackageSkills,
+  loadBuiltInLegacySkillBaselines,
 } from "./export-package-skills.mjs";
 import {
+  applySkillDirPlan,
   detectSkillsDrift,
-  syncSkillsRoot,
+  planSkillsRootSync,
 } from "./sync-skill-mirror.mjs";
+import {
+  RELEASE_MANIFEST_RELATIVE_PATH,
+  computeRootSourceDigest,
+  parseVersionTs,
+} from "./release-manifest.mjs";
+import { verifyDistribution } from "./check-distribution.mjs";
 
 export const RUNTIME_MANIFEST_FILE = "runtime-manifest.json";
 export const RUNTIME_DEPS_STATE_FILE = ".runtime-deps-state.json";
 export const RUNTIME_UPDATE_FILE = "runtime-update.json";
+
+function codepointSort(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
 
 function sha256Buffer(buf) {
   return createHash("sha256").update(buf).digest("hex");
@@ -87,25 +99,50 @@ function removeEmptyParentDirs(dirPath, stopAtDir) {
   }
 }
 
+function ensureDirTracked(dirPath, stopAtDir, tracker) {
+  const target = path.resolve(dirPath);
+  const stop = path.resolve(stopAtDir);
+  const missing = [];
+  let cur = target;
+  while (!existsSync(cur)) {
+    missing.push(cur);
+    if (cur === stop) break;
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  for (let i = missing.length - 1; i >= 0; i -= 1) {
+    mkdirSync(missing[i]);
+    tracker.onMkdir(missing[i], stop);
+  }
+}
+
+/**
+ * Managed non-skill runtime entries synced into `runtime/`.
+ * `skills/` is synced separately through the unified ownership-checked skill mirror so
+ * user edits in `runtime/skills` enjoy the exact same conflict protection as plugin targets.
+ */
 export function getManagedRuntimeEntries(repo) {
   const readmeFiles = existsSync(repo)
     ? readdirSync(repo)
         .filter((file) => /^README(?:\.[\w-]+)?\.md$/.test(file))
-        .sort()
+        .sort(codepointSort)
     : [];
   return [
     "src",
     "packages",
+    "assets",
     "dist",
     "package.json",
     "package-lock.json",
+    "plugin.json",
+    "mcp.json",
     ...readmeFiles,
     "CONTRIBUTING.md",
     "LICENSE",
     "docs",
     "licenses",
     "scripts",
-    "skills",
     "AGENTS.md",
   ].filter((entry) => existsSync(path.join(repo, entry)));
 }
@@ -116,7 +153,7 @@ function walkManagedEntry(entry, currentPath, baseDir, out) {
   if (st.isSymbolicLink()) return;
   if (st.isDirectory()) {
     const children = readdirSync(currentPath, { withFileTypes: true }).sort((a, b) =>
-      a.name.localeCompare(b.name),
+      codepointSort(a.name, b.name),
     );
     for (const child of children) {
       walkManagedEntry(entry, path.join(currentPath, child.name), baseDir, out);
@@ -137,7 +174,7 @@ export function collectManagedRuntimeManifest(repo) {
     walkManagedEntry(entry, path.join(repo, entry), repo, files);
   }
   const hash = createHash("sha256");
-  const sortedKeys = Object.keys(files).sort();
+  const sortedKeys = Object.keys(files).sort(codepointSort);
   for (const rel of sortedKeys) {
     hash.update(`${rel}\0${files[rel]}\n`);
   }
@@ -232,17 +269,42 @@ function readJsonSafe(filePath) {
 
 export function detectRuntimeDrift(repo, runtime, skillsManifest = null) {
   const expectedRuntime = collectManagedRuntimeManifest(repo);
+  const prevRuntimeManifest = readJsonSafe(
+    path.join(runtime, RUNTIME_MANIFEST_FILE),
+  );
+  const prevFiles =
+    prevRuntimeManifest?.files && typeof prevRuntimeManifest.files === "object"
+      ? prevRuntimeManifest.files
+      : {};
+
   const driftedRuntimeFiles = [];
   const missingRuntimeFiles = [];
+  const staleRemovedRuntimeFiles = [];
 
-  for (const [rel, expectedHash] of Object.entries(expectedRuntime.files)) {
+  // Take UNION of previous managed manifest paths and incoming managed paths so pure deletions never slip past!
+  const allPaths = new Set([
+    ...Object.keys(prevFiles),
+    ...Object.keys(expectedRuntime.files),
+  ]);
+
+  for (const rel of [...allPaths].sort(codepointSort)) {
+    if (rel.startsWith("skills/")) continue;
+    if (isProtectedRuntimeRelativePath(rel)) continue;
     const targetPath = path.join(runtime, rel);
-    if (!existsSync(targetPath)) {
-      missingRuntimeFiles.push(rel);
-      continue;
-    }
-    if (sha256File(targetPath) !== expectedHash) {
-      driftedRuntimeFiles.push(rel);
+    const inNext = rel in expectedRuntime.files;
+    const inPrev = rel in prevFiles;
+
+    if (inNext) {
+      if (!existsSync(targetPath)) {
+        missingRuntimeFiles.push(rel);
+      } else if (
+        !lstatSync(targetPath).isSymbolicLink() &&
+        sha256File(targetPath) !== expectedRuntime.files[rel]
+      ) {
+        driftedRuntimeFiles.push(rel);
+      }
+    } else if (inPrev && existsSync(targetPath)) {
+      staleRemovedRuntimeFiles.push(rel);
     }
   }
 
@@ -264,30 +326,62 @@ export function detectRuntimeDrift(repo, runtime, skillsManifest = null) {
     { requireMarkers: false },
   );
 
-  const hasContentDrift =
+  // Distinguish unbuilt source changes in repo from target drift in runtime
+  const releaseManifest = readJsonSafe(
+    path.join(repo, RELEASE_MANIFEST_RELATIVE_PATH),
+  );
+  let unbuiltSourceDrift = false;
+  if (releaseManifest?.source?.contentDigest) {
+    try {
+      const liveSource = computeRootSourceDigest(repo);
+      unbuiltSourceDrift =
+        liveSource.contentDigest !== releaseManifest.source.contentDigest;
+    } catch {
+      unbuiltSourceDrift = true;
+    }
+  }
+
+  const targetDrift =
     driftedRuntimeFiles.length > 0 ||
     missingRuntimeFiles.length > 0 ||
+    staleRemovedRuntimeFiles.length > 0 ||
     !runtimeSkillsDrift.inSync;
 
   return {
     expectedBuild,
     installedBuild: prevUpdate?.build || null,
     sameVersionMarker,
-    sameVersionContentDrift: sameVersionMarker && hasContentDrift,
-    hasContentDrift,
+    targetDrift,
+    unbuiltSourceDrift,
+    sameVersionContentDrift: sameVersionMarker && targetDrift,
+    hasContentDrift: targetDrift,
     driftedRuntimeFiles,
     missingRuntimeFiles,
+    staleRemovedRuntimeFiles,
     runtimeSkillsDrift,
   };
 }
 
-function mergeLegacyBaselines(userBaselines, runtimeSkillsManifest) {
+export function mergeLegacyBaselines(
+  userBaselines,
+  runtimeSkillsManifest,
+  builtInBaselines = loadBuiltInLegacySkillBaselines(),
+) {
   const merged = {};
   const addBaseline = (skillName, filesMap) => {
     if (!filesMap || typeof filesMap !== "object") return;
     if (!merged[skillName]) merged[skillName] = [];
     merged[skillName].push(filesMap);
   };
+  if (builtInBaselines && typeof builtInBaselines === "object") {
+    for (const [name, list] of Object.entries(builtInBaselines)) {
+      if (Array.isArray(list)) {
+        for (const item of list) addBaseline(name, item?.files || item);
+      } else {
+        addBaseline(name, list?.files || list);
+      }
+    }
+  }
   if (runtimeSkillsManifest?.skills) {
     for (const [name, entry] of Object.entries(runtimeSkillsManifest.skills)) {
       addBaseline(name, entry?.files);
@@ -305,51 +399,6 @@ function mergeLegacyBaselines(userBaselines, runtimeSkillsManifest) {
   return merged;
 }
 
-function backupManagedSkillTarget(targetSkillsRoot, backupDir, skillNames) {
-  const snapshot = {
-    targetSkillsRoot,
-    backupDir,
-    existedSkills: [],
-    missingSkills: [],
-  };
-  for (const name of skillNames) {
-    const srcSkillDir = path.join(targetSkillsRoot, name);
-    if (!existsSync(srcSkillDir)) {
-      snapshot.missingSkills.push(name);
-      continue;
-    }
-    const st = lstatSync(srcSkillDir);
-    if (st.isSymbolicLink() || !st.isDirectory()) continue;
-    snapshot.existedSkills.push(name);
-    const dstBackupSkillDir = path.join(backupDir, name);
-    mkdirSync(path.dirname(dstBackupSkillDir), { recursive: true });
-    cpSync(srcSkillDir, dstBackupSkillDir, {
-      recursive: true,
-      filter: (source) => runtimeCopyFilter("skills", source, path.dirname(targetSkillsRoot)),
-    });
-  }
-  return snapshot;
-}
-
-function restoreManagedSkillTarget(snapshot) {
-  for (const name of snapshot.existedSkills) {
-    const backupSkillDir = path.join(snapshot.backupDir, name);
-    const targetSkillDir = path.join(snapshot.targetSkillsRoot, name);
-    if (!existsSync(backupSkillDir)) continue;
-    if (existsSync(targetSkillDir)) {
-      rmSync(targetSkillDir, { recursive: true, force: true });
-    }
-    mkdirSync(path.dirname(targetSkillDir), { recursive: true });
-    cpSync(backupSkillDir, targetSkillDir, { recursive: true });
-  }
-  for (const name of snapshot.missingSkills) {
-    const targetSkillDir = path.join(snapshot.targetSkillsRoot, name);
-    if (existsSync(targetSkillDir)) {
-      rmSync(targetSkillDir, { recursive: true, force: true });
-    }
-  }
-}
-
 export function syncRuntime(options = {}) {
   const repo = path.resolve(options.repo || process.cwd());
   const base = path.resolve(
@@ -364,7 +413,12 @@ export function syncRuntime(options = {}) {
     options.primaryPlugin || path.join(base, "plugins/game-studio"),
   );
 
-  // Phase 1: Pre-flight validation before mutating anything
+  // =========================================================================
+  // Phase 1: Complete Read-Only Pre-flight BEFORE ANY disk write or backup
+  // =========================================================================
+  assertSafePathWithin(runtime, base, "runtime 根目录");
+  assertSafePathWithin(primaryPlugin, path.dirname(primaryPlugin), "主插件目录");
+
   const configPath = path.join(primaryPlugin, ".mcp.json");
   if (!existsSync(configPath)) {
     throw new Error(`Missing plugin MCP config: ${configPath}`);
@@ -381,19 +435,52 @@ export function syncRuntime(options = {}) {
     throw new Error("Runtime configuration differs; inspect before updating.");
   }
 
+  // Validate required repo inputs up front (catches missing src/shared/version.ts or unbuilt artifacts before any write!)
+  const versionInfo = parseVersionTs(repo);
+  const buildMarker = versionInfo.studioVersionMarker;
+  const pkgVersion = JSON.parse(
+    readFileSync(path.join(repo, "package.json"), "utf8"),
+  ).version;
+
   if (!existsSync(path.join(repo, "dist/mcp/index.html"))) {
     throw new Error("Build first (missing dist/mcp/index.html).");
   }
   if (!existsSync(path.join(repo, "dist/ui/index.html"))) {
     throw new Error("Build first (missing dist/ui/index.html).");
   }
+  if (!existsSync(path.join(repo, RELEASE_MANIFEST_RELATIVE_PATH))) {
+    throw new Error(
+      `Build first (missing ${RELEASE_MANIFEST_RELATIVE_PATH}); run npm run build.`,
+    );
+  }
+  if (!existsSync(path.join(repo, SKILLS_MANIFEST_RELATIVE_PATH))) {
+    throw new Error(
+      `Build first (missing ${SKILLS_MANIFEST_RELATIVE_PATH}); run npm run build.`,
+    );
+  }
 
-  const pkgVersion = JSON.parse(
-    readFileSync(path.join(repo, "package.json"), "utf8"),
-  ).version;
+  // Enforce distribution gate BEFORE touching any target (refuses unbuilt/drifted source or mismatched artifacts!)
+  let verifiedReleaseManifest;
+  if (options.skipDistributionCheck === true) {
+    verifiedReleaseManifest = JSON.parse(
+      readFileSync(path.join(repo, RELEASE_MANIFEST_RELATIVE_PATH), "utf8"),
+    );
+  } else {
+    const distCheck = verifyDistribution({
+      repo,
+      expectedSkillCount: options.expectedSkillCount,
+      expectedRootSkillCount: options.expectedRootSkillCount,
+      expectedPackageSkillCount: options.expectedPackageSkillCount,
+      expectedRootSkillNames: options.expectedRootSkillNames,
+      expectedPackageSkills: options.expectedPackageSkills,
+      checkMonsterArchives: options.checkMonsterArchives,
+    });
+    verifiedReleaseManifest = distCheck.manifest;
+  }
 
-  exportPackageSkills(repo);
-  const skillsManifest = buildControlledSkillsManifest(repo);
+  const skillsManifest = JSON.parse(
+    readFileSync(path.join(repo, SKILLS_MANIFEST_RELATIVE_PATH), "utf8"),
+  );
 
   const defaultCache = path.join(
     os.homedir(),
@@ -408,6 +495,7 @@ export function syncRuntime(options = {}) {
 
   for (const plugin of pluginDirs) {
     if (!existsSync(plugin)) continue;
+    assertSafePathWithin(plugin, path.dirname(plugin), `插件目录 ${plugin}`);
     const mcpFile = path.join(plugin, ".mcp.json");
     if (!existsSync(mcpFile)) {
       throw new Error(`Plugin MCP config missing: ${mcpFile}`);
@@ -426,6 +514,13 @@ export function syncRuntime(options = {}) {
       : options.globalAgentSkills
         ? path.resolve(options.globalAgentSkills)
         : null;
+  if (globalAgentSkills && existsSync(globalAgentSkills)) {
+    assertSafePathWithin(
+      globalAgentSkills,
+      path.dirname(globalAgentSkills),
+      "全局技能目录",
+    );
+  }
 
   const prevRuntimeManifest = readJsonSafe(
     path.join(runtime, RUNTIME_MANIFEST_FILE),
@@ -441,30 +536,33 @@ export function syncRuntime(options = {}) {
   const preSyncDrift = detectRuntimeDrift(repo, runtime, skillsManifest);
   const nextRuntimeManifest = collectManagedRuntimeManifest(repo);
 
-  // Plan exact runtime file diff (skip identical SHA-256 -> 0 unnecessary writes)
+  // Plan exact non-skill runtime file diff + validate every path/parent chain against symlinks
   const toWrite = [];
   const unchangedRuntimeFiles = [];
   const toRemove = [];
 
-  for (const rel of Object.keys(nextRuntimeManifest.files).sort()) {
+  for (const rel of Object.keys(nextRuntimeManifest.files).sort(codepointSort)) {
     const targetFile = path.join(runtime, rel);
+    assertSafePathWithin(targetFile, runtime, `runtime 目标文件 ${rel}`);
     const nextHash = nextRuntimeManifest.files[rel];
-    if (existsSync(targetFile) && !lstatSync(targetFile).isSymbolicLink()) {
-      if (sha256File(targetFile) === nextHash) {
-        unchangedRuntimeFiles.push(rel);
-        continue;
-      }
+    if (existsSync(targetFile) && sha256File(targetFile) === nextHash) {
+      unchangedRuntimeFiles.push(rel);
+      continue;
     }
     toWrite.push(rel);
   }
 
   if (prevRuntimeManifest?.files && typeof prevRuntimeManifest.files === "object") {
-    for (const [rel, prevHash] of Object.entries(prevRuntimeManifest.files)) {
+    for (const [rel, prevHash] of Object.entries(prevRuntimeManifest.files).sort(
+      (a, b) => codepointSort(a[0], b[0]),
+    )) {
+      if (rel.startsWith("skills/")) continue;
       if (rel in nextRuntimeManifest.files) continue;
       if (isProtectedRuntimeRelativePath(rel)) continue;
       if (rel.includes("..") || path.isAbsolute(rel)) continue;
       const targetFile = path.join(runtime, rel);
       if (!existsSync(targetFile)) continue;
+      assertSafePathWithin(targetFile, runtime, `runtime 待删除文件 ${rel}`);
       const st = lstatSync(targetFile);
       if (st.isSymbolicLink() || !st.isFile()) continue;
       if (typeof prevHash === "string" && sha256File(targetFile) === prevHash) {
@@ -472,25 +570,85 @@ export function syncRuntime(options = {}) {
       }
     }
   }
-  toRemove.sort();
+
+  // Pre-flight ALL skill targets (runtime/skills, plugins, cache, global) BEFORE any write!
+  // Any corrupt marker JSON, symlink, or path escape throws here with 0 mutations performed.
+  const runtimeSkillsRoot = path.join(runtime, "skills");
+  const runtimeSkillPlans = planSkillsRootSync(
+    path.join(repo, "skills"),
+    runtimeSkillsRoot,
+    {
+      allowedRoot: runtime,
+      manifest: skillsManifest,
+      knownLegacyBaselines: mergedLegacyBaselines,
+      allowLegacyAdoption: true,
+      onConflict: "preserve",
+      reportAll: true,
+    },
+  );
+
+  const pluginSkillPlans = [];
+  for (const plugin of pluginDirs) {
+    if (!existsSync(plugin)) continue;
+    const plans = planSkillsRootSync(
+      path.join(repo, "skills"),
+      path.join(plugin, "skills"),
+      {
+        allowedRoot: plugin,
+        manifest: skillsManifest,
+        knownLegacyBaselines: mergedLegacyBaselines,
+        allowLegacyAdoption: true,
+        onConflict: "preserve",
+        reportAll: true,
+      },
+    );
+    pluginSkillPlans.push({ plugin, plans });
+  }
+
+  const globalSkillPlans =
+    globalAgentSkills && existsSync(globalAgentSkills)
+      ? planSkillsRootSync(path.join(repo, "skills"), globalAgentSkills, {
+          allowedRoot: globalAgentSkills,
+          manifest: skillsManifest,
+          onlyExisting: true,
+          requireExplicitMarker: true,
+          allowLegacyAdoption: false,
+          onConflict: "preserve",
+          reportAll: true,
+        })
+      : null;
 
   const depsCheck = options.skipDependencySync
-    ? { skip: true, reason: "explicitly_skipped", expected: computeDependencyFingerprint(repo) }
+    ? {
+        skip: true,
+        reason: "explicitly_skipped",
+        expected: computeDependencyFingerprint(repo),
+      }
     : canSkipDependencySync(repo, runtime);
 
-  // Phase 2: Filtered backup + staging + verification + transaction log
+  // =========================================================================
+  // Phase 2: Single-File Filtered Backup + Staging + Verification + Tx Log
+  // =========================================================================
   const stampId = `${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
   const txId = `tx-${stampId}`;
   const backup = path.join(base, "backups", `resources-${stampId}`);
   const txDir = path.join(base, "transactions");
   const txLogPath = path.join(txDir, `${txId}.json`);
   const stageDir = path.join(txDir, `${txId}-stage`);
+  const stagedNodeModulesDir = path.join(
+    path.dirname(runtime),
+    `.node_modules-stage-${txId}`,
+  );
+  const prevNodeModulesBackupDir = path.join(
+    path.dirname(runtime),
+    `.node_modules-prev-${txId}`,
+  );
 
   mkdirSync(backup, { recursive: true });
   mkdirSync(stageDir, { recursive: true });
 
   const txLog = {
-    schemaVersion: 1,
+    schemaVersion: 2,
     transactionId: txId,
     status: "preparing",
     startedAt: new Date().toISOString(),
@@ -503,40 +661,9 @@ export function syncRuntime(options = {}) {
       toRemoveCount: toRemove.length,
       depsSyncNeeded: !depsCheck.skip,
     },
-    applied: {
-      modifiedRuntimeFiles: [],
-      addedRuntimeFiles: [],
-      removedRuntimeFiles: [],
-      skillTargetSnapshots: [],
-    },
+    appliedOps: [],
   };
   atomicWriteText(txLogPath, JSON.stringify(txLog, null, 2) + "\n");
-
-  // Filtered backup of existing managed runtime files that will be modified or removed
-  // (plus full filtered backup of managed metadata files). Protected paths are NEVER backed up.
-  const runtimeBackupRoot = path.join(backup, "runtime");
-  const filesToBackup = new Set([...toWrite, ...toRemove]);
-  for (const metaRel of [RUNTIME_MANIFEST_FILE, RUNTIME_UPDATE_FILE]) {
-    if (existsSync(path.join(runtime, metaRel))) {
-      filesToBackup.add(metaRel);
-    }
-  }
-  let backedUpRuntimeCount = 0;
-  for (const rel of [...filesToBackup].sort()) {
-    if (isProtectedRuntimeRelativePath(rel)) continue;
-    const existingPath = path.join(runtime, rel);
-    if (!existsSync(existingPath)) continue;
-    const st = lstatSync(existingPath);
-    if (st.isSymbolicLink() || !st.isFile()) continue;
-    const entry = rel.split("/")[0];
-    if (entry !== RUNTIME_MANIFEST_FILE && entry !== RUNTIME_UPDATE_FILE) {
-      if (!runtimeCopyFilter(entry, existingPath, runtime)) continue;
-    }
-    const backupFile = path.join(runtimeBackupRoot, rel);
-    mkdirSync(path.dirname(backupFile), { recursive: true });
-    cpSync(existingPath, backupFile);
-    backedUpRuntimeCount += 1;
-  }
 
   // Stage changed runtime files and verify SHA-256 of every staged artifact
   const stageRuntimeRoot = path.join(stageDir, "runtime");
@@ -553,28 +680,111 @@ export function syncRuntime(options = {}) {
     }
   }
 
-  txLog.status = "staged";
-  txLog.backedUpRuntimeCount = backedUpRuntimeCount;
-  atomicWriteText(txLogPath, JSON.stringify(txLog, null, 2) + "\n");
+  // Stage new node_modules on same filesystem before mutating active runtime/node_modules
+  let nodeModulesStaged = false;
+  if (!depsCheck.skip && existsSync(path.join(repo, "node_modules"))) {
+    mkdirSync(stagedNodeModulesDir, { recursive: true });
+    const sync = spawnSync(
+      "/usr/bin/rsync",
+      [
+        "-a",
+        path.join(repo, "node_modules/"),
+        `${stagedNodeModulesDir}/`,
+      ],
+      { stdio: options.quiet ? "pipe" : "inherit" },
+    );
+    if (sync.status !== 0) {
+      rmSync(stagedNodeModulesDir, { recursive: true, force: true });
+      throw new Error("Dependency staging failed.");
+    }
+    nodeModulesStaged = true;
+  }
 
-  // Phase 3: Transactional apply with automatic rollback on any failure
-  const skillNames = Object.keys(skillsManifest.skills).sort();
-  const skillSnapshots = [];
+  // Single-file transactional backup & op tracker:
+  // ONLY backs up an exact managed file immediately before modifying/deleting it.
+  // Never touches unmanaged dirs, conflict_preserved dirs, or protected user paths.
+  const backedUpFileMap = new Map();
+  let backupSeq = 0;
+  const backupFilesRoot = path.join(backup, "files");
+
+  const persistTx = () => {
+    atomicWriteText(txLogPath, JSON.stringify(txLog, null, 2) + "\n");
+  };
+
+  const tracker = {
+    beforeMutateFile(targetPath, allowedBase) {
+      const absTarget = assertSafePathWithin(targetPath, allowedBase, "事务目标文件");
+      const relFromRuntime = path.relative(runtime, absTarget).split(path.sep).join("/");
+      if (
+        !relFromRuntime.startsWith("..") &&
+        relFromRuntime !== RUNTIME_UPDATE_FILE &&
+        isProtectedRuntimeRelativePath(relFromRuntime)
+      ) {
+        throw new Error(`拒绝修改受保护运行时路径: ${absTarget}`);
+      }
+      if (backedUpFileMap.has(absTarget)) {
+        return; // Original pre-transaction image already captured!
+      }
+      const existedBefore = existsSync(absTarget);
+      let backupFile = null;
+      let backupSha256 = null;
+      if (existedBefore) {
+        const st = lstatSync(absTarget);
+        if (st.isSymbolicLink() || !st.isFile()) {
+          throw new Error(`事务拒绝覆盖非普通文件: ${absTarget}`);
+        }
+        backupSeq += 1;
+        backupFile = path.join(
+          backupFilesRoot,
+          `${String(backupSeq).padStart(4, "0")}-${path.basename(absTarget)}`,
+        );
+        mkdirSync(path.dirname(backupFile), { recursive: true });
+        cpSync(absTarget, backupFile);
+        backupSha256 = sha256File(backupFile);
+      }
+      const op = {
+        kind: "file",
+        targetPath: absTarget,
+        allowedBase: path.resolve(allowedBase),
+        existedBefore,
+        backupFile,
+        backupSha256,
+      };
+      backedUpFileMap.set(absTarget, op);
+      txLog.appliedOps.push(op);
+      persistTx();
+    },
+    onMkdir(dirPath, allowedBase) {
+      txLog.appliedOps.push({
+        kind: "mkdir",
+        dirPath: path.resolve(dirPath),
+        allowedBase: path.resolve(allowedBase),
+      });
+      persistTx();
+    },
+  };
+
+  txLog.status = "staged";
+  persistTx();
+
+  // =========================================================================
+  // Phase 3: Transactional Apply with Exact Reverse-Undo Rollback
+  // =========================================================================
   const skillTargetsReport = {};
   let depsSynced = false;
 
   try {
     txLog.status = "applying";
-    atomicWriteText(txLogPath, JSON.stringify(txLog, null, 2) + "\n");
+    persistTx();
 
+    // 1. Apply non-skill runtime writes
     let writtenSoFar = 0;
     for (const rel of toWrite) {
       const stagedFile = path.join(stageRuntimeRoot, rel);
       const targetFile = path.join(runtime, rel);
-      const existed = existsSync(targetFile);
+      ensureDirTracked(path.dirname(targetFile), runtime, tracker);
+      tracker.beforeMutateFile(targetFile, runtime);
       atomicCopyFile(stagedFile, targetFile);
-      if (existed) txLog.applied.modifiedRuntimeFiles.push(rel);
-      else txLog.applied.addedRuntimeFiles.push(rel);
       writtenSoFar += 1;
       if (
         options._testFailAt === "after_runtime_partial_write" &&
@@ -584,103 +794,74 @@ export function syncRuntime(options = {}) {
       }
     }
 
+    // 2. Apply verified unmodified non-skill runtime removals
     for (const rel of toRemove) {
       if (isProtectedRuntimeRelativePath(rel)) continue;
       const targetFile = path.join(runtime, rel);
       if (!existsSync(targetFile)) continue;
+      tracker.beforeMutateFile(targetFile, runtime);
       rmSync(targetFile);
       removeEmptyParentDirs(path.dirname(targetFile), runtime);
-      txLog.applied.removedRuntimeFiles.push(rel);
     }
 
-    if (!depsCheck.skip && existsSync(path.join(repo, "node_modules"))) {
-      const sync = spawnSync(
-        "/usr/bin/rsync",
-        [
-          "-a",
-          path.join(repo, "node_modules/"),
-          path.join(runtime, "node_modules/"),
-        ],
-        { stdio: options.quiet ? "pipe" : "inherit" },
-      );
-      if (sync.status !== 0) throw new Error("Dependency sync failed.");
+    // 3. Atomic swap of staged node_modules + tracked .runtime-deps-state.json
+    if (nodeModulesStaged) {
+      const runtimeNodeModules = path.join(runtime, "node_modules");
+      assertSafePathWithin(runtimeNodeModules, runtime, "runtime node_modules");
+      const existedBefore = existsSync(runtimeNodeModules);
+      if (existedBefore) {
+        renameSync(runtimeNodeModules, prevNodeModulesBackupDir);
+      }
+      renameSync(stagedNodeModulesDir, runtimeNodeModules);
+      nodeModulesStaged = false;
+      txLog.appliedOps.push({
+        kind: "node_modules_swap",
+        runtimeNodeModules,
+        prevBackupDir: prevNodeModulesBackupDir,
+        existedBefore,
+      });
+      persistTx();
+
+      const depsStatePath = path.join(runtime, RUNTIME_DEPS_STATE_FILE);
+      tracker.beforeMutateFile(depsStatePath, runtime);
       atomicWriteText(
-        path.join(runtime, RUNTIME_DEPS_STATE_FILE),
+        depsStatePath,
         JSON.stringify(depsCheck.expected, null, 2) + "\n",
       );
       depsSynced = true;
     }
 
-    // Sync plugin & cache skill mirrors with full 12+1 controlled manifest
-    let targetIndex = 0;
-    for (const plugin of pluginDirs) {
-      if (!existsSync(plugin)) continue;
-      const targetSkillsDir = path.join(plugin, "skills");
-      const snap = backupManagedSkillTarget(
-        targetSkillsDir,
-        path.join(backup, "skills-targets", `plugin-${targetIndex}`),
-        skillNames,
-      );
-      skillSnapshots.push(snap);
-      txLog.applied.skillTargetSnapshots.push({
-        target: targetSkillsDir,
-        backupDir: snap.backupDir,
-      });
-      targetIndex += 1;
+    // 4. Apply pre-flighted runtime/skills plans (user-edited skills protected!)
+    skillTargetsReport[runtimeSkillsRoot] = runtimeSkillPlans.map((plan) => ({
+      skill: plan.skill,
+      ...applySkillDirPlan(plan, tracker),
+    }));
 
-      const results = syncSkillsRoot(
-        path.join(repo, "skills"),
-        targetSkillsDir,
-        {
-          allowedRoot: plugin,
-          manifest: skillsManifest,
-          knownLegacyBaselines: mergedLegacyBaselines,
-          allowLegacyAdoption: true,
-          onConflict: "preserve",
-          reportAll: true,
-        },
-      );
-      skillTargetsReport[plugin] = results;
+    // 5. Apply pre-flighted plugin & cache skill plans
+    for (const { plugin, plans } of pluginSkillPlans) {
+      skillTargetsReport[plugin] = plans.map((plan) => ({
+        skill: plan.skill,
+        ...applySkillDirPlan(plan, tracker),
+      }));
     }
 
     if (options._testFailAt === "after_plugin_skills") {
       throw new Error("Injected failure: after_plugin_skills");
     }
 
-    // Global ~/.agents/skills ONLY syncs explicitly managed skills (never adopts unmarked user skills)
-    if (globalAgentSkills && existsSync(globalAgentSkills)) {
-      const snap = backupManagedSkillTarget(
-        globalAgentSkills,
-        path.join(backup, "skills-targets", "global-agents-skills"),
-        skillNames,
-      );
-      skillSnapshots.push(snap);
-      txLog.applied.skillTargetSnapshots.push({
-        target: globalAgentSkills,
-        backupDir: snap.backupDir,
-      });
-
-      const results = syncSkillsRoot(
-        path.join(repo, "skills"),
-        globalAgentSkills,
-        {
-          allowedRoot: globalAgentSkills,
-          manifest: skillsManifest,
-          onlyExisting: true,
-          requireExplicitMarker: true,
-          allowLegacyAdoption: false,
-          onConflict: "preserve",
-          reportAll: true,
-        },
-      );
-      skillTargetsReport[globalAgentSkills] = results;
+    // 6. Apply pre-flighted global ~/.agents/skills plans (strictly managed-only)
+    if (globalSkillPlans && globalAgentSkills) {
+      skillTargetsReport[globalAgentSkills] = globalSkillPlans.map((plan) => ({
+        skill: plan.skill,
+        ...applySkillDirPlan(plan, tracker),
+      }));
     }
 
     if (options._testFailAt === "before_commit") {
       throw new Error("Injected failure: before_commit");
     }
 
-    // Persist runtime manifest only if changed (keeps repeated deploys at 0 unnecessary writes)
+    // 7. Commit metadata (tracked inside transaction so even commit-phase errors roll back!)
     const runtimeManifestPath = path.join(runtime, RUNTIME_MANIFEST_FILE);
     const runtimeManifestJson =
       JSON.stringify(nextRuntimeManifest, null, 2) + "\n";
@@ -688,24 +869,29 @@ export function syncRuntime(options = {}) {
       !existsSync(runtimeManifestPath) ||
       readFileSync(runtimeManifestPath, "utf8") !== runtimeManifestJson
     ) {
+      tracker.beforeMutateFile(runtimeManifestPath, runtime);
       atomicWriteText(runtimeManifestPath, runtimeManifestJson);
     }
 
-    const versionSource = readFileSync(
-      path.join(repo, "src/shared/version.ts"),
-      "utf8",
-    );
-    const buildMarker =
-      versionSource.match(/studioVersionMarker = "([^"]+)"/)?.[1] || "unknown";
-    const releaseManifest = readJsonSafe(
-      path.join(repo, "dist/release-manifest.json"),
-    );
+    const unresolvedConflicts = [];
+    for (const [target, items] of Object.entries(skillTargetsReport)) {
+      for (const item of items) {
+        if (item.status === "conflict_preserved") {
+          unresolvedConflicts.push({
+            target,
+            skill: item.skill,
+            status: item.status,
+            conflicts: item.conflicts,
+          });
+        }
+      }
+    }
 
     const stamp = {
-      schemaVersion: 2,
+      schemaVersion: 3,
       build: buildMarker,
-      releaseIdentity: releaseManifest?.source?.releaseIdentity || null,
-      sourceDigest: releaseManifest?.source?.contentDigest || null,
+      releaseIdentity: verifiedReleaseManifest?.source?.releaseIdentity || null,
+      sourceDigest: verifiedReleaseManifest?.source?.contentDigest || null,
       runtimeManifestDigest: nextRuntimeManifest.digest,
       skillsManifestDigest: skillsManifest.digest,
       runtime,
@@ -722,80 +908,124 @@ export function syncRuntime(options = {}) {
       preSyncDrift: {
         sameVersionContentDrift: preSyncDrift.sameVersionContentDrift,
         hasContentDrift: preSyncDrift.hasContentDrift,
+        targetDrift: preSyncDrift.targetDrift,
+        unbuiltSourceDrift: preSyncDrift.unbuiltSourceDrift,
         driftedRuntimeFiles: preSyncDrift.driftedRuntimeFiles,
         missingRuntimeFiles: preSyncDrift.missingRuntimeFiles,
+        staleRemovedRuntimeFiles: preSyncDrift.staleRemovedRuntimeFiles,
         driftedSkillCount: preSyncDrift.runtimeSkillsDrift.driftedCount,
       },
+      unresolvedConflicts,
       skills: skillTargetsReport,
       syncedAt: new Date().toISOString(),
     };
 
-    atomicWriteText(
-      path.join(runtime, RUNTIME_UPDATE_FILE),
-      JSON.stringify(stamp, null, 2) + "\n",
-    );
+    const updatePath = path.join(runtime, RUNTIME_UPDATE_FILE);
+    tracker.beforeMutateFile(updatePath, runtime);
+    atomicWriteText(updatePath, JSON.stringify(stamp, null, 2) + "\n");
 
     txLog.status = "committed";
     txLog.completedAt = new Date().toISOString();
-    atomicWriteText(txLogPath, JSON.stringify(txLog, null, 2) + "\n");
+    persistTx();
+
     rmSync(stageDir, { recursive: true, force: true });
+    if (existsSync(prevNodeModulesBackupDir)) {
+      rmSync(prevNodeModulesBackupDir, { recursive: true, force: true });
+    }
 
     return stamp;
   } catch (error) {
     txLog.status = "rolling_back";
     txLog.error = error instanceof Error ? error.message : String(error);
-    atomicWriteText(txLogPath, JSON.stringify(txLog, null, 2) + "\n");
+    persistTx();
 
     const rollbackSummary = {
       attempted: true,
       succeeded: true,
       restoredFiles: [],
       removedAddedFiles: [],
-      restoredSkillTargets: [],
+      removedCreatedDirs: [],
+      restoredNodeModules: false,
+      verified: true,
       rollbackErrors: [],
     };
 
-    try {
-      for (const rel of [
-        ...txLog.applied.modifiedRuntimeFiles,
-        ...txLog.applied.removedRuntimeFiles,
-      ]) {
-        if (isProtectedRuntimeRelativePath(rel)) continue;
-        const backupFile = path.join(runtimeBackupRoot, rel);
-        if (existsSync(backupFile)) {
-          atomicCopyFile(backupFile, path.join(runtime, rel));
-          rollbackSummary.restoredFiles.push(rel);
+    // Reverse-undo EVERY recorded operation strictly in reverse order and verify disk state
+    for (let i = txLog.appliedOps.length - 1; i >= 0; i -= 1) {
+      const op = txLog.appliedOps[i];
+      try {
+        if (op.kind === "file") {
+          assertSafePathWithin(op.targetPath, op.allowedBase, "回滚目标文件");
+          if (op.existedBefore) {
+            if (!op.backupFile || !existsSync(op.backupFile)) {
+              throw new Error(`Missing backup for ${op.targetPath}`);
+            }
+            atomicCopyFile(op.backupFile, op.targetPath);
+            const liveHash = sha256File(op.targetPath);
+            if (liveHash !== op.backupSha256) {
+              throw new Error(`Rollback hash mismatch for ${op.targetPath}`);
+            }
+            rollbackSummary.restoredFiles.push(op.targetPath);
+          } else {
+            if (existsSync(op.targetPath)) {
+              rmSync(op.targetPath, { force: true });
+            }
+            if (existsSync(op.targetPath)) {
+              throw new Error(`Failed to remove added file ${op.targetPath}`);
+            }
+            rollbackSummary.removedAddedFiles.push(op.targetPath);
+          }
+        } else if (op.kind === "node_modules_swap") {
+          assertSafePathWithin(
+            op.runtimeNodeModules,
+            runtime,
+            "回滚 runtime node_modules",
+          );
+          if (existsSync(op.runtimeNodeModules)) {
+            rmSync(op.runtimeNodeModules, { recursive: true, force: true });
+          }
+          if (op.existedBefore) {
+            if (!existsSync(op.prevBackupDir)) {
+              throw new Error(`Missing previous node_modules backup: ${op.prevBackupDir}`);
+            }
+            renameSync(op.prevBackupDir, op.runtimeNodeModules);
+            if (!existsSync(op.runtimeNodeModules)) {
+              throw new Error("Failed to restore previous node_modules");
+            }
+            rollbackSummary.restoredNodeModules = true;
+          } else if (existsSync(op.runtimeNodeModules)) {
+            throw new Error("Failed to remove newly installed node_modules");
+          }
+        } else if (op.kind === "mkdir") {
+          // Only remove directories explicitly created by this transaction AND now empty!
+          if (existsSync(op.dirPath)) {
+            const st = lstatSync(op.dirPath);
+            if (!st.isSymbolicLink() && st.isDirectory() && readdirSync(op.dirPath).length === 0) {
+              rmdirSync(op.dirPath);
+              rollbackSummary.removedCreatedDirs.push(op.dirPath);
+            }
+          }
         }
+      } catch (rollbackError) {
+        rollbackSummary.succeeded = false;
+        rollbackSummary.verified = false;
+        rollbackSummary.rollbackErrors.push(
+          rollbackError instanceof Error
+            ? rollbackError.message
+            : String(rollbackError),
+        );
       }
+    }
 
-      for (const rel of txLog.applied.addedRuntimeFiles) {
-        if (isProtectedRuntimeRelativePath(rel)) continue;
-        const addedFile = path.join(runtime, rel);
-        if (existsSync(addedFile)) {
-          rmSync(addedFile, { force: true });
-          removeEmptyParentDirs(path.dirname(addedFile), runtime);
-          rollbackSummary.removedAddedFiles.push(rel);
-        }
-      }
-
-      for (const snap of skillSnapshots) {
-        restoreManagedSkillTarget(snap);
-        rollbackSummary.restoredSkillTargets.push(snap.targetSkillsRoot);
-      }
-    } catch (rollbackError) {
-      rollbackSummary.succeeded = false;
-      rollbackSummary.rollbackErrors.push(
-        rollbackError instanceof Error
-          ? rollbackError.message
-          : String(rollbackError),
-      );
+    rmSync(stageDir, { recursive: true, force: true });
+    if (nodeModulesStaged && existsSync(stagedNodeModulesDir)) {
+      rmSync(stagedNodeModulesDir, { recursive: true, force: true });
     }
 
     txLog.status = rollbackSummary.succeeded ? "rolled_back" : "rollback_failed";
     txLog.rollback = rollbackSummary;
     txLog.completedAt = new Date().toISOString();
-    atomicWriteText(txLogPath, JSON.stringify(txLog, null, 2) + "\n");
-    rmSync(stageDir, { recursive: true, force: true });
+    persistTx();
 
     const wrapped = error instanceof Error ? error : new Error(String(error));
     wrapped.rollback = rollbackSummary;

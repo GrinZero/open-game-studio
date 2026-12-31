@@ -1,14 +1,20 @@
-"""D3 release identity regression tests: unified source/archive identity, same-version distinction, tamper & binding gates."""
+"""D3 release identity regression tests: unified source/archive identity, same-version distinction, tamper, binding & legacy notebook compat."""
 from __future__ import annotations
 
+import ast
+import gzip
 import importlib.util
+import io
 import json
 import re
 import shutil
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "worker") not in sys.path:
@@ -35,6 +41,37 @@ def _copy_canonical_package(dst: Path) -> Path:
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src_file, target)
     return dst
+
+
+def _build_legacy_two_arg_archive(archive_path: Path) -> None:
+    """Create a synthetic legacy e82dc67-style archive whose install_release accepts only (archive, releases_root)."""
+    legacy_installer = '''
+from pathlib import Path
+import shutil, tarfile, tempfile
+
+def install_release(archive, releases_root):
+    releases_root = Path(releases_root).resolve()
+    releases_root.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=".legacy-", dir=releases_root))
+    with tarfile.open(archive, "r:gz") as tar:
+        tar.extractall(staging, filter="data")
+    dest = releases_root / "monster-0.4.0"
+    if dest.exists():
+        shutil.rmtree(dest)
+    staging.rename(dest)
+    return dest / "monster"
+'''
+    files = {
+        "monster/scripts/install-release.py": legacy_installer.encode("utf-8"),
+        "monster/scripts/colab_runtime.py": (ROOT / "scripts/colab_runtime.py").read_bytes(),
+        "monster/package.json": (ROOT / "package.json").read_bytes(),
+    }
+    with archive_path.open("wb") as stream, gzip.GzipFile(filename="", fileobj=stream, mode="wb", mtime=0) as zipped:
+        with tarfile.open(fileobj=zipped, mode="w") as tar:
+            for name, data in sorted(files.items()):
+                info = tarfile.TarInfo(name)
+                info.size, info.mtime, info.mode = len(data), 0, 0o644
+                tar.addfile(info, io.BytesIO(data))
 
 
 class ReleaseIdentityD3Tests(unittest.TestCase):
@@ -70,7 +107,6 @@ class ReleaseIdentityD3Tests(unittest.TestCase):
             self.assertEqual(archive_meta["release_integrity"], "verified")
             self.assertTrue(archive_meta["manifest_verified"])
 
-            # Existing semantic fields preserved intact
             self.assertEqual(archive_meta["package_version"], source_meta["package_version"])
             self.assertEqual(archive_meta["protocol_version"], source_meta["protocol_version"])
             self.assertEqual(archive_meta["orientation_contract"], source_meta["orientation_contract"])
@@ -83,7 +119,6 @@ class ReleaseIdentityD3Tests(unittest.TestCase):
             copy_a = _copy_canonical_package(root / "pkg_a")
             copy_b = _copy_canonical_package(root / "pkg_b")
 
-            # Keep identical package.json version, change 1 byte in worker source
             runner_b = copy_b / "worker/pipeline_runner.py"
             runner_b.write_text(runner_b.read_text() + "\n# d3 source distinction marker\n")
 
@@ -105,7 +140,6 @@ class ReleaseIdentityD3Tests(unittest.TestCase):
             root = Path(tmp)
             built = package_release.build_release(root / "dist", root=ROOT)
 
-            # Wrong expected_release_id must be rejected at install time
             with self.assertRaisesRegex(ValueError, "Release ID mismatch"):
                 install_release.install_release(
                     built["archive"],
@@ -113,13 +147,11 @@ class ReleaseIdentityD3Tests(unittest.TestCase):
                     expected_release_id="monster-0.4.0-000000000000",
                 )
 
-            # Generated notebook embeds EXPECTED_RELEASE_ID matching archive release_id
             nb = json.loads(Path(built["notebook"]).read_text())
             cell_src = "".join(nb["cells"][1]["source"])
             self.assertIn(f'EXPECTED_RELEASE_ID = "{built["release_id"]}"', cell_src)
             self.assertIn(Path(built["archive"]).name, cell_src)
 
-            # Unpack clean, then tamper 1 byte -> verify_package rejects & runtime_metadata flags drift
             unpacked = install_release.install_release(built["archive"], root / "installed")
             target = unpacked / "worker/pipeline_runner.py"
             target.write_text(target.read_text() + "\n# tampered\n")
@@ -133,6 +165,43 @@ class ReleaseIdentityD3Tests(unittest.TestCase):
             self.assertEqual(drifted_meta["release_integrity"], "drifted")
             self.assertNotEqual(drifted_meta["release_id"], built["release_id"])
             self.assertEqual(drifted_meta["manifest_release_id"], built["release_id"])
+
+    def test_notebook_handles_legacy_two_arg_archive_when_expected_id_empty_and_rejects_when_set(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            legacy_archive = root / "monster-0.4.0-legacy.tar.gz"
+            _build_legacy_two_arg_archive(legacy_archive)
+
+            notebook = json.loads((ROOT / "notebooks/colab.ipynb").read_text())
+            base_source = "".join(notebook["cells"][1]["source"])
+            base_source = base_source.replace(
+                'RELEASE_ARCHIVE = ""',
+                f'RELEASE_ARCHIVE = "{legacy_archive}"',
+            )
+            base_source = base_source.replace("/content/monster-releases", str(root / "versions"))
+
+            def _exec_cell(src: str):
+                tree = ast.parse(src)
+                self.assertIsInstance(tree.body[-1], ast.Expr)
+                tree.body.pop()
+                google, colab = ModuleType("google"), ModuleType("google.colab")
+                colab.drive = SimpleNamespace(mount=lambda directory: None)
+                with patch.dict(sys.modules, {"google": google, "google.colab": colab}):
+                    ns = {"__name__": "__legacy_compat_test__"}
+                    exec(compile(tree, "colab.ipynb", "exec"), ns)
+                return ns
+
+            # 1. Empty EXPECTED_RELEASE_ID -> legacy 2-arg archive installs cleanly!
+            ns_ok = _exec_cell(base_source)
+            self.assertEqual(ns_ok["MONSTER_PACKAGE"], (root / "versions/monster-0.4.0/monster").resolve())
+
+            # 2. Non-empty EXPECTED_RELEASE_ID -> legacy 2-arg installer MUST be rejected (no silent downgrade!)
+            strict_source = base_source.replace(
+                'EXPECTED_RELEASE_ID = ""',
+                'EXPECTED_RELEASE_ID = "monster-0.4.0-abcdef012345"',
+            )
+            with self.assertRaisesRegex(ValueError, "EXPECTED_RELEASE_ID"):
+                _exec_cell(strict_source)
 
 
 if __name__ == "__main__":

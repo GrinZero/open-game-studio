@@ -5,6 +5,10 @@ export interface VerifyDistributionOptions {
   expectedSkillCount?: number | null;
   expectedRootSkillCount?: number | null;
   expectedPackageSkillCount?: number | null;
+  expectedRootSkillNames?: readonly string[] | null;
+  expectedPackageSkills?: Readonly<Record<string, string>> | null;
+  checkMonsterArchives?: boolean;
+  monsterArchivePath?: string;
 }
 
 export interface VerifyDistributionResult {
@@ -13,6 +17,13 @@ export interface VerifyDistributionResult {
   releaseIdentity: string;
   skillCount: number;
   monsterReleaseId: string | null;
+  verifiedMonsterArchives: Array<{
+    archive: string;
+    releaseId: string;
+    sourceDigest: string;
+    fileCount: number;
+    notebookVerified: boolean;
+  }>;
   manifest: ReleaseManifest;
 }
 

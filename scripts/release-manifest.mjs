@@ -9,6 +9,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
+import { gunzipSync } from "node:zlib";
 import {
   SKILLS_MANIFEST_RELATIVE_PATH,
   buildControlledSkillsManifest,
@@ -47,7 +48,7 @@ export function sha256File(filePath) {
   return sha256Bytes(readFileSync(filePath));
 }
 
-function hashMapCanonical(fileHashes) {
+export function hashMapCanonical(fileHashes) {
   const hash = createHash("sha256");
   for (const rel of Object.keys(fileHashes).sort(codepointSort)) {
     hash.update(`${rel}\0${fileHashes[rel]}\n`);
@@ -72,6 +73,157 @@ function walkTreeFiles(rootDir, baseDir, out, options = {}) {
       out[rel] = sha256File(full);
     }
   }
+}
+
+/**
+ * Pure-Node ustar `.tar.gz` reader for verifying Monster deployment archives
+ * without external binary dependencies.
+ */
+export function readTarGzEntries(archivePath) {
+  const compressed = readFileSync(archivePath);
+  const tarBuf = gunzipSync(compressed);
+  const entries = {};
+  let offset = 0;
+
+  while (offset + 512 <= tarBuf.length) {
+    const header = tarBuf.subarray(offset, offset + 512);
+    // Two zero blocks signal end-of-archive
+    let allZero = true;
+    for (let i = 0; i < 512; i += 1) {
+      if (header[i] !== 0) {
+        allZero = false;
+        break;
+      }
+    }
+    if (allZero) break;
+
+    const rawName = header.subarray(0, 100).toString("utf8").replace(/\0.*$/, "");
+    const rawPrefix = header.subarray(345, 500).toString("utf8").replace(/\0.*$/, "");
+    const fullName = rawPrefix ? `${rawPrefix}/${rawName}` : rawName;
+    const sizeStr = header.subarray(124, 136).toString("utf8").replace(/\0.*$/, "").trim();
+    const size = sizeStr ? parseInt(sizeStr, 8) : 0;
+    const typeflag = String.fromCharCode(header[156]);
+    offset += 512;
+
+    if (!Number.isFinite(size) || size < 0 || offset + size > tarBuf.length) {
+      throw new Error(`Invalid tar entry size for ${fullName}`);
+    }
+    const content = Buffer.from(tarBuf.subarray(offset, offset + size));
+    offset += Math.ceil(size / 512) * 512;
+
+    if (typeflag === "0" || typeflag === "\0") {
+      if (fullName.startsWith("/") || fullName.split("/").includes("..")) {
+        throw new Error(`Unsafe archive path: ${fullName}`);
+      }
+      if (fullName in entries) {
+        throw new Error(`Duplicate archive entry: ${fullName}`);
+      }
+      entries[fullName] = content;
+    } else if (typeflag !== "5") {
+      throw new Error(`Unsupported tar entry type '${typeflag}' for ${fullName}`);
+    }
+  }
+  return entries;
+}
+
+/**
+ * Verify an actual packaged Monster `.tar.gz` archive (and companion `.ipynb` if present)
+ * against the expected canonical Monster identity. Rejects tampered archives and
+ * same-version different-source archive mismatches.
+ */
+export function verifyMonsterArchive(archivePath, expectedMonster, options = {}) {
+  const absArchive = path.resolve(archivePath);
+  if (!existsSync(absArchive)) {
+    throw new Error(`Monster archive not found: ${absArchive}`);
+  }
+  const entries = readTarGzEntries(absArchive);
+  const manifestKey = "monster/release-manifest.json";
+  if (!(manifestKey in entries)) {
+    throw new Error(`Monster archive missing ${manifestKey}: ${absArchive}`);
+  }
+  const archiveManifest = JSON.parse(entries[manifestKey].toString("utf8"));
+
+  const fileHashes = {};
+  for (const [entryName, data] of Object.entries(entries).sort((a, b) =>
+    codepointSort(a[0], b[0]),
+  )) {
+    if (!entryName.startsWith("monster/")) {
+      throw new Error(`Monster archive contains non-monster entry: ${entryName}`);
+    }
+    const rel = entryName.slice("monster/".length);
+    if (rel === "release-manifest.json") continue;
+    fileHashes[rel] = sha256Bytes(data);
+  }
+
+  const computedDigest = hashMapCanonical(fileHashes);
+  const pkgJson = JSON.parse(entries["monster/package.json"].toString("utf8"));
+  const protocolJson = JSON.parse(
+    entries["monster/contracts/protocol.json"].toString("utf8"),
+  );
+  const expectedArchiveId = `monster-${pkgJson.version}-${computedDigest.slice(0, 12)}`;
+
+  if (
+    archiveManifest.package_version !== pkgJson.version ||
+    archiveManifest.protocol_version !== protocolJson.protocol_version ||
+    archiveManifest.source_digest !== computedDigest ||
+    archiveManifest.release_id !== expectedArchiveId
+  ) {
+    throw new Error(
+      `Monster archive internal manifest does not match contents: ${absArchive}`,
+    );
+  }
+
+  if (
+    archiveManifest.files &&
+    typeof archiveManifest.files === "object" &&
+    hashMapCanonical(archiveManifest.files) !== hashMapCanonical(fileHashes)
+  ) {
+    throw new Error(`Monster archive file manifest mismatch: ${absArchive}`);
+  }
+
+  if (expectedMonster) {
+    if (archiveManifest.release_id !== expectedMonster.releaseId) {
+      throw new Error(
+        `Monster archive release_id mismatch for ${path.basename(absArchive)}: expected ${expectedMonster.releaseId}, got ${archiveManifest.release_id}`,
+      );
+    }
+    if (archiveManifest.source_digest !== expectedMonster.sourceDigest) {
+      throw new Error(
+        `Monster archive source_digest mismatch for ${path.basename(absArchive)}: expected ${expectedMonster.sourceDigest}, got ${archiveManifest.source_digest}`,
+      );
+    }
+  }
+
+  const companionNotebook =
+    options.notebookPath ||
+    absArchive.replace(/\.tar\.gz$/, ".ipynb");
+  let notebookVerified = false;
+  if (existsSync(companionNotebook)) {
+    const nb = JSON.parse(readFileSync(companionNotebook, "utf8"));
+    const allSource = (nb.cells || [])
+      .map((cell) => (Array.isArray(cell.source) ? cell.source.join("") : ""))
+      .join("\n");
+    const archiveBase = path.basename(absArchive);
+    if (!allSource.includes(archiveBase)) {
+      throw new Error(
+        `Companion notebook ${path.basename(companionNotebook)} does not reference archive ${archiveBase}`,
+      );
+    }
+    if (!allSource.includes(`EXPECTED_RELEASE_ID = "${archiveManifest.release_id}"`)) {
+      throw new Error(
+        `Companion notebook ${path.basename(companionNotebook)} does not bind EXPECTED_RELEASE_ID = "${archiveManifest.release_id}"`,
+      );
+    }
+    notebookVerified = true;
+  }
+
+  return {
+    archive: absArchive,
+    releaseId: archiveManifest.release_id,
+    sourceDigest: computedDigest,
+    fileCount: Object.keys(fileHashes).length,
+    notebookVerified,
+  };
 }
 
 /**
@@ -149,7 +301,9 @@ export function computeMonsterIdentity(repo = process.cwd()) {
 }
 
 /**
- * Compute deterministic content digest across canonical root source inputs.
+ * Compute deterministic content digest across ALL canonical root runtime/UI/MCP/CLI inputs.
+ * Includes `src/`, `scripts/`, `skills/`, `assets/`, `samples/`, root configs (incl. `mcp.json`,
+ * `plugin.json`), Monster canonical source, and local `packages/monster/evals/`.
  * Excludes generated `src/shared/version.ts` timestamp file so identical source yields
  * identical `contentDigest` while any real source change is 100% distinguishable.
  */
@@ -167,6 +321,21 @@ export function computeRootSourceDigest(repo = process.cwd(), monsterIdentity = 
     filter: (_rel, full) => runtimeCopyFilter("scripts", full, repo),
   });
 
+  const assetsFiles = {};
+  walkTreeFiles(path.join(repo, "assets"), repo, assetsFiles, {
+    filter: (_rel, full) => runtimeCopyFilter("assets", full, repo),
+  });
+
+  const samplesFiles = {};
+  walkTreeFiles(path.join(repo, "samples"), repo, samplesFiles, {
+    filter: (_rel, full) => runtimeCopyFilter("samples", full, repo),
+  });
+
+  const monsterEvalsFiles = {};
+  walkTreeFiles(path.join(repo, "packages/monster/evals"), repo, monsterEvalsFiles, {
+    filter: (_rel, full) => runtimeCopyFilter("packages", full, repo),
+  });
+
   const skillsManifest = buildControlledSkillsManifest(repo);
   const skillsFiles = {};
   for (const [name, entry] of Object.entries(skillsManifest.skills)) {
@@ -180,6 +349,7 @@ export function computeRootSourceDigest(repo = process.cwd(), monsterIdentity = 
     "package.json",
     "package-lock.json",
     "plugin.json",
+    "mcp.json",
     "vite.config.ts",
     "tsconfig.json",
     "index.html",
@@ -194,8 +364,11 @@ export function computeRootSourceDigest(repo = process.cwd(), monsterIdentity = 
   const combined = {
     ...srcFiles,
     ...scriptsFiles,
+    ...assetsFiles,
+    ...samplesFiles,
     ...skillsFiles,
     ...configFiles,
+    ...monsterEvalsFiles,
   };
   if (monster) {
     combined["packages/monster::__canonical_source_digest__"] =
@@ -212,9 +385,15 @@ export function computeRootSourceDigest(repo = process.cwd(), monsterIdentity = 
     inputs: {
       srcDigest: hashMapCanonical(srcFiles),
       scriptsDigest: hashMapCanonical(scriptsFiles),
+      assetsDigest: hashMapCanonical(assetsFiles),
+      samplesDigest: hashMapCanonical(samplesFiles),
       skillsDigest: skillsManifest.digest,
       configDigest: hashMapCanonical(configFiles),
       monsterDigest: monster?.sourceDigest || null,
+      monsterEvalsDigest:
+        Object.keys(monsterEvalsFiles).length > 0
+          ? hashMapCanonical(monsterEvalsFiles)
+          : null,
     },
   };
 }
@@ -279,6 +458,13 @@ export function extractHtmlStylesheetHrefs(html) {
   ].map((m) => m[1] || m[2]);
 }
 
+export function collectLiveHttpAssetsMap(repo) {
+  const uiDir = path.join(repo, "dist/ui");
+  const assets = {};
+  walkTreeFiles(uiDir, uiDir, assets);
+  return assets;
+}
+
 function collectHttpArtifacts(repo, versionMarker) {
   const uiDir = path.join(repo, "dist/ui");
   const indexPath = path.join(uiDir, "index.html");
@@ -325,8 +511,7 @@ function collectHttpArtifacts(repo, versionMarker) {
     };
   });
 
-  const assets = {};
-  walkTreeFiles(uiDir, uiDir, assets);
+  const assets = collectLiveHttpAssetsMap(repo);
 
   return {
     indexHtml: {
@@ -440,6 +625,7 @@ export function verifyReleaseSurfaces(manifest, observations, options = {}) {
   const expectedMarker = manifest?.studioVersionMarker;
   const expectedHttpIndexSha = manifest?.artifacts?.http?.indexHtml?.sha256;
   const expectedHttpScripts = manifest?.artifacts?.http?.referencedScripts || [];
+  const expectedHttpStyles = manifest?.artifacts?.http?.referencedStyles || [];
   const expectedMcpSha = manifest?.artifacts?.mcp?.indexHtml?.sha256;
 
   if (!expectedMarker) {
@@ -474,6 +660,33 @@ export function verifyReleaseSurfaces(manifest, observations, options = {}) {
       errors.push(
         `HTTP surface version marker mismatch: expected ${expectedMarker}, got ${httpObs.versionMarker || "none"}`,
       );
+    }
+    if (Array.isArray(httpObs.styles)) {
+      for (const expectedStyle of expectedHttpStyles) {
+        const matched = httpObs.styles.find(
+          (item) => item.href === expectedStyle.href || item.path === expectedStyle.path,
+        );
+        if (!matched) {
+          errors.push(`HTTP surface missing referenced stylesheet: ${expectedStyle.href}`);
+        } else if (matched.sha256 !== expectedStyle.sha256) {
+          errors.push(
+            `HTTP stylesheet ${expectedStyle.href} SHA-256 mismatch: expected ${expectedStyle.sha256}, got ${matched.sha256}`,
+          );
+        }
+      }
+    }
+    if (Array.isArray(httpObs.assets)) {
+      const expectedAssets = manifest?.artifacts?.http?.assets || {};
+      for (const item of httpObs.assets) {
+        const expectedSha = expectedAssets[item.rel];
+        if (!expectedSha) {
+          errors.push(`HTTP asset not in release manifest: ${item.rel}`);
+        } else if (item.sha256 !== expectedSha) {
+          errors.push(
+            `HTTP asset ${item.rel} SHA-256 mismatch: expected ${expectedSha}, got ${item.sha256}`,
+          );
+        }
+      }
     }
   } else if (options.requireHttp !== false) {
     errors.push("Missing HTTP surface observation");

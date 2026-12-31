@@ -1,5 +1,13 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -65,10 +73,8 @@ test("controlled skills manifest covers both root skills and package-exported sk
       manifestV1.skills["monster-workflow"].source,
       "packages/monster/skills/monster-workflow",
     );
-    // Root git-tracked skill directory stays clean without injected marker file
     assert.equal(existsSync(path.join(rootSkill, ".package-skill.json")), false);
 
-    // 1-byte change in root skill alters both its contentDigest and aggregate manifest digest
     writeFileSync(path.join(rootSkill, "SKILL.md"), "# Root Skill v2\n");
     const manifestV2 = buildControlledSkillsManifest(repo);
     assert.notEqual(
@@ -76,5 +82,42 @@ test("controlled skills manifest covers both root skills and package-exported sk
       manifestV1.skills["game-studio"].contentDigest,
     );
     assert.notEqual(manifestV2.digest, manifestV1.digest);
+  });
+});
+
+test("repeated exportPackageSkills performs 0 rewrites (preserves inodes and mtime) and excludes protected runtime files", () => {
+  fixture((repo, source, target) => {
+    // Plant protected files inside package skill source: must NEVER be exported!
+    writeFileSync(path.join(source, ".env.local"), "SECRET=1\n");
+    writeFileSync(path.join(source, "endpoint_registry.json"), '{"token":"x"}');
+    mkdirSync(path.join(source, ".game-studio"), { recursive: true });
+    writeFileSync(path.join(source, ".game-studio/registry.sqlite"), "db");
+    mkdirSync(path.join(source, "scratch"), { recursive: true });
+    writeFileSync(path.join(source, "scratch/project.dummy"), "scratch");
+
+    const first = exportPackageSkills(repo);
+    assert.equal(first[0].unchanged, false);
+    assert.equal(existsSync(path.join(target, ".env.local")), false);
+    assert.equal(existsSync(path.join(target, "endpoint_registry.json")), false);
+    assert.equal(existsSync(path.join(target, ".game-studio")), false);
+    assert.equal(existsSync(path.join(target, "scratch")), false);
+
+    const skillMdStat1 = statSync(path.join(target, "SKILL.md"), { bigint: true });
+    const markerStat1 = statSync(path.join(target, ".package-skill.json"), { bigint: true });
+    const manifestStat1 = statSync(path.join(repo, SKILLS_MANIFEST_RELATIVE_PATH), { bigint: true });
+
+    const second = exportPackageSkills(repo);
+    assert.equal(second[0].unchanged, true);
+
+    const skillMdStat2 = statSync(path.join(target, "SKILL.md"), { bigint: true });
+    const markerStat2 = statSync(path.join(target, ".package-skill.json"), { bigint: true });
+    const manifestStat2 = statSync(path.join(repo, SKILLS_MANIFEST_RELATIVE_PATH), { bigint: true });
+
+    assert.equal(skillMdStat2.ino, skillMdStat1.ino);
+    assert.equal(skillMdStat2.mtimeNs, skillMdStat1.mtimeNs);
+    assert.equal(markerStat2.ino, markerStat1.ino);
+    assert.equal(markerStat2.mtimeNs, markerStat1.mtimeNs);
+    assert.equal(manifestStat2.ino, manifestStat1.ino);
+    assert.equal(manifestStat2.mtimeNs, manifestStat1.mtimeNs);
   });
 });

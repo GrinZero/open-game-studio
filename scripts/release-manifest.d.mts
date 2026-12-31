@@ -39,9 +39,12 @@ export interface ReleaseManifest {
     inputs: {
       srcDigest: string;
       scriptsDigest: string;
+      assetsDigest: string;
+      samplesDigest: string;
       skillsDigest: string;
       configDigest: string;
       monsterDigest: string | null;
+      monsterEvalsDigest: string | null;
     };
   };
   artifacts: {
@@ -88,6 +91,19 @@ export interface ReleaseManifest {
 
 export function sha256Bytes(buf: Buffer | Uint8Array | string): string;
 export function sha256File(filePath: string): string;
+export function hashMapCanonical(fileHashes: Record<string, string>): string;
+export function readTarGzEntries(archivePath: string): Record<string, Buffer>;
+export function verifyMonsterArchive(
+  archivePath: string,
+  expectedMonster?: MonsterIdentity | null,
+  options?: { notebookPath?: string },
+): {
+  archive: string;
+  releaseId: string;
+  sourceDigest: string;
+  fileCount: number;
+  notebookVerified: boolean;
+};
 export function computeMonsterIdentity(repo?: string): MonsterIdentity | null;
 export function computeRootSourceDigest(
   repo?: string,
@@ -102,6 +118,7 @@ export function parseVersionTs(repo?: string): {
 export function parseStudioBuild(repo?: string): string | null;
 export function extractHtmlScriptSrcs(html: string): string[];
 export function extractHtmlStylesheetHrefs(html: string): string[];
+export function collectLiveHttpAssetsMap(repo?: string): Record<string, string>;
 export function computeManifestSelfDigest(
   manifestWithoutDigest: Record<string, unknown>,
 ): string;
@@ -120,6 +137,15 @@ export interface SurfaceObservations {
       path?: string;
       sha256: string;
       containsVersionMarker: boolean;
+    }>;
+    styles?: Array<{
+      href?: string;
+      path?: string;
+      sha256: string;
+    }>;
+    assets?: Array<{
+      rel: string;
+      sha256: string;
     }>;
   };
   mcp?: {

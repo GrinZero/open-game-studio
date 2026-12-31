@@ -38,6 +38,40 @@ export interface MirrorSkillOptions {
   onConflict?: "throw" | "preserve";
 }
 
+export interface SkillDirSyncPlan {
+  skill: string;
+  srcAbs: string;
+  dstAbs: string;
+  allowedBase: string;
+  source: string;
+  status: SkillSyncStatus;
+  existedBefore: boolean;
+  adoptedLegacy: boolean;
+  contentDigest: string | null;
+  conflicts: string[];
+  filesToWrite: Array<{
+    rel: string;
+    srcPath: string;
+    dstPath: string;
+    existedBefore: boolean;
+    sha256: string;
+  }>;
+  unchangedFiles: string[];
+  filesToRemove: Array<{ rel: string; dstPath: string }>;
+  skippedUserFiles: string[];
+  markerWrite: {
+    dstPath: string;
+    existedBefore: boolean;
+    content: string;
+  } | null;
+  driftDetected: boolean;
+}
+
+export interface SkillMutationTracker {
+  beforeMutateFile?: (targetPath: string, allowedBase: string) => void;
+  onMkdir?: (dirPath: string, allowedBase: string) => void;
+}
+
 export interface MirrorSkillResult {
   source: string;
   status: SkillSyncStatus;
@@ -61,6 +95,17 @@ export function collectFilesRecursive(
 ): Record<string, string>;
 
 export function readMarker(dstDir: string): Record<string, unknown> | null;
+
+export function planSkillDirSync(
+  srcDir: string,
+  dstDir: string,
+  options?: MirrorSkillOptions,
+): SkillDirSyncPlan;
+
+export function applySkillDirPlan(
+  plan: SkillDirSyncPlan,
+  tracker?: SkillMutationTracker | null,
+): MirrorSkillResult;
 
 export function mirrorSkillDir(
   srcDir: string,
@@ -107,6 +152,12 @@ export interface SyncSkillsRootOptions {
   reportAll?: boolean;
   force?: boolean;
 }
+
+export function planSkillsRootSync(
+  srcSkillsRoot: string,
+  dstSkillsRoot: string,
+  options?: SyncSkillsRootOptions,
+): SkillDirSyncPlan[];
 
 export function syncSkillsRoot(
   srcSkillsRoot: string,

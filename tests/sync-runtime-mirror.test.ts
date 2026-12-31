@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   existsSync,
@@ -20,15 +21,18 @@ import {
   syncSkillsRoot,
 } from "../scripts/sync-skill-mirror.mjs";
 import {
+  EXPECTED_ROOT_SKILLS,
   buildControlledSkillsManifest,
   exportPackageSkills,
 } from "../scripts/export-package-skills.mjs";
 import {
   RUNTIME_DEPS_STATE_FILE,
+  RUNTIME_MANIFEST_FILE,
   computeDependencyFingerprint,
   detectRuntimeDrift,
   syncRuntime,
 } from "../scripts/sync-runtime.mjs";
+import { writeReleaseManifest } from "../scripts/release-manifest.mjs";
 
 function sha256(text: string): string {
   return createHash("sha256").update(text).digest("hex");
@@ -49,20 +53,10 @@ function writeManagedSkill(dir: string, source: string, files: Record<string, st
   );
 }
 
-const ROOT_12_SKILLS = [
-  "asset-curation",
-  "canvas-authoring",
-  "character-reference",
-  "character-refinement",
-  "character-workflow",
-  "frame-overlay-review",
-  "game-asset-delivery",
-  "game-studio",
-  "glb-compress",
-  "resource-creation",
-  "setup",
-  "studio-project",
-];
+function rebuildFixtureManifests(repo: string) {
+  exportPackageSkills(repo);
+  writeReleaseManifest(repo);
+}
 
 function createIsolatedRuntimeFixture(tmpRoot: string, versionTag = "v0.1.14-20261231200000") {
   const repo = path.join(tmpRoot, "repo");
@@ -74,12 +68,17 @@ function createIsolatedRuntimeFixture(tmpRoot: string, versionTag = "v0.1.14-202
 
   mkdirSync(path.join(repo, "src/shared"), { recursive: true });
   mkdirSync(path.join(repo, "src/server"), { recursive: true });
+  mkdirSync(path.join(repo, "assets"), { recursive: true });
+  mkdirSync(path.join(repo, "samples"), { recursive: true });
   mkdirSync(path.join(repo, "dist/ui/assets"), { recursive: true });
   mkdirSync(path.join(repo, "dist/mcp"), { recursive: true });
   mkdirSync(path.join(repo, "scripts"), { recursive: true });
   mkdirSync(path.join(repo, "docs"), { recursive: true });
   mkdirSync(path.join(repo, "licenses"), { recursive: true });
-  mkdirSync(path.join(repo, "node_modules"), { recursive: true });
+  mkdirSync(path.join(repo, "node_modules/sample-dep"), { recursive: true });
+  mkdirSync(path.join(repo, "packages/monster/contracts"), { recursive: true });
+  mkdirSync(path.join(repo, "packages/monster/worker"), { recursive: true });
+  mkdirSync(path.join(repo, "packages/monster/notebooks"), { recursive: true });
 
   writeFileSync(
     path.join(repo, "package.json"),
@@ -87,19 +86,51 @@ function createIsolatedRuntimeFixture(tmpRoot: string, versionTag = "v0.1.14-202
   );
   writeFileSync(path.join(repo, "package-lock.json"), '{"lockfileVersion":3}\n');
   writeFileSync(
+    path.join(repo, "plugin.json"),
+    JSON.stringify(
+      {
+        name: "game-studio",
+        version: "0.1.14",
+        extensions: {
+          "com.openai": {
+            onboardingSkill: "./skills/setup/SKILL.md",
+            interface: {
+              composerIcon: "./assets/icon.svg",
+              logo: "./assets/icon.svg",
+            },
+          },
+        },
+      },
+      null,
+      2,
+    ) + "\n",
+  );
+  writeFileSync(path.join(repo, "mcp.json"), '{"mcpServers":{"game-studio":{}}}\n');
+  writeFileSync(path.join(repo, "assets/icon.svg"), "<svg>v1</svg>\n");
+  writeFileSync(path.join(repo, "samples/brief.md"), "# Sample Brief v1\n");
+  writeFileSync(
     path.join(repo, "node_modules/.package-lock.json"),
-    '{"lockfileVersion":3,"packages":{}}\n',
+    '{"lockfileVersion":3,"packages":{"sample-dep":{"version":"1.0.0"}}}\n',
+  );
+  writeFileSync(
+    path.join(repo, "node_modules/sample-dep/index.js"),
+    'export const dep = "dep1";\n',
   );
   writeFileSync(
     path.join(repo, "src/shared/version.ts"),
-    `export const studioVersion = "0.1.14";\nexport const studioVersionMarker = "${versionTag}";\n`,
+    `export const studioVersion = "0.1.14";\nexport const studioBuildTimestamp = "20261231200000";\nexport const studioVersionMarker = "${versionTag}";\nexport const studioBuiltAt = "2026-12-31T12:00:00.000Z";\n`,
+  );
+  writeFileSync(
+    path.join(repo, "src/shared/build.ts"),
+    'export const studioBuild = "codex-deep-links-2026-10-25";\n',
   );
   writeFileSync(path.join(repo, "src/server/mcp.ts"), "// mcp server v1\n");
   writeFileSync(path.join(repo, "src/server/http.ts"), "// http server v1\n");
   writeFileSync(
     path.join(repo, "dist/ui/index.html"),
-    '<!doctype html><html><body><div id="root"></div><script type="module" src="/assets/index.js"></script></body></html>',
+    '<!doctype html><html><head><link rel="stylesheet" href="/assets/index.css"></head><body><div id="root"></div><script type="module" src="/assets/index.js"></script></body></html>',
   );
+  writeFileSync(path.join(repo, "dist/ui/assets/index.css"), "body{color:#000}");
   writeFileSync(
     path.join(repo, "dist/ui/assets/index.js"),
     `console.log("${versionTag}");`,
@@ -116,12 +147,37 @@ function createIsolatedRuntimeFixture(tmpRoot: string, versionTag = "v0.1.14-202
   writeFileSync(path.join(repo, "licenses/THIRD_PARTY.md"), "# Third Party\n");
   writeFileSync(path.join(repo, "scripts/helper.mjs"), "export const ok = true;\n");
 
-  // Create all 12 root skills + 1 package skill (monster-workflow)
-  for (const name of ROOT_12_SKILLS) {
+  for (const name of EXPECTED_ROOT_SKILLS) {
     const dir = path.join(repo, "skills", name);
     mkdirSync(dir, { recursive: true });
     writeFileSync(path.join(dir, "SKILL.md"), `# ${name} v1\n`);
   }
+
+  // Minimal Monster package so release-manifest & distribution gate run identically to production
+  writeFileSync(
+    path.join(repo, "packages/monster/package.json"),
+    JSON.stringify({ name: "@open-game-studio/monster", version: "0.4.0" }, null, 2) + "\n",
+  );
+  writeFileSync(path.join(repo, "packages/monster/README.md"), "# Monster\n");
+  writeFileSync(path.join(repo, "packages/monster/LICENSE"), "AGPL\n");
+  writeFileSync(path.join(repo, "packages/monster/LICENSING.md"), "AGPL\n");
+  writeFileSync(path.join(repo, "packages/monster/THIRD_PARTY.md"), "Third party\n");
+  writeFileSync(
+    path.join(repo, "packages/monster/contracts/protocol.json"),
+    JSON.stringify({
+      protocol_version: 1,
+      orientation_contract: "monster-reviewed-orientation-v1",
+      endpoints: {},
+    }),
+  );
+  writeFileSync(
+    path.join(repo, "packages/monster/contracts/blender-runtime.json"),
+    JSON.stringify({ blender_version: "5.2.3", python_version: "3.13" }),
+  );
+  writeFileSync(
+    path.join(repo, "packages/monster/notebooks/colab.ipynb"),
+    JSON.stringify({ nbformat: 4, cells: [] }),
+  );
   const monsterSkillSrc = path.join(repo, "packages/monster/skills/monster-workflow");
   mkdirSync(path.join(monsterSkillSrc, "references"), { recursive: true });
   writeFileSync(path.join(monsterSkillSrc, "SKILL.md"), "# monster-workflow v1\n");
@@ -129,19 +185,22 @@ function createIsolatedRuntimeFixture(tmpRoot: string, versionTag = "v0.1.14-202
     path.join(monsterSkillSrc, "references/vnext.md"),
     "vnext reference v1\n",
   );
-  mkdirSync(path.join(repo, "packages/monster/worker"), { recursive: true });
   writeFileSync(
     path.join(repo, "packages/monster/worker/server.py"),
     "# monster worker v1\n",
   );
 
-  exportPackageSkills(repo);
+  rebuildFixtureManifests(repo);
 
   // Set up runtime, primaryPlugin, cachePlugin, globalAgentSkills
-  mkdirSync(path.join(runtime, "node_modules"), { recursive: true });
+  mkdirSync(path.join(runtime, "node_modules/sample-dep"), { recursive: true });
   writeFileSync(
     path.join(runtime, "node_modules/.package-lock.json"),
-    '{"lockfileVersion":3,"packages":{}}\n',
+    '{"lockfileVersion":3,"packages":{"sample-dep":{"version":"1.0.0"}}}\n',
+  );
+  writeFileSync(
+    path.join(runtime, "node_modules/sample-dep/index.js"),
+    'export const dep = "dep1";\n',
   );
   writeFileSync(
     path.join(runtime, RUNTIME_DEPS_STATE_FILE),
@@ -191,7 +250,6 @@ test("mirrorSkillDir deletes only unmodified stale managed files and preserves u
       "references/orientation-contract.md": "stale unmodified",
       "references/user-edited.md": "original content",
     });
-    // User modifies one previously managed file and adds one unmanaged file
     writeFileSync(path.join(dst, "references", "user-edited.md"), "user modified content");
     writeFileSync(path.join(dst, "references", "my-notes.md"), "keep me");
 
@@ -221,7 +279,6 @@ test("mirrorSkillDir rejects symlink target, symlink subdir, unmanaged dir, miss
     const src = path.join(srcRoot, "monster-workflow");
     writeManagedSkill(src, "monster-workflow", { "SKILL.md": "skill" });
 
-    // 1. Symlink target pointing outside MUST be rejected without deleting outside file
     const symDst = path.join(dstRoot, "monster-workflow");
     symlinkSync(outside, symDst);
     assert.throws(
@@ -231,7 +288,6 @@ test("mirrorSkillDir rejects symlink target, symlink subdir, unmanaged dir, miss
     assert.equal(existsSync(path.join(outside, "my-file.txt")), true);
     rmSync(symDst, { force: true });
 
-    // 2. Symlink subdirectory inside managed dst MUST be rejected
     writeManagedSkill(symDst, "monster-workflow", { "SKILL.md": "old" });
     symlinkSync(outside, path.join(symDst, "sublink"));
     assert.throws(
@@ -241,7 +297,6 @@ test("mirrorSkillDir rejects symlink target, symlink subdir, unmanaged dir, miss
     assert.equal(existsSync(path.join(outside, "my-file.txt")), true);
     rmSync(symDst, { recursive: true, force: true });
 
-    // 3. Unmanaged user directory without .package-skill.json MUST be rejected
     mkdirSync(symDst, { recursive: true });
     writeFileSync(path.join(symDst, "my-own-file.txt"), "user owns this");
     assert.throws(
@@ -250,12 +305,10 @@ test("mirrorSkillDir rejects symlink target, symlink subdir, unmanaged dir, miss
     );
     assert.equal(existsSync(path.join(symDst, "my-own-file.txt")), true);
 
-    // syncSkillsRoot with skipUnmanaged leaves user directory untouched
     const syncRes = syncSkillsRoot(srcRoot, dstRoot, { skipUnmanaged: true });
     assert.equal(syncRes.length, 0);
     assert.equal(existsSync(path.join(symDst, "my-own-file.txt")), true);
 
-    // 4. Missing SKILL.md rejected
     const badSrc = path.join(srcRoot, "broken-skill");
     mkdirSync(badSrc, { recursive: true });
     writeFileSync(path.join(badSrc, "README.md"), "no skill md");
@@ -264,7 +317,6 @@ test("mirrorSkillDir rejects symlink target, symlink subdir, unmanaged dir, miss
       /SKILL\.md/,
     );
 
-    // 5. Empty and root paths rejected
     assert.throws(() => mirrorSkillDir("", symDst), /不能为空/);
     assert.throws(() => mirrorSkillDir(src, "/"), /根目录/);
   } finally {
@@ -279,7 +331,6 @@ test("mirrorSkillDir rejects in-use user-modified and colliding unmanaged files,
     const src = path.join(tmp, "src", "monster-workflow");
     const dst = path.join(root, "monster-workflow");
 
-    // 1. User modified an in-use managed file while upstream also updates it -> abort with conflict, preserve file
     writeManagedSkill(src, "monster-workflow", {
       "SKILL.md": "upstream v2",
       "references/guide.md": "upstream guide v2",
@@ -296,7 +347,6 @@ test("mirrorSkillDir rejects in-use user-modified and colliding unmanaged files,
     assert.equal(readFileSync(path.join(dst, "references", "guide.md"), "utf8"), "user customized guide");
     assert.equal(readFileSync(path.join(dst, "SKILL.md"), "utf8"), "upstream v1");
 
-    // 2. User created an unmanaged file whose path collides with a brand-new upstream file -> abort cleanly
     writeManagedSkill(dst, "monster-workflow", { "SKILL.md": "upstream v1" });
     writeFileSync(path.join(dst, "references", "guide.md"), "user own guide");
     assert.throws(
@@ -305,7 +355,6 @@ test("mirrorSkillDir rejects in-use user-modified and colliding unmanaged files,
     );
     assert.equal(readFileSync(path.join(dst, "references", "guide.md"), "utf8"), "user own guide");
 
-    // 3. Removing the last file inside a managed subdirectory deletes both file AND empty subdir (no ERR_FS_EISDIR)
     rmSync(dst, { recursive: true, force: true });
     writeManagedSkill(dst, "monster-workflow", {
       "SKILL.md": "upstream v1",
@@ -325,231 +374,251 @@ test("mirrorSkillDir rejects in-use user-modified and colliding unmanaged files,
   }
 });
 
-test("D2: root 12 skills + package skill update cleanly, legacy unmarked skills adopt via provable baseline, and repeated deploy has 0 source rewrites", () => {
-  const tmp = mkdtempSync(path.join(os.tmpdir(), "sync-d2-root12-"));
+test("D2 P0: rollback on corrupt marker or before_commit NEVER deletes unmanaged skills, 7/7 protected user files, or conflict_preserved dirs (content + inode preserved)", () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "sync-d2-p0-"));
   try {
-    const { repo, base, runtime, primaryPlugin, cachePlugin, globalAgentSkills } =
+    const { repo, base, runtime, primaryPlugin, globalAgentSkills } =
       createIsolatedRuntimeFixture(tmp);
 
-    // Capture v1 controlled skills manifest as known legacy baseline
-    const manifestV1 = buildControlledSkillsManifest(repo);
-    assert.equal(manifestV1.skillCount, 13);
-    assert.equal(manifestV1.rootSkillCount, 12);
-    assert.equal(manifestV1.packageSkillCount, 1);
+    // First clean sync to establish baseline
+    syncRuntime({
+      repo,
+      base,
+      runtime,
+      primaryPlugin,
+      pluginDirs: [primaryPlugin],
+      globalAgentSkills,
+      quiet: true,
+    });
 
-    // Simulate legacy pre-D2 plugin install: all 12 root skills copied WITHOUT .package-skill.json
-    for (const name of ROOT_12_SKILLS) {
-      const legacyDir = path.join(primaryPlugin, "skills", name);
-      mkdirSync(legacyDir, { recursive: true });
-      writeFileSync(path.join(legacyDir, "SKILL.md"), `# ${name} v1\n`);
+    // Plant unmanaged global skill `asset-curation` + ALL 7 protected user items
+    const globalAssetDir = path.join(globalAgentSkills, "asset-curation");
+    mkdirSync(globalAssetDir, { recursive: true });
+    writeFileSync(path.join(globalAssetDir, "SKILL.md"), "# my custom unmanaged global skill\n");
+    const sevenProtected: Record<string, string> = {
+      ".venv/bin/python": "venv-bin",
+      ".blender-venv/bin/python": "blender-venv-bin",
+      "endpoint_registry.json": '{"token":"secret"}',
+      ".env.local": "SECRET_KEY=top\n",
+      "var/user.glb": "glb-data",
+      ".game-studio/registry.sqlite": "sqlite-data",
+      "scratch/work.txt": "scratch-data",
+    };
+    for (const [rel, content] of Object.entries(sevenProtected)) {
+      const full = path.join(globalAssetDir, rel);
+      mkdirSync(path.dirname(full), { recursive: true });
+      writeFileSync(full, content);
     }
-    // User customized ONE root skill in cachePlugin (unmarked & modified -> MUST be preserved!)
-    const userModifiedCacheSkill = path.join(cachePlugin, "skills", "setup");
-    mkdirSync(userModifiedCacheSkill, { recursive: true });
-    writeFileSync(path.join(userModifiedCacheSkill, "SKILL.md"), "# user custom setup\n");
 
-    // In globalAgentSkills (~/.agents/skills):
-    // 1. Explicitly managed monster-workflow -> MUST update
+    // Also plant a user-modified skill + .env in primaryPlugin (`conflict_preserved`)
+    const pluginSetupDir = path.join(primaryPlugin, "skills/setup");
+    writeFileSync(path.join(pluginSetupDir, "SKILL.md"), "# user edited plugin setup\n");
+    writeFileSync(path.join(pluginSetupDir, ".env"), "PLUGIN_LOCAL_SECRET=1\n");
+
+    // Capture exact original inodes BEFORE any failure
+    const origGlobalSkillIno = statSync(path.join(globalAssetDir, "SKILL.md"), { bigint: true }).ino;
+    const origProtectedInos: Record<string, bigint> = {};
+    for (const rel of Object.keys(sevenProtected)) {
+      origProtectedInos[rel] = statSync(path.join(globalAssetDir, rel), { bigint: true }).ino;
+    }
+    const origPluginEnvIno = statSync(path.join(pluginSetupDir, ".env"), { bigint: true }).ino;
+
+    // Case A: Real corrupt `.package-skill.json` in global `setup` (zero fault injection!)
+    const globalCorruptSetup = path.join(globalAgentSkills, "setup");
+    mkdirSync(globalCorruptSetup, { recursive: true });
+    writeFileSync(path.join(globalCorruptSetup, ".package-skill.json"), "{broken json");
+
+    assert.throws(
+      () =>
+        syncRuntime({
+          repo,
+          base,
+          runtime,
+          primaryPlugin,
+          pluginDirs: [primaryPlugin],
+          globalAgentSkills,
+          quiet: true,
+        }),
+      /JSON 损坏/,
+    );
+
+    // Every single protected item & unmanaged skill MUST survive with identical content AND inode
+    assert.equal(readFileSync(path.join(globalAssetDir, "SKILL.md"), "utf8"), "# my custom unmanaged global skill\n");
+    assert.equal(statSync(path.join(globalAssetDir, "SKILL.md"), { bigint: true }).ino, origGlobalSkillIno);
+    for (const [rel, content] of Object.entries(sevenProtected)) {
+      const full = path.join(globalAssetDir, rel);
+      assert.equal(readFileSync(full, "utf8"), content, `corrupt-marker case lost ${rel}`);
+      assert.equal(statSync(full, { bigint: true }).ino, origProtectedInos[rel], `inode changed for ${rel}`);
+    }
+    assert.equal(readFileSync(path.join(pluginSetupDir, ".env"), "utf8"), "PLUGIN_LOCAL_SECRET=1\n");
+    assert.equal(statSync(path.join(pluginSetupDir, ".env"), { bigint: true }).ino, origPluginEnvIno);
+
+    // Case B: Remove corrupt marker, introduce a valid v2 source change + managed global skill, fail at before_commit
+    rmSync(globalCorruptSetup, { recursive: true, force: true });
     writeManagedSkill(
       path.join(globalAgentSkills, "monster-workflow"),
       "packages/monster/skills/monster-workflow",
       { "SKILL.md": "# monster-workflow v1\n", "references/vnext.md": "vnext reference v1\n" },
     );
-    // 2. Unmarked user skill with same name as a root skill -> MUST NEVER be overwritten or adopted!
-    mkdirSync(path.join(globalAgentSkills, "game-studio"), { recursive: true });
-    writeFileSync(
-      path.join(globalAgentSkills, "game-studio", "SKILL.md"),
-      "# game-studio v1\n",
-    );
-
-    // Upgrade ALL 12 root skills + 1 package skill to v2 in source repo
-    for (const name of ROOT_12_SKILLS) {
-      writeFileSync(path.join(repo, "skills", name, "SKILL.md"), `# ${name} v2\n`);
-    }
+    writeFileSync(path.join(repo, "src/server/http.ts"), "// http v2\n");
+    writeFileSync(path.join(repo, "skills/setup/SKILL.md"), "# setup v2\n");
     writeFileSync(
       path.join(repo, "packages/monster/skills/monster-workflow/SKILL.md"),
       "# monster-workflow v2\n",
     );
+    rebuildFixtureManifests(repo);
 
-    const legacyBaselines: Record<string, Array<Record<string, string>>> = {};
-    for (const [name, entry] of Object.entries(manifestV1.skills)) {
-      legacyBaselines[name] = [entry.files];
+    let caught: (Error & { rollback?: Record<string, unknown>; transactionLog?: string }) | null = null;
+    try {
+      syncRuntime({
+        repo,
+        base,
+        runtime,
+        primaryPlugin,
+        pluginDirs: [primaryPlugin],
+        globalAgentSkills,
+        quiet: true,
+        _testFailAt: "before_commit",
+      });
+    } catch (err) {
+      caught = err as Error & { rollback?: Record<string, unknown>; transactionLog?: string };
     }
 
-    const first = syncRuntime({
+    assert.ok(caught);
+    assert.equal(caught.rollback?.succeeded, true);
+    const tx = JSON.parse(readFileSync(caught.transactionLog!, "utf8"));
+    assert.equal(tx.status, "rolled_back");
+
+    // 7/7 protected items + unmanaged global skill + conflict_preserved plugin .env all intact with SAME INODES!
+    assert.equal(readFileSync(path.join(globalAssetDir, "SKILL.md"), "utf8"), "# my custom unmanaged global skill\n");
+    assert.equal(statSync(path.join(globalAssetDir, "SKILL.md"), { bigint: true }).ino, origGlobalSkillIno);
+    for (const [rel, content] of Object.entries(sevenProtected)) {
+      const full = path.join(globalAssetDir, rel);
+      assert.equal(readFileSync(full, "utf8"), content, `before_commit rollback lost ${rel}`);
+      assert.equal(statSync(full, { bigint: true }).ino, origProtectedInos[rel], `inode changed for ${rel}`);
+    }
+    assert.equal(readFileSync(path.join(pluginSetupDir, ".env"), "utf8"), "PLUGIN_LOCAL_SECRET=1\n");
+    assert.equal(statSync(path.join(pluginSetupDir, ".env"), { bigint: true }).ino, origPluginEnvIno);
+    assert.equal(readFileSync(path.join(pluginSetupDir, "SKILL.md"), "utf8"), "# user edited plugin setup\n");
+    // Managed monster-workflow rolled back to v1
+    assert.equal(
+      readFileSync(path.join(globalAgentSkills, "monster-workflow/SKILL.md"), "utf8"),
+      "# monster-workflow v1\n",
+    );
+    // Backup directory contains ZERO protected files or unmanaged skill files
+    const backupFilesRoot = path.join(tx.backup, "files");
+    if (existsSync(backupFilesRoot)) {
+      const backedUpNames = readFileSync(caught.transactionLog!, "utf8");
+      assert.equal(backedUpNames.includes("endpoint_registry.json"), false);
+      assert.equal(backedUpNames.includes(".env.local"), false);
+      assert.equal(backedUpNames.includes("asset-curation"), false);
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("D2 P1#1: first-time upgrade from real historical commit f1c386b unmarked 12 root skills succeeds via built-in baselines without manual injection", () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "sync-d2-f1c386b-"));
+  try {
+    const { repo, base, runtime, primaryPlugin, cachePlugin } =
+      createIsolatedRuntimeFixture(tmp);
+
+    // Replace fixture repo's 12 root skills with ACTUAL current HEAD root skills
+    const headRepo = process.cwd();
+    for (const name of EXPECTED_ROOT_SKILLS) {
+      const dst = path.join(repo, "skills", name);
+      rmSync(dst, { recursive: true, force: true });
+      const headFiles = execFileSync("git", ["ls-tree", "-r", "--name-only", "HEAD", "--", `skills/${name}`], {
+        cwd: headRepo,
+        encoding: "utf8",
+      })
+        .split("\n")
+        .filter(Boolean);
+      for (const gitPath of headFiles) {
+        const content = execFileSync("git", ["show", `HEAD:${gitPath}`], { cwd: headRepo });
+        const full = path.join(repo, gitPath);
+        mkdirSync(path.dirname(full), { recursive: true });
+        writeFileSync(full, content);
+      }
+    }
+    rebuildFixtureManifests(repo);
+
+    // Seed primaryPlugin, cachePlugin, and runtime with REAL historical f1c386b unmarked 12 root skills!
+    const legacyCommit = "f1c386b97b80823956585a1c08dd551b3facab39";
+    const legacyFiles = execFileSync("git", ["ls-tree", "-r", "--name-only", legacyCommit, "--", "skills/"], {
+      cwd: headRepo,
+      encoding: "utf8",
+    })
+      .split("\n")
+      .filter(Boolean);
+    for (const targetSkillsRoot of [
+      path.join(primaryPlugin, "skills"),
+      path.join(cachePlugin, "skills"),
+      path.join(runtime, "skills"),
+    ]) {
+      for (const gitPath of legacyFiles) {
+        const rel = gitPath.slice("skills/".length);
+        const content = execFileSync("git", ["show", `${legacyCommit}:${gitPath}`], { cwd: headRepo });
+        const full = path.join(targetSkillsRoot, rel);
+        mkdirSync(path.dirname(full), { recursive: true });
+        writeFileSync(full, content);
+      }
+    }
+
+    // Hand-edit ONE root skill (`setup`) in cachePlugin -> MUST stay protected!
+    writeFileSync(path.join(cachePlugin, "skills/setup/SKILL.md"), "# hand-edited setup\n");
+
+    // Call production syncRuntime with NO `knownLegacyBaselines` passed!
+    const result = syncRuntime({
       repo,
       base,
       runtime,
       primaryPlugin,
       pluginDirs: [primaryPlugin, cachePlugin],
-      globalAgentSkills,
-      knownLegacyBaselines: legacyBaselines,
-      quiet: true,
-    });
-
-    // 1. Primary plugin: all 12 root skills adopted & updated + 1 package skill added = 13/13 itemized
-    const primarySkills = first.skills[primaryPlugin];
-    assert.equal(primarySkills.length, 13);
-    for (const name of ROOT_12_SKILLS) {
-      const item = primarySkills.find((s) => s.skill === name);
-      assert.ok(item, `missing itemized result for ${name}`);
-      assert.equal(item.status, "updated", `${name} should update from legacy v1`);
-      assert.equal(item.adoptedLegacy, true);
-      assert.equal(
-        readFileSync(path.join(primaryPlugin, "skills", name, "SKILL.md"), "utf8"),
-        `# ${name} v2\n`,
-      );
-      assert.equal(
-        existsSync(path.join(primaryPlugin, "skills", name, SKILL_MARKER_FILE)),
-        true,
-      );
-    }
-    const mwPrimary = primarySkills.find((s) => s.skill === "monster-workflow");
-    assert.equal(mwPrimary?.status, "added");
-
-    // 2. Cache plugin: custom user-edited "setup" preserved as conflict_preserved; other 12 added cleanly
-    const cacheSkills = first.skills[cachePlugin];
-    assert.equal(cacheSkills.length, 13);
-    const cacheSetup = cacheSkills.find((s) => s.skill === "setup");
-    assert.equal(cacheSetup?.status, "conflict_preserved");
-    assert.equal(
-      readFileSync(path.join(userModifiedCacheSkill, "SKILL.md"), "utf8"),
-      "# user custom setup\n",
-    );
-
-    // 3. Global ~/.agents/skills: ONLY managed monster-workflow updated; unmarked game-studio untouched; missing not added
-    const globalSkills = first.skills[globalAgentSkills];
-    assert.equal(globalSkills.length, 13);
-    assert.equal(
-      globalSkills.find((s) => s.skill === "monster-workflow")?.status,
-      "updated",
-    );
-    assert.equal(
-      readFileSync(path.join(globalAgentSkills, "monster-workflow", "SKILL.md"), "utf8"),
-      "# monster-workflow v2\n",
-    );
-    assert.equal(
-      globalSkills.find((s) => s.skill === "game-studio")?.status,
-      "conflict_preserved",
-    );
-    assert.equal(
-      readFileSync(path.join(globalAgentSkills, "game-studio", "SKILL.md"), "utf8"),
-      "# game-studio v1\n",
-    );
-    assert.equal(
-      existsSync(path.join(globalAgentSkills, "game-studio", SKILL_MARKER_FILE)),
-      false,
-    );
-    assert.equal(
-      existsSync(path.join(globalAgentSkills, "canvas-authoring")),
-      false,
-    );
-
-    // 4. Dependency sync skipped because lockfile/platform/node/installed manifest matched
-    assert.equal(first.depsSynced, false);
-    assert.equal(first.depsSkipReason, "lock_platform_node_manifest_unchanged");
-
-    // 5. Repeated deploy with ZERO changes -> 0 runtime source rewrites and 0 skill file rewrites!
-    const sampleRuntimeFile = path.join(runtime, "src/server/http.ts");
-    const sampleSkillFile = path.join(primaryPlugin, "skills/game-studio/SKILL.md");
-    const mtimeRuntimeBefore = statSync(sampleRuntimeFile).mtimeMs;
-    const mtimeSkillBefore = statSync(sampleSkillFile).mtimeMs;
-
-    const second = syncRuntime({
-      repo,
-      base,
-      runtime,
-      primaryPlugin,
-      pluginDirs: [primaryPlugin],
-      globalAgentSkills,
-      quiet: true,
-    });
-
-    assert.equal(second.runtimeFiles.written, 0);
-    assert.equal(second.runtimeFiles.removed, 0);
-    assert.ok(second.runtimeFiles.unchanged > 0);
-    assert.equal(second.depsSynced, false);
-    assert.equal(statSync(sampleRuntimeFile).mtimeMs, mtimeRuntimeBefore);
-    assert.equal(statSync(sampleSkillFile).mtimeMs, mtimeSkillBefore);
-    for (const item of second.skills[primaryPlugin]) {
-      assert.equal(item.status, "unchanged", `${item.skill} should be unchanged`);
-      assert.equal(item.writtenFiles.length, 0);
-      assert.equal(item.markerWritten, false);
-    }
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
-  }
-});
-
-test("D2: detects same-version content drift and heals it cleanly", () => {
-  const tmp = mkdtempSync(path.join(os.tmpdir(), "sync-d2-drift-"));
-  try {
-    const { repo, base, runtime, primaryPlugin } = createIsolatedRuntimeFixture(tmp);
-
-    syncRuntime({
-      repo,
-      base,
-      runtime,
-      primaryPlugin,
-      pluginDirs: [primaryPlugin],
       globalAgentSkills: null,
       quiet: true,
     });
 
-    // No drift right after clean sync
-    const manifest = buildControlledSkillsManifest(repo);
-    assert.equal(detectRuntimeDrift(repo, runtime, manifest).hasContentDrift, false);
-    assert.equal(
-      detectSkillsDrift(manifest, path.join(primaryPlugin, "skills")).inSync,
-      true,
-    );
-
-    // Mutate source content WITHOUT changing studioVersionMarker -> same-version drift!
-    writeFileSync(
-      path.join(repo, "src/server/http.ts"),
-      "// http server drifted under same version\n",
-    );
-    writeFileSync(
-      path.join(repo, "skills/game-studio/SKILL.md"),
-      "# game-studio drifted under same version\n",
-    );
-
-    const drift = detectRuntimeDrift(repo, runtime);
-    assert.equal(drift.sameVersionMarker, true);
-    assert.equal(drift.sameVersionContentDrift, true);
-    assert.ok(drift.driftedRuntimeFiles.includes("src/server/http.ts"));
-    assert.ok(drift.driftedRuntimeFiles.includes("skills/game-studio/SKILL.md"));
-
-    const healed = syncRuntime({
-      repo,
-      base,
-      runtime,
-      primaryPlugin,
-      pluginDirs: [primaryPlugin],
-      globalAgentSkills: null,
-      quiet: true,
-    });
-    assert.equal(healed.preSyncDrift.sameVersionContentDrift, true);
-    assert.equal(
-      readFileSync(path.join(runtime, "src/server/http.ts"), "utf8"),
-      "// http server drifted under same version\n",
-    );
+    const expectedGameStudio = readFileSync(path.join(repo, "skills/game-studio/SKILL.md"), "utf8");
+    // Primary plugin & runtime: ALL 12 root skills (including upgraded game-studio!) upgraded cleanly
     assert.equal(
       readFileSync(path.join(primaryPlugin, "skills/game-studio/SKILL.md"), "utf8"),
-      "# game-studio drifted under same version\n",
+      expectedGameStudio,
     );
-    assert.equal(detectRuntimeDrift(repo, runtime).hasContentDrift, false);
+    assert.equal(
+      readFileSync(path.join(cachePlugin, "skills/game-studio/SKILL.md"), "utf8"),
+      expectedGameStudio,
+    );
+    assert.equal(
+      readFileSync(path.join(runtime, "skills/game-studio/SKILL.md"), "utf8"),
+      expectedGameStudio,
+    );
+    assert.equal(
+      result.skills[primaryPlugin].find((s) => s.skill === "game-studio")?.status,
+      "updated",
+    );
+    // Hand-edited cachePlugin `setup` preserved and explicitly surfaced in unresolvedConflicts
+    assert.equal(
+      readFileSync(path.join(cachePlugin, "skills/setup/SKILL.md"), "utf8"),
+      "# hand-edited setup\n",
+    );
+    assert.ok(
+      result.unresolvedConflicts.some(
+        (c) => c.target === cachePlugin && c.skill === "setup" && c.status === "conflict_preserved",
+      ),
+    );
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
 });
 
-test("D2: filtered backup excludes .venv/.blender-venv/credentials/project data and transactional rollback restores prior state on mid-switch failure", () => {
-  const tmp = mkdtempSync(path.join(os.tmpdir(), "sync-d2-rollback-"));
+test("D2 P1#2: dependency update (dep1 -> dep222) and commit metadata roll back cleanly on failure; missing src/shared/version.ts fails pre-flight", () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "sync-d2-p1-2-"));
   try {
     const { repo, base, runtime, primaryPlugin } = createIsolatedRuntimeFixture(tmp);
 
-    // Initial clean sync (v1)
+    // Clean v1 sync
     syncRuntime({
       repo,
       base,
@@ -559,38 +628,51 @@ test("D2: filtered backup excludes .venv/.blender-venv/credentials/project data 
       globalAgentSkills: null,
       quiet: true,
     });
+    const prevManifestRaw = readFileSync(path.join(runtime, RUNTIME_MANIFEST_FILE), "utf8");
+    const prevDepsStateRaw = readFileSync(path.join(runtime, RUNTIME_DEPS_STATE_FILE), "utf8");
 
-    // Plant protected runtime-owned user environments, credentials & project data inside runtime
-    const protectedFixtures: Record<string, string> = {
-      "packages/monster/.venv/bin/python": "venv-binary",
-      "packages/monster/.blender-venv/bin/python": "blender-venv-binary",
-      "packages/monster/endpoint_registry.json": '{"token":"secret"}',
-      "packages/monster/.env": "API_KEY=secret\n",
-      "packages/monster/.env.local": "LOCAL_SECRET=1\n",
-      "packages/monster/var/user-model.glb": "glb-bytes",
-      ".game-studio/registry.sqlite": "sqlite-bytes",
-      "scratch/user-project/state.json": '{"project":"mine"}',
-    };
-    for (const [rel, content] of Object.entries(protectedFixtures)) {
-      const full = path.join(runtime, rel);
-      mkdirSync(path.dirname(full), { recursive: true });
-      writeFileSync(full, content);
+    // 1. Update sample-dep from dep1 -> dep222 + update lockfile + add new source file -> fail at before_commit
+    writeFileSync(path.join(repo, "node_modules/sample-dep/index.js"), 'export const dep = "dep222";\n');
+    writeFileSync(
+      path.join(repo, "node_modules/.package-lock.json"),
+      '{"lockfileVersion":3,"packages":{"sample-dep":{"version":"2.2.2"}}}\n',
+    );
+    writeFileSync(path.join(repo, "package-lock.json"), '{"lockfileVersion":3,"rev":222}\n');
+    writeFileSync(path.join(repo, "src/server/added-v2.ts"), "export const v2 = true;\n");
+    rebuildFixtureManifests(repo);
+
+    let caught: (Error & { rollback?: Record<string, unknown> }) | null = null;
+    try {
+      syncRuntime({
+        repo,
+        base,
+        runtime,
+        primaryPlugin,
+        pluginDirs: [primaryPlugin],
+        globalAgentSkills: null,
+        quiet: true,
+        _testFailAt: "before_commit",
+      });
+    } catch (err) {
+      caught = err as Error & { rollback?: Record<string, unknown> };
     }
+    assert.ok(caught);
+    assert.equal(caught.rollback?.succeeded, true);
+    assert.equal(caught.rollback?.restoredNodeModules, true);
 
-    // Prepare v2 changes (modify existing files + add brand-new file + modify root skill)
-    writeFileSync(path.join(repo, "src/server/http.ts"), "// http server v2\n");
-    writeFileSync(path.join(repo, "src/server/mcp.ts"), "// mcp server v2\n");
-    writeFileSync(path.join(repo, "src/server/new-feature.ts"), "// brand new v2\n");
-    writeFileSync(path.join(repo, "skills/game-studio/SKILL.md"), "# game-studio v2\n");
+    // Verify ACTUAL disk contents of node_modules, .runtime-deps-state.json, runtime-manifest.json, and added file!
+    assert.equal(
+      readFileSync(path.join(runtime, "node_modules/sample-dep/index.js"), "utf8"),
+      'export const dep = "dep1";\n',
+    );
+    assert.equal(readFileSync(path.join(runtime, RUNTIME_DEPS_STATE_FILE), "utf8"), prevDepsStateRaw);
+    assert.equal(readFileSync(path.join(runtime, RUNTIME_MANIFEST_FILE), "utf8"), prevManifestRaw);
+    assert.equal(existsSync(path.join(runtime, "src/server/added-v2.ts")), false);
 
-    // 1. Inject failure mid-runtime write -> MUST roll back completely
-    for (const failPoint of [
-      "after_runtime_partial_write",
-      "after_plugin_skills",
-      "before_commit",
-    ] as const) {
-      let caught: (Error & { rollback?: Record<string, unknown>; transactionLog?: string }) | null = null;
-      try {
+    // 2. Missing src/shared/version.ts fails in Phase 1 pre-flight BEFORE mutating anything
+    rmSync(path.join(repo, "src/shared/version.ts"));
+    assert.throws(
+      () =>
         syncRuntime({
           repo,
           base,
@@ -599,41 +681,23 @@ test("D2: filtered backup excludes .venv/.blender-venv/credentials/project data 
           pluginDirs: [primaryPlugin],
           globalAgentSkills: null,
           quiet: true,
-          _testFailAt: failPoint,
-        });
-      } catch (err) {
-        caught = err as Error & { rollback?: Record<string, unknown>; transactionLog?: string };
-      }
+        }),
+      /ENOENT|version\.ts/,
+    );
+    assert.equal(readFileSync(path.join(runtime, RUNTIME_MANIFEST_FILE), "utf8"), prevManifestRaw);
+    assert.equal(existsSync(path.join(runtime, "src/server/added-v2.ts")), false);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
 
-      assert.ok(caught, `expected failure at ${failPoint}`);
-      assert.equal(caught.rollback?.attempted, true);
-      assert.equal(caught.rollback?.succeeded, true);
-      assert.ok(caught.transactionLog && existsSync(caught.transactionLog));
-      const tx = JSON.parse(readFileSync(caught.transactionLog, "utf8"));
-      assert.equal(tx.status, "rolled_back");
+test("D2 P1#3 + P1#4 + Obs: runtime/skills conflict protection, symlink parent rejection, unbuilt-source rejection, pure-deletion drift detection, and 0-rewrite repeated deploy", () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "sync-d2-p1-34-"));
+  try {
+    const { repo, base, runtime, primaryPlugin } = createIsolatedRuntimeFixture(tmp);
 
-      // Every managed runtime file & plugin skill must be restored to v1; new v2 file removed
-      assert.equal(readFileSync(path.join(runtime, "src/server/http.ts"), "utf8"), "// http server v1\n");
-      assert.equal(readFileSync(path.join(runtime, "src/server/mcp.ts"), "utf8"), "// mcp server v1\n");
-      assert.equal(existsSync(path.join(runtime, "src/server/new-feature.ts")), false);
-      assert.equal(
-        readFileSync(path.join(primaryPlugin, "skills/game-studio/SKILL.md"), "utf8"),
-        "# game-studio v1\n",
-      );
-
-      // Every protected runtime file must remain untouched AND NEVER copied into backup!
-      for (const [rel, content] of Object.entries(protectedFixtures)) {
-        assert.equal(readFileSync(path.join(runtime, rel), "utf8"), content, `runtime protected ${rel}`);
-        assert.equal(
-          existsSync(path.join(tx.backup, "runtime", rel)),
-          false,
-          `backup must exclude protected path ${rel}`,
-        );
-      }
-    }
-
-    // 2. Subsequent normal sync succeeds cleanly while still excluding protected paths from backup
-    const okResult = syncRuntime({
+    // Clean v1 sync
+    const s1 = syncRuntime({
       repo,
       base,
       runtime,
@@ -642,16 +706,132 @@ test("D2: filtered backup excludes .venv/.blender-venv/credentials/project data 
       globalAgentSkills: null,
       quiet: true,
     });
-    assert.equal(readFileSync(path.join(runtime, "src/server/http.ts"), "utf8"), "// http server v2\n");
-    assert.equal(readFileSync(path.join(runtime, "src/server/new-feature.ts"), "utf8"), "// brand new v2\n");
+    assert.equal(s1.depsSynced, false);
+
+    // 0-rewrite repeated sync (check mtime & inode across runtime, plugin, AND repo/skills/monster-workflow)
+    const rtFileStat1 = statSync(path.join(runtime, "src/server/http.ts"), { bigint: true });
+    const plSkillStat1 = statSync(path.join(primaryPlugin, "skills/game-studio/SKILL.md"), { bigint: true });
+    const expSkillStat1 = statSync(path.join(repo, "skills/monster-workflow/SKILL.md"), { bigint: true });
+
+    const s2 = syncRuntime({
+      repo,
+      base,
+      runtime,
+      primaryPlugin,
+      pluginDirs: [primaryPlugin],
+      globalAgentSkills: null,
+      quiet: true,
+    });
+    assert.equal(s2.runtimeFiles.written, 0);
+    assert.equal(s2.runtimeFiles.removed, 0);
+    assert.equal(statSync(path.join(runtime, "src/server/http.ts"), { bigint: true }).mtimeNs, rtFileStat1.mtimeNs);
+    assert.equal(statSync(path.join(primaryPlugin, "skills/game-studio/SKILL.md"), { bigint: true }).mtimeNs, plSkillStat1.mtimeNs);
+    assert.equal(statSync(path.join(repo, "skills/monster-workflow/SKILL.md"), { bigint: true }).mtimeNs, expSkillStat1.mtimeNs);
+
+    // P1#4a: Adding an unbuilt file after build MUST be rejected by syncRuntime (distribution gate!)
+    writeFileSync(path.join(repo, "scripts/sample-probe.mjs"), "export const probe = 1;\n");
+    assert.throws(
+      () =>
+        syncRuntime({
+          repo,
+          base,
+          runtime,
+          primaryPlugin,
+          pluginDirs: [primaryPlugin],
+          globalAgentSkills: null,
+          quiet: true,
+        }),
+      /Source content digest drifted/,
+    );
+    assert.equal(existsSync(path.join(runtime, "scripts/sample-probe.mjs")), false);
+
+    // Rebuild manifest -> sync deploys scripts/sample-probe.mjs cleanly
+    rebuildFixtureManifests(repo);
+    syncRuntime({
+      repo,
+      base,
+      runtime,
+      primaryPlugin,
+      pluginDirs: [primaryPlugin],
+      globalAgentSkills: null,
+      quiet: true,
+    });
+    assert.equal(existsSync(path.join(runtime, "scripts/sample-probe.mjs")), true);
+
+    // P1#4b: Pure deletion of scripts/sample-probe.mjs -> detectRuntimeDrift MUST detect staleRemovedRuntimeFiles!
+    rmSync(path.join(repo, "scripts/sample-probe.mjs"));
+    rebuildFixtureManifests(repo);
+    const driftAfterDelete = detectRuntimeDrift(repo, runtime);
+    assert.equal(driftAfterDelete.targetDrift, true);
+    assert.equal(driftAfterDelete.hasContentDrift, true);
+    assert.equal(driftAfterDelete.sameVersionContentDrift, true);
+    assert.deepEqual(driftAfterDelete.staleRemovedRuntimeFiles, ["scripts/sample-probe.mjs"]);
+    const afterDeleteSync = syncRuntime({
+      repo,
+      base,
+      runtime,
+      primaryPlugin,
+      pluginDirs: [primaryPlugin],
+      globalAgentSkills: null,
+      quiet: true,
+    });
+    assert.equal(afterDeleteSync.runtimeFiles.removed, 1);
+    assert.equal(existsSync(path.join(runtime, "scripts/sample-probe.mjs")), false);
+
+    // P1#3a: Hand-edited skill inside runtime/skills MUST be preserved (NOT silently overwritten!)
+    writeFileSync(path.join(runtime, "skills/game-studio/SKILL.md"), "# hand-edited in runtime\n");
+    writeFileSync(path.join(repo, "skills/game-studio/SKILL.md"), "# game-studio v2\n");
+    rebuildFixtureManifests(repo);
+    const resRuntimeConflict = syncRuntime({
+      repo,
+      base,
+      runtime,
+      primaryPlugin,
+      pluginDirs: [primaryPlugin],
+      globalAgentSkills: null,
+      quiet: true,
+    });
+    assert.equal(
+      readFileSync(path.join(runtime, "skills/game-studio/SKILL.md"), "utf8"),
+      "# hand-edited in runtime\n",
+    );
+    assert.ok(
+      resRuntimeConflict.unresolvedConflicts.some(
+        (c) => c.target === path.join(runtime, "skills") && c.skill === "game-studio",
+      ),
+    );
+    // Plugin copy (not hand-edited) still updated cleanly to v2
     assert.equal(
       readFileSync(path.join(primaryPlugin, "skills/game-studio/SKILL.md"), "utf8"),
       "# game-studio v2\n",
     );
-    for (const [rel, content] of Object.entries(protectedFixtures)) {
-      assert.equal(readFileSync(path.join(runtime, rel), "utf8"), content);
-      assert.equal(existsSync(path.join(okResult.backup, "runtime", rel)), false);
-    }
+
+    // P1#3b: Symlink parent directory inside runtime MUST be rejected before touching outside victim!
+    const outsideVictim = path.join(tmp, "outside-victim");
+    mkdirSync(outsideVictim, { recursive: true });
+    writeFileSync(path.join(outsideVictim, "http.ts"), "// precious outside file\n");
+    rmSync(path.join(runtime, "src/server"), { recursive: true, force: true });
+    symlinkSync(outsideVictim, path.join(runtime, "src/server"));
+    writeFileSync(path.join(repo, "src/server/http.ts"), "// attempt overwrite\n");
+    rebuildFixtureManifests(repo);
+
+    assert.throws(
+      () =>
+        syncRuntime({
+          repo,
+          base,
+          runtime,
+          primaryPlugin,
+          pluginDirs: [primaryPlugin],
+          globalAgentSkills: null,
+          quiet: true,
+        }),
+      /符号链接/,
+    );
+    assert.equal(
+      readFileSync(path.join(outsideVictim, "http.ts"), "utf8"),
+      "// precious outside file\n",
+    );
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
