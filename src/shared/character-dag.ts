@@ -53,6 +53,8 @@ export type MultiviewSlotKey =
 export interface CharacterAgentLease {
   agentId: string;
   agentName: string;
+  attemptId?: string;
+  leaseGeneration?: number;
   claimedAt: string;
   expiresAt: string;
   progress: number;
@@ -77,6 +79,8 @@ export interface CharacterDagNode {
   stale: boolean;
   note: string;
   lease?: CharacterAgentLease;
+  leaseGeneration?: number;
+  lastAttemptId?: string;
   metrics?: Record<string, string | number | boolean>;
   updatedAt: string;
 }
