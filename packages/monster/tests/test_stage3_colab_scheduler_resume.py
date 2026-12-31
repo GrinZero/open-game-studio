@@ -741,7 +741,12 @@ class Stage3A6ClientIntentAndReadOnlyResumeTests(unittest.TestCase):
                             "protocol_version": 1,
                             "status": "READY",
                             "worker_boot_id": "boot_drift_1",
-                            "worker_capabilities": {"persistent_jobs": True, "job_progress_query": True, "strict_scope_intersection": True},
+                            "worker_capabilities": {
+                                "persistent_jobs": True,
+                                "job_progress_query": True,
+                                "strict_scope_intersection": True,
+                                "readonly_job_query": True,
+                            },
                         })
                     if api_name == "/poll_job":
                         # Remote job belongs to a DIFFERENT character & DIFFERENT input_fingerprint!
@@ -1086,47 +1091,51 @@ class Stage3Round1ReviewRegressions(unittest.TestCase):
                 t_sync = threading.Thread(target=_run_real_sync, daemon=True)
                 t_sync.start()
                 self.assertTrue(sync_started.wait(timeout=2.0))
-                # Wait until sync job appears in queued state.
-                dl = time.time() + 2.0
-                while time.time() < dl:
-                    with server.ASYNC_JOB_LOCK:
-                        has_sync = any(r.get("monster_id") == "wolf_queued_sync" for r in server.ASYNC_JOBS.values())
-                    if has_sync:
-                        break
-                    time.sleep(0.01)
+                try:
+                    # Wait until BOTH async & sync jobs have completed _admit_job_record (including _renew_boot_lease)
+                    # and are actually sitting in the scheduler queue!
+                    dl = time.time() + 3.0
+                    while time.time() < dl:
+                        if len(server.SCHEDULER.queue_state()["queued_gpu_job_ids"]) == 2:
+                            break
+                        time.sleep(0.01)
+                    self.assertEqual(len(server.SCHEDULER.queue_state()["queued_gpu_job_ids"]), 2)
 
-                # Foreign unexpired boot takes over endpoint_registry.json!
-                reg_p.write_text(
-                    json.dumps({
-                        "worker_boot_id": "boot_foreign_winner",
-                        "status": "ONLINE",
-                        "last_heartbeat_unix": time.time(),
-                        "lease_expires_unix": time.time() + 600.0,
-                    }),
-                    encoding="utf-8",
-                )
-                hb = json.loads(server.api_heartbeat())
-                self.assertFalse(hb["exclusive_boot"])
-                self.assertFalse(hb["accepting_jobs"])
+                    # Foreign unexpired boot takes over endpoint_registry.json!
+                    reg_p.write_text(
+                        json.dumps({
+                            "worker_boot_id": "boot_foreign_winner",
+                            "status": "ONLINE",
+                            "last_heartbeat_unix": time.time(),
+                            "lease_expires_unix": time.time() + 600.0,
+                        }),
+                        encoding="utf-8",
+                    )
+                    hb = json.loads(server.api_heartbeat())
+                    self.assertFalse(hb["exclusive_boot"])
+                    self.assertFalse(hb["accepting_jobs"])
 
-                # Snapshot Drive mtimes after takeover to prove 0 Drive writes for queued jobs!
-                drive_snapshot_before = {
-                    str(p): p.read_bytes() for p in drive.rglob("*") if p.is_file()
-                }
-                release_first.set()
-                t_sync.join(timeout=3.0)
-                time.sleep(0.15)
+                    # Snapshot Drive mtimes after takeover to prove 0 Drive writes for queued jobs!
+                    drive_snapshot_before = {
+                        str(p): p.read_bytes() for p in drive.rglob("*") if p.is_file()
+                    }
+                    release_first.set()
+                    t_sync.join(timeout=3.0)
+                    time.sleep(0.15)
 
-                self.assertEqual(pipeline_calls, ["wolf_first"], f"Queued jobs ran after lease loss: {pipeline_calls}")
-                self.assertIsInstance(sync_exc.get("exc"), server.BootOwnershipLostError)
-                self.assertEqual(json.loads(server.api_poll_job(sub_async["job_id"]))["failure_code"], "boot_ownership_lost")
-                # Zero new Drive files written for either queued job!
-                for p in drive.rglob("*"):
-                    if p.is_file():
-                        self.assertNotIn("wolf_queued_async", str(p))
-                        self.assertNotIn("wolf_queued_sync", str(p))
-                        if str(p) in drive_snapshot_before and "wolf_first" not in str(p) and sub1["job_id"] not in str(p):
-                            self.assertEqual(p.read_bytes(), drive_snapshot_before[str(p)])
+                    self.assertEqual(pipeline_calls, ["wolf_first"], f"Queued jobs ran after lease loss: {pipeline_calls}")
+                    self.assertIsInstance(sync_exc.get("exc"), server.BootOwnershipLostError)
+                    self.assertEqual(json.loads(server.api_poll_job(sub_async["job_id"]))["failure_code"], "boot_ownership_lost")
+                    # Zero new Drive files written for either queued job!
+                    for p in drive.rglob("*"):
+                        if p.is_file():
+                            self.assertNotIn("wolf_queued_async", str(p))
+                            self.assertNotIn("wolf_queued_sync", str(p))
+                            if str(p) in drive_snapshot_before and "wolf_first" not in str(p) and sub1["job_id"] not in str(p):
+                                self.assertEqual(p.read_bytes(), drive_snapshot_before[str(p)])
+                finally:
+                    release_first.set()
+                    t_sync.join(timeout=2.0)
 
         # Timing B & C: Lease lost while holding ticket waiting on GUARD.lock AND mid-start_persist (drive_fenced)
         server_bc = _fresh_server("r1_p0_01_bc")
@@ -2083,7 +2092,8 @@ class Stage3Round1ReviewRegressions(unittest.TestCase):
                         })
                     raise ValueError(api_name)
 
-            # Client 1: top-level + nested _harden_remote_progress_response combined MUST probe /poll_job at most ONCE!
+            # Part A: In read-only resume_status against a legacy Worker lacking readonly_job_query,
+            # client MUST NOT fall back to side-effecting plain /poll_job (0 probes on both queries)!
             cli1 = self.client_mod.MonsterClient(
                 {"url": "https://legacy.gradio.live", "username": "monster", "token": "tok"},
                 root / "out1",
@@ -2093,9 +2103,8 @@ class Stage3Round1ReviewRegressions(unittest.TestCase):
                 capability_cache_path=cap_p,
             )
             cli1.resume_status(monster_id_filter="wolf_leg", job_id="mjob_leg_1", sleep_fn=lambda _: None)
-            self.assertEqual(poll_probes["n"], 1, f"Expected <=1 /poll_job probe on first client, got {poll_probes['n']}")
+            self.assertEqual(poll_probes["n"], 0, f"Expected 0 /poll_job probes without readonly_job_query, got {poll_probes['n']}")
 
-            # Client 2 (brand-new instance, same boot): MUST trigger strictly 0 /poll_job probes!
             cli2 = self.client_mod.MonsterClient(
                 {"url": "https://legacy.gradio.live", "username": "monster", "token": "tok"},
                 root / "out2",
@@ -2105,9 +2114,27 @@ class Stage3Round1ReviewRegressions(unittest.TestCase):
                 capability_cache_path=cap_p,
             )
             r2 = cli2.resume_status(monster_id_filter="wolf_leg", job_id="mjob_leg_1", sleep_fn=lambda _: None)
-            self.assertEqual(poll_probes["n"], 1, f"Expected 0 extra /poll_job probes on 2nd client, got {poll_probes['n'] - 1}")
+            self.assertEqual(poll_probes["n"], 0)
             self.assertTrue(r2["capability_cache_hit"])
-            self.assertIn("/poll_job", r2["cached_missing_endpoints"])
+
+            # Part B: Explicit get_progress (nested _harden_remote_progress_response calling poll_job)
+            # probes missing /poll_job at most ONCE on 1st client and strictly 0 extra times on 2nd brand-new client!
+            cli1.get_progress("wolf_leg", job_id="mjob_leg_1")
+            self.assertEqual(poll_probes["n"], 1, f"Expected <=1 /poll_job probe on first explicit get_progress, got {poll_probes['n']}")
+
+            cli3 = self.client_mod.MonsterClient(
+                {"url": "https://legacy.gradio.live", "username": "monster", "token": "tok"},
+                root / "out3",
+                client_factory=PartialLegacyTransport,
+                file_handler=lambda f: f,
+                intent_ledger_path=ledger_p,
+                capability_cache_path=cap_p,
+            )
+            cli3.get_progress("wolf_leg", job_id="mjob_leg_1")
+            self.assertEqual(poll_probes["n"], 1, f"Expected 0 extra /poll_job probes on 2nd client, got {poll_probes['n'] - 1}")
+            r3 = cli3.resume_status(monster_id_filter="wolf_leg", job_id="mjob_leg_1", sleep_fn=lambda _: None)
+            self.assertTrue(r3["capability_cache_hit"])
+            self.assertIn("/poll_job", r3["cached_missing_endpoints"])
 
     # ------------------------------------------------------------------
     # Polish: queue_state alignment + real failing transport through CLI resume & unfiltered status
@@ -2122,9 +2149,12 @@ class Stage3Round1ReviewRegressions(unittest.TestCase):
                 sub = json.loads(server.api_submit_job("noop", "wolf_p", "{}"))
                 pol = json.loads(server.api_poll_job(sub["job_id"]))
                 hb = json.loads(server.api_heartbeat())
+                gp = json.loads(server.api_get_progress("wolf_p", sub["job_id"]))
                 self.assertIn("queue_state", sub)
                 self.assertIn("queue_state", pol)
                 self.assertIn("queue_state", hb)
+                self.assertIn("queue_state", gp)
+                self.assertIsInstance(gp["queue_state"], dict)
 
             # Drive BOTH CLI `resume` and unfiltered CLI `status` through a REAL failing transport (no mocking backoff!)
             reg_p = root / "reg.json"
@@ -2178,6 +2208,515 @@ class Stage3Round1ReviewRegressions(unittest.TestCase):
                 self.assertEqual(out_st["auto_resubmit_count"], 0)
                 self.assertEqual(out_st["recovery_state"], "worker_unreachable")
                 self.assertEqual(out_st["retry_summary"]["attempts"], 2)
+
+
+class Stage3Round2ReviewRegressions(unittest.TestCase):
+    """Automated I/O-barrier regressions closing all 3 Round 2 blockers + get_progress queue_state alignment."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.client_mod = _load_module("stage3_r2_monster_client", INTEGRATION_DIR / "monster_client.py")
+
+    @staticmethod
+    def _wait_until(pred, timeout: float = 4.0) -> bool:
+        dl = time.time() + timeout
+        while time.time() < dl:
+            if pred():
+                return True
+            time.sleep(0.005)
+        return False
+
+    # ------------------------------------------------------------------
+    # R2 Blocker 1a (P0-1): Takeover mid-start-persist after Drive job write MUST block Drive index/active writes
+    # ------------------------------------------------------------------
+    def test_r2_p0_01a_mid_start_persist_takeover_blocks_drive_index_and_active_writes(self):
+        import types
+
+        server = _fresh_server("r2_p0_01a")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            drive = root / "drive"
+            work = root / "work"
+            calls: list[str] = []
+            takeover_ev = threading.Event()
+            resume_ev = threading.Event()
+            post_takeover_drive_writes: list[str] = []
+
+            orig_write = server.atomic_write_json
+            orig_append = server._append_jsonl_line
+
+            def barrier_write(path, data):
+                p = Path(path)
+                if takeover_ev.is_set() and drive.resolve() in p.resolve().parents:
+                    post_takeover_drive_writes.append(p.name)
+                ok = orig_write(p, data)
+                if drive.resolve() in p.resolve().parents and p.parent.name == "jobs" and data.get("status") == "running":
+                    takeover_ev.set()
+                    assert resume_ev.wait(timeout=4.0)
+                return ok
+
+            def barrier_append(path, data):
+                p = Path(path)
+                if takeover_ev.is_set() and drive.resolve() in p.resolve().parents:
+                    post_takeover_drive_writes.append(p.name)
+                return orig_append(p, data)
+
+            fake_pr = types.SimpleNamespace(
+                DRIVE_ROOT=drive,
+                WORK_ROOT=work,
+                reexam_existing_monster=lambda mid, **kw: calls.append(mid) or {},
+            )
+
+            with patch.object(server, "DRIVE_ROOT", drive), \
+                 patch.object(server, "WORK_ROOT", work), \
+                 patch.object(server, "atomic_write_json", side_effect=barrier_write), \
+                 patch.object(server, "_append_jsonl_line", side_effect=barrier_append), \
+                 patch.dict(sys.modules, {"pipeline_runner": fake_pr}):
+                sub = json.loads(server.api_submit_job("reexam_only", "wolf_mid", "{}"))
+                self.assertTrue(takeover_ev.wait(timeout=3.0))
+                # External unexpired boot takes over while start_persist is paused right after job file write.
+                orig_write(
+                    server._get_registry_path(),
+                    {"status": "ONLINE", "worker_boot_id": "boot_r2_winner", "lease_expires_unix": time.time() + 1000.0},
+                )
+                hb = json.loads(server.api_heartbeat())
+                self.assertFalse(hb["exclusive_boot"])
+                resume_ev.set()
+                self.assertTrue(
+                    self._wait_until(lambda: server.ASYNC_JOBS[sub["job_id"]]["status"] in server.TERMINAL_STATUSES)
+                )
+                time.sleep(0.05)
+
+                self.assertEqual(calls, [], f"Pipeline must not execute after mid-persist takeover: {calls}")
+                self.assertEqual(
+                    post_takeover_drive_writes,
+                    [],
+                    f"No Drive index/active writes permitted after takeover: {post_takeover_drive_writes}",
+                )
+                self.assertEqual(server.ASYNC_JOBS[sub["job_id"]].get("failure_code"), "boot_ownership_lost")
+
+    # ------------------------------------------------------------------
+    # R2 Blocker 1b (P0-1): Takeover during train_monster_probe ComfyUI /free MUST block meta overwrite & Popen
+    # ------------------------------------------------------------------
+    def test_r2_p0_01b_train_prep_takeover_during_comfy_free_blocks_meta_overwrite_and_popen(self):
+        server = _fresh_server("r2_p0_01b")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            drive = root / "drive"
+            work = root / "work"
+            popen_calls: list[tuple[str, bool]] = []
+            blocked_in_free = threading.Event()
+            resume_free = threading.Event()
+
+            def delayed_free(req, **kw):
+                assert req.full_url.endswith("/free")
+                blocked_in_free.set()
+                resume_free.wait(timeout=4.0)
+                return io.BytesIO(b"{}")
+
+            def intercept_popen(cmd, **kw):
+                mode = cmd[cmd.index("--mode") + 1] if "--mode" in cmd else "unknown"
+                popen_calls.append((mode, bool(server.GUARD.exclusive_boot)))
+                raise RuntimeError("intercepted unexpected Popen after lease loss")
+
+            with patch.object(server, "DRIVE_ROOT", drive), \
+                 patch.object(server, "WORK_ROOT", work), \
+                 patch.object(server.urllib.request, "urlopen", side_effect=delayed_free), \
+                 patch.object(server.subprocess, "Popen", side_effect=intercept_popen), \
+                 patch.object(server, "resolve_bpy_python", return_value="stub_bpy_py"), \
+                 patch.dict(sys.modules, {"torch": None}):
+                sub = json.loads(
+                    server.api_submit_job(
+                        "train_monster_probe",
+                        "wolf_train_r2",
+                        json.dumps({"custom_meta_json": '{"owner":"old"}'}),
+                    )
+                )
+                self.assertTrue(blocked_in_free.wait(timeout=3.0))
+                # External boot takes over & writes authoritative studio_rig_meta.json while old boot blocks in /free.
+                server.atomic_write_json(
+                    server._get_registry_path(),
+                    {"status": "ONLINE", "worker_boot_id": "boot_new_train", "lease_expires_unix": time.time() + 1000.0},
+                )
+                hb = json.loads(server.api_heartbeat())
+                self.assertFalse(hb["exclusive_boot"])
+                meta_path = drive / "monsters" / "wolf_train_r2" / "studio_rig_meta.json"
+                server.atomic_write_json(meta_path, {"owner": "new"})
+
+                resume_free.set()
+                self.assertTrue(
+                    self._wait_until(lambda: server.ASYNC_JOBS[sub["job_id"]]["status"] in server.TERMINAL_STATUSES)
+                )
+
+                self.assertEqual(json.loads(meta_path.read_text(encoding="utf-8")), {"owner": "new"})
+                self.assertEqual(popen_calls, [], f"render_3000 Popen must NOT run after takeover: {popen_calls}")
+                self.assertEqual(server.ASYNC_JOBS[sub["job_id"]].get("failure_code"), "boot_ownership_lost")
+
+    # ------------------------------------------------------------------
+    # R2 Blocker 2a (P0-2): readonly_poll / resume_status during cancel persist MUST NOT clear external GPU hold
+    # ------------------------------------------------------------------
+    def test_r2_p0_02a_cancel_persist_window_readonly_poll_and_resume_preserve_external_gpu_hold(self):
+        import types
+
+        for sync_mode in (False, True):
+            for query_via_client in (False, True):
+                server = _fresh_server(f"r2_p0_02a_{sync_mode}_{query_via_client}")
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    drive = root / "drive"
+                    work = root / "work"
+                    started = threading.Event()
+                    second_started = threading.Event()
+                    release_second = threading.Event()
+                    mid_write = threading.Event()
+                    resume_write = threading.Event()
+                    prompt_vanished = threading.Event()
+                    comfy_posts: list[str] = []
+                    reexam_runs: list[tuple[str, bool]] = []
+                    sync_errs: list[str] = []
+
+                    def fake_cmd(*a, cancel_ctx=None, **kw):
+                        server.atomic_write_json(
+                            server._comfy_prompt_registry_path(cancel_ctx.job_id),
+                            {"prompts": [{"prompt_id": "P_R2", "status": "submitted"}]},
+                        )
+                        started.set()
+                        self._wait_until(cancel_ctx.is_cancelled, timeout=4.0)
+                        cancel_ctx.check_cancelled()
+
+                    def fake_reexam(mid, **kw):
+                        reexam_runs.append((mid, prompt_vanished.is_set()))
+                        second_started.set()
+                        assert release_second.wait(timeout=5.0)
+                        return {"verification_complete": True}
+
+                    def fake_urlopen(url, **kw):
+                        if not isinstance(url, str):
+                            comfy_posts.append(url.full_url.split("/")[-1])
+                            return io.BytesIO(b"{}")
+                        running = [] if prompt_vanished.is_set() else [[1, "P_R2", {}, {}]]
+                        return io.BytesIO(json.dumps({"queue_running": running, "queue_pending": []}).encode("utf-8"))
+
+                    orig_write = server.atomic_write_json
+                    orig_prog = server.write_task_progress
+
+                    def pause_async_job_write(path, data):
+                        p = Path(path)
+                        if not sync_mode and data.get("cancel_ack") == "cancel_unverified_external_service" and p.parent.name == "jobs":
+                            mid_write.set()
+                            assert resume_write.wait(timeout=4.0)
+                        return orig_write(p, data)
+
+                    def pause_sync_progress(**kw):
+                        if sync_mode and kw.get("status") == "cancelling" and kw.get("eta_str") == "取消未确认":
+                            mid_write.set()
+                            assert resume_write.wait(timeout=4.0)
+                        return orig_prog(**kw)
+
+                    fake_pr = types.SimpleNamespace(DRIVE_ROOT=drive, WORK_ROOT=work, reexam_existing_monster=fake_reexam)
+
+                    class InProcessTransport:
+                        def __init__(self, *a, **k):
+                            pass
+
+                        def predict(self, *args, api_name):
+                            return getattr(server, "api_" + api_name[1:])(*args)
+
+                    with patch.object(server, "DRIVE_ROOT", drive), \
+                         patch.object(server, "WORK_ROOT", work), \
+                         patch.object(server, "_run_managed_subprocess", side_effect=fake_cmd), \
+                         patch.object(server.urllib.request, "urlopen", side_effect=fake_urlopen), \
+                         patch.object(server, "atomic_write_json", side_effect=pause_async_job_write), \
+                         patch.object(server, "write_task_progress", side_effect=pause_sync_progress), \
+                         patch.dict(sys.modules, {"pipeline_runner": fake_pr}):
+                        try:
+                            if sync_mode:
+                                def _run_sync():
+                                    try:
+                                        server.api_generate_actions_batch("wolf_sync", "idle:loop")
+                                    except Exception as exc:
+                                        sync_errs.append(type(exc).__name__)
+
+                                t_sync = threading.Thread(target=_run_sync, daemon=True)
+                                t_sync.start()
+                                self.assertTrue(started.wait(timeout=3.0), f"sync failed early: {sync_errs}")
+                                first_jid = next(iter(server.ASYNC_JOBS))
+                            else:
+                                first_jid = json.loads(
+                                    server.api_submit_job("generate_actions_batch", "wolf_async", json.dumps({"actions_csv": "idle:loop"}))
+                                )["job_id"]
+                                self.assertTrue(started.wait(timeout=3.0))
+
+                            queued_b = json.loads(server.api_submit_job("reexam_only", "wolf_next", "{}"))
+                            queued_c = json.loads(server.api_submit_job("reexam_only", "wolf_revoke", "{}"))
+
+                            server.api_cancel_job(first_jid)
+                            self.assertTrue(mid_write.wait(timeout=3.0))
+
+                            holds_before = list(server.SCHEDULER._external_gpu_hold_jobs)
+                            self.assertEqual(len(holds_before), 1)
+                            if query_via_client:
+                                cli = self.client_mod.MonsterClient(
+                                    {"url": "https://unit.invalid", "username": "u", "token": "t"},
+                                    root / "cli_out",
+                                    client_factory=InProcessTransport,
+                                    file_handler=lambda f: f,
+                                )
+                                res_mid = cli.resume_status(job_id=queued_b["job_id"], sleep_fn=lambda _: None)
+                                self.assertTrue(res_mid["read_only"])
+                            else:
+                                json.loads(server.api_poll_job(json.dumps({"mode": "readonly_poll", "job_id": queued_b["job_id"]})))
+                            holds_after = list(server.SCHEDULER._external_gpu_hold_jobs)
+                            self.assertEqual(holds_after, holds_before, "Read-only query MUST NOT clear unverified external GPU hold!")
+
+                            resume_write.set()
+                            self.assertTrue(
+                                self._wait_until(
+                                    lambda: server.ASYNC_JOBS[first_jid].get("cancel_ack") == "cancel_unverified_external_service"
+                                )
+                            )
+                            # Queued reexam MUST NOT enter pipeline while ComfyUI prompt is still active!
+                            self.assertFalse(second_started.wait(timeout=0.35), "Next GPU job started while ComfyUI prompt still active!")
+                            hb = json.loads(server.api_heartbeat())
+                            self.assertEqual(hb["running_job_count"], 1)
+                            # Queued item remains immediately revocable while external hold is active.
+                            rev = json.loads(server.api_cancel_job(queued_c["job_id"]))
+                            self.assertEqual(rev["status"], "cancelled")
+
+                            # Once ComfyUI prompt vanishes, queued_b runs exactly once with vanished=True.
+                            prompt_vanished.set()
+                            self.assertTrue(second_started.wait(timeout=3.0))
+                            release_second.set()
+                            self.assertTrue(
+                                self._wait_until(lambda: server.ASYNC_JOBS[queued_b["job_id"]]["status"] in server.TERMINAL_STATUSES)
+                            )
+                            self.assertEqual(reexam_runs, [("wolf_next", True)])
+                        finally:
+                            resume_write.set()
+                            prompt_vanished.set()
+                            release_second.set()
+
+    # ------------------------------------------------------------------
+    # R2 Blocker 2b (P0-2): Legacy Worker lacking readonly_job_query -> resume_status NEVER calls /poll_job or /interrupt
+    # ------------------------------------------------------------------
+    def test_r2_p0_02b_legacy_worker_without_readonly_job_query_resume_never_calls_poll_or_interrupt(self):
+        server = _fresh_server("r2_p0_02b")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            drive = root / "drive"
+            work = root / "work"
+            comfy_posts: list[str] = []
+            poll_calls = {"n": 0}
+
+            def fake_urlopen(url, **kw):
+                if not isinstance(url, str):
+                    comfy_posts.append(url.full_url.split("/")[-1])
+                    return io.BytesIO(b"{}")
+                running = [[1, "P_LEG", {}, {}]] if not comfy_posts else []
+                return io.BytesIO(json.dumps({"queue_running": running, "queue_pending": []}).encode("utf-8"))
+
+            legacy_caps = {k: v for k, v in server.WORKER_CAPABILITIES.items() if k != "readonly_job_query"}
+
+            with patch.object(server, "DRIVE_ROOT", drive), \
+                 patch.object(server, "WORK_ROOT", work), \
+                 patch.object(server, "WORKER_CAPABILITIES", legacy_caps), \
+                 patch.object(server.urllib.request, "urlopen", side_effect=fake_urlopen):
+                server.ASYNC_JOBS["mjob_leg_cancel"] = {
+                    "job_id": "mjob_leg_cancel",
+                    "monster_id": "wolf_leg",
+                    "job_type": "generate_actions_batch",
+                    "status": "cancelling",
+                    "stage": "generating_actions",
+                    "worker_boot_id": server.WORKER_BOOT_ID,
+                    "cancel_ack": "cancel_unverified_external_service",
+                    "cancel_requested": True,
+                    "cancel_confirmed": False,
+                }
+                server.atomic_write_json(
+                    server._comfy_prompt_registry_path("mjob_leg_cancel"),
+                    {"prompts": [{"prompt_id": "P_LEG", "status": "submitted"}]},
+                )
+
+                class LegacyNoReadonlyTransport:
+                    def __init__(self, *a, **k):
+                        pass
+
+                    def predict(self, *args, api_name):
+                        if api_name == "/poll_job":
+                            poll_calls["n"] += 1
+                            return server.api_poll_job(*args)
+                        return getattr(server, "api_" + api_name[1:])(*args)
+
+                cli = self.client_mod.MonsterClient(
+                    {"url": "https://legacy-r1.invalid", "username": "u", "token": "t"},
+                    root / "out1",
+                    client_factory=LegacyNoReadonlyTransport,
+                    file_handler=lambda f: f,
+                )
+                rep = cli.resume_status(job_id="mjob_leg_cancel", sleep_fn=lambda _: None)
+                self.assertTrue(rep["read_only"])
+                self.assertEqual(rep["auto_resubmit_count"], 0)
+                self.assertEqual(poll_calls["n"], 0, "resume_status MUST NOT call plain /poll_job without readonly_job_query!")
+                self.assertEqual(comfy_posts, [], "resume_status MUST NOT trigger ComfyUI POST /interrupt on legacy Worker!")
+                self.assertEqual(server.ASYNC_JOBS["mjob_leg_cancel"]["status"], "cancelling")
+
+                # When neither heartbeat nor /get_progress nor Drive confirms the target job, status stays unknown!
+                class BareLegacyTransport:
+                    def __init__(self, *a, **k):
+                        pass
+
+                    def predict(self, *args, api_name):
+                        if api_name == "/heartbeat":
+                            return json.dumps({
+                                "protocol_version": 1,
+                                "status": "READY",
+                                "worker_boot_id": "boot_bare_legacy",
+                                "worker_capabilities": {"persistent_jobs": True},
+                            })
+                        if api_name == "/get_progress":
+                            raise ValueError("Cannot find a function with `api_name`: /get_progress.")
+                        if api_name == "/poll_job":
+                            poll_calls["n"] += 1
+                            raise AssertionError("Plain /poll_job must never be called by resume_status on bare legacy Worker!")
+                        raise ValueError(api_name)
+
+                cli_bare = self.client_mod.MonsterClient(
+                    {"url": "https://bare-legacy.invalid", "username": "u", "token": "t"},
+                    root / "out2",
+                    client_factory=BareLegacyTransport,
+                    file_handler=lambda f: f,
+                )
+                rep_bare = cli_bare.resume_status(job_id="mjob_unconfirmed", sleep_fn=lambda _: None)
+                self.assertTrue(rep_bare["read_only"])
+                self.assertEqual(rep_bare["job_status"], "unknown")
+                self.assertEqual(poll_calls["n"], 0)
+
+                # Explicit poll_job preserves Stage 1 re-verification compatibility!
+                explicit = cli.poll_job("mjob_leg_cancel")
+                self.assertEqual(poll_calls["n"], 1)
+                self.assertEqual(explicit["status"], "cancelled")
+                self.assertTrue(explicit["cancel_confirmed"])
+                self.assertIn("interrupt", comfy_posts)
+
+    # ------------------------------------------------------------------
+    # R2 Blocker 3 (New P1): Ownership loss detected inside _ORDERED_PERSIST_LOCK MUST NOT deadlock
+    # ------------------------------------------------------------------
+    def test_r2_p1_01_ownership_loss_inside_ordered_persist_lock_no_deadlock_queued_and_running(self):
+        import types
+
+        for stage in ("queued", "running"):
+            server = _fresh_server(f"r2_p1_01_{stage}")
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                drive = root / "drive"
+                work = root / "work"
+                orig_write = server.atomic_write_json
+                calls: list[str] = []
+                flipped = threading.Event()
+                submit_responses: list[dict] = []
+
+                def flip_after_work_write(path, data):
+                    p = Path(path)
+                    ok = orig_write(p, data)
+                    if (
+                        work.resolve() in p.resolve().parents
+                        and p.parent.name == "jobs"
+                        and data.get("status") == stage
+                        and data.get("monster_id") == "first"
+                        and not flipped.is_set()
+                    ):
+                        orig_write(
+                            server._get_registry_path(),
+                            {"status": "ONLINE", "worker_boot_id": "boot_takeover_dl", "lease_expires_unix": time.time() + 1000.0},
+                        )
+                        flipped.set()
+                    return ok
+
+                fake_pr = types.SimpleNamespace(
+                    DRIVE_ROOT=drive,
+                    WORK_ROOT=work,
+                    reexam_existing_monster=lambda mid, **kw: calls.append(mid) or {},
+                )
+
+                with patch.object(server, "DRIVE_ROOT", drive), \
+                     patch.object(server, "WORK_ROOT", work), \
+                     patch.object(server, "atomic_write_json", side_effect=flip_after_work_write), \
+                     patch.dict(sys.modules, {"pipeline_runner": fake_pr}):
+                    with server.GUARD.lock:
+                        th = threading.Thread(
+                            target=lambda: submit_responses.append(json.loads(server.api_submit_job("reexam_only", "first", "{}"))),
+                            daemon=True,
+                        )
+                        th.start()
+                        if stage == "running":
+                            th.join(timeout=2.0)
+                            self.assertFalse(th.is_alive(), "First submit should return before running stage")
+                            json.loads(server.api_submit_job("reexam_only", "second", "{}"))
+
+                    self.assertTrue(flipped.wait(timeout=3.0), f"Takeover barrier did not trigger for stage={stage}")
+                    th.join(timeout=3.0)
+                    self.assertFalse(th.is_alive(), f"/submit_job deadlocked in stage={stage}!")
+                    self.assertTrue(submit_responses, f"/submit_job did not return a response in stage={stage}!")
+                    self.assertTrue(
+                        self._wait_until(lambda: not server._ORDERED_PERSIST_LOCK.locked(), timeout=3.0),
+                        f"_ORDERED_PERSIST_LOCK stayed locked (deadlock) in stage={stage}!",
+                    )
+                    if stage == "running":
+                        self.assertTrue(
+                            self._wait_until(
+                                lambda: all(r.get("status") == "failed" for r in server.ASYNC_JOBS.values()),
+                                timeout=3.0,
+                            ),
+                            f"Running/queued records did not finish fencing cleanly: {[(r.get('monster_id'), r.get('status')) for r in server.ASYNC_JOBS.values()]}",
+                        )
+                        self.assertEqual(
+                            sorted((r.get("monster_id"), r.get("failure_code")) for r in server.ASYNC_JOBS.values()),
+                            [("first", "boot_ownership_lost"), ("second", "boot_ownership_lost")],
+                        )
+                    else:
+                        self.assertEqual(submit_responses[0].get("error"), "worker_non_exclusive_read_only")
+                        self.assertEqual(len(server.ASYNC_JOBS), 0)
+
+                    self.assertFalse(server.GUARD.exclusive_boot)
+                    self.assertEqual(calls, [], f"Pipeline executed despite takeover in stage={stage}: {calls}")
+
+    # ------------------------------------------------------------------
+    # R2 Protocol Alignment: submit / poll / heartbeat / get_progress ALL return consistent queue_state
+    # ------------------------------------------------------------------
+    def test_r2_protocol_all_four_endpoints_return_queue_state(self):
+        server = _fresh_server("r2_proto_qstate")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            drive = root / "drive"
+            work = root / "work"
+            with patch.object(server, "DRIVE_ROOT", drive), patch.object(server, "WORK_ROOT", work):
+                with server.GUARD.lock:
+                    a = json.loads(server.api_submit_job("reexam_only", "first_q", "{}"))
+                    self.assertTrue(
+                        self._wait_until(lambda: server.SCHEDULER.queue_state()["gpu_running_job_id"] == a["job_id"])
+                    )
+                    b = json.loads(server.api_submit_job("reexam_only", "second_q", "{}"))
+                    pol = json.loads(server.api_poll_job(b["job_id"]))
+                    hb = json.loads(server.api_heartbeat())
+                    gp = json.loads(server.api_get_progress("second_q", b["job_id"]))
+
+                    for name, resp in (("submit", b), ("poll", pol), ("heartbeat", hb), ("get_progress", gp)):
+                        qs = resp.get("queue_state")
+                        self.assertIsInstance(qs, dict, f"{name} response missing queue_state dict")
+                        self.assertEqual(qs.get("gpu_concurrency_limit"), 1)
+                        self.assertEqual(qs.get("queue_depth"), 1)
+                        self.assertIn("max_queue_size", qs)
+                        self.assertEqual(qs.get("gpu_running_job_id"), a["job_id"])
+
+                    # Legacy queue_position & depth fields preserved alongside queue_state!
+                    self.assertEqual(b.get("queue_position"), 1)
+                    self.assertEqual(pol.get("queue_position"), 1)
+                    self.assertEqual(gp.get("queue_position"), 1)
+                    self.assertEqual(gp.get("queue_depth"), 1)
+                    self.assertIsNotNone(gp.get("max_queue_size"))
+
+                    for jid in (b["job_id"], a["job_id"]):
+                        server.api_cancel_job(jid)
 
 
 if __name__ == "__main__":

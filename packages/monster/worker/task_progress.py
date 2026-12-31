@@ -1431,6 +1431,7 @@ def resolve_progress_snapshot(
         "queue_position": task_data.get("queue_position"),
         "queue_depth": task_data.get("queue_depth") if task_data.get("queue_depth") is not None else winfo.get("queue_depth"),
         "max_queue_size": task_data.get("max_queue_size") if task_data.get("max_queue_size") is not None else winfo.get("max_queue_size"),
+        "queue_state": dict(winfo["queue_state"]) if isinstance(winfo.get("queue_state"), dict) else None,
         "input_fingerprint": task_data.get("input_fingerprint"),
         "payload_digest": task_data.get("payload_digest"),
         "protocol_version": task_data.get("protocol_version") or PROTOCOL_VERSION,

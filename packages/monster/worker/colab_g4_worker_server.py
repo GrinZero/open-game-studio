@@ -484,6 +484,10 @@ def _run_managed_subprocess(
     """Runs a child subprocess with stderr tail capture and cooperative termination."""
     if cancel_ctx is not None:
         cancel_ctx.check_cancelled()
+    _require_live_boot_ownership(
+        cancel_ctx.job_id if cancel_ctx is not None else None,
+        "pre_subprocess_popen",
+    )
 
     popen_kwargs: dict[str, Any] = {
         "stderr": subprocess.PIPE,
@@ -1213,12 +1217,15 @@ def write_task_progress(
             drive_fenced = True
         else:
             for target in drive_targets:
+                if not _verify_boot_ownership_before_shared_write(drive_root=d_root):
+                    drive_fenced = True
+                    break
                 w_ok, skipped = _write_progress_target_monotonic(target, payload, write_fn)
                 if w_ok:
                     drive_ok_count += 1
                 if skipped:
                     drive_skipped_stale += 1
-            if (drive_ok_count > 0 and drive_skipped_stale < len(drive_targets)) or not drive_targets:
+            if not drive_fenced and ((drive_ok_count > 0 and drive_skipped_stale < len(drive_targets)) or not drive_targets):
                 with _DRIVE_PROGRESS_SYNC_LOCK:
                     _DRIVE_PROGRESS_LAST_STATE[cache_key] = (now, stage, status, fp)
 
@@ -1325,6 +1332,9 @@ class _TrackedJobsDict(dict):
 ASYNC_JOBS: dict[str, dict[str, Any]] = _TrackedJobsDict()
 
 _ORDERED_PERSIST_LOCK = threading.Lock()
+_PERSIST_TLS = threading.local()
+_DEFERRED_REVOKED_LOCK = threading.Lock()
+_DEFERRED_REVOKED_LOCAL_PERSISTS: deque[dict[str, Any]] = deque()
 _PERSIST_HIGH_WATER: dict[str, tuple[int, int, bool]] = {}
 _PENDING_DRIVE_SYNC_JOBS: set[str] = set()
 _ORDERED_QUEUE_LOCK = threading.Lock()
@@ -1388,12 +1398,14 @@ class _SingleWorkerScheduler:
         return str(rec.get("status") or "") == "queued"
 
     def _prune_external_holds_unlocked(self) -> None:
+        # Only prune holds for jobs cleared from memory (test reset) or explicitly confirmed terminal;
+        # NEVER prune a non-terminal job whose cancel_ack is being published/persisted (P0-2).
         for jid in list(self._external_gpu_hold_jobs):
             rec = ASYNC_JOBS.get(jid)
             if rec is None:
                 self._external_gpu_hold_jobs.discard(jid)
                 continue
-            if str(rec.get("status") or "") != "cancelling" or rec.get("cancel_ack") != "cancel_unverified_external_service":
+            if str(rec.get("status") or "") in TERMINAL_STATUSES:
                 self._external_gpu_hold_jobs.discard(jid)
 
     def hold_gpu_for_unverified_external(self, job_id: str) -> None:
@@ -1471,6 +1483,12 @@ class _SingleWorkerScheduler:
                 _sync_job_indexes_unlocked(jid, rec)
                 ASYNC_CANCEL_CTXS.pop(jid, None)
                 local_copies.append(dict(rec))
+        if getattr(_PERSIST_TLS, "in_ordered_persist", False):
+            # P1 deadlock fix: NEVER recursively call _persist_job_record while holding non-reentrant _ORDERED_PERSIST_LOCK!
+            if local_copies:
+                with _DEFERRED_REVOKED_LOCK:
+                    _DEFERRED_REVOKED_LOCAL_PERSISTS.extend(local_copies)
+            return revoked_ids
         for copy_rec in local_copies:
             _persist_job_record(copy_rec)
         return revoked_ids
@@ -1705,10 +1723,10 @@ class _SingleWorkerScheduler:
             return None
 
     def queue_state(self) -> dict[str, Any]:
+        # Strictly read-only with respect to unverified external GPU holds (P0-2): never prune holds on query!
         with self._lock:
             self._prune_queue_unlocked(self._gpu_queue)
             self._prune_queue_unlocked(self._nongpu_queue)
-            self._prune_external_holds_unlocked()
             gpu_depth = len(self._gpu_queue)
             nongpu_depth = len(self._nongpu_queue)
             return {
@@ -2595,33 +2613,45 @@ class _JobIndexStore:
         index_local_ok = False
         index_drive_ok = False
         compacted = False
+        live_drive_allowed = bool(drive_allowed and job_drive_ok)
 
         if should_compact:
+            if live_drive_allowed and not _verify_boot_ownership_before_shared_write(drive_root=d):
+                live_drive_allowed = False
             c_res = self.compact(
                 work_root=w,
                 drive_root=d,
                 write_fn=write_fn,
                 write_local=job_local_ok,
-                write_drive=drive_allowed and job_drive_ok,
+                write_drive=live_drive_allowed,
             )
             index_local_ok = bool(c_res["local_ok"])
             index_drive_ok = bool(c_res["drive_ok"])
             compacted = bool(c_res["ok"])
+            if c_res.get("drive_fenced"):
+                live_drive_allowed = False
         else:
             if job_local_ok:
                 index_local_ok = _append_jsonl_line(local_delta_p, delta_evt)
                 if index_local_ok:
                     self.delta_append_count += 1
-            if drive_allowed and job_drive_ok:
-                index_drive_ok = _append_jsonl_line(drive_delta_p, delta_evt)
-                if index_drive_ok:
-                    self.delta_append_count += 1
+            if live_drive_allowed:
+                # P0-1: Re-verify live boot ownership RIGHT BEFORE each Drive shared write (never reuse stale drive_allowed!).
+                if _verify_boot_ownership_before_shared_write(drive_root=d):
+                    index_drive_ok = _append_jsonl_line(drive_delta_p, delta_evt)
+                    if index_drive_ok:
+                        self.delta_append_count += 1
+                else:
+                    live_drive_allowed = False
 
         if was_active or is_active:
             if job_local_ok:
                 write_fn(local_active_p, active_payload)
-            if drive_allowed and job_drive_ok:
-                write_fn(drive_active_p, active_payload)
+            if live_drive_allowed:
+                if _verify_boot_ownership_before_shared_write(drive_root=d):
+                    write_fn(drive_active_p, active_payload)
+                else:
+                    live_drive_allowed = False
 
         with self._lock:
             self._sig = self._compute_sig(w, d)
@@ -2660,12 +2690,16 @@ class _JobIndexStore:
                 "updated_unix": now,
                 "updated_at": now_taipei_str(),
             }
-        allow_drive = _verify_boot_ownership_before_shared_write(drive_root=d) if write_drive is None else bool(write_drive)
+        allow_drive = _verify_boot_ownership_before_shared_write(drive_root=d) if (write_drive is None or bool(write_drive)) else False
+        drive_fenced = (write_drive is not False) and not allow_drive
         local_idx_p, drive_idx_p = _jobs_index_paths(w, d)
         local_delta_p, drive_delta_p = _jobs_index_delta_paths(w, d)
         local_active_p, drive_active_p = _active_jobs_index_paths(w, d)
 
         local_ok = bool(wfn(local_idx_p, idx_payload)) if write_local else False
+        if allow_drive and not _verify_boot_ownership_before_shared_write(drive_root=d):
+            allow_drive = False
+            drive_fenced = True
         drive_ok = bool(wfn(drive_idx_p, idx_payload)) if allow_drive else False
         if local_ok:
             self.full_index_write_count += 1
@@ -2673,8 +2707,14 @@ class _JobIndexStore:
             wfn(local_active_p, active_payload)
         if drive_ok:
             self.full_index_write_count += 1
-            _truncate_file_quiet(drive_delta_p)
-            wfn(drive_active_p, active_payload)
+            if _verify_boot_ownership_before_shared_write(drive_root=d):
+                _truncate_file_quiet(drive_delta_p)
+                if _verify_boot_ownership_before_shared_write(drive_root=d):
+                    wfn(drive_active_p, active_payload)
+                else:
+                    drive_fenced = True
+            else:
+                drive_fenced = True
         with self._lock:
             if local_ok or drive_ok:
                 self._delta_count = 0
@@ -2683,7 +2723,7 @@ class _JobIndexStore:
                 self._index_corrupt = False
                 self.compaction_count += 1
             self._sig = self._compute_sig(w, d)
-        return {"ok": local_ok or drive_ok, "local_ok": local_ok, "drive_ok": drive_ok}
+        return {"ok": local_ok or drive_ok, "local_ok": local_ok, "drive_ok": drive_ok, "drive_fenced": drive_fenced}
 
     def replace_from_rebuild(
         self,
@@ -2722,10 +2762,36 @@ class _JobIndexStore:
 _INDEX_STORE = _JobIndexStore()
 
 
+def _flush_deferred_revoked_local_persists(
+    *,
+    work_root: Path | None = None,
+    drive_root: Path | None = None,
+    writer_fn: Any | None = None,
+) -> None:
+    """Flushes queued revoked-ticket local-only persists strictly OUTSIDE _ORDERED_PERSIST_LOCK (P1 deadlock fix)."""
+    if getattr(_PERSIST_TLS, "in_ordered_persist", False):
+        return
+    pending: list[dict[str, Any]] = []
+    with _DEFERRED_REVOKED_LOCK:
+        while _DEFERRED_REVOKED_LOCAL_PERSISTS:
+            pending.append(_DEFERRED_REVOKED_LOCAL_PERSISTS.popleft())
+    for copy_rec in pending:
+        try:
+            _persist_job_record(copy_rec, work_root=work_root, drive_root=drive_root, writer_fn=writer_fn)
+        except Exception:
+            pass
+
+
 def compact_jobs_index(*, work_root: Path | None = None, drive_root: Path | None = None) -> dict[str, Any]:
     """Compacts incremental jobs_index.jsonl deltas into atomic jobs_index.json snapshots (A5)."""
     with _ORDERED_PERSIST_LOCK:
-        return _INDEX_STORE.compact(work_root=work_root, drive_root=drive_root)
+        _PERSIST_TLS.in_ordered_persist = True
+        try:
+            res = _INDEX_STORE.compact(work_root=work_root, drive_root=drive_root)
+        finally:
+            _PERSIST_TLS.in_ordered_persist = False
+    _flush_deferred_revoked_local_persists(work_root=work_root, drive_root=drive_root)
+    return res
 
 
 def _load_jobs_index() -> dict[str, Any]:
@@ -2754,53 +2820,64 @@ def _persist_job_record(
     drive_job_path = d_root / "runtime" / "jobs" / f"{Path(jid).name}.json"
 
     with _ORDERED_PERSIST_LOCK:
-        hw = _PERSIST_HIGH_WATER.get(jid)
-        if not allow_stale_overwrite and hw is not None:
-            hw_att, hw_seq, hw_term = hw
-            # Prevent delayed non-terminal/older-seq write from overwriting newer or terminal state.
-            if (attempt < hw_att) or (attempt == hw_att and hw_term and not is_term) or (
-                attempt == hw_att and seq > 0 and hw_seq > 0 and seq < hw_seq
-            ):
-                return {
-                    "ok": True,
-                    "skipped_stale": True,
-                    "durability": "skipped_stale",
-                    "local_ok": True,
-                    "drive_ok": True,
-                    "job_local_ok": True,
-                    "job_drive_ok": True,
-                    "index_local_ok": True,
-                    "index_drive_ok": True,
-                    "index_compacted": False,
-                    "pending_sync": [],
-                    "warnings": [],
-                }
+        _PERSIST_TLS.in_ordered_persist = True
+        try:
+            hw = _PERSIST_HIGH_WATER.get(jid)
+            if not allow_stale_overwrite and hw is not None:
+                hw_att, hw_seq, hw_term = hw
+                # Prevent delayed non-terminal/older-seq write from overwriting newer or terminal state.
+                if (attempt < hw_att) or (attempt == hw_att and hw_term and not is_term) or (
+                    attempt == hw_att and seq > 0 and hw_seq > 0 and seq < hw_seq
+                ):
+                    return {
+                        "ok": True,
+                        "skipped_stale": True,
+                        "durability": "skipped_stale",
+                        "local_ok": True,
+                        "drive_ok": True,
+                        "job_local_ok": True,
+                        "job_drive_ok": True,
+                        "index_local_ok": True,
+                        "index_drive_ok": True,
+                        "index_compacted": False,
+                        "pending_sync": [],
+                        "warnings": [],
+                    }
 
-        job_local_ok = bool(write_fn(local_job_path, snap))
-        drive_allowed = _verify_boot_ownership_before_shared_write(drive_root=d_root)
-        job_drive_ok = bool(write_fn(drive_job_path, snap)) if drive_allowed else False
+            job_local_ok = bool(write_fn(local_job_path, snap))
+            drive_allowed = _verify_boot_ownership_before_shared_write(drive_root=d_root)
+            job_drive_ok = bool(write_fn(drive_job_path, snap)) if drive_allowed else False
+            # P0-1: Re-check live ownership right after Drive job write returns so mid-write takeover immediately fences index writes!
+            if drive_allowed and not _verify_boot_ownership_before_shared_write(drive_root=d_root):
+                drive_allowed = False
 
-        local_ok = job_local_ok
-        drive_ok = job_drive_ok
-        ok = local_ok or drive_ok
-        if ok:
-            index_local_ok, index_drive_ok, index_compacted = _INDEX_STORE.record_incremental_update(
-                snap,
-                work_root=w_root,
-                drive_root=d_root,
-                write_fn=write_fn,
-                job_local_ok=job_local_ok,
-                job_drive_ok=job_drive_ok,
-                drive_allowed=drive_allowed,
-            )
-            prev_att, prev_seq, prev_term = _PERSIST_HIGH_WATER.get(jid, (0, 0, False))
-            if attempt > prev_att or seq >= prev_seq or is_term:
-                _PERSIST_HIGH_WATER[jid] = (max(attempt, prev_att), max(seq, prev_seq), prev_term or is_term)
-        else:
-            # P1-3: Never publish a double-write-failed job record to _INDEX_STORE!
-            index_local_ok = False
-            index_drive_ok = False
-            index_compacted = False
+            local_ok = job_local_ok
+            drive_ok = job_drive_ok
+            ok = local_ok or drive_ok
+            if ok:
+                index_local_ok, index_drive_ok, index_compacted = _INDEX_STORE.record_incremental_update(
+                    snap,
+                    work_root=w_root,
+                    drive_root=d_root,
+                    write_fn=write_fn,
+                    job_local_ok=job_local_ok,
+                    job_drive_ok=job_drive_ok,
+                    drive_allowed=drive_allowed,
+                )
+                if drive_allowed and not GUARD.exclusive_boot:
+                    drive_allowed = False
+                prev_att, prev_seq, prev_term = _PERSIST_HIGH_WATER.get(jid, (0, 0, False))
+                if attempt > prev_att or seq >= prev_seq or is_term:
+                    _PERSIST_HIGH_WATER[jid] = (max(attempt, prev_att), max(seq, prev_seq), prev_term or is_term)
+            else:
+                # P1-3: Never publish a double-write-failed job record to _INDEX_STORE!
+                index_local_ok = False
+                index_drive_ok = False
+                index_compacted = False
+        finally:
+            _PERSIST_TLS.in_ordered_persist = False
+
+    _flush_deferred_revoked_local_persists(work_root=w_root, drive_root=d_root, writer_fn=writer_fn)
 
     pending_sync: list[str] = []
     warnings: list[str] = []
@@ -2901,6 +2978,20 @@ def _check_live_boot_ownership_detailed(
             _mark_boot_ownership_lost(f"live_ownership_other_online_boot:{reg_boot}")
             return "fenced", f"other_online_boot:{reg_boot}"
     return "owned", None
+
+
+def _require_live_boot_ownership(
+    job_id: str | None,
+    context: str,
+    *,
+    drive_root: Path | None = None,
+) -> None:
+    """Fails closed with BootOwnershipLostError before shared Drive writes or subprocess launches (P0-1)."""
+    own_state, own_reason = _check_live_boot_ownership_detailed(drive_root=drive_root)
+    if own_state != "owned":
+        if job_id:
+            _abort_job_on_ownership_lost_local_only(job_id, own_reason or f"{context}_{own_state}")
+        raise BootOwnershipLostError(f"{context} 未确认实例独占权 ({own_state}: {own_reason})")
 
 
 def _abort_job_on_ownership_lost_local_only(job_id: str, reason: str) -> None:
@@ -3339,67 +3430,74 @@ def rebuild_jobs_index() -> dict[str, Any]:
 
     # Phase 2: Under _ORDERED_PERSIST_LOCK, replay concurrent deltas + in-memory updates, write, and truncate safely!
     with _ORDERED_PERSIST_LOCK:
-        for dpath in dedupe_paths_preserve_order(_jobs_index_delta_paths(WORK_ROOT, DRIVE_ROOT)):
-            evts, _, _ = iter_valid_jsonl_records(dpath)
-            for evt in evts:
-                e_jid = str(evt.get("job_id") or "").strip()
-                e_sum = evt.get("summary")
-                if e_jid and isinstance(e_sum, dict):
-                    _merge_newer(
-                        e_jid,
-                        e_sum,
-                        comp_key=str(evt.get("comp_key") or "").strip() or None,
-                        fp_meta=evt.get("fingerprint") if isinstance(evt.get("fingerprint"), dict) else None,
-                    )
-        with ASYNC_JOB_LOCK:
-            for m_jid, m_rec in list(ASYNC_JOBS.items()):
-                if m_rec.get("_admitting"):
-                    continue
-                m_snap = _snapshot_async_job(m_rec)
-                _merge_newer(str(m_jid), _job_summary_from_snap(m_snap))
+        _PERSIST_TLS.in_ordered_persist = True
+        try:
+            for dpath in dedupe_paths_preserve_order(_jobs_index_delta_paths(WORK_ROOT, DRIVE_ROOT)):
+                evts, _, _ = iter_valid_jsonl_records(dpath)
+                for evt in evts:
+                    e_jid = str(evt.get("job_id") or "").strip()
+                    e_sum = evt.get("summary")
+                    if e_jid and isinstance(e_sum, dict):
+                        _merge_newer(
+                            e_jid,
+                            e_sum,
+                            comp_key=str(evt.get("comp_key") or "").strip() or None,
+                            fp_meta=evt.get("fingerprint") if isinstance(evt.get("fingerprint"), dict) else None,
+                        )
+            with ASYNC_JOB_LOCK:
+                for m_jid, m_rec in list(ASYNC_JOBS.items()):
+                    if m_rec.get("_admitting"):
+                        continue
+                    m_snap = _snapshot_async_job(m_rec)
+                    _merge_newer(str(m_jid), _job_summary_from_snap(m_snap))
 
-        rebuilt_active = sorted(
-            jid for jid, summary in rebuilt_jobs.items() if str(summary.get("status") or "") in ACTIVE_STATUSES
-        )
-        now = time.time()
-        idx = {
-            "schema_version": PROGRESS_SCHEMA_VERSION,
-            "jobs": rebuilt_jobs,
-            "idempotency": rebuilt_idem,
-            "fingerprints": rebuilt_fps,
-            "active_job_ids": rebuilt_active,
-            "updated_unix": now,
-            "updated_at": now_taipei_str(),
-            "rebuilt_from_job_files": True,
-        }
-        active_idx = {
-            "schema_version": PROGRESS_SCHEMA_VERSION,
-            "worker_boot_id": WORKER_BOOT_ID,
-            "active_job_ids": rebuilt_active,
-            "active_jobs": {aj: rebuilt_jobs[aj] for aj in rebuilt_active if aj in rebuilt_jobs},
-            "updated_unix": now,
-            "updated_at": now_taipei_str(),
-        }
-        local_idx_path, drive_idx_path = _jobs_index_paths()
-        local_active_path, drive_active_path = _active_jobs_index_paths()
-        drive_allowed = _verify_boot_ownership_before_shared_write()
-        local_ok = bool(atomic_write_json(local_idx_path, idx))
-        drive_ok = bool(atomic_write_json(drive_idx_path, idx)) if drive_allowed else False
-        if local_ok:
-            atomic_write_json(local_active_path, active_idx)
-        if drive_ok:
-            atomic_write_json(drive_active_path, active_idx)
-        _INDEX_STORE.replace_from_rebuild(
-            idx,
-            work_root=WORK_ROOT,
-            drive_root=DRIVE_ROOT,
-            local_ok=local_ok,
-            drive_ok=drive_ok,
-        )
-        if not unreadable_files and not unreadable_jobs:
-            _INDEX_STORE.clear_unverified_startup()
-        else:
-            _INDEX_STORE.mark_unverified_startup(unreadable_jobs)
+            rebuilt_active = sorted(
+                jid for jid, summary in rebuilt_jobs.items() if str(summary.get("status") or "") in ACTIVE_STATUSES
+            )
+            now = time.time()
+            idx = {
+                "schema_version": PROGRESS_SCHEMA_VERSION,
+                "jobs": rebuilt_jobs,
+                "idempotency": rebuilt_idem,
+                "fingerprints": rebuilt_fps,
+                "active_job_ids": rebuilt_active,
+                "updated_unix": now,
+                "updated_at": now_taipei_str(),
+                "rebuilt_from_job_files": True,
+            }
+            active_idx = {
+                "schema_version": PROGRESS_SCHEMA_VERSION,
+                "worker_boot_id": WORKER_BOOT_ID,
+                "active_job_ids": rebuilt_active,
+                "active_jobs": {aj: rebuilt_jobs[aj] for aj in rebuilt_active if aj in rebuilt_jobs},
+                "updated_unix": now,
+                "updated_at": now_taipei_str(),
+            }
+            local_idx_path, drive_idx_path = _jobs_index_paths()
+            local_active_path, drive_active_path = _active_jobs_index_paths()
+            local_ok = bool(atomic_write_json(local_idx_path, idx))
+            drive_allowed = _verify_boot_ownership_before_shared_write()
+            drive_ok = bool(atomic_write_json(drive_idx_path, idx)) if drive_allowed else False
+            if local_ok:
+                atomic_write_json(local_active_path, active_idx)
+            if drive_ok and _verify_boot_ownership_before_shared_write():
+                atomic_write_json(drive_active_path, active_idx)
+            else:
+                drive_ok = False
+            _INDEX_STORE.replace_from_rebuild(
+                idx,
+                work_root=WORK_ROOT,
+                drive_root=DRIVE_ROOT,
+                local_ok=local_ok,
+                drive_ok=drive_ok and _verify_boot_ownership_before_shared_write(),
+            )
+            if not unreadable_files and not unreadable_jobs:
+                _INDEX_STORE.clear_unverified_startup()
+            else:
+                _INDEX_STORE.mark_unverified_startup(unreadable_jobs)
+        finally:
+            _PERSIST_TLS.in_ordered_persist = False
+    _flush_deferred_revoked_local_persists()
     return {
         "ok": local_ok or drive_ok,
         "local_ok": local_ok,
@@ -4325,12 +4423,14 @@ def _update_job_progress_record(
 
 
 def _create_sync_job_record(job_type: str, monster_id: str) -> str:
-    """Admits a synchronous job through the unified atomic gate; raises RuntimeError if rejected (Q2/Q3 P0 #4)."""
+    """Admits a synchronous job through the unified atomic gate; raises RuntimeError/BootOwnershipLostError if rejected (Q2/Q3/P0-1)."""
     outcome, info, _ = _admit_job_record(job_type, monster_id, sync_mode=True)
     if outcome == "rejected":
-        raise RuntimeError(
-            f"Sync job admission rejected ({info.get('error')}): {info.get('detail')}"
-        )
+        err_code = str(info.get("error") or "")
+        msg = f"Sync job admission rejected ({err_code}): {info.get('detail')}"
+        if err_code in ("worker_non_exclusive_read_only", "worker_ownership_unverified"):
+            raise BootOwnershipLostError(msg)
+        raise RuntimeError(msg)
     return str(info["job_id"])
 
 
@@ -4396,6 +4496,9 @@ def _finalize_sync_job_record(
     with ASYNC_JOB_LOCK:
         rec = ASYNC_JOBS.get(job_id)
         if rec is None:
+            ASYNC_CANCEL_CTXS.pop(job_id, None)
+            return None
+        if status == "cancelling" and rec.get("status") in TERMINAL_STATUSES:
             ASYNC_CANCEL_CTXS.pop(job_id, None)
             return None
         _bump_job_seq(rec)
@@ -4538,6 +4641,7 @@ def _read_best_progress_snapshot(monster_id: str = "", job_id: str = "") -> dict
         "online": not GUARD.stopped,
         "queue_depth": q_state["queue_depth"],
         "max_queue_size": q_state["max_queue_size"],
+        "queue_state": q_state,
     }
     return resolve_progress_snapshot(
         monster_id=mid or None,
@@ -4707,6 +4811,7 @@ def _run_rig_candidates(
                 eta_str="生成中",
             )
             free_comfyui_vram()
+            _require_live_boot_ownership(active_job_id, "rig_candidates_post_free_vram")
             m_drive = DRIVE_ROOT / "monsters" / monster_id
             m_drive.mkdir(parents=True, exist_ok=True)
             m_work = WORK_ROOT / "work" / monster_id
@@ -5006,6 +5111,8 @@ def _run_train_monster_probe(
             if cancel_ctx is not None:
                 cancel_ctx.check_cancelled()
             free_comfyui_vram()
+            # P0-1: Re-verify live boot ownership after blocking /free BEFORE writing character files or spawning Popen!
+            _require_live_boot_ownership(active_job_id, "train_monster_probe_post_free_vram")
             m_drive = DRIVE_ROOT / "monsters" / monster_id
             m_drive.mkdir(parents=True, exist_ok=True)
             m_work = WORK_ROOT / "work" / monster_id
@@ -5014,8 +5121,10 @@ def _run_train_monster_probe(
             blend_path = m_drive / "rigged_pruned.blend"
             meta_path = m_drive / "studio_rig_meta.json"
             if custom_blend_file and Path(custom_blend_file).exists():
+                _require_live_boot_ownership(active_job_id, "train_monster_probe_pre_write_blend")
                 shutil.copy2(custom_blend_file, blend_path)
             if custom_meta_json and custom_meta_json.strip():
+                _require_live_boot_ownership(active_job_id, "train_monster_probe_pre_write_meta")
                 meta_path.write_text(custom_meta_json, encoding="utf-8")
 
             py_bpy = resolve_bpy_python()
@@ -5075,7 +5184,9 @@ def _run_train_monster_probe(
                 ]
                 if limits_path.is_file():
                     render_3000_cmd.extend(["--limits_path", str(limits_path)])
+                _require_live_boot_ownership(active_job_id, "train_monster_probe_pre_render_3000")
                 _run_managed_subprocess(render_3000_cmd, cancel_ctx=cancel_ctx, env=sub_env)
+                _require_live_boot_ownership(active_job_id, "train_monster_probe_post_render_3000")
                 idle_name = idle_split_filename()
                 shutil.copy2(synth_dir / idle_name, m_drive / idle_name)
                 _, _, comp_w, comp_h = studio_resolution()
@@ -5995,7 +6106,25 @@ def _run_generate_actions_batch(
                 raise
             comfy_ok, comfy_msg = _cancel_and_verify_comfy_prompts(active_job_id, work_root=WORK_ROOT)
             if not comfy_ok:
-                SCHEDULER.hold_gpu_for_unverified_external(active_job_id)
+                # P0-2: Atomically publish cancel_unverified_external_service AND hold GPU slot BEFORE any blocking I/O!
+                with ASYNC_JOB_LOCK:
+                    rec_unv = ASYNC_JOBS.get(active_job_id)
+                    if rec_unv is not None:
+                        rec_unv["status"] = "cancelling"
+                        rec_unv["stage"] = last_stage
+                        rec_unv["stage_display"] = last_stage_display
+                        rec_unv["detail"] = comfy_msg
+                        rec_unv["eta_str"] = "取消未确认"
+                        rec_unv["error"] = comfy_msg
+                        rec_unv["failure_code"] = "cancel_unverified_external_service"
+                        rec_unv["cancel_requested"] = True
+                        rec_unv["cancel_confirmed"] = False
+                        rec_unv["cancel_ack"] = "cancel_unverified_external_service"
+                        rec_unv["cancel_phase"] = "signal_sent"
+                        rec_unv["cancel_note"] = comfy_msg
+                        _sync_job_indexes_unlocked(active_job_id, rec_unv)
+                    ASYNC_CANCEL_CTXS.pop(active_job_id, None)
+                    SCHEDULER.hold_gpu_for_unverified_external(active_job_id)
                 write_task_progress(
                     monster_id=monster_id,
                     job_id=active_job_id,
@@ -6272,8 +6401,10 @@ def _reverify_unverified_external_cancel_passive(job_id: str) -> None:
             if rec is None:
                 SCHEDULER.release_external_gpu_hold(job_id)
                 return
-            if rec.get("status") != "cancelling" or rec.get("cancel_ack") != "cancel_unverified_external_service":
+            if rec.get("status") in TERMINAL_STATUSES:
                 SCHEDULER.release_external_gpu_hold(job_id)
+                return
+            if rec.get("status") != "cancelling" or rec.get("cancel_ack") != "cancel_unverified_external_service":
                 return
             if job_id in ASYNC_CANCEL_CTXS:
                 return
@@ -6290,8 +6421,10 @@ def _reverify_unverified_external_cancel(job_id: str) -> None:
             if rec is None:
                 SCHEDULER.release_external_gpu_hold(job_id)
                 return
-            if rec.get("status") != "cancelling" or rec.get("cancel_ack") != "cancel_unverified_external_service":
+            if rec.get("status") in TERMINAL_STATUSES:
                 SCHEDULER.release_external_gpu_hold(job_id)
+                return
+            if rec.get("status") != "cancelling" or rec.get("cancel_ack") != "cancel_unverified_external_service":
                 return
             if job_id in ASYNC_CANCEL_CTXS:
                 return
@@ -6651,8 +6784,6 @@ def _execute_async_job(job_id: str, *, from_scheduler: bool = False) -> None:
         except JobCancelledError as exc:
             reason = str(exc) or "执行端已确认取消任务"
             comfy_ok, comfy_msg = _cancel_and_verify_comfy_prompts(job_id, work_root=WORK_ROOT)
-            if not comfy_ok:
-                SCHEDULER.hold_gpu_for_unverified_external(job_id)
             now = time.time()
             finished_at = now_taipei_iso()
             updated_at = now_taipei_str()
@@ -6686,6 +6817,13 @@ def _execute_async_job(job_id: str, *, from_scheduler: bool = False) -> None:
                     snap_copy["finished_unix"] = now
                 snap_copy["updated_at"] = updated_at
                 snap_copy["updated_unix"] = now
+                if not comfy_ok:
+                    # P0-2: Atomically publish cancel_unverified_external_service, pop exited subprocess ctx,
+                    # and hold GPU slot BEFORE disk persist!
+                    rec.update(snap_copy)
+                    _sync_job_indexes_unlocked(job_id, rec)
+                    ASYNC_CANCEL_CTXS.pop(job_id, None)
+                    SCHEDULER.hold_gpu_for_unverified_external(job_id)
                 cancel_stage = str(snap_copy.get("stage") or job_type)
                 cancel_stage_display = str(snap_copy.get("stage_display") or stage_display_for(cancel_stage))
                 cancel_pct = _safe_float(snap_copy.get("overall_pct"), 0.0)
@@ -6693,42 +6831,70 @@ def _execute_async_job(job_id: str, *, from_scheduler: bool = False) -> None:
                 cancel_started_unix = snap_copy.get("started_unix")
                 cancel_attempt = max(1, _safe_int(snap_copy.get("attempt"), 1))
 
-            persist_res = _persist_job_record(snap_copy)
-            write_task_progress(
-                monster_id=monster_id,
-                job_id=job_id,
-                job_type=job_type,
-                stage=cancel_stage,
-                stage_display=cancel_stage_display,
-                status=snap_copy["status"],
-                detail=snap_copy["detail"],
-                overall_pct=cancel_pct,
-                eta_str=snap_copy["eta_str"],
-                error=snap_copy.get("error"),
-                cancel_requested=True,
-                cancel_confirmed=bool(snap_copy["cancel_confirmed"]),
-                cancel_note=snap_copy["cancel_note"],
-                worker_busy=False,
-                started_at=cancel_started_at,
-                started_unix=cancel_started_unix,
-                finished_at=finished_at if comfy_ok else None,
-                finished_unix=now if comfy_ok else None,
-                seq=cancel_seq,
-                attempt=cancel_attempt,
-                force_drive_sync=True,
-            )
+            if not comfy_ok:
+                with _EXTERNAL_CANCEL_REVERIFY_LOCK:
+                    persist_res = _persist_job_record(snap_copy)
+                    write_task_progress(
+                        monster_id=monster_id,
+                        job_id=job_id,
+                        job_type=job_type,
+                        stage=cancel_stage,
+                        stage_display=cancel_stage_display,
+                        status=snap_copy["status"],
+                        detail=snap_copy["detail"],
+                        overall_pct=cancel_pct,
+                        eta_str=snap_copy["eta_str"],
+                        error=snap_copy.get("error"),
+                        cancel_requested=True,
+                        cancel_confirmed=bool(snap_copy["cancel_confirmed"]),
+                        cancel_note=snap_copy["cancel_note"],
+                        worker_busy=False,
+                        started_at=cancel_started_at,
+                        started_unix=cancel_started_unix,
+                        finished_at=None,
+                        finished_unix=None,
+                        seq=cancel_seq,
+                        attempt=cancel_attempt,
+                        force_drive_sync=True,
+                    )
+            else:
+                persist_res = _persist_job_record(snap_copy)
+                write_task_progress(
+                    monster_id=monster_id,
+                    job_id=job_id,
+                    job_type=job_type,
+                    stage=cancel_stage,
+                    stage_display=cancel_stage_display,
+                    status=snap_copy["status"],
+                    detail=snap_copy["detail"],
+                    overall_pct=cancel_pct,
+                    eta_str=snap_copy["eta_str"],
+                    error=snap_copy.get("error"),
+                    cancel_requested=True,
+                    cancel_confirmed=bool(snap_copy["cancel_confirmed"]),
+                    cancel_note=snap_copy["cancel_note"],
+                    worker_busy=False,
+                    started_at=cancel_started_at,
+                    started_unix=cancel_started_unix,
+                    finished_at=finished_at,
+                    finished_unix=now,
+                    seq=cancel_seq,
+                    attempt=cancel_attempt,
+                    force_drive_sync=True,
+                )
             with ASYNC_JOB_LOCK:
                 if job_id in ASYNC_JOBS:
                     rec = ASYNC_JOBS[job_id]
-                    rec.update(snap_copy)
-                    if snap_copy["status"] in TERMINAL_STATUSES:
-                        rec.pop("queue_position", None)
-                    rec["persistence"] = persist_res
-                    if not persist_res["ok"]:
-                        warns = list(rec.get("warnings") or [])
-                        warns.append("警告：取消终态持久化双端失败，已保留内存状态与幂等键。")
-                        rec["warnings"] = warns
-                    _sync_job_indexes_unlocked(job_id, rec)
+                    if comfy_ok or rec.get("status") not in TERMINAL_STATUSES:
+                        rec.update(snap_copy)
+                        if snap_copy["status"] in TERMINAL_STATUSES:
+                            rec.pop("queue_position", None)
+                        rec["persistence"] = persist_res
+                        if not persist_res["ok"]:
+                            warns = list(rec.get("warnings") or [])
+                            warns.append("警告：取消终态持久化双端失败，已保留内存状态与幂等键。")
+                            rec["warnings"] = warns
+                        _sync_job_indexes_unlocked(job_id, rec)
         except Exception as exc:  # noqa: BLE001
             err_text = _format_exception_reason(exc)
             now = time.time()

@@ -201,6 +201,10 @@ def _interprocess_file_lock(target_path: Path):
                 fh.close()
 
 
+class _ReadOnlyPollUnsupportedError(RuntimeError):
+    """Raised when a legacy Worker lacks readonly_job_query and cannot be polled without cancel side effects (P0-2)."""
+
+
 class _MissingEndpointError(RuntimeError):
     """Raised when a remote Worker confirms an endpoint does not exist (recorded in boot cache)."""
 
@@ -1073,6 +1077,7 @@ class MonsterClient:
         cached_missing = self._hydrate_missing_endpoints_for_boot(boot_key)
         cap_cache = getattr(self, "_capability_cache", None)
         if cap_cache is not None:
+            self._last_heartbeat_cache_hit = cap_cache.get_entry(boot_key) is not None
             reg_ref = getattr(self, "_registry_ref", None) or {}
             cap_cache.record_boot_capabilities(
                 boot_key,
@@ -1081,6 +1086,8 @@ class MonsterClient:
                 missing_endpoints=cached_missing,
                 host_hint=str(reg_ref.get("endpoint_host") or ""),
             )
+        else:
+            self._last_heartbeat_cache_hit = False
         return status
 
     def _upload(self, file, suffix):
@@ -1358,11 +1365,11 @@ class MonsterClient:
         norm_jid = str(job_id or "").strip()
         if not norm_jid:
             raise ValueError("job_id must be a non-empty string")
-        wire_arg = (
-            json.dumps({"mode": "readonly_poll", "job_id": norm_jid}, ensure_ascii=False)
-            if self.has_capability("readonly_job_query")
-            else norm_jid
-        )
+        if not self.has_capability("readonly_job_query"):
+            raise _ReadOnlyPollUnsupportedError(
+                "远端 Worker 缺少 readonly_job_query 能力，已拒绝在只读恢复路径回退到带取消复核副作用的普通 /poll_job。"
+            )
+        wire_arg = json.dumps({"mode": "readonly_poll", "job_id": norm_jid}, ensure_ascii=False)
         try:
             raw = self._predict_endpoint("/poll_job", wire_arg)
         except _MissingEndpointError as exc:
@@ -1418,7 +1425,7 @@ class MonsterClient:
             )
         return _attach_warnings(result, warnings)
 
-    def get_progress(self, identity=None, *, job_id=None, drive_root=None, work_root=None):
+    def get_progress(self, identity=None, *, job_id=None, drive_root=None, work_root=None, read_only: bool = False):
         norm_mid = monster_id(identity) if identity else ""
         norm_jid = str(job_id or "").strip()
         boot_key = self.boot_cache_key
@@ -1462,12 +1469,15 @@ class MonsterClient:
             if not self.has_capability("strict_scope_intersection"):
                 auth_job: dict[str, Any] | None = None
                 if resp_jid:
-                    try:
-                        polled = self.poll_job(resp_jid)
-                        if isinstance(polled, dict) and polled.get("job_id") == resp_jid and not polled.get("error"):
-                            auth_job = polled
-                    except Exception:
+                    if read_only and not self.has_capability("readonly_job_query"):
                         auth_job = None
+                    else:
+                        try:
+                            polled = self.poll_job_readonly(resp_jid) if read_only else self.poll_job(resp_jid)
+                            if isinstance(polled, dict) and polled.get("job_id") == resp_jid and not polled.get("error"):
+                                auth_job = polled
+                        except Exception:
+                            auth_job = None
 
                 # Verify scope against authoritative job if retrieved.
                 if auth_job is not None:
@@ -1775,8 +1785,11 @@ class MonsterClient:
 
         boot_key = self.boot_cache_key
         known_missing = self._hydrate_missing_endpoints_for_boot(boot_key)
+        hb_cache_hit = bool(getattr(self, "_last_heartbeat_cache_hit", False))
         if boot_key != pre_boot_key:
-            capability_cache_hit = bool(known_missing)
+            capability_cache_hit = bool(known_missing or hb_cache_hit)
+        elif hb_cache_hit:
+            capability_cache_hit = True
 
         live_boot = str((hb or getattr(self, "_last_heartbeat", None) or {}).get("worker_boot_id") or "").strip()
         auth_job: dict[str, Any] | None = None
@@ -1799,6 +1812,22 @@ class MonsterClient:
         def _try_poll_authoritative_ro(jid_to_poll: str) -> dict[str, Any] | None:
             nonlocal total_attempts, legacy_missing_endpoint
             if not worker_reachable or not jid_to_poll:
+                return None
+            if not self.has_capability("readonly_job_query"):
+                # P0-2: NEVER fall back to side-effecting plain /poll_job on legacy Workers lacking readonly_job_query!
+                evidence_sources.append({
+                    "source": "worker_poll_job_readonly",
+                    "ok": False,
+                    "skipped_unsupported_readonly": True,
+                    "job_id": jid_to_poll,
+                    "detail": "远端 Worker 缺少 readonly_job_query 能力，已拒绝回退到带取消复核副作用的普通 /poll_job。",
+                })
+                msg = (
+                    "远端 Worker 缺少 readonly_job_query 能力：只读恢复已跳过普通 /poll_job"
+                    "（避免触发 ComfyUI /interrupt 或改写 cancelling 状态），仅采集安全只读证据；无法确认将保留 unknown。"
+                )
+                if msg not in warnings:
+                    warnings.append(msg)
                 return None
             if "/poll_job" in self._hydrate_missing_endpoints_for_boot(self.boot_cache_key):
                 legacy_missing_endpoint = True
@@ -1825,7 +1854,7 @@ class MonsterClient:
                     and polled.get("status")
                 ):
                     evidence_sources.append({
-                        "source": "worker_poll_job_readonly" if self.has_capability("readonly_job_query") else "worker_poll_job",
+                        "source": "worker_poll_job_readonly",
                         "ok": True,
                         "job_id": jid_to_poll,
                         "status": polled.get("status"),
@@ -1833,11 +1862,13 @@ class MonsterClient:
                     })
                     return polled
                 evidence_sources.append({
-                    "source": "worker_poll_job_readonly" if self.has_capability("readonly_job_query") else "worker_poll_job",
+                    "source": "worker_poll_job_readonly",
                     "ok": False,
                     "job_id": jid_to_poll,
                     "error": polled.get("error") if isinstance(polled, dict) else "unexpected_response",
                 })
+                return None
+            except _ReadOnlyPollUnsupportedError:
                 return None
             except RuntimeError as exc:
                 if "/poll_job" in str(exc):
@@ -1851,9 +1882,29 @@ class MonsterClient:
                 evidence_sources.append({"source": "worker_poll_job", "ok": False, "job_id": jid_to_poll, "error_type": type(exc).__name__})
                 return None
 
-        # Priority A: Query authoritative status by original job_id first (side-effect-free readonly_poll when supported)!
+        # Priority A: Query authoritative status by original job_id first (strictly side-effect-free readonly_poll!).
         if target_jid:
             auth_job = _try_poll_authoritative_ro(target_jid)
+            # Safe read-only fallback on legacy Workers lacking readonly_job_query: inspect heartbeat job summaries (0 side effects).
+            if auth_job is None and worker_reachable and isinstance(hb, dict):
+                hb_candidates: list[dict[str, Any]] = []
+                if isinstance(hb.get("active_jobs"), list):
+                    hb_candidates.extend(c for c in hb["active_jobs"] if isinstance(c, dict))
+                if isinstance(hb.get("active_job"), dict):
+                    hb_candidates.append(hb["active_job"])
+                if isinstance(hb.get("recent_jobs"), list):
+                    hb_candidates.extend(c for c in hb["recent_jobs"] if isinstance(c, dict))
+                for cand in hb_candidates:
+                    if str(cand.get("job_id") or "").strip() == target_jid and cand.get("status"):
+                        auth_job = dict(cand)
+                        evidence_sources.append({
+                            "source": "worker_heartbeat_readonly_match",
+                            "ok": True,
+                            "job_id": target_jid,
+                            "status": cand.get("status"),
+                            "stage": cand.get("stage"),
+                        })
+                        break
 
         # Priority B: Response-lost recovery — O(1) composite idempotency lookup first (P1-5), NEVER capped by recent 10!
         if auth_job is None and not target_jid and target_idem:
@@ -1922,7 +1973,7 @@ class MonsterClient:
             if recovered_jid is None and worker_reachable and "/get_progress" not in self._hydrate_missing_endpoints_for_boot(self.boot_cache_key):
                 try:
                     prog_probe, pr_retry = _call_with_graded_backoff(
-                        lambda: self.get_progress(target_mid or None, drive_root=drv, work_root=wrk),
+                        lambda: self.get_progress(target_mid or None, drive_root=drv, work_root=wrk, read_only=True),
                         max_retries=max_retries,
                         backoff_base=backoff_base,
                         sleep_fn=sleep_fn,
@@ -2013,6 +2064,7 @@ class MonsterClient:
                         job_id=target_jid or None,
                         drive_root=drv,
                         work_root=wrk,
+                        read_only=True,
                     ),
                     max_retries=max_retries,
                     backoff_base=backoff_base,
@@ -2047,13 +2099,20 @@ class MonsterClient:
                 warnings.append(f"读取进度快照失败：{type(exc).__name__}")
                 evidence_sources.append({"source": "worker_get_progress", "ok": False, "error_type": type(exc).__name__})
 
-        # P1-5: NEVER fill target job_status from an unrelated job when an intent could not be matched!
+        # P1-5 & P0-2: NEVER fill target job_status from an unrelated job or unverified fallback!
         if auth_job is not None:
             job_status = str(auth_job.get("status") or "unknown").strip()
             job_stage = str(auth_job.get("stage") or "unknown").strip()
             review_status = str(auth_job.get("review_status") or "not_required").strip()
             interrupted = bool(auth_job.get("interrupted", False))
-        elif intent is None and progress_snap is not None:
+        elif progress_snap is not None and (
+            (intent is None and not target_jid)
+            or (
+                target_jid
+                and str(progress_snap.get("job_id") or "").strip() == target_jid
+                and str(progress_snap.get("status") or "").strip() not in ("", "idle", "not_found")
+            )
+        ):
             job_status = str(progress_snap.get("status") or "unknown").strip()
             job_stage = str(progress_snap.get("stage") or "unknown").strip()
             review_status = str(progress_snap.get("review_status") or "not_required").strip()
