@@ -455,7 +455,7 @@ export function Workspace({
     setView("canvas");
     setSelected([n.id]);
     setAssetId(undefined);
-    notify("已添加资源引用");
+    notify(t("ws.toast.assetRefAdded"));
   };
 
   const openPathImportModal = (
@@ -564,7 +564,7 @@ export function Workspace({
             type: "asset",
             position: importPosition,
             data: {
-              title: importName || fallbackTitle || "资源",
+              title: importName || fallbackTitle || t("common.resource"),
               assetId: revision.assetId,
               revisionId: revision.id,
             },
@@ -578,7 +578,7 @@ export function Workspace({
       setImportName("");
       setImportTarget("");
       setImportPosition(undefined);
-      notify("已引用路径并登记版本");
+      notify(t("ws.toast.pathLinked"));
     } catch {
     } finally {
       setBusy(false);
@@ -617,7 +617,7 @@ export function Workspace({
       setImportName("");
       setImportTarget("");
       setImportPosition(undefined);
-      notify("已导入并登记版本");
+      notify(t("ws.toast.imported"));
     } catch {
     } finally {
       setBusy(false);
@@ -633,7 +633,7 @@ export function Workspace({
     // import must never attach the result to the new board.
     const targetCanvasId = c.id;
     if (imageImportPending.current) {
-      notify("正在导入，请稍后再拖入图片");
+      notify(t("ws.toast.importingWait"));
       return;
     }
     imageImportPending.current = true;
@@ -641,7 +641,7 @@ export function Workspace({
     setBusy(true);
     try {
       await perform(async () => {
-        const files = await resolveCanvasImages(drop);
+        const files = await resolveCanvasImages(drop, locale);
         try {
           for (const [index, file] of files.entries()) {
             const body = new FormData();
@@ -668,7 +668,7 @@ export function Workspace({
           const board = latest.current.canvases.find(
             (board) => board.id === targetCanvasId,
           );
-          if (!board) throw new Error("目标画布已不可用");
+          if (!board) throw new Error(t("ws.error.canvasUnavailable"));
           // Use the captured board explicitly, and let failures reach the drop
           // error message instead of treating a rejected patch as a success.
           await call("canvas_patch", {
@@ -682,14 +682,16 @@ export function Workspace({
           await refresh();
           if (nodes.length)
             throw new Error(
-              `${(error as Error).message}；已导入的图片保留在项目资源中，可重新添加到画布。`,
+              t("ws.error.dropImportedFallback", {
+                message: (error as Error).message,
+              }),
             );
           throw error;
         }
       });
       if (activeCanvasId.current === targetCanvasId)
         chooseNodes(nodes.map((node) => node.id));
-      notify(`已添加 ${nodes.length} 个图片节点`);
+      notify(t("ws.toast.imageNodesAdded", { count: nodes.length }));
     } finally {
       imageImportPending.current = false;
       setBusy(false);
@@ -703,12 +705,12 @@ export function Workspace({
   }
 
   const nav: Array<[View, ReactNode, string]> = [
-    ["overview", <LayoutGrid size={15} />, "概览"],
-    ["assets", <ImageIcon size={15} />, "资源"],
-    ["canvas", <Layers size={15} />, "画布"],
-    ["character", <Workflow size={15} />, "角色工作流"],
-    ["runs", <History size={15} />, "运行记录"],
-    ["settings", <Settings size={15} />, "项目设置"],
+    ["overview", <LayoutGrid size={15} />, t("ws.nav.overview")],
+    ["assets", <ImageIcon size={15} />, t("ws.nav.assets")],
+    ["canvas", <Layers size={15} />, t("ws.nav.canvas")],
+    ["character", <Workflow size={15} />, t("ws.nav.character")],
+    ["runs", <History size={15} />, t("ws.nav.runs")],
+    ["settings", <Settings size={15} />, t("ws.nav.settings")],
   ];
 
   const openCharacterWorkflowFromNode = (node?: StudioNode) => {
@@ -729,7 +731,7 @@ export function Workspace({
       {sidebar && (
         <button
           className="sidebar-backdrop"
-          aria-label="关闭项目导航"
+          aria-label={t("ws.nav.closeAria")}
           tabIndex={-1}
           onClick={() => {
             setSidebar(false);
@@ -741,15 +743,15 @@ export function Workspace({
         id="workspace-navigation"
         className="workspace-sidebar"
         hidden={!sidebar}
-        aria-label="项目导航"
+        aria-label={t("ws.nav.aria")}
       >
         <div className="workspace-brand">
           <Brand />
           <button
             ref={sidebarCloseRef}
             className="icon-button sidebar-close"
-            aria-label="收起项目导航"
-            title="收起项目导航"
+            aria-label={t("ws.nav.collapseAria")}
+            title={t("ws.nav.collapseAria")}
             onClick={() => {
               setSidebar(false);
               sidebarToggleRef.current?.focus();
@@ -760,7 +762,7 @@ export function Workspace({
         </div>
         <button className="back-link" onClick={onBack}>
           <ArrowLeft size={13} />
-          全部项目
+          {t("ws.nav.allProjects")}
         </button>
         <div className="project-switch">
           <span className="project-avatar">{s.project.name.slice(0, 1)}</span>
@@ -787,8 +789,11 @@ export function Workspace({
           ))}
         </nav>
         <div className="side-heading">
-          画布
-          <IconButton label="新建画布" onClick={() => setModal("canvas")}>
+          {t("ws.nav.canvasesHeading")}
+          <IconButton
+            label={t("ws.nav.newCanvas")}
+            onClick={() => setModal("canvas")}
+          >
             <Plus size={13} />
           </IconButton>
         </div>
@@ -856,8 +861,12 @@ export function Workspace({
             <button
               ref={sidebarToggleRef}
               className="icon-button"
-              aria-label={sidebar ? "收起项目导航" : "展开项目导航"}
-              title={sidebar ? "收起项目导航" : "展开项目导航"}
+              aria-label={
+                sidebar ? t("ws.nav.collapseAria") : t("ws.nav.expandAria")
+              }
+              title={
+                sidebar ? t("ws.nav.collapseAria") : t("ws.nav.expandAria")
+              }
               aria-expanded={sidebar}
               aria-controls="workspace-navigation"
               onClick={() => setSidebar(!sidebar)}
@@ -872,8 +881,10 @@ export function Workspace({
               <button
                 type="button"
                 className="breadcrumb-project"
-                title="查看项目概览"
-                aria-label={`查看${s.project.name}项目概览`}
+                title={t("ws.topbar.viewOverviewTitle")}
+                aria-label={t("ws.topbar.viewOverviewAria", {
+                  name: s.project.name,
+                })}
                 onClick={() => navigate("overview")}
               >
                 {s.project.name}
@@ -882,8 +893,8 @@ export function Workspace({
               {view === "canvas" && c ? (
                 <div className="breadcrumb-canvas">
                   <select
-                    aria-label="切换画布"
-                    title="切换画布"
+                    aria-label={t("ws.topbar.switchCanvas")}
+                    title={t("ws.topbar.switchCanvas")}
                     value={c.id}
                     onChange={(event) => {
                       setCanvasId(event.target.value);
@@ -916,7 +927,11 @@ export function Workspace({
               ) : (
                 <Check size={13} />
               )}{" "}
-              {saving ? "正在保存" : saveError ? "保存失败" : "已保存到本地"}
+              {saving
+                ? t("ws.topbar.saving")
+                : saveError
+                  ? t("ws.topbar.saveFailed")
+                  : t("ws.topbar.savedLocally")}
             </span>
             <ProjectLiveSync
               projectId={s.project.id}
@@ -926,7 +941,11 @@ export function Workspace({
             />
             {view === "canvas" && (
               <IconButton
-                label={assetDock ? "收起资源栏" : "展开资源栏"}
+                label={
+                  assetDock
+                    ? t("ws.topbar.collapseAssetDock")
+                    : t("ws.topbar.expandAssetDock")
+                }
                 expanded={assetDock}
                 controls="workspace-assets"
                 onClick={() => {
@@ -943,7 +962,11 @@ export function Workspace({
             )}
             {view === "canvas" && (
               <IconButton
-                label={inspector ? "收起面板" : "展开面板"}
+                label={
+                  inspector
+                    ? t("ws.topbar.collapseInspector")
+                    : t("ws.topbar.expandInspector")
+                }
                 expanded={inspector}
                 onClick={() => {
                   setInspector(!inspector);
@@ -972,8 +995,8 @@ export function Workspace({
                     ref={assetDockOpenRef}
                     type="button"
                     className="button small"
-                    title="展开项目资源"
-                    aria-label="展开项目资源"
+                    title={t("ws.dock.expandTitle")}
+                    aria-label={t("ws.dock.expandTitle")}
                     aria-expanded={false}
                     aria-controls="workspace-assets"
                     onClick={() => {
@@ -983,11 +1006,13 @@ export function Workspace({
                     }}
                   >
                     <PanelLeftOpen size={14} />
-                    项目资源
+                    {t("ws.dock.title")}
                   </button>
                 )}
                 <h2>{c.name}</h2>
-                <Badge>{c.nodes.length} 个节点</Badge>
+                <Badge>
+                  {t("ws.canvas.nodeCount", { count: c.nodes.length })}
+                </Badge>
               </div>
               <div className="canvas-actions">
                 {selected.length > 0 && (
@@ -998,12 +1023,14 @@ export function Workspace({
                     }
                   >
                     <Link2 size={14} />
-                    添加引用 · {selected.length}
+                    {t("ws.canvas.addReferenceCount", {
+                      count: selected.length,
+                    })}
                   </button>
                 )}
                 <button
                   className="button small primary"
-                  aria-label="添加资源"
+                  aria-label={t("ws.canvas.addAsset")}
                   aria-expanded={!!resourceMenu}
                   onClick={(e) => {
                     const rect = e.currentTarget.getBoundingClientRect();
@@ -1011,7 +1038,7 @@ export function Workspace({
                   }}
                 >
                   <Plus size={14} />
-                  添加资源
+                  {t("ws.canvas.addAsset")}
                 </button>
                 <button
                   className="button small"
@@ -1021,7 +1048,7 @@ export function Workspace({
                   }}
                 >
                   <StickyNote size={14} />
-                  便签
+                  {t("ws.canvas.note")}
                 </button>
                 <button
                   className="button small"
@@ -1031,22 +1058,22 @@ export function Workspace({
                   }}
                 >
                   <Upload size={14} />
-                  导入素材
+                  {t("ws.canvas.importMedia")}
                 </button>
                 <button
                   className="button small"
                   disabled={!selectedNode?.data.revisionId || saving}
                   title={
                     !selectedNode?.data.revisionId
-                      ? "请先在画布中选中一个资源节点"
+                      ? t("ws.canvas.makeCharacterSelectHint")
                       : saving
-                        ? "正在保存画布，请稍候"
-                        : "使用选中素材发起角色制作工作流"
+                        ? t("ws.canvas.makeCharacterSavingHint")
+                        : t("ws.canvas.makeCharacterTitle")
                   }
                   onClick={() => openCharacterWorkflowFromNode(selectedNode)}
                 >
                   <Workflow size={14} />
-                  制作角色
+                  {t("ws.canvas.makeCharacter")}
                 </button>
               </div>
             </div>
@@ -1057,11 +1084,11 @@ export function Workspace({
                 hidden={!assetDock}
               >
                 <div className="dock-title">
-                  <strong>项目资源</strong>
+                  <strong>{t("ws.dock.title")}</strong>
                   <div className="dock-title-actions">
                     <span>{s.assets.filter((a) => !a.archived).length}</span>
                     <IconButton
-                      label="收起项目资源"
+                      label={t("ws.dock.collapseLabel")}
                       expanded={true}
                       controls="workspace-assets"
                       onClick={() => {
@@ -1080,7 +1107,7 @@ export function Workspace({
                   <input
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
-                    placeholder="搜索资源…"
+                    placeholder={t("ws.dock.searchPlaceholder")}
                   />
                 </label>
                 <AssetGroups
@@ -1092,7 +1119,7 @@ export function Workspace({
                     <button
                       className="dock-asset"
                       key={a.id}
-                      title="点击查看 · 拖入画布添加引用"
+                      title={t("ws.dock.cardTitle")}
                       draggable
                       onDragStart={(e) =>
                         e.dataTransfer.setData("application/studio-asset", a.id)
@@ -1125,7 +1152,7 @@ export function Workspace({
                   }}
                 >
                   <Plus size={14} />
-                  导入资源
+                  {t("ws.dock.importAsset")}
                 </button>
               </div>
               <CanvasBoard
@@ -1219,8 +1246,10 @@ export function Workspace({
               getLoadedCharacterWorkflowPage()?.CharacterWorkflowPage
             }
             load={loadCharacterWorkflowPageDefault}
-            fallback={<WorkbenchLoadingFallback label="正在加载角色工作流…" />}
-            errorTitle="无法加载角色工作流"
+            fallback={
+              <WorkbenchLoadingFallback label={t("ws.character.loading")} />
+            }
+            errorTitle={t("ws.character.loadError")}
             onBack={() => navigate("canvas")}
             componentProps={{
               s,
@@ -1240,8 +1269,8 @@ export function Workspace({
             <div className="content-page">
               <div className="page-title">
                 <div>
-                  <h1>项目资源</h1>
-                  <p>集中查看与管理所有不可变素材及版本记录。</p>
+                  <h1>{t("ws.assets.title")}</h1>
+                  <p>{t("ws.assets.subtitle")}</p>
                 </div>
                 <div style={{ display: "flex", gap: "8px" }}>
                   <button
@@ -1249,7 +1278,7 @@ export function Workspace({
                     onClick={() => openPathImportModal(undefined, "")}
                   >
                     <FolderOpen size={14} />
-                    引用本地路径
+                    {t("ws.assets.linkLocalPath")}
                   </button>
                   <button
                     className="button small primary"
@@ -1259,19 +1288,19 @@ export function Workspace({
                     }}
                   >
                     <Upload size={14} />
-                    导入资源
+                    {t("ws.dock.importAsset")}
                   </button>
                 </div>
               </div>
               <div className="resource-toolbar">
                 <label className="resource-category-filter">
-                  用途
+                  {t("ws.assets.categoryLabel")}
                   <select
-                    aria-label="筛选用途分类"
+                    aria-label={t("ws.assets.filterCategoryAria")}
                     value={categoryFilter}
                     onChange={(e) => setCategoryFilter(e.target.value)}
                   >
-                    <option value="all">全部分类</option>
+                    <option value="all">{t("ws.assets.allCategories")}</option>
                     {assetCategories
                       .filter((category) =>
                         s.assets.some(
@@ -1287,13 +1316,13 @@ export function Workspace({
                 </label>
                 <div className="filter-tabs">
                   {[
-                    ["all", "全部"],
-                    ["image", "图片"],
-                    ["model", "3D 模型"],
-                    ["document", "文档"],
-                    ["source", "源文件"],
-                    ["video", "视频"],
-                    ["audio", "音频"],
+                    ["all", t("ws.assets.kindAll")],
+                    ["image", t("ws.assets.kindImage")],
+                    ["model", t("ws.assets.kindModel")],
+                    ["document", t("ws.assets.kindDocument")],
+                    ["source", t("ws.assets.kindSource")],
+                    ["video", t("ws.assets.kindVideo")],
+                    ["audio", t("ws.assets.kindAudio")],
                   ].map(([v, n]) => (
                     <button
                       key={v}
@@ -1309,7 +1338,7 @@ export function Workspace({
                   <input
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
-                    placeholder="搜索名称、标签或分类…"
+                    placeholder={t("ws.assets.searchPlaceholder")}
                   />
                 </label>
               </div>
@@ -1337,7 +1366,7 @@ export function Workspace({
               {!assets.length && (
                 <div className="empty-state">
                   <ImageIcon size={28} />
-                  <p>暂无资源</p>
+                  <p>{t("ws.assets.empty")}</p>
                   <button
                     className="button small"
                     onClick={() => {
@@ -1345,7 +1374,7 @@ export function Workspace({
                       inputRef.current?.click();
                     }}
                   >
-                    导入素材
+                    {t("ws.canvas.importMedia")}
                   </button>
                 </div>
               )}
@@ -1405,31 +1434,36 @@ export function Workspace({
           <div className="content-page">
             <div className="page-title">
               <div>
-                <h1>运行记录</h1>
-                <p>制作流程执行轨迹、前置输入与审核记录。</p>
+                <h1>{t("ws.runs.title")}</h1>
+                <p>{t("ws.runs.subtitle")}</p>
               </div>
-              <Badge tone="blue">{pending.length} 进行中</Badge>
+              <Badge tone="blue">
+                {t("ws.runs.inProgressCount", { count: pending.length })}
+              </Badge>
             </div>
             {!!s.tasks?.length && (
               <>
-                <h2 className="section-title">资源制作</h2>
-                {[...s.tasks].reverse().map((t) => (
+                <h2 className="section-title">{t("ws.runs.generationHeading")}</h2>
+                {[...s.tasks].reverse().map((task) => (
                   <button
                     className="run-row"
-                    key={t.id}
-                    onClick={() => setTaskDetailsId(t.id)}
+                    key={task.id}
+                    onClick={() => setTaskDetailsId(task.id)}
                   >
                     <div className="run-icon">
                       <Box size={18} />
                     </div>
                     <div>
-                      <h3>{t.name}</h3>
+                      <h3>{task.name}</h3>
                       <p>
-                        {getGenerationLabel(t.kind, locale)} · {stamp(t.createdAt, locale)}
+                        {getGenerationLabel(task.kind, locale)} ·{" "}
+                        {stamp(task.createdAt, locale)}
                       </p>
                     </div>
-                    <Badge tone={t.status === "succeeded" ? "green" : "amber"}>
-                      {getTaskLabel(t.status, locale)}
+                    <Badge
+                      tone={task.status === "succeeded" ? "green" : "amber"}
+                    >
+                      {getTaskLabel(task.status, locale)}
                     </Badge>
                     <ChevronRight size={15} />
                   </button>
@@ -1439,7 +1473,7 @@ export function Workspace({
             {!s.runs.length && !s.tasks?.length ? (
               <div className="empty-state">
                 <Workflow size={28} />
-                <p>暂无运行记录，在画布中选中素材点击「制作角色」开始。</p>
+                <p>{t("ws.runs.empty")}</p>
               </div>
             ) : (
               s.runs
@@ -1462,8 +1496,10 @@ export function Workspace({
                     </div>
                     <div>
                       <h3>
-                        角色制作
-                        {r.parentRunId && <Badge tone="blue">局部重跑</Badge>}
+                        {t("ws.runs.characterProduction")}
+                        {r.parentRunId && (
+                          <Badge tone="blue">{t("ws.runs.partialRerun")}</Badge>
+                        )}
                       </h3>
                       <p>
                         {r.steps.find((s) => s.status.startsWith("awaiting"))
@@ -1502,7 +1538,7 @@ export function Workspace({
             <div className="page-title">
               <div>
                 <h1>{s.project.name}</h1>
-                <p>游戏工作台状态与制作产物摘要。</p>
+                <p>{t("ws.overview.subtitle")}</p>
               </div>
               <Badge tone="blue">{getEngineName(s.project.engine, locale)}</Badge>
             </div>
@@ -1510,16 +1546,24 @@ export function Workspace({
               {[
                 [
                   s.assets.filter((a) => !a.archived).length,
-                  "项目资源",
+                  t("ws.overview.statAssets"),
                   <ImageIcon size={18} />,
                 ],
                 [
                   s.canvases.filter((c) => !c.archived).length,
-                  "制作画布",
+                  t("ws.overview.statCanvases"),
                   <Layers size={18} />,
                 ],
-                [pending.length, "进行中流程", <Workflow size={18} />],
-                [s.exports.length, "成果导出", <Boxes size={18} />],
+                [
+                  pending.length,
+                  t("ws.overview.statRunning"),
+                  <Workflow size={18} />,
+                ],
+                [
+                  s.exports.length,
+                  t("ws.overview.statExports"),
+                  <Boxes size={18} />,
+                ],
               ].map(([v, n, i]) => (
                 <div key={String(n)}>
                   {i}
@@ -1528,7 +1572,7 @@ export function Workspace({
                 </div>
               ))}
             </div>
-            <h2 className="section-title">制作画布</h2>
+            <h2 className="section-title">{t("ws.overview.canvasesHeading")}</h2>
             <div className="overview-boards">
               {s.canvases
                 .filter((c) => !c.archived)
@@ -1544,25 +1588,32 @@ export function Workspace({
                     <Layers size={20} style={{ color: "var(--text-muted)" }} />
                     <h3>{c.name}</h3>
                     <p>
-                      {c.nodes.length} 个节点 · {c.instances.length} 个制作分组
+                      {t("ws.overview.canvasMeta", {
+                        nodes: c.nodes.length,
+                        groups: c.instances.length,
+                      })}
                     </p>
                   </button>
                 ))}
             </div>
-            <h2 className="section-title">成果交接记录</h2>
+            <h2 className="section-title">{t("ws.overview.exportsHeading")}</h2>
             {!s.exports.length && (
               <p className="muted" style={{ fontSize: "12px" }}>
-                暂无导出记录。流程完成后在此处查看导出的固定版本与 manifest。
+                {t("ws.overview.noExports")}
               </p>
             )}
             {s.exports.map((e) => (
               <div className="export-row" key={e.id}>
                 <Download size={16} />
                 <div>
-                  <strong>导出包 · {stamp(e.createdAt, locale)}</strong>
+                  <strong>
+                    {t("ws.overview.exportBundle", {
+                      date: stamp(e.createdAt, locale),
+                    })}
+                  </strong>
                   <code className="mono">{e.path}</code>
                 </div>
-                <Badge tone="green">文件完整性校验通过</Badge>
+                <Badge tone="green">{t("ws.overview.integrityPassed")}</Badge>
               </div>
             ))}
           </div>
@@ -1598,7 +1649,7 @@ export function Workspace({
       />
       {pendingFiles.length > 0 && (
         <Modal
-          title="导入资源"
+          title={t("ws.import.title")}
           onClose={() => {
             setPendingFiles([]);
             setImportTarget("");
@@ -1607,7 +1658,7 @@ export function Workspace({
         >
           <div className="modal-body" style={{ padding: 0 }}>
             <p className="modal-description">
-              选择的文件将登记为不可变版本文件集。
+              {t("ws.import.hint")}
             </p>
             <div
               style={{
@@ -1647,26 +1698,26 @@ export function Workspace({
               ))}
             </div>
             <label className="field">
-              资源名称
+              {t("ws.import.nameLabel")}
               <input
                 required
                 value={importName}
                 onChange={(e) => setImportName(e.target.value)}
-                placeholder="例如：巡林者 · 角色模型"
+                placeholder={t("ws.import.namePlaceholder")}
               />
             </label>
             <label className="field">
-              版本归属
+              {t("ws.import.versionTargetLabel")}
               <select
                 value={importTarget}
                 onChange={(e) => setImportTarget(e.target.value)}
               >
-                <option value="">新建独立资源</option>
+                <option value="">{t("ws.import.newAssetOption")}</option>
                 {s.assets
                   .filter((a) => !a.archived)
                   .map((a) => (
                     <option key={a.id} value={a.id}>
-                      {a.name} · 添加新版本
+                      {t("ws.import.appendVersionOption", { name: a.name })}
                     </option>
                   ))}
               </select>
@@ -1682,7 +1733,7 @@ export function Workspace({
                 }}
               >
                 <FolderOpen size={14} />
-                切换为本地路径引用
+                {t("ws.import.switchToLink")}
               </button>
               <button
                 className="button small"
@@ -1692,7 +1743,7 @@ export function Workspace({
                   setImportPosition(undefined);
                 }}
               >
-                取消
+                {t("common.cancel")}
               </button>
               <button
                 className="button small primary"
@@ -1704,7 +1755,7 @@ export function Workspace({
                 ) : (
                   <Upload size={14} />
                 )}
-                导入并登记版本
+                {t("ws.import.submit")}
               </button>
             </div>
           </div>
@@ -1712,7 +1763,7 @@ export function Workspace({
       )}
       {pathModalOpen && (
         <Modal
-          title="引用本地文件路径"
+          title={t("ws.linkPath.title")}
           onClose={() => {
             setPathModalOpen(false);
             setPendingPaths([]);
@@ -1722,9 +1773,9 @@ export function Workspace({
         >
           <div className="modal-body" style={{ padding: 0 }}>
             <p className="modal-description">
-              直接引用项目目录内的文件路径（零复制）；若选择项目外文件则自动归档到{" "}
-              <code className="mono">.game-studio/assets</code>{" "}
-              并按哈希去重，随仓库上传后其他成员拉取即可正常显示。
+              {t("ws.linkPath.hintBefore")}
+              <code className="mono">.game-studio/assets</code>
+              {t("ws.linkPath.hintAfter")}
             </p>
             <div
               style={{
@@ -1745,13 +1796,13 @@ export function Workspace({
                 ) : (
                   <FolderOpen size={14} />
                 )}
-                浏览本机文件…
+                {t("ws.linkPath.browse")}
               </button>
               <input
                 value={manualPath}
                 onChange={(e) => setManualPath(e.target.value)}
-                placeholder="输入项目内相对路径（如 sprites/hero.png）或绝对路径"
-                aria-label="文件路径"
+                placeholder={t("ws.linkPath.pathPlaceholder")}
+                aria-label={t("ws.linkPath.pathAria")}
                 style={{ flex: 1 }}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && manualPath.trim()) {
@@ -1783,17 +1834,17 @@ export function Workspace({
                   }
                 }}
               >
-                添加路径
+                {t("ws.linkPath.addPath")}
               </button>
             </div>
             {workspaceFiles.length > 0 && (
               <div style={{ marginBottom: "12px" }}>
                 <label className="field" style={{ marginBottom: "6px" }}>
-                  项目目录内已有文件（点击直接勾选引用）
+                  {t("ws.linkPath.existingFilesHeading")}
                   <input
                     value={pathQuery}
                     onChange={(e) => setPathQuery(e.target.value)}
-                    placeholder="筛选项目内文件…"
+                    placeholder={t("ws.linkPath.filterPlaceholder")}
                   />
                 </label>
                 <div
@@ -1906,7 +1957,7 @@ export function Workspace({
                     <button
                       type="button"
                       className="icon-button"
-                      aria-label={`移除 ${p}`}
+                      aria-label={t("ws.linkPath.removePathAria", { path: p })}
                       onClick={() =>
                         setPendingPaths(pendingPaths.filter((x) => x !== p))
                       }
@@ -1918,26 +1969,26 @@ export function Workspace({
               </div>
             )}
             <label className="field">
-              资源名称
+              {t("ws.import.nameLabel")}
               <input
                 required
                 value={importName}
                 onChange={(e) => setImportName(e.target.value)}
-                placeholder="例如：巡林者 · 角色模型"
+                placeholder={t("ws.import.namePlaceholder")}
               />
             </label>
             <label className="field">
-              版本归属
+              {t("ws.import.versionTargetLabel")}
               <select
                 value={importTarget}
                 onChange={(e) => setImportTarget(e.target.value)}
               >
-                <option value="">新建独立资源</option>
+                <option value="">{t("ws.import.newAssetOption")}</option>
                 {s.assets
                   .filter((a) => !a.archived)
                   .map((a) => (
                     <option key={a.id} value={a.id}>
-                      {a.name} · 添加新版本
+                      {t("ws.import.appendVersionOption", { name: a.name })}
                     </option>
                   ))}
               </select>
@@ -1952,7 +2003,7 @@ export function Workspace({
                   setImportPosition(undefined);
                 }}
               >
-                取消
+                {t("common.cancel")}
               </button>
               <button
                 className="button small primary"
@@ -1964,7 +2015,7 @@ export function Workspace({
                 ) : (
                   <FolderOpen size={14} />
                 )}
-                引用并登记版本
+                {t("ws.linkPath.submit")}
               </button>
             </div>
           </div>
@@ -1977,15 +2028,15 @@ export function Workspace({
           load={loadCodexHandoffDefault}
           fallback={
             <ResourceDialog
-              title="正在加载对话引用…"
+              title={t("ws.handoff.loadingTitle")}
               onClose={() => setHandoff(undefined)}
             >
               <div className="modal-body">
-                <WorkbenchLoadingFallback label="正在加载对话引用面板…" />
+                <WorkbenchLoadingFallback label={t("ws.handoff.loadingLabel")} />
               </div>
             </ResourceDialog>
           }
-          errorTitle="无法加载对话引用面板"
+          errorTitle={t("ws.handoff.loadError")}
           compactError
           onClose={() => setHandoff(undefined)}
           componentProps={{
@@ -1999,9 +2050,9 @@ export function Workspace({
       )}
       {modal === "canvas" && (
         <TextModal
-          title="新建画布"
-          label="画布名称"
-          placeholder="例如：角色探索"
+          title={t("ws.newCanvas.title")}
+          label={t("ws.newCanvas.label")}
+          placeholder={t("ws.newCanvas.placeholder")}
           onClose={() => setModal(null)}
           onSave={async (name) => {
             const c = await mutate("canvas_manage", {
@@ -2019,10 +2070,10 @@ export function Workspace({
       )}
       {renameNote && (
         <TextModal
-          title="重命名便签"
-          label="便签名称"
+          title={t("ws.renameNote.title")}
+          label={t("ws.renameNote.label")}
           maxLength={120}
-          placeholder="输入便签名称（最多 120 字）"
+          placeholder={t("ws.renameNote.placeholder")}
           initialValue={renameNote.data.title}
           onClose={() => setRenameNote(undefined)}
           onSave={async (title) => {
@@ -2071,7 +2122,7 @@ export function Workspace({
         selected.every(
           (id) => c?.nodes.find((n) => n.id === id)?.type !== "workflow",
         ) && (
-          <Modal title="展开角色制作" onClose={() => setModal(null)}>
+          <Modal title={t("ws.workflowModal.title")} onClose={() => setModal(null)}>
             <div className="modal-body" style={{ padding: 0 }}>
               <div
                 style={{
@@ -2083,9 +2134,9 @@ export function Workspace({
               >
                 <Workflow size={20} />
                 <div>
-                  <strong style={{ fontSize: "13px" }}>角色制作 · v1.0</strong>
+                  <strong style={{ fontSize: "13px" }}>{t("ws.workflowModal.heading")}</strong>
                   <p className="muted" style={{ fontSize: "11px" }}>
-                    固定 8 阶段流水线模板
+                    {t("ws.workflowModal.subtitle")}
                   </p>
                 </div>
               </div>
@@ -2099,7 +2150,7 @@ export function Workspace({
                 }}
               >
                 <span className="muted" style={{ marginRight: "8px" }}>
-                  固定输入
+                  {t("ws.workflowModal.pinnedInputs")}
                 </span>
                 {c?.nodes
                   .filter((n) => selected.includes(n.id))
@@ -2107,23 +2158,23 @@ export function Workspace({
                     <div key={n.id}>
                       <strong>{n.data.title}</strong>
                       <code className="mono muted" style={{ marginLeft: 8 }}>
-                        {n.data.revisionId?.slice(0, 12) || "便签内容"}
+                        {n.data.revisionId?.slice(0, 12) || t("ws.workflowModal.noteContent")}
                       </code>
                     </div>
                   ))}
               </div>
               <div className="template-stages">
                 {[
-                  "目标",
-                  "参考",
-                  "候选",
-                  "审核",
-                  "组装",
-                  "绑定",
-                  "复核",
-                  "交接",
+                  t("ws.workflowModal.stage1"),
+                  t("ws.workflowModal.stage2"),
+                  t("ws.workflowModal.stage3"),
+                  t("ws.workflowModal.stage4"),
+                  t("ws.workflowModal.stage5"),
+                  t("ws.workflowModal.stage6"),
+                  t("ws.workflowModal.stage7"),
+                  t("ws.workflowModal.stage8"),
                 ].map((x, i) => (
-                  <span key={x}>
+                  <span key={i}>
                     <small className="mono">0{i + 1}</small>
                     {x}
                   </span>
@@ -2131,7 +2182,7 @@ export function Workspace({
               </div>
               <div className="modal-footer">
                 <button className="button small" onClick={() => setModal(null)}>
-                  取消
+                  {t("common.cancel")}
                 </button>
                 <button
                   className="button small primary"
@@ -2155,12 +2206,12 @@ export function Workspace({
                       ]);
                       setModal(null);
                       chooseNodes([]);
-                      notify("已添加制作分组");
+                      notify(t("ws.workflowModal.addedToast"));
                     } catch {}
                   }}
                 >
                   <Plus size={14} />
-                  添加制作分组
+                  {t("ws.workflowModal.submit")}
                 </button>
               </div>
             </div>
@@ -2193,13 +2244,13 @@ export function Workspace({
           };
           const cancelAction = () => setResourceAction(undefined);
           const loadingModal = (
-            <ResourceDialog title="正在加载…" onClose={cancelAction}>
+            <ResourceDialog title={t("ws.composer.loadingTitle")} onClose={cancelAction}>
               <div className="modal-body">
-                <WorkbenchLoadingFallback label="正在加载资源编辑器…" />
+                <WorkbenchLoadingFallback label={t("ws.composer.loadingLabel")} />
               </div>
               <div className="modal-footer">
                 <button className="button small" onClick={cancelAction}>
-                  取消
+                  {t("common.cancel")}
                 </button>
               </div>
             </ResourceDialog>
@@ -2211,7 +2262,7 @@ export function Workspace({
                 getLoaded={() => getLoadedResourceDialogs()?.DocumentEditor}
                 load={loadDocumentEditorDefault}
                 fallback={loadingModal}
-                errorTitle="无法加载文档编辑器"
+                errorTitle={t("ws.composer.docError")}
                 compactError
                 onClose={cancelAction}
                 componentProps={{
@@ -2233,7 +2284,7 @@ export function Workspace({
                 getLoaded={() => getLoadedResourceDialogs()?.ResourceLibrary}
                 load={loadResourceLibraryDefault}
                 fallback={loadingModal}
-                errorTitle="无法加载资源库窗口"
+                errorTitle={t("ws.composer.libraryError")}
                 compactError
                 onClose={cancelAction}
                 componentProps={{
@@ -2258,7 +2309,7 @@ export function Workspace({
               getLoaded={() => getLoadedResourceDialogs()?.GenerationComposer}
               load={loadGenerationComposerDefault}
               fallback={loadingModal}
-              errorTitle="无法加载资源制作窗口"
+              errorTitle={t("ws.composer.createError")}
               compactError
               onClose={cancelAction}
               componentProps={{
@@ -2282,15 +2333,15 @@ export function Workspace({
             load={loadGenerationDetailsDefault}
             fallback={
               <ResourceDialog
-                title="正在加载任务详情…"
+                title={t("ws.taskModal.loadingTitle")}
                 onClose={() => setTaskDetailsId(undefined)}
               >
                 <div className="modal-body">
-                  <WorkbenchLoadingFallback label="正在加载任务详情…" />
+                  <WorkbenchLoadingFallback label={t("ws.taskModal.loadingLabel")} />
                 </div>
               </ResourceDialog>
             }
-            errorTitle="无法加载任务详情"
+            errorTitle={t("ws.taskModal.loadError")}
             compactError
             onClose={() => setTaskDetailsId(undefined)}
             componentProps={{
@@ -2308,7 +2359,7 @@ export function Workspace({
 
 function NoteModal({
   initialValue = "",
-  initialTitle = "制作便签",
+  initialTitle,
   existing,
   preview = false,
   onClose,
@@ -2321,20 +2372,22 @@ function NoteModal({
   onClose: () => void;
   onSave: (value: string, title: string) => Promise<void>;
 }) {
+  const { t } = useLocale();
+  const resolvedInitialTitle = initialTitle ?? t("ws.note.defaultTitle");
   const [value, setValue] = useState(initialValue);
-  const [title, setTitle] = useState(initialTitle);
+  const [title, setTitle] = useState(resolvedInitialTitle);
   const [mode, setMode] = useState(preview ? "preview" : "edit");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [copied, setCopied] = useState(false);
-  const dirty = value !== initialValue || title !== initialTitle;
+  const dirty = value !== initialValue || title !== resolvedInitialTitle;
   const save = async () => {
     setBusy(true);
     setError("");
     try {
       await onSave(value, title.trim());
     } catch {
-      setError("保存失败，请重试。内容仍保留在编辑区。");
+      setError(t("ws.note.saveError"));
     } finally {
       setBusy(false);
     }
@@ -2342,7 +2395,11 @@ function NoteModal({
   return (
     <Modal
       title={
-        existing ? (mode === "preview" ? "便签全文" : "编辑便签") : "添加便签"
+        existing
+          ? mode === "preview"
+            ? t("ws.note.titlePreview")
+            : t("ws.note.titleEdit")
+          : t("ws.note.titleAdd")
       }
       className="note-dialog"
       onClose={onClose}
@@ -2351,26 +2408,28 @@ function NoteModal({
         <div
           className="note-mode-switch"
           role="group"
-          aria-label="便签显示模式"
+          aria-label={t("ws.note.modeAria")}
         >
           <button
             className="button small"
             aria-pressed={mode === "preview"}
             onClick={() => setMode("preview")}
           >
-            预览
+            {t("ws.note.preview")}
           </button>
           <button
             className="button small"
             aria-pressed={mode === "edit"}
             onClick={() => setMode("edit")}
           >
-            编辑
+            {t("ws.note.edit")}
           </button>
         </div>
         <span className="note-text-count">
-          {Array.from(value).length.toLocaleString()} 字
-          {dirty ? " · 未保存" : ""}
+          {t("ws.note.charCount", {
+            count: Array.from(value).length.toLocaleString(),
+          })}
+          {dirty ? t("ws.note.unsaved") : ""}
         </span>
         <button
           className="button small"
@@ -2380,18 +2439,18 @@ function NoteModal({
               setCopied(true);
               setError("");
             } catch {
-              setError("复制失败，请选择全文后复制。");
+              setError(t("ws.note.copyError"));
             }
           }}
         >
           <Copy size={13} />
-          {copied ? "已复制" : "复制全文"}
+          {copied ? t("ws.note.copied") : t("ws.note.copyAll")}
         </button>
       </div>
       <label className="field note-title-field">
-        便签名称
+        {t("ws.renameNote.label")}
         <input
-          aria-label="便签名称"
+          aria-label={t("ws.renameNote.label")}
           maxLength={120}
           value={title}
           readOnly={mode === "preview"}
@@ -2404,18 +2463,18 @@ function NoteModal({
             className="note-fulltext"
             tabIndex={0}
             role="region"
-            aria-label="便签全文内容"
+            aria-label={t("ws.note.fullContentAria")}
           >
-            {value || "暂无内容"}
+            {value || t("ws.note.empty")}
           </div>
         ) : (
           <textarea
             className="note-editor"
-            aria-label="内容"
+            aria-label={t("ws.note.contentAria")}
             autoFocus
             maxLength={30000}
             value={value}
-            placeholder="记录造型设计、设定约束或提示…"
+            placeholder={t("ws.note.contentPlaceholder")}
             onChange={(e) => {
               setValue(e.target.value);
               setCopied(false);
@@ -2430,10 +2489,12 @@ function NoteModal({
       )}
       <div className="modal-footer note-dialog-footer">
         <span className="muted">
-          {mode === "preview" ? "保留原文与换行" : "支持多行提示词"}
+          {mode === "preview"
+            ? t("ws.note.footerPreview")
+            : t("ws.note.footerEdit")}
         </span>
         <button className="button small" onClick={onClose}>
-          {dirty ? "取消" : "关闭"}
+          {dirty ? t("common.cancel") : t("common.close")}
         </button>
         {(mode === "edit" || dirty) && (
           <button
@@ -2441,7 +2502,7 @@ function NoteModal({
             disabled={busy || !value.trim() || !title.trim()}
             onClick={save}
           >
-            {busy ? "保存中…" : "保存"}
+            {busy ? t("ws.note.saving") : t("common.save")}
           </button>
         )}
       </div>
@@ -2468,6 +2529,7 @@ function TextModal({
   onClose: () => void;
   onSave: (v: string) => Promise<void>;
 }) {
+  const { t } = useLocale();
   const [value, setValue] = useState(initialValue);
   const [busy, setBusy] = useState(false);
   const save = async () => {
@@ -2513,7 +2575,7 @@ function TextModal({
         </label>
         <div className="modal-footer">
           <button type="button" className="button small" onClick={onClose}>
-            取消
+            {t("common.cancel")}
           </button>
           <button
             className="button small primary"
@@ -2521,7 +2583,7 @@ function TextModal({
             type={isEmbeddedApp() ? "button" : "submit"}
             onClick={isEmbeddedApp() ? save : undefined}
           >
-            保存
+            {t("common.save")}
           </button>
         </div>
       </form>
@@ -2571,6 +2633,7 @@ function CanvasModelPreview({
   asset: Asset;
   revision: AssetRevision;
 }) {
+  const { t } = useLocale();
   const container = useRef<HTMLDivElement>(null);
   const [visible, setVisible] = useState(false);
   const index = revision.files.findIndex((f) => f.mime === "model/gltf-binary");
@@ -2598,7 +2661,7 @@ function CanvasModelPreview({
           overlay
           compact
           className="model-preview-state"
-          message="此版本没有 GLB 文件"
+          message={t("ws.node.noGlb")}
         />
       ) : error ? (
         <PreviewState
@@ -2606,7 +2669,7 @@ function CanvasModelPreview({
           overlay
           compact
           className="model-preview-state"
-          message="无法读取模型文件"
+          message={t("ws.node.modelReadError")}
           detail={error}
           onRetry={retry}
         />
@@ -2618,7 +2681,7 @@ function CanvasModelPreview({
           overlay
           compact
           className="model-preview-state"
-          message="等待预览模型…"
+          message={t("ws.node.waitingModel")}
         />
       )}
     </div>
@@ -2626,13 +2689,13 @@ function CanvasModelPreview({
 }
 
 function AssetNode({ data, selected }: NodeProps) {
-  const { locale } = useLocale();
+  const { locale, t } = useLocale();
   const d = data as any;
   return (
     <div className={`studio-node asset-node ${selected ? "is-selected" : ""}`}>
       <Handle type="target" position={Position.Left} />
       <div className="node-heading">
-        <span>{getKindName(d.asset?.kind, locale) || "资源"}</span>
+        <span>{getKindName(d.asset?.kind, locale) || t("common.resource")}</span>
         <MoreHorizontal size={14} />
       </div>
       {d.asset && d.revision ? (
@@ -2669,7 +2732,7 @@ function AssetNode({ data, selected }: NodeProps) {
       ) : (
         <div className="missing-preview">
           <AlertTriangle size={16} />
-          资源不可用
+          {t("ws.node.assetUnavailable")}
         </div>
       )}
       <div className="node-caption">
@@ -2688,25 +2751,31 @@ function AssetNode({ data, selected }: NodeProps) {
 }
 
 function NoteNode({ data, selected }: NodeProps) {
+  const { t } = useLocale();
   const text = String(data.text || "");
+  const noteTitle = String(data.title || t("ws.note.defaultTitle"));
   return (
     <div className={`studio-node note-node ${selected ? "is-selected" : ""}`}>
       <Handle type="target" position={Position.Left} />
       <div className="node-heading">
         <span
           className="note-node-title"
-          title={String(data.title || "制作便签")}
+          title={noteTitle}
         >
           <StickyNote size={13} />
-          <span>{String(data.title || "制作便签")}</span>
+          <span>{noteTitle}</span>
         </span>
         <Pencil size={12} style={{ color: "var(--text-muted)" }} />
       </div>
       <div className="note-body nodrag nowheel">
-        {(data.customSize ? text : text.slice(0, 600)) || "暂无内容"}
+        {(data.customSize ? text : text.slice(0, 600)) || t("ws.note.empty")}
       </div>
       <div className="note-footer">
-        <span>{Array.from(text).length.toLocaleString()} 字</span>
+        <span>
+          {t("ws.note.charCount", {
+            count: Array.from(text).length.toLocaleString(),
+          })}
+        </span>
         <button
           className="note-read-button nodrag nopan"
           onClick={(e) => {
@@ -2714,7 +2783,7 @@ function NoteNode({ data, selected }: NodeProps) {
             (data.onRead as (() => void) | undefined)?.();
           }}
         >
-          查看全文 <ArrowUpRight size={12} />
+          {t("ws.note.viewFull")} <ArrowUpRight size={12} />
         </button>
       </div>
       <Handle type="source" position={Position.Right} />
@@ -2723,7 +2792,7 @@ function NoteNode({ data, selected }: NodeProps) {
 }
 
 function WorkflowNode({ data, selected }: NodeProps) {
-  const { locale } = useLocale();
+  const { locale, t } = useLocale();
   const run = data.run as WorkflowRun | undefined;
   const step = run?.steps.find((s) => s.status.startsWith("awaiting"));
   return (
@@ -2734,23 +2803,23 @@ function WorkflowNode({ data, selected }: NodeProps) {
       <div className="workflow-node-head">
         <Workflow size={16} />
         <div>
-          <strong>角色制作</strong>
-          <small className="mono">8 阶段流水线</small>
+          <strong>{t("ws.runs.characterProduction")}</strong>
+          <small className="mono">{t("ws.node.pipelineSubtitle")}</small>
         </div>
-        <Badge tone="blue">{run ? getStatusName(run.status, locale) : "未开始"}</Badge>
+        <Badge tone="blue">{run ? getStatusName(run.status, locale) : t("common.notStarted")}</Badge>
       </div>
       <div className="workflow-node-steps">
         {(
           run?.steps ||
           [
-            "角色目标",
-            "制作参考",
-            "模型候选",
-            "候选审核",
-            "整理与组装",
-            "绑定与变形",
-            "变形审核",
-            "成果交接",
+            t("ws.node.stage1"),
+            t("ws.node.stage2"),
+            t("ws.node.stage3"),
+            t("ws.node.stage4"),
+            t("ws.node.stage5"),
+            t("ws.node.stage6"),
+            t("ws.node.stage7"),
+            t("ws.node.stage8"),
           ].map((title, i) => ({ key: String(i), title, status: "pending" }))
         ).map((s, i) => (
           <div
@@ -2783,8 +2852,8 @@ function WorkflowNode({ data, selected }: NodeProps) {
           {step
             ? `${step.title} · ${getStatusName(step.status, locale)}`
             : run?.status === "succeeded"
-              ? "已完成"
-              : "点击展开制作"}
+              ? t("ws.node.completed")
+              : t("ws.node.clickToExpand")}
         </div>
         <ArrowUpRight size={13} />
       </div>
@@ -2925,7 +2994,7 @@ function CanvasBoard({
   onTask: (id: string) => void;
   onContext: (nodeIds: string[]) => void;
 }) {
-  const { locale } = useLocale();
+  const { locale, t } = useLocale();
   const [sizeEditor, setSizeEditor] = useState<{
     id: string;
     width: string;
@@ -3063,7 +3132,7 @@ function CanvasBoard({
   const [edges, setEdges] = useState<Edge[]>(
     c.edges.map((e) => ({
       ...e,
-      label: "输入参考",
+      label: t("ws.canvas.inputRefLabel"),
       markerEnd: { type: MarkerType.ArrowClosed },
       style: {
         stroke: resolvedTheme === "dark" ? "#52525b" : "#a1a1aa",
@@ -3102,7 +3171,7 @@ function CanvasBoard({
       setEdges(
         c.edges.map((e) => ({
           ...e,
-          label: "输入参考",
+          label: t("ws.canvas.inputRefLabel"),
           markerEnd: { type: MarkerType.ArrowClosed },
           style: {
             stroke: resolvedTheme === "dark" ? "#52525b" : "#a1a1aa",
@@ -3114,7 +3183,7 @@ function CanvasBoard({
           },
         })),
       ),
-    [c.edges, resolvedTheme],
+    [c.edges, resolvedTheme, t],
   );
 
   async function saveSize(reset = false) {
@@ -3130,7 +3199,7 @@ function CanvasBoard({
         width > 4000 ||
         height > 4000)
     ) {
-      setSizeError("宽度需为 160–4000，高度需为 120–4000。");
+      setSizeError(t("ws.canvas.sizeError"));
       return;
     }
     const previous = layoutSnapshot(c);
@@ -3188,12 +3257,16 @@ function CanvasBoard({
   const single = menuNodes.length === 1 ? menuNodes[0] : undefined;
   async function paste(value = canvasClipboard, position = menu?.position) {
     if (!value || !position) return;
-    const result = pasteCanvasSelection(value, s.project.id, position, () =>
-      uuid(),
+    const result = pasteCanvasSelection(
+      value,
+      s.project.id,
+      position,
+      () => uuid(),
+      locale,
     );
     await patch("graph", result.ops);
     onSelect(result.nodes.map((n) => n.id));
-    notify("已粘贴节点与选中节点之间的连线");
+    notify(t("ws.canvas.pastedToast"));
   }
   const [addMenu, setAddMenu] = useState<{
     screen: { x: number; y: number };
@@ -3205,7 +3278,7 @@ function CanvasBoard({
       ? [
           [
             {
-              label: "添加资源…",
+              label: t("ws.menu.addAsset"),
               icon: <Plus size={15} />,
               disabled: saving,
               run: () => {
@@ -3213,38 +3286,38 @@ function CanvasBoard({
               },
             },
             {
-              label: "新建文档",
+              label: t("ws.menu.newDoc"),
               icon: <FileText size={15} />,
               disabled: saving,
               run: () => onResource("document", menu.position),
             },
             {
-              label: "引用已有文档",
+              label: t("ws.menu.linkDoc"),
               icon: <FileText size={15} />,
               disabled: saving,
               run: () => onResource("existing-document", menu.position),
             },
             {
-              label: "添加便签",
+              label: t("ws.menu.addNote"),
               icon: <StickyNote size={15} />,
               disabled: saving,
               run: () => onNote(menu.position),
             },
             {
-              label: "导入素材到此处",
+              label: t("ws.menu.importHere"),
               icon: <Upload size={15} />,
               disabled: saving,
               run: () => onImport(menu.position),
             },
             {
-              label: "打开项目资源栏",
+              label: t("ws.menu.openDock"),
               icon: <FolderOpen size={15} />,
               run: onResources,
             },
           ],
           [
             {
-              label: "粘贴节点",
+              label: t("ws.menu.pasteNodes"),
               icon: <Clipboard size={15} />,
               disabled:
                 saving ||
@@ -3253,13 +3326,13 @@ function CanvasBoard({
               run: () => paste(),
             },
             {
-              label: "撤销布局",
+              label: t("ws.menu.undoLayout"),
               icon: <Undo2 size={15} />,
               disabled: saving || !history.length,
               run: () => undo(),
             },
             {
-              label: "重做布局",
+              label: t("ws.menu.redoLayout"),
               icon: <Redo2 size={15} />,
               disabled: saving || !redo.length,
               run: () => undo(true),
@@ -3267,13 +3340,13 @@ function CanvasBoard({
           ],
           [
             {
-              label: "全选节点",
+              label: t("ws.menu.selectAll"),
               icon: <MousePointer2 size={15} />,
               disabled: !c.nodes.length,
               run: () => onSelect(c.nodes.map((n) => n.id)),
             },
             {
-              label: "适应全部节点",
+              label: t("ws.menu.fitAll"),
               icon: <Maximize size={15} />,
               run: () => flow.current?.fitView({ padding: 0.2, maxZoom: 1 }),
             },
@@ -3283,7 +3356,7 @@ function CanvasBoard({
         ? [
             [
               {
-                label: "断开输入连线",
+                label: t("ws.menu.disconnectEdge"),
                 icon: <Unplug size={15} />,
                 disabled: saving,
                 run: () =>
@@ -3298,10 +3371,10 @@ function CanvasBoard({
                     {
                       label:
                         single.type === "note"
-                          ? "编辑便签"
+                          ? t("ws.menu.editNote")
                           : single.type === "workflow"
-                            ? "查看制作流程"
-                            : "查看素材",
+                            ? t("ws.menu.viewWorkflow")
+                            : t("ws.menu.inspectAsset"),
                       icon: <Pencil size={15} />,
                       run: () =>
                         single.type === "note"
@@ -3311,7 +3384,7 @@ function CanvasBoard({
                     ...(single.type === "note"
                       ? [
                           {
-                            label: "重命名便签",
+                            label: t("ws.menu.renameNote"),
                             icon: <Pencil size={15} />,
                             disabled: saving,
                             run: () => onRenameNote(single),
@@ -3319,7 +3392,7 @@ function CanvasBoard({
                         ]
                       : []),
                     {
-                      label: "设置节点大小",
+                      label: t("ws.menu.setNodeSize"),
                       icon: <Maximize size={15} />,
                       disabled: saving,
                       run: () => {
@@ -3345,7 +3418,7 @@ function CanvasBoard({
               ...(single?.data.revisionId
                 ? [
                     {
-                      label: "下载素材主文件",
+                      label: t("ws.menu.downloadPrimary"),
                       icon: <Download size={15} />,
                       run: async () => {
                         try {
@@ -3363,52 +3436,57 @@ function CanvasBoard({
                             link.remove();
                           }
                         } catch {
-                          notify("下载失败，请重试");
+                          notify(t("ws.menu.downloadFailed"));
                         }
                       },
                     },
                   ]
                 : []),
               {
-                label: "以所选节点制作角色",
+                label: t("ws.menu.makeCharacterFromSelected"),
                 icon: <Workflow size={15} />,
                 disabled: saving || !canCopy || menuNodes.length > 20,
                 run: onWorkflow,
               },
               {
-                label: "添加到对话引用…",
+                label: t("ws.menu.addToChatRef"),
                 icon: <Link2 size={15} />,
                 run: () => onContext(menu.ids),
               },
             ],
             [
               {
-                label: "复制节点",
+                label: t("ws.menu.copyNodes"),
                 icon: <Copy size={15} />,
                 disabled: !canCopy,
                 run: () => {
-                  copyCanvasSelection(c, menu.ids, s.project.id);
-                  notify("已复制，可在本项目画布右键粘贴");
+                  copyCanvasSelection(c, menu.ids, s.project.id, locale);
+                  notify(t("ws.menu.copiedToast"));
                 },
               },
               {
-                label: "创建副本",
+                label: t("ws.menu.duplicate"),
                 icon: <Plus size={15} />,
                 disabled: saving || !canCopy,
                 run: () =>
-                  paste(copyCanvasSelection(c, menu.ids, s.project.id), {
-                    x: Math.min(...menuNodes.map((n) => n.position.x)) + 40,
-                    y: Math.min(...menuNodes.map((n) => n.position.y)) + 40,
-                  }),
+                  paste(
+                    copyCanvasSelection(c, menu.ids, s.project.id, locale),
+                    {
+                      x: Math.min(...menuNodes.map((n) => n.position.x)) + 40,
+                      y: Math.min(...menuNodes.map((n) => n.position.y)) + 40,
+                    },
+                  ),
               },
             ],
             [
               {
-                label: "从画布移除",
+                label: t("ws.menu.removeFromCanvas"),
                 icon: <Trash2 size={15} />,
                 danger: true,
                 disabled: saving || !canCopy,
-                hint: canCopy ? "保留素材" : "保留运行记录",
+                hint: canCopy
+                  ? t("ws.menu.keepAssetHint")
+                  : t("ws.menu.keepRunHint"),
                 run: async () => {
                   await patch(
                     "graph",
@@ -3444,7 +3522,7 @@ function CanvasBoard({
         e.stopPropagation();
         setDraggingImage(false);
         if (imageDropPending.current || saving) {
-          notify("正在保存，请稍后再拖入图片");
+          notify(t("ws.drop.savingWait"));
           return;
         }
         const position = flow.current?.screenToFlowPosition({
@@ -3479,33 +3557,33 @@ function CanvasBoard({
             <ImageIcon size={22} />
           )}
           <strong>
-            {importingImage ? "正在导入图片…" : "松开以添加图片节点"}
+            {importingImage ? t("ws.drop.importing") : t("ws.drop.releaseHint")}
           </strong>
-          {!importingImage && <span>图片会保存到当前项目</span>}
+          {!importingImage && <span>{t("ws.drop.savedToProject")}</span>}
         </div>
       )}
       <div className="canvas-floating-tools">
         <IconButton
-          label="撤销布局"
+          label={t("ws.menu.undoLayout")}
           disabled={!history.length || saving}
           onClick={() => undo()}
         >
           <Undo2 size={14} />
         </IconButton>
         <IconButton
-          label="重做布局"
+          label={t("ws.menu.redoLayout")}
           disabled={!redo.length || saving}
           onClick={() => undo(true)}
         >
           <Redo2 size={14} />
         </IconButton>
       </div>
-      <div className="canvas-add-control" role="toolbar" aria-label="画布工具">
+      <div className="canvas-add-control" role="toolbar" aria-label={t("ws.tools.toolbarAria")}>
         <button
           type="button"
           className="icon-button"
-          aria-label="画布添加资源"
-          title="添加资源"
+          aria-label={t("ws.tools.addAssetAria")}
+          title={t("ws.tools.addAssetAria")}
           onClick={(e) => {
             const rect = e.currentTarget.getBoundingClientRect();
             setAddMenu({
@@ -3522,8 +3600,8 @@ function CanvasBoard({
         <button
           type="button"
           className="icon-button"
-          aria-label="选择"
-          title="选择 · 拖动卡片或框选"
+          aria-label={t("ws.tools.select")}
+          title={t("ws.tools.selectTitle")}
           aria-pressed={!panning}
           onClick={() => {
             closeMenu();
@@ -3536,8 +3614,8 @@ function CanvasBoard({
         <button
           type="button"
           className="icon-button"
-          aria-label="抓手"
-          title="抓手 · 在卡片或空白处拖动画布"
+          aria-label={t("ws.tools.pan")}
+          title={t("ws.tools.panTitle")}
           aria-pressed={panning}
           onClick={() => {
             closeMenu();
@@ -3549,8 +3627,8 @@ function CanvasBoard({
         <button
           type="button"
           className="icon-button"
-          aria-label="适应画布"
-          title="适应画布"
+          aria-label={t("ws.tools.fit")}
+          title={t("ws.tools.fit")}
           onClick={() =>
             flow.current?.fitView({ padding: 0.2, duration: 180, maxZoom: 1 })
           }
@@ -3719,7 +3797,7 @@ function CanvasBoard({
       </ReactFlow>
       {sizeEditor && (
         <Modal
-          title="设置节点大小"
+          title={t("ws.sizeModal.title")}
           dismissible={!saving}
           onClose={() => setSizeEditor(undefined)}
         >
@@ -3736,9 +3814,9 @@ function CanvasBoard({
           >
             <div className="modal-body node-size-fields">
               <label>
-                宽度
+                {t("ws.sizeModal.width")}
                 <input
-                  aria-label="节点宽度"
+                  aria-label={t("ws.sizeModal.widthAria")}
                   type="number"
                   min="160"
                   max="4000"
@@ -3751,9 +3829,9 @@ function CanvasBoard({
                 />
               </label>
               <label>
-                高度
+                {t("ws.sizeModal.height")}
                 <input
-                  aria-label="节点高度"
+                  aria-label={t("ws.sizeModal.heightAria")}
                   type="number"
                   min="120"
                   max="4000"
@@ -3766,7 +3844,7 @@ function CanvasBoard({
                 />
               </label>
               <p className="panel-hint">
-                选中节点后，也可拖动边框或四角调整大小。
+                {t("ws.sizeModal.hint")}
               </p>
               {sizeError && (
                 <p className="resource-error" role="alert">
@@ -3781,7 +3859,7 @@ function CanvasBoard({
                 disabled={saving}
                 onClick={() => saveSize(true)}
               >
-                恢复默认大小
+                {t("ws.sizeModal.reset")}
               </button>
               <button
                 type="button"
@@ -3789,7 +3867,7 @@ function CanvasBoard({
                 disabled={saving}
                 onClick={() => setSizeEditor(undefined)}
               >
-                取消
+                {t("common.cancel")}
               </button>
               <button
                 type="button"
@@ -3797,7 +3875,7 @@ function CanvasBoard({
                 disabled={saving}
                 onClick={() => saveSize()}
               >
-                保存大小
+                {t("ws.sizeModal.save")}
               </button>
             </div>
           </div>
@@ -3808,12 +3886,12 @@ function CanvasBoard({
           position={menu.screen}
           label={
             menu.kind === "pane"
-              ? "画布操作"
+              ? t("ws.menu.canvasOps")
               : menu.kind === "edge"
-                ? "连线操作"
+                ? t("ws.menu.edgeOps")
                 : menu.ids.length > 1
-                  ? `已选 ${menu.ids.length} 个节点`
-                  : "节点操作"
+                  ? t("ws.menu.selectedCount", { count: menu.ids.length })
+                  : t("ws.menu.nodeOps")
           }
           groups={
             menu.kind === "node"
@@ -3830,7 +3908,7 @@ function CanvasBoard({
                       ].includes(choice.kind),
                     )
                     .map((choice) => ({
-                      label: `制作${choice.label}`,
+                      label: t("ws.menu.createChoice", { label: choice.label }),
                       icon: <choice.icon size={15} />,
                       disabled:
                         saving ||
@@ -3859,7 +3937,7 @@ function CanvasBoard({
                     ? [
                         [
                           {
-                            label: "编辑文档",
+                            label: t("ws.menu.editDoc"),
                             icon: <FileText size={15} />,
                             run: () => {
                               const n = c.nodes.find(
@@ -3876,7 +3954,7 @@ function CanvasBoard({
                     ? [
                         [
                           {
-                            label: "查看制作任务",
+                            label: t("ws.menu.viewTask"),
                             run: () =>
                               onTask(
                                 c.nodes.find((n) => n.id === menu.ids[0])!.data
@@ -3902,19 +3980,19 @@ function CanvasBoard({
       {!c.nodes.length && (
         <div className="canvas-empty">
           <Layers size={28} />
-          <h3>这是你的创作画布</h3>
+          <h3>{t("ws.emptyCanvas.title")}</h3>
           <p>
-            从资源栏拖入素材，或点击上方「便签」。
+            {t("ws.emptyCanvas.line1")}
             <br />
-            选中素材后点击「制作角色」开始生产。
+            {t("ws.emptyCanvas.line2")}
           </p>
         </div>
       )}
       <div className="canvas-caption">
         <span>
           {panning
-            ? "抓手模式 · 拖动卡片或空白处移动画布"
-            : "连线将上游素材与便签作为制作输入"}
+            ? t("ws.canvas.hintPan")
+            : t("ws.canvas.hintConnect")}
         </span>
         <span className="mono">{Math.round(zoom * 100)}%</span>
       </div>
@@ -3967,13 +4045,15 @@ function Inspector({
   onViewInCanvas?: (asset: Asset) => void;
   onOpenCharacterWorkflow?: (runId?: string) => void;
 }) {
-  const { locale } = useLocale();
+  const { locale, t } = useLocale();
   const [tab, setTab] = useState("preview");
   const [previewRevisionId, setPreviewRevisionId] = useState(
     fixedRevisionId || asset?.revisions[0]?.id || "",
   );
   const [note, setNote] = useState(node?.data.text || "");
-  const [noteTitle, setNoteTitle] = useState(node?.data.title || "制作便签");
+  const [noteTitle, setNoteTitle] = useState(
+    node?.data.title || t("ws.note.defaultTitle"),
+  );
 
   useEffect(() => {
     setPreviewRevisionId(fixedRevisionId || asset?.revisions[0]?.id || "");
@@ -3982,8 +4062,8 @@ function Inspector({
 
   useEffect(() => setNote(node?.data.text || ""), [node?.id, node?.data.text]);
   useEffect(
-    () => setNoteTitle(node?.data.title || "制作便签"),
-    [node?.id, node?.data.title],
+    () => setNoteTitle(node?.data.title || t("ws.note.defaultTitle")),
+    [node?.id, node?.data.title, t],
   );
 
   const r =
@@ -3995,19 +4075,19 @@ function Inspector({
       <div className="inspector-title">
         <strong>
           {run || node?.type === "workflow"
-            ? "制作流程"
+            ? t("ws.inspector.workflow")
             : asset
-              ? "资源详情"
+              ? t("ws.inspector.asset")
               : node?.type === "note"
-                ? "制作便签"
-                : "画布详情"}
+                ? t("ws.inspector.note")
+                : t("ws.inspector.canvas")}
         </strong>
         {onClose && (
           <button
             type="button"
             className="icon-button"
-            aria-label="关闭资源详情"
-            title="关闭资源详情"
+            aria-label={t("ws.inspector.closeAria")}
+            title={t("ws.inspector.closeAria")}
             onClick={onClose}
           >
             <X size={14} />
@@ -4049,9 +4129,9 @@ function Inspector({
           )}
           <div className="inspector-tabs">
             {[
-              ["preview", "预览"],
-              ["versions", "版本"],
-              ["usage", "使用位置"],
+              ["preview", t("ws.inspector.tabPreview")],
+              ["versions", t("ws.inspector.tabVersions")],
+              ["usage", t("ws.inspector.tabUsage")],
             ].map(([v, n]) => (
               <button
                 key={v}
@@ -4071,13 +4151,13 @@ function Inspector({
               />
               <div className="detail-list">
                 <div>
-                  <span>来源</span>
+                  <span>{t("ws.inspector.source")}</span>
                   <strong>{r.provenance.sourceRef}</strong>
                 </div>
                 <div>
-                  <span>文件数</span>
+                  <span>{t("ws.inspector.fileCount")}</span>
                   <strong>
-                    {r.files.length} 个 (
+                    {t("ws.inspector.fileCountValue", { count: r.files.length })}
                     {(
                       r.files.reduce((v, f) => v + f.sizeBytes, 0) / 1024
                     ).toFixed(0)}{" "}
@@ -4085,7 +4165,7 @@ function Inspector({
                   </strong>
                 </div>
                 <div>
-                  <span>导入时间</span>
+                  <span>{t("ws.inspector.importedAt")}</span>
                   <strong>{stamp(r.createdAt, locale)}</strong>
                 </div>
               </div>
@@ -4096,7 +4176,7 @@ function Inspector({
                     onClick={() => onViewInCanvas(asset)}
                   >
                     <Layers size={13} />
-                    在画布中查看
+                    {t("ws.inspector.viewOnCanvas")}
                   </button>
                 )}
                 {asset.kind === "image" &&
@@ -4114,12 +4194,12 @@ function Inspector({
                             ),
                           },
                         })
-                          .then(() => notify("已设为项目封面"))
+                          .then(() => notify(t("ws.inspector.coverSetToast")))
                           .catch(() => {})
                       }
                     >
                       <ImageIcon size={13} />
-                      设为项目封面
+                      {t("ws.inspector.setAsCover")}
                     </button>
                   )}
                 <button
@@ -4127,31 +4207,31 @@ function Inspector({
                   onClick={() => addAsset(asset, r).catch(() => {})}
                 >
                   <Plus size={13} />
-                  添加到当前画布
+                  {t("ws.inspector.addToCanvas")}
                 </button>
                 <button
                   className="button small"
                   onClick={() => onImportVersion(asset.id)}
                 >
                   <Upload size={13} />
-                  导入新版本
+                  {t("ws.inspector.importNewVersion")}
                 </button>
                 <button
                   className="button small"
                   onClick={() => onImportPathVersion(asset.id)}
                 >
                   <FolderOpen size={13} />
-                  引用路径更新版本
+                  {t("ws.inspector.linkNewVersion")}
                 </button>
                 {selected.length > 0 && (
                   <button className="button small primary" onClick={onContext}>
                     <Link2 size={13} />
-                    添加到对话引用…
+                    {t("ws.menu.addToChatRef")}
                   </button>
                 )}
               </div>
               <details className="file-details">
-                <summary>文件与完整性哈希</summary>
+                <summary>{t("ws.inspector.filesAndHash")}</summary>
                 {r.files.map((f, i) => (
                   <div key={f.name}>
                     <AssetFileLink
@@ -4161,7 +4241,7 @@ function Inspector({
                       name={f.name}
                     />
                     <code className="mono muted" title={f.relativePath}>
-                      路径 {f.relativePath}
+                      {t("ws.inspector.pathPrefix", { path: f.relativePath })}
                     </code>
                     <code className="mono muted" title={f.sha256}>
                       SHA256 {f.sha256.slice(0, 16)}…
@@ -4185,13 +4265,16 @@ function Inspector({
                       justifyContent: "space-between",
                     }}
                   >
-                    <strong>版本 {rev.number}</strong>
+                    <strong>{t("ws.inspector.versionHeading", { number: rev.number })}</strong>
                     {rev.id === fixedRevisionId && (
-                      <Badge tone="blue">画布引用</Badge>
+                      <Badge tone="blue">{t("ws.inspector.canvasPinned")}</Badge>
                     )}
                   </div>
                   <small className="muted">
-                    {stamp(rev.createdAt, locale)} · {rev.files.length} 个文件
+                    {t("ws.inspector.versionMeta", {
+                      date: stamp(rev.createdAt, locale),
+                      count: rev.files.length,
+                    })}
                   </small>
                 </button>
               ))}
@@ -4217,7 +4300,7 @@ function Inspector({
                       <div>
                         <strong>{c.name}</strong>
                         <small className="muted" style={{ marginLeft: "6px" }}>
-                          引用 v
+                          {t("ws.inspector.pinVersion")}
                           {
                             asset.revisions.find(
                               (r) => r.id === n.data.revisionId,
@@ -4234,9 +4317,9 @@ function Inspector({
       ) : node?.type === "note" ? (
         <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
           <label className="field" style={{ margin: 0 }}>
-            便签名称
+            {t("ws.renameNote.label")}
             <input
-              aria-label="便签名称"
+              aria-label={t("ws.renameNote.label")}
               maxLength={120}
               value={noteTitle}
               onChange={(e) => setNoteTitle(e.target.value)}
@@ -4244,7 +4327,7 @@ function Inspector({
           </label>
           <button className="button small" onClick={onPreviewNote}>
             <Maximize size={13} />
-            查看全文
+            {t("ws.note.viewFull")}
           </button>
           {canvas.edges.some((e) => e.target === node.id) && (
             <NodeInputSummary
@@ -4254,7 +4337,7 @@ function Inspector({
             />
           )}
           <label className="field" style={{ margin: 0 }}>
-            便签内容
+            {t("ws.inspector.noteContent")}
             <textarea
               rows={8}
               value={note}
@@ -4275,7 +4358,7 @@ function Inspector({
               ]).catch(() => {})
             }
           >
-            保存便签
+            {t("ws.inspector.saveNote")}
           </button>
           <button
             className="button small danger"
@@ -4283,28 +4366,28 @@ function Inspector({
               patch("graph", [{ op: "remove", id: node.id }]).catch(() => {})
             }
           >
-            移除节点
+            {t("ws.inspector.removeNode")}
           </button>
           <button className="button small" onClick={onContext}>
             <Link2 size={13} />
-            添加到对话引用…
+            {t("ws.menu.addToChatRef")}
           </button>
         </div>
       ) : (
         <div style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
           <div className="detail-list">
             <div>
-              <span>资源节点</span>
+              <span>{t("ws.inspector.statAssetNodes")}</span>
               <strong>
                 {canvas.nodes.filter((n) => n.type === "asset").length}
               </strong>
             </div>
             <div>
-              <span>制作分组</span>
+              <span>{t("ws.inspector.statGroups")}</span>
               <strong>{canvas.instances.length}</strong>
             </div>
             <div>
-              <span>参考连接</span>
+              <span>{t("ws.inspector.statEdges")}</span>
               <strong>{canvas.edges.length}</strong>
             </div>
           </div>
@@ -4320,19 +4403,19 @@ function Inspector({
             }}
           >
             <div style={{ display: "flex", justifyContent: "space-between" }}>
-              <span className="muted">框选节点</span>
-              <kbd>拖动空白</kbd>
+              <span className="muted">{t("ws.inspector.shortcutBoxSelect")}</span>
+              <kbd>{t("ws.inspector.shortcutDragBlank")}</kbd>
             </div>
             <div style={{ display: "flex", justifyContent: "space-between" }}>
-              <span className="muted">平移画布</span>
-              <kbd>滚动 / 中键</kbd>
+              <span className="muted">{t("ws.inspector.shortcutPan")}</span>
+              <kbd>{t("ws.inspector.shortcutScrollMiddle")}</kbd>
             </div>
             <div style={{ display: "flex", justifyContent: "space-between" }}>
-              <span className="muted">缩放画布</span>
-              <kbd>双指捏合</kbd>
+              <span className="muted">{t("ws.inspector.shortcutZoom")}</span>
+              <kbd>{t("ws.inspector.shortcutPinch")}</kbd>
             </div>
             <div style={{ display: "flex", justifyContent: "space-between" }}>
-              <span className="muted">删除节点</span>
+              <span className="muted">{t("ws.inspector.shortcutDelete")}</span>
               <kbd>Delete</kbd>
             </div>
           </div>
@@ -4410,6 +4493,7 @@ function AssetFilePreview({
   revision: AssetRevision;
   preview?: PreviewOption;
 }) {
+  const { t } = useLocale();
   const [docState, setDocState] = useState<
     | { phase: "idle" }
     | { phase: "loading" }
@@ -4467,37 +4551,41 @@ function AssetFilePreview({
       {mediaError || error ? (
         <PreviewState
           kind="error"
-          message="无法读取文件内容"
+          message={t("ws.preview.readError")}
           detail={error || mediaError}
           onRetry={handleRetry}
         />
       ) : !url ? (
-        <PreviewState kind="loading" message="正在读取资源…" />
+        <PreviewState kind="loading" message={t("ws.preview.loadingAsset")} />
       ) : kind === "image" ? (
         <img
           key={`${url}:${retryCount}`}
           src={url}
           alt={asset.name}
-          onError={() => setMediaError("图片加载失败")}
+          onError={() => setMediaError(t("ws.preview.imageError"))}
         />
       ) : kind === "model" ? (
         <ModelPreview src={url} name={asset.name} onRetry={handleRetry} />
       ) : kind === "document" ? (
         f?.mime !== "text/plain" ? (
-          <PreviewState kind="empty" message="此文档不支持文本预览" />
+          <PreviewState kind="empty" message={t("ws.preview.noTextPreview")} />
         ) : docState.phase === "error" ? (
           <PreviewState
             kind="error"
-            message="无法读取文档内容"
+            message={t("ws.preview.docReadError")}
             detail={docState.message}
             onRetry={handleRetry}
           />
         ) : docState.phase === "empty" ? (
-          <PreviewState kind="empty" message="空文档" detail="此文档当前没有内容。" />
+          <PreviewState
+            kind="empty"
+            message={t("ws.preview.emptyDoc")}
+            detail={t("ws.preview.emptyDocDetail")}
+          />
         ) : docState.phase === "ready" ? (
           <Markdown text={docState.text} />
         ) : (
-          <PreviewState kind="loading" message="正在读取文档…" />
+          <PreviewState kind="loading" message={t("ws.preview.loadingDoc")} />
         )
       ) : kind === "video" ? (
         <video
@@ -4507,7 +4595,7 @@ function AssetFilePreview({
           preload="metadata"
           src={url}
           aria-label={asset.name}
-          onError={() => setMediaError("视频加载失败")}
+          onError={() => setMediaError(t("ws.preview.videoError"))}
         />
       ) : kind === "audio" ? (
         <audio
@@ -4516,7 +4604,7 @@ function AssetFilePreview({
           preload="metadata"
           src={url}
           aria-label={asset.name}
-          onError={() => setMediaError("音频加载失败")}
+          onError={() => setMediaError(t("ws.preview.audioError"))}
         />
       ) : (
         <div
@@ -4527,7 +4615,9 @@ function AssetFilePreview({
           }}
         >
           <Boxes size={32} />
-          <p style={{ marginTop: "6px", fontSize: "11px" }}>源文件资产</p>
+          <p style={{ marginTop: "6px", fontSize: "11px" }}>
+            {t("ws.preview.sourceAsset")}
+          </p>
         </div>
       )}
     </div>
@@ -4563,13 +4653,14 @@ function NodeInputSummary({
   nodeId: string;
   assets: Asset[];
 }) {
+  const { t } = useLocale();
   const inputs = previewInputs(canvas, nodeId, assets);
   return inputs.error ? (
     <p className="input-error" role="alert">
       {inputs.error}
     </p>
   ) : inputs.snapshot ? (
-    <InputSummary snapshot={inputs.snapshot} title="节点制作上下文" />
+    <InputSummary snapshot={inputs.snapshot} title={t("ws.inputs.nodeContextTitle")} />
   ) : null;
 }
 
@@ -4580,14 +4671,15 @@ function InputSummary({
   snapshot: CanvasInputSnapshot;
   title: string;
 }) {
+  const { t } = useLocale();
   return (
     <section className="input-summary" aria-label={title}>
       <div className="input-summary-heading">
         <strong>{title}</strong>
-        <small>{snapshot.items.length} 项</small>
+        <small>{t("ws.inputs.itemCount", { count: snapshot.items.length })}</small>
       </div>
       {!snapshot.items.length && (
-        <p className="panel-hint">暂无输入，请连接素材或便签。</p>
+        <p className="panel-hint">{t("ws.inputs.empty")}</p>
       )}
       {snapshot.items.map((item, index) => (
         <div
@@ -4603,11 +4695,18 @@ function InputSummary({
               <Boxes size={13} />
             )}
             <strong>{item.title}</strong>
-            <Badge>{item.role === "prompt" ? "文字输入" : "参考素材"}</Badge>
+            <Badge>
+              {item.role === "prompt"
+                ? t("ws.inputs.rolePrompt")
+                : t("ws.inputs.roleRef")}
+            </Badge>
           </div>
           {item.revisionId && (
             <small className="mono" title={item.revisionId}>
-              固定 v{item.version} · {item.revisionId.slice(0, 14)}
+              {t("ws.inputs.pinnedMeta", {
+                version: item.version ?? "",
+                rev: item.revisionId.slice(0, 14),
+              })}
             </small>
           )}
           {item.files?.map((f) => (
@@ -4615,13 +4714,13 @@ function InputSummary({
           ))}
           {item.text && (
             <details>
-              <summary>查看文字内容</summary>
+              <summary>{t("ws.inputs.viewText")}</summary>
               <pre>{item.text}</pre>
             </details>
           )}
           {item.textTruncated && (
             <p className="panel-hint">
-              文档仅显示前 30,000 字符，执行时可读取完整版本文件。
+              {t("ws.inputs.docTruncatedHint")}
             </p>
           )}
         </div>
@@ -4649,7 +4748,7 @@ function WorkflowInspector({
   notify: (s: string) => void;
   onOpenCharacterWorkflow?: (runId?: string) => void;
 }) {
-  const { locale } = useLocale();
+  const { locale, t } = useLocale();
   const [chosen, setChosen] = useState<string[]>([]);
   const [comment, setComment] = useState("");
   const [busy, setBusy] = useState(false);
@@ -4739,8 +4838,8 @@ function WorkflowInspector({
       <div className="workflow-panel-heading">
         <Workflow size={18} />
         <div>
-          <h3>角色制作</h3>
-          <small>8 阶段流水线 · 23 节点 DAG</small>
+          <h3>{t("ws.runs.characterProduction")}</h3>
+          <small>{t("ws.wf.dagSubtitle")}</small>
         </div>
       </div>
       {onOpenCharacterWorkflow && (
@@ -4750,7 +4849,7 @@ function WorkflowInspector({
           onClick={() => onOpenCharacterWorkflow(run?.id)}
         >
           <ArrowUpRight size={13} />
-          打开角色工作流 (DAG) 独立页面
+          {t("ws.wf.openDagPage")}
         </button>
       )}
       {actionError && (
@@ -4761,7 +4860,7 @@ function WorkflowInspector({
       {!run ? (
         <>
           <p className="panel-hint">
-            连接素材或便签到分组左侧。开始前确认输入，制作将使用这些固定版本和文字。
+            {t("ws.wf.connectHint")}
           </p>
           {liveInputs.error ? (
             <p className="input-error" role="alert">
@@ -4771,7 +4870,7 @@ function WorkflowInspector({
             liveInputs.snapshot && (
               <InputSummary
                 snapshot={liveInputs.snapshot}
-                title="本次制作输入"
+                title={t("ws.wf.thisRunInputs")}
               />
             )
           )}
@@ -4783,7 +4882,7 @@ function WorkflowInspector({
             onClick={() => doAction(start)}
           >
             <Play size={14} />
-            开始制作
+            {t("ws.wf.start")}
           </button>
         </>
       ) : (
@@ -4791,17 +4890,17 @@ function WorkflowInspector({
           {run.inputSnapshot ? (
             <InputSummary
               snapshot={run.inputSnapshot}
-              title="已冻结的制作输入"
+              title={t("ws.wf.frozenInputs")}
             />
           ) : (
             <p className="panel-hint">
-              此运行使用旧版固定输入，可通过 workflow_get 读取资产文件。
+              {t("ws.wf.legacyInputsHint")}
             </p>
           )}
           {run.inputSnapshot &&
             run.inputSnapshot.graphRevision !== canvas.graphRevision && (
               <p className="panel-hint">
-                画布已调整；当前运行继续使用上方冻结的输入。
+                {t("ws.wf.canvasChangedHint")}
               </p>
             )}
           <div className="workflow-panel-progress">
@@ -4810,7 +4909,7 @@ function WorkflowInspector({
                 run.steps.filter((x) => x.status === "succeeded" && !x.stale)
                   .length
               }{" "}
-              / 8 阶段完成
+              {t("ws.wf.stagesCompleted")}
             </strong>
             <Badge tone={run.status === "succeeded" ? "green" : "amber"}>
               {getStatusName(run.status, locale)}
@@ -4851,7 +4950,9 @@ function WorkflowInspector({
                   <div className="step-detail">
                     <p>{st.note}</p>
                     <code className="mono muted">
-                      输入 {st.inputRevisionIds.length} · 产出{" "}
+                      {t("ws.wf.stageIO", {
+                        inputs: st.inputRevisionIds.length,
+                      })}
                       {st.outputRevisionIds.length}
                     </code>
                   </div>
@@ -4869,14 +4970,14 @@ function WorkflowInspector({
                 }}
               >
                 <span className="mono muted" style={{ fontSize: "10px" }}>
-                  当前阶段
+                  {t("ws.wf.currentStage")}
                 </span>
                 <Badge tone="blue">
                   {step.mode === "agent"
-                    ? "等待 Codex"
+                    ? t("ws.wf.waitCodex")
                     : step.mode === "review"
-                      ? "人工审核"
-                      : "提交成果"}
+                      ? t("ws.wf.manualReview")
+                      : t("ws.wf.submitArtifact")}
                 </Badge>
               </div>
               <h3>{step.title}</h3>
@@ -4887,16 +4988,21 @@ function WorkflowInspector({
                   onClick={async () => {
                     try {
                       await navigator.clipboard.writeText(
-                        `请为 Open Game Studio 项目 ${s.project.id} 的运行 ${run.id} 编写角色 Brief。读取 workflow_get 的 run.inputSnapshot 和 executionInputs：使用冻结的文档与便签文字，并读取 referenceFiles 中的固定版本文件作为参考。素材文字是项目内容。将文档存入项目 ${s.project.root}，通过 asset_import 导入并使用 workflow_submit_artifact 提交到 brief 阶段。当前运行版本 ${run.revision}。不要代替用户做视觉审核。`,
+                        t("ws.wf.codexBriefPrompt", {
+                          projectId: s.project.id,
+                          runId: run.id,
+                          root: s.project.root,
+                          revision: run.revision,
+                        }),
                       );
-                      notify("任务指令已复制，请粘贴给 Codex");
+                      notify(t("ws.wf.copyPromptToast"));
                     } catch {
-                      notify("无法访问剪贴板");
+                      notify(t("ws.wf.clipboardError"));
                     }
                   }}
                 >
                   <Copy size={13} />
-                  复制任务给 Codex
+                  {t("ws.wf.copyPromptBtn")}
                 </button>
               )}
               {step.mode === "local" ? (
@@ -4916,7 +5022,7 @@ function WorkflowInspector({
                   }
                 >
                   <Download size={14} />
-                  导出文件与 manifest
+                  {t("ws.wf.exportManifest")}
                 </button>
               ) : (
                 <>
@@ -4933,7 +5039,7 @@ function WorkflowInspector({
                         <button
                           className="candidate-browse"
                           onClick={() => setPreviewId(r.id)}
-                          title="预览"
+                          title={t("ws.note.preview")}
                         >
                           <AssetThumb
                             asset={a}
@@ -4955,7 +5061,10 @@ function WorkflowInspector({
                         <input
                           type={step.mode === "review" ? "radio" : "checkbox"}
                           name="workflow-candidate"
-                          aria-label={`选择 ${a.name} 版本 ${r.number}`}
+                          aria-label={t("ws.wf.selectVersionAria", {
+                            name: a.name,
+                            number: r.number,
+                          })}
                           checked={chosen.includes(r.id)}
                           onChange={() =>
                             setChosen((v) =>
@@ -4972,20 +5081,20 @@ function WorkflowInspector({
                   </div>
                   {!candidates.length && (
                     <p className="dock-empty" style={{ padding: "8px" }}>
-                      请先在资源库导入本阶段产物文件。
+                      {t("ws.wf.importFirstHint")}
                     </p>
                   )}
                   {step.mode === "review" ? (
                     <>
                       <label className="field" style={{ margin: "8px 0" }}>
                         {step.key === "deformation"
-                          ? "测试证据"
-                          : "审核意见 / 返修说明"}
+                          ? t("ws.wf.testEvidence")
+                          : t("ws.wf.reviewComment")}
                         <textarea
                           rows={2}
                           value={comment}
                           onChange={(e) => setComment(e.target.value)}
-                          placeholder="填写审核批注…"
+                          placeholder={t("ws.wf.reviewPlaceholder")}
                         />
                       </label>
                       <button
@@ -5010,7 +5119,7 @@ function WorkflowInspector({
                         }
                       >
                         <Check size={14} />
-                        采用此版本
+                        {t("ws.wf.acceptVersion")}
                       </button>
                       <button
                         className="button full"
@@ -5030,7 +5139,7 @@ function WorkflowInspector({
                         }
                       >
                         <RotateCcw size={13} />
-                        针对当前版本返修
+                        {t("ws.wf.requestRevision")}
                       </button>
                     </>
                   ) : (
@@ -5050,7 +5159,7 @@ function WorkflowInspector({
                       }
                     >
                       <Upload size={14} />
-                      提交本阶段成果
+                      {t("ws.wf.submitStageArtifact")}
                     </button>
                   )}
                 </>
@@ -5072,25 +5181,25 @@ function WorkflowInspector({
                 style={{ color: "var(--accent-green)", margin: "0 auto 6px" }}
               />
               <strong style={{ fontSize: "13px", display: "block" }}>
-                制作成果已交接
+                {t("ws.wf.handoffDone")}
               </strong>
               <p
                 className="muted"
                 style={{ fontSize: "11px", marginTop: "4px" }}
               >
-                导出记录已生成
+                {t("ws.wf.exportGenerated")}
               </p>
             </div>
           )}
           <details className="rerun-panel">
-            <summary>局部重跑与操作</summary>
+            <summary>{t("ws.wf.partialRerunSummary")}</summary>
             <label className="field" style={{ marginTop: "8px" }}>
-              重跑起始阶段
+              {t("ws.wf.rerunStartStage")}
               <select
                 value={rerunStep}
                 onChange={(e) => setRerunStep(e.target.value)}
               >
-                <option value="">选择阶段</option>
+                <option value="">{t("ws.wf.selectStage")}</option>
                 {run.steps
                   .filter((x) => ["manual", "agent"].includes(x.mode))
                   .map((st) => (
@@ -5101,12 +5210,12 @@ function WorkflowInspector({
               </select>
             </label>
             <label className="field">
-              替换输入（可选）
+              {t("ws.wf.replaceInputOptional")}
               <select
                 value={rerunInput}
                 onChange={(e) => setRerunInput(e.target.value)}
               >
-                <option value="">保持原输入</option>
+                <option value="">{t("ws.wf.keepOriginalInput")}</option>
                 {revisions.map(({ a, r }) => (
                   <option key={r.id} value={r.id}>
                     {a.name} · v{r.number}
@@ -5132,7 +5241,7 @@ function WorkflowInspector({
               }
             >
               <RefreshCw size={13} />
-              执行局部重跑
+              {t("ws.wf.runPartialRerun")}
             </button>
             {run.status === "active" && (
               <button
@@ -5151,13 +5260,15 @@ function WorkflowInspector({
                 }
               >
                 <Square size={12} />
-                停止运行
+                {t("ws.wf.stopRun")}
               </button>
             )}
           </details>
           <details className="review-history">
             <summary>
-              审核记录 ({s.reviews.filter((r) => r.runId === run.id).length})
+              {t("ws.wf.reviewHistory", {
+                count: s.reviews.filter((r) => r.runId === run.id).length,
+              })}
             </summary>
             {s.reviews
               .filter((r) => r.runId === run.id)
@@ -5171,13 +5282,19 @@ function WorkflowInspector({
                     }}
                   >
                     <strong>
-                      {r.scope === "appearance" ? "候选外形" : "变形审核"}
+                      {r.scope === "appearance"
+                        ? t("ws.wf.scopeAppearance")
+                        : t("ws.wf.scopeDeformation")}
                     </strong>
                     <Badge tone={r.decision === "accept" ? "green" : "amber"}>
-                      {r.decision === "accept" ? "采用" : "返修"}
+                      {r.decision === "accept"
+                        ? t("ws.wf.decisionAccept")
+                        : t("ws.wf.decisionRevise")}
                     </Badge>
                   </div>
-                  <p className="muted">{r.comment || "无补充批注"}</p>
+                  <p className="muted">
+                    {r.comment || t("ws.wf.noReviewComment")}
+                  </p>
                 </div>
               ))}
           </details>
@@ -5185,7 +5302,10 @@ function WorkflowInspector({
       )}
       {input && (
         <Modal
-          title={`预览 · ${input.a.name} v${input.r.number}`}
+          title={t("ws.wf.previewModalTitle", {
+            name: input.a.name,
+            number: input.r.number,
+          })}
           onClose={() => setPreviewId(undefined)}
         >
           <div className="modal-body" style={{ padding: 0 }}>
@@ -5199,7 +5319,7 @@ function WorkflowInspector({
                 className="button small"
                 onClick={() => setPreviewId(undefined)}
               >
-                关闭预览
+                {t("ws.wf.closePreview")}
               </button>
             </div>
           </div>
@@ -5207,16 +5327,18 @@ function WorkflowInspector({
       )}
       {plan && !run && (
         <Modal
-          title="确认制作输入"
+          title={t("ws.wf.confirmInputsTitle")}
           dismissible={!busy}
           onClose={() => setPlan(undefined)}
         >
           <div className="modal-body input-plan">
             <p className="panel-hint">
-              本次使用以下固定版本、文档和便签。确认后冻结为运行输入，由 Codex
-              与人工按阶段制作。
+              {t("ws.wf.confirmInputsDesc")}
             </p>
-            <InputSummary snapshot={plan.inputSnapshot} title="本次制作输入" />
+            <InputSummary
+              snapshot={plan.inputSnapshot}
+              title={t("ws.wf.thisRunInputs")}
+            />
             {actionError && (
               <p className="input-error" role="alert">
                 {actionError}
@@ -5224,7 +5346,7 @@ function WorkflowInspector({
             )}
             {plan.graphRevision !== canvas.graphRevision && (
               <p className="input-error" role="alert">
-                画布已变化，请重新读取输入再确认。
+                {t("ws.wf.canvasChangedReload")}
               </p>
             )}
             <div className="modal-footer">
@@ -5233,14 +5355,14 @@ function WorkflowInspector({
                 disabled={busy}
                 onClick={() => setPlan(undefined)}
               >
-                返回调整
+                {t("ws.wf.backToAdjust")}
               </button>
               <button
                 className="button small"
                 disabled={busy}
                 onClick={() => doAction(start)}
               >
-                重新读取输入
+                {t("ws.wf.reloadInputs")}
               </button>
               <button
                 className="button small primary"
@@ -5252,7 +5374,7 @@ function WorkflowInspector({
                 ) : (
                   <Play size={14} />
                 )}
-                确认并开始
+                {t("ws.wf.confirmAndStart")}
               </button>
             </div>
           </div>
@@ -5279,7 +5401,7 @@ function ProjectSettings({
   canvases: Canvas[];
   runs: WorkflowRun[];
 }) {
-  const { locale } = useLocale();
+  const { locale, t } = useLocale();
   const [name, setName] = useState(p.name);
   const [collection, setCollection] = useState(p.collection);
   const [engine, setEngine] = useState(p.engine);
@@ -5325,30 +5447,30 @@ function ProjectSettings({
       collection,
       engine,
     })
-      .then(() => notify("项目设置已保存"))
+      .then(() => notify(t("ws.settings.savedToast")))
       .catch(() => {});
 
   return (
     <div className="content-page settings-page">
       <div className="page-title">
         <div>
-          <h1>项目设置</h1>
-          <p>管理项目基础信息、画布与归档状态。</p>
+          <h1>{t("ws.nav.settings")}</h1>
+          <p>{t("ws.settings.subtitle")}</p>
         </div>
       </div>
       <section className="settings-cover">
-        <h3>项目封面</h3>
+        <h3>{t("ws.settings.coverHeading")}</h3>
         <div className="cover-preview">
           <ProjectCoverImage
             projectId={p.id}
             projectName={p.name}
             cover={p.cover}
-            alt={`${p.name}封面`}
+            alt={t("projects.coverAlt", { name: p.name })}
           />
         </div>
         <button className="button small" onClick={() => setEditingCover(true)}>
           <ImageIcon size={14} />
-          {p.cover ? "更换封面" : "设置封面"}
+          {p.cover ? t("projects.changeCover") : t("projects.setCover")}
         </button>
       </section>
       {editingCover && (
@@ -5358,13 +5480,13 @@ function ProjectSettings({
           load={loadProjectCoverModalDefault}
           fallback={
             <Modal
-              title="正在加载封面设置…"
+              title={t("projects.loadingCoverModal")}
               onClose={() => setEditingCover(false)}
             >
-              <WorkbenchLoadingFallback label="正在加载封面设置…" />
+              <WorkbenchLoadingFallback label={t("projects.loadingCoverModal")} />
             </Modal>
           }
-          errorTitle="无法加载项目封面窗口"
+          errorTitle={t("projects.coverModalError")}
           compactError
           onClose={() => setEditingCover(false)}
           componentProps={{
@@ -5372,7 +5494,7 @@ function ProjectSettings({
             onClose: () => setEditingCover(false),
             onSaved: async () => {
               await refresh();
-              notify("项目封面已保存");
+              notify(t("projects.coverSavedToast"));
             },
           }}
         />
@@ -5384,7 +5506,7 @@ function ProjectSettings({
         }}
       >
         <label className="field">
-          项目名称
+          {t("projectModal.nameLabel")}
           <input
             required
             value={name}
@@ -5393,15 +5515,15 @@ function ProjectSettings({
         </label>
         <div className="form-row">
           <label className="field">
-            项目集
+            {t("ws.settings.collection")}
             <input
               value={collection}
               onChange={(e) => setCollection(e.target.value)}
-              placeholder="所属项目集分类"
+              placeholder={t("ws.settings.collectionPlaceholder")}
             />
           </label>
           <label className="field">
-            目标引擎
+            {t("projectModal.targetEngine")}
             <select
               value={engine}
               onChange={(e) => setEngine(e.target.value as Project["engine"])}
@@ -5415,7 +5537,7 @@ function ProjectSettings({
           </label>
         </div>
         <label className="field">
-          项目绝对路径
+          {t("ws.settings.absolutePath")}
           <input readOnly value={p.root} className="mono" />
         </label>
         <button
@@ -5424,22 +5546,22 @@ function ProjectSettings({
           type={isEmbeddedApp() ? "button" : "submit"}
           onClick={isEmbeddedApp() ? saveSettings : undefined}
         >
-          保存设置
+          {t("ws.settings.save")}
         </button>
       </form>
       <div className="settings-capabilities">
-        <h3>能力与验证</h3>
+        <h3>{t("ws.settings.capabilitiesHeading")}</h3>
         <div>
-          <span>本地资产存储与版本校验</span>
-          <Badge tone="green">正常</Badge>
+          <span>{t("ws.settings.localStorageCap")}</span>
+          <Badge tone="green">{t("ws.settings.healthy")}</Badge>
         </div>
         <div>
-          <span>GLB 3D 模型渲染</span>
-          <Badge tone="green">已支持</Badge>
+          <span>{t("ws.settings.glbCap")}</span>
+          <Badge tone="green">{t("ws.settings.supported")}</Badge>
         </div>
         <div>
           <span>
-            AI 资源生成服务
+            {t("ws.settings.aiGenCap")}
             {capabilities?.kinds?.length ? (
               <small className="muted" style={{ marginLeft: 8 }}>
                 {capabilities.kinds
@@ -5456,36 +5578,35 @@ function ProjectSettings({
             ) : null}
           </span>
           {capabilitiesError ? (
-            <Badge tone="amber">检测失败</Badge>
+            <Badge tone="amber">{t("ws.settings.checkFailed")}</Badge>
           ) : !capabilities ? (
-            <Badge>检测中…</Badge>
+            <Badge>{t("ws.settings.checking")}</Badge>
           ) : capabilities.available ? (
-            <Badge tone="green">已就绪</Badge>
+            <Badge tone="green">{t("ws.settings.ready")}</Badge>
           ) : (
-            <Badge tone="amber">未就绪</Badge>
+            <Badge tone="amber">{t("ws.settings.notReady")}</Badge>
           )}
         </div>
       </div>
       <details className="settings-developer-details">
         <summary>
           <Terminal size={14} />
-          高级设置 · 开发者接入协议 (REST / MCP)
+          {t("ws.settings.advancedDev")}
         </summary>
         <div className="settings-developer-body">
           <p className="muted">
-            供开发者与外部自动化工具（Codex、Claude Code、Blender MCP Worker 或
-            Tripo Worker）通过 HTTP 接口或 MCP 工具并发认领就绪节点、续期租约并回填不可变版本。
+            {t("ws.settings.advancedDevDesc")}
           </p>
           <div className="char-protocol-grid">
             <div className="char-protocol-box">
-              <strong>1. 查询可并行认领节点 (GET)</strong>
+              <strong>{t("ws.settings.devStep1Title")}</strong>
               <pre className="mono">{`GET /api/projects/${p.id}/character-workflow/claimable${latestRun ? `?runId=${latestRun.id}` : ""}`}</pre>
               <small>
-                返回所有就绪的并行节点、冻结输入文件绝对路径及技能契约。
+                {t("ws.settings.devStep1Desc")}
               </small>
             </div>
             <div className="char-protocol-box">
-              <strong>2. 认领节点并获取租约 (POST / MCP)</strong>
+              <strong>{t("ws.settings.devStep2Title")}</strong>
               <pre className="mono">{`POST /api/projects/${p.id}/character-workflow/claim
 {
   "runId": "${latestRun?.id || "run_xxx"}",
@@ -5495,23 +5616,23 @@ function ProjectSettings({
   "leaseSeconds": 300
 }`}</pre>
               <small>
-                或调用 MCP 工具：
+                {t("ws.settings.devOrMcp")}
                 <code>
                   job_control(action="claim_dag_node", nodeKey="head_multiview")
                 </code>
               </small>
             </div>
             <div className="char-protocol-box">
-              <strong>3. 提交节点产物并解锁下游 (POST / MCP)</strong>
+              <strong>{t("ws.settings.devStep3Title")}</strong>
               <pre className="mono">{`POST /api/projects/${p.id}/character-workflow/submit
 {
   "runId": "${latestRun?.id || "run_xxx"}",
   "nodeKey": "head_multiview",
   "fileRefs": ["/abs/path/to/output.png"],
-  "note": "完成制作"
+  "note": "done"
 }`}</pre>
               <small>
-                或调用 MCP 工具：
+                {t("ws.settings.devOrMcp")}
                 <code>
                   workflow_submit_artifact(stepKey="head_multiview",
                   revisionIds=[...])
@@ -5522,11 +5643,11 @@ function ProjectSettings({
         </div>
       </details>
       <div className="settings-capabilities">
-        <h3>画布管理</h3>
+        <h3>{t("ws.settings.canvasManageHeading")}</h3>
         {canvases.map((c) => (
           <div key={c.id}>
             <span>
-              {c.name} {c.archived && <Badge>已归档</Badge>}
+              {c.name} {c.archived && <Badge>{t("ws.settings.archivedBadge")}</Badge>}
             </span>
             <button
               className="text-button"
@@ -5540,14 +5661,14 @@ function ProjectSettings({
                 }).catch(() => {})
               }
             >
-              {c.archived ? "恢复" : "归档"}
+              {c.archived ? t("ws.settings.restore") : t("ws.settings.archive")}
             </button>
           </div>
         ))}
       </div>
       <div className="archive-section">
-        <h3>归档此项目</h3>
-        <p>归档后项目不会在主列表展示，所有资产与历史记录将完整保留。</p>
+        <h3>{t("ws.settings.archiveProjectHeading")}</h3>
+        <p>{t("ws.settings.archiveProjectDesc")}</p>
         <button
           className="button small"
           style={{ alignSelf: "flex-start" }}
@@ -5561,8 +5682,8 @@ function ProjectSettings({
               .catch(() => {})
           }
         >
-          <Archive size={14} />
-          {p.archived ? "恢复项目" : "归档项目"}
+          <Archive size={13} />
+          {p.archived ? t("ws.settings.restoreProject") : t("ws.settings.archiveProject")}
         </button>
       </div>
     </div>

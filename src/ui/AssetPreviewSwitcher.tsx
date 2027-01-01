@@ -4,6 +4,7 @@ import {
   assetPreviewOptions,
   type PreviewOption,
 } from "./asset-preview-options";
+import { useI18n } from "./i18n";
 
 export function AssetPreviewSwitcher({
   asset,
@@ -14,7 +15,8 @@ export function AssetPreviewSwitcher({
   revision: AssetRevision;
   children: (option: PreviewOption | undefined) => ReactNode;
 }) {
-  const options = assetPreviewOptions(asset.kind, revision);
+  const { locale, t } = useI18n();
+  const options = assetPreviewOptions(asset.kind, revision, locale);
   const [choice, setChoice] = useState<{ revisionId: string; index: number }>();
   const selected =
     options.find(
@@ -27,7 +29,7 @@ export function AssetPreviewSwitcher({
         <div
           className="asset-preview-switcher nodrag nowheel nopan"
           role="group"
-          aria-label={`${asset.name}预览方式`}
+          aria-label={t("preview.switcherAria", { name: asset.name })}
           onPointerDown={(event) => event.stopPropagation()}
           onClick={(event) => event.stopPropagation()}
           onDoubleClick={(event) => event.stopPropagation()}

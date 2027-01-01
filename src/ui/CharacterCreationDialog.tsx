@@ -16,6 +16,7 @@ import {
   characterProductionPrompt,
   characterSessionInput,
 } from "../shared/codex-collaboration";
+import { useI18n } from "./i18n";
 
 function ImagePreview({
   projectId,
@@ -26,13 +27,14 @@ function ImagePreview({
   revisionId?: string;
   name: string;
 }) {
+  const { t } = useI18n();
   const { url, error } = useAssetFileUrl(projectId, revisionId, 0);
   return (
     <div className="character-library-image">
       {url && !error ? (
         <img src={url} alt={name} loading="lazy" />
       ) : (
-        <ImageIcon size={22} aria-label={error || "图片加载中"} />
+        <ImageIcon size={22} aria-label={error || t("charDialog.imageLoading")} />
       )}
     </div>
   );
@@ -47,6 +49,7 @@ export function CharacterCodexActions({
   actionContainer?: HTMLElement | null;
   notify: (message: string) => void;
 }) {
+  const { t } = useI18n();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [result, setResult] = useState("");
@@ -59,8 +62,7 @@ export function CharacterCodexActions({
     try {
       if (mode === "current") {
         await sendCodexMessage(characterProductionPrompt(context));
-        const message =
-          "已发送到当前 Codex 对话。可以在左侧继续调整，右侧会自动同步进度和结果。";
+        const message = t("charDialog.sentCurrentToast");
         setResult(message);
         notify(message);
       } else {
@@ -72,14 +74,15 @@ export function CharacterCodexActions({
             body: JSON.stringify(characterSessionInput(context)),
           },
         );
-        const message =
-          "已请求打开 Codex 新对话，并带入角色任务与右侧工作台。发送预填需求后即可开始，结果会自动同步。";
+        const message = t("charDialog.openedNewToast");
         setResult(message);
         notify(message);
       }
     } catch (error) {
       setError(
-        error instanceof Error ? error.message : "无法连接 Codex，请重试。",
+        error instanceof Error
+          ? error.message
+          : t("charDialog.codexConnectError"),
       );
     } finally {
       setBusy(false);
@@ -94,7 +97,7 @@ export function CharacterCodexActions({
           onClick={() => start("current")}
         >
           <Link2 size={15} />
-          发送到当前对话并制作
+          {t("charDialog.sendToCurrent")}
         </button>
       )}
       <button
@@ -103,16 +106,14 @@ export function CharacterCodexActions({
         onClick={() => start("new")}
       >
         <Link2 size={15} />
-        打开 Codex 会话
+        {t("charDialog.openCodexSession")}
       </button>
     </div>
   );
   return (
     <div className="character-codex-actions">
       <p className="panel-hint">
-        {direct
-          ? "直接把要求发送到左侧 Codex 对话开始制作，右侧自动同步。也可以为这个位置打开独立会话。"
-          : "点击“打开 Codex 会话”，自动带入当前角色、目标位置和参考图片，并在右侧打开工作台。发送需求后，即可边对话边查看更新。"}
+        {direct ? t("charDialog.hintDirect") : t("charDialog.hintExternal")}
       </p>
       {actionContainer ? createPortal(buttons, actionContainer) : buttons}
       {result && (
@@ -127,8 +128,8 @@ export function CharacterCodexActions({
         </p>
       )}
       <details className="character-context-preview">
-        <summary>查看会话目标与参考</summary>
-        <textarea aria-label="角色制作会话详情" readOnly value={text} />
+        <summary>{t("charDialog.detailsSummary")}</summary>
+        <textarea aria-label={t("charDialog.detailsAria")} readOnly value={text} />
       </details>
     </div>
   );
@@ -151,6 +152,7 @@ export function CharacterTaskDialog({
   onClose: () => void;
   notify: (message: string) => void;
 }) {
+  const { t } = useI18n();
   const [prompt, setPrompt] = useState(initialPrompt);
   const [actionContainer, setActionContainer] = useState<HTMLDivElement | null>(
     null,
@@ -161,20 +163,22 @@ export function CharacterTaskDialog({
   });
   return (
     <ResourceDialog
-      title={`与 Codex 制作 · ${context.characterTarget!.title}`}
+      title={t("charDialog.taskTitle", { title: context.characterTarget!.title })}
       onClose={onClose}
       wide
     >
       <div className="modal-body character-task-dialog">
         <p>
-          生成结果将回到「{run.dagState?.characterName} /{" "}
-          {context.characterTarget!.title}」。
+          {t("charDialog.taskTarget", {
+            character: run.dagState?.characterName || "",
+            title: context.characterTarget!.title,
+          })}
         </p>
         <p className="panel-hint">
           {run.dag?.find((item) => item.key === nodeKey)?.description}
         </p>
         <div className="character-input-summary">
-          <strong>使用的输入</strong>
+          <strong>{t("charDialog.inputsHeading")}</strong>
           {context.inputSnapshot.items.length ? (
             context.inputSnapshot.items.map((item) => (
               <span key={item.revisionId}>
@@ -182,16 +186,16 @@ export function CharacterTaskDialog({
               </span>
             ))
           ) : (
-            <span>暂无参考素材，可在需求里描述角色。</span>
+            <span>{t("charDialog.noReferences")}</span>
           )}
         </div>
         <label className="field">
-          补充制作要求
+          {t("charDialog.extraPromptLabel")}
           <textarea
-            aria-label="补充制作要求"
+            aria-label={t("charDialog.extraPromptLabel")}
             rows={3}
             value={prompt}
-            placeholder="描述要保留的特征、需要调整的细节…"
+            placeholder={t("charDialog.extraPromptPlaceholder")}
             onChange={(event) => setPrompt(event.target.value)}
           />
         </label>
@@ -200,13 +204,11 @@ export function CharacterTaskDialog({
           notify={notify}
           actionContainer={actionContainer}
         />
-        <p className="panel-hint">
-          制作进度与真实产物会自动更新到工作台；一组产物全部齐备后，再进入审核。
-        </p>
+        <p className="panel-hint">{t("charDialog.autoSyncHint")}</p>
       </div>
       <div className="modal-footer">
         <button className="button" onClick={onClose}>
-          返回工作台
+          {t("charDialog.backToWorkbench")}
         </button>
         <div ref={setActionContainer} />
       </div>
@@ -237,6 +239,7 @@ export function CharacterSourceDialog({
   error: string;
   notify: (message: string) => void;
 }) {
+  const { t } = useI18n();
   const [tab, setTab] = useState<"existing" | "codex">("existing");
   const [actionContainer, setActionContainer] = useState<HTMLDivElement | null>(
     null,
@@ -244,8 +247,8 @@ export function CharacterSourceDialog({
   const [query, setQuery] = useState("");
   const [limit, setLimit] = useState(24);
   const [references, setReferences] = useState<string[]>([]);
-  const [prompt, setPrompt] = useState(
-    "生成一张全身角色原画，保持角色特征清楚，适合后续制作正交多视图和 3D 模型。",
+  const [prompt, setPrompt] = useState(() =>
+    t("charDialog.defaultSourcePrompt"),
   );
   const assets = snapshot.assets.filter(
     (asset) => !asset.archived && asset.kind === "image",
@@ -275,58 +278,62 @@ export function CharacterSourceDialog({
   }
   return (
     <ResourceDialog
-      title="更换原画"
+      title={t("charDialog.replaceSourceTitle")}
       dismissible={!busy}
       onClose={onClose}
       wide
     >
       <div className="modal-body character-source-dialog">
         <p>
-          为「{run.dagState?.characterName}」选择原画，或在 Codex 会话中生成并自动更新到这里。
+          {t("charDialog.replaceSourceDesc", {
+            character: run.dagState?.characterName || "",
+          })}
         </p>
         <div
           className="character-source-tabs"
           role="tablist"
-          aria-label="原画来源"
+          aria-label={t("charDialog.sourceTabAria")}
         >
           <button
             role="tab"
             aria-selected={tab === "existing"}
             onClick={() => setTab("existing")}
           >
-            选择已有原画
+            {t("charDialog.tabExisting")}
           </button>
           <button
             role="tab"
             aria-selected={tab === "codex"}
             onClick={() => setTab("codex")}
           >
-            与 Codex 生成
+            {t("charDialog.tabCodex")}
           </button>
         </div>
         {tab === "codex" && (
           <div className="character-generate-brief">
             <label className="field">
-              你想生成什么
+              {t("charDialog.generateWhatLabel")}
               <textarea
-                aria-label="原画生成要求"
+                aria-label={t("charDialog.generatePromptAria")}
                 rows={3}
                 value={prompt}
                 onChange={(event) => setPrompt(event.target.value)}
               />
             </label>
-            <strong>选择参考图片（可选、多选）</strong>
+            <strong>{t("charDialog.selectRefsHeading")}</strong>
             <p className="panel-hint">
               {references.length
-                ? `已选择 ${references.length} 张固定版本参考。取消选择即可移除。`
-                : "不选参考则按文字生成；也可以从下方选择已有图片，基于它们生成新的原画。"}
+                ? t("charDialog.selectedRefsCount", {
+                    count: references.length,
+                  })
+                : t("charDialog.noRefsSelectedHint")}
             </p>
             {!!references.length && (
               <button
                 className="button small"
                 onClick={() => setReferences([])}
               >
-                清空参考
+                {t("charDialog.clearRefs")}
               </button>
             )}
           </div>
@@ -334,8 +341,8 @@ export function CharacterSourceDialog({
         <label className="character-library-search">
           <Search size={16} />
           <input
-            aria-label="搜索已有原画"
-            placeholder="搜索图片名称或标签…"
+            aria-label={t("charDialog.searchAria")}
+            placeholder={t("charDialog.searchPlaceholder")}
             value={query}
             onChange={(event) => {
               setQuery(event.target.value);
@@ -345,7 +352,11 @@ export function CharacterSourceDialog({
         </label>
         <div
           className="character-image-library"
-          aria-label={tab === "existing" ? "已有原画" : "生成参考图片"}
+          aria-label={
+            tab === "existing"
+              ? t("charDialog.libraryExistingAria")
+              : t("charDialog.libraryRefsAria")
+          }
         >
           {filtered.slice(0, limit).map((asset) => {
             const selected =
@@ -357,7 +368,7 @@ export function CharacterSourceDialog({
                 key={asset.id}
                 type="button"
                 className={`character-image-option ${selected ? "selected" : ""}`}
-                aria-label={`${tab === "existing" ? "选用" : "参考"} ${asset.name}`}
+                aria-label={`${tab === "existing" ? t("charDialog.choosePrefix") : t("charDialog.referencePrefix")} ${asset.name}`}
                 aria-pressed={selected}
                 disabled={busy}
                 onClick={() => choose(asset)}
@@ -370,7 +381,7 @@ export function CharacterSourceDialog({
                 <span>{asset.name}</span>
                 <small>
                   {selected
-                    ? "已选择"
+                    ? t("charDialog.selected")
                     : `v${asset.revisions.find((rev) => rev.id === asset.latestRevisionId)?.number || 1}`}
                 </small>
               </button>
@@ -380,8 +391,8 @@ export function CharacterSourceDialog({
         {!filtered.length && (
           <p className="panel-hint">
             {query
-              ? "没有匹配的图片。试试其他名称，或上传图片。"
-              : "项目还没有图片。可以上传，或切换到“与 Codex 生成”。"}
+              ? t("charDialog.noMatchingImages")
+              : t("charDialog.noProjectImages")}
           </p>
         )}
         {filtered.length > limit && (
@@ -389,16 +400,18 @@ export function CharacterSourceDialog({
             className="button small"
             onClick={() => setLimit((value) => value + 24)}
           >
-            显示更多图片（还有 {filtered.length - limit} 张）
+            {t("charDialog.showMoreImages", {
+              remaining: filtered.length - limit,
+            })}
           </button>
         )}
         {tab === "existing" ? (
           <div className="character-source-selection">
             <div>
               <label className="field">
-                或上传原画
+                {t("charDialog.uploadLabel")}
                 <input
-                  aria-label="或上传原画"
+                  aria-label={t("charDialog.uploadLabel")}
                   type="file"
                   accept="image/png,image/jpeg,image/webp"
                   disabled={busy}
@@ -411,9 +424,9 @@ export function CharacterSourceDialog({
               </label>
               {selectedAsset && (
                 <label className="field">
-                  采用的原画版本
+                  {t("charDialog.versionLabel")}
                   <select
-                    aria-label="角色原画"
+                    aria-label={t("charDialog.characterIllustrationAria")}
                     value={selectedRevisionId}
                     disabled={busy}
                     onChange={(event) => onSelect(event.target.value)}
@@ -426,15 +439,13 @@ export function CharacterSourceDialog({
                   </select>
                 </label>
               )}
-              <p className="panel-hint">
-                更换后，下游制作结果需重新生成和审核；已有资产会保留。
-              </p>
+              <p className="panel-hint">{t("charDialog.replaceWarning")}</p>
             </div>
             {selectedAsset && (
               <ImagePreview
                 projectId={snapshot.project.id}
                 revisionId={selectedRevisionId}
-                name="已选角色原画预览"
+                name={t("charDialog.selectedPreviewAlt")}
               />
             )}
           </div>
@@ -453,7 +464,7 @@ export function CharacterSourceDialog({
       </div>
       <div className="modal-footer">
         <button className="button" disabled={busy} onClick={onClose}>
-          取消
+          {t("common.cancel")}
         </button>
         {tab === "existing" && (
           <button
@@ -465,7 +476,7 @@ export function CharacterSourceDialog({
             }
             onClick={onAdopt}
           >
-            采用这张原画
+            {t("charDialog.adoptSource")}
           </button>
         )}
         <div ref={setActionContainer} />

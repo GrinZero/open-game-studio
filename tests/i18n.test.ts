@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   LOCALE_STORAGE_KEY,
+  SERVER_ERROR_KEYS,
   SUPPORTED_LOCALES,
   applyLocale,
   detectBrowserLocale,
@@ -11,10 +12,13 @@ import {
   getCurrentLocale,
   getEngineName,
   getKindName,
+  getServerErrorMessage,
   getStatusName,
   persistLocale,
   resolveInitialLocale,
   translate,
+  useI18n,
+  useLocale,
   type Locale,
   type TranslationKey,
 } from "../src/ui/i18n";
@@ -237,3 +241,57 @@ test("engine, kind, and status helpers return localized labels for both locales"
   assert.equal(getKindName("image", "en"), "Image");
   assert.equal(getKindName("image", "zh-CN"), "图片");
 });
+
+test("useI18n is exported as an alias of useLocale", () => {
+  assert.equal(typeof useI18n, "function");
+  assert.equal(useI18n, useLocale);
+});
+
+test("detectBrowserLocale and resolveInitialLocale prioritize navigator.languages", () => {
+  assert.equal(detectBrowserLocale(["en-US", "zh-CN"]), "en");
+  assert.equal(detectBrowserLocale(["fr-FR", "zh-CN"]), "zh-CN");
+  assert.equal(detectBrowserLocale(["zh-TW", "en-US"]), "zh-CN");
+  assert.equal(detectBrowserLocale(["ja-JP", "de-DE"]), "en");
+
+  const emptyStorage = {
+    getItem: () => null,
+    setItem: () => {},
+  };
+  withGlobals(
+    {
+      window: { localStorage: emptyStorage },
+      navigator: { languages: ["en-GB", "zh-CN"], language: "zh-CN" },
+    },
+    () => {
+      assert.equal(resolveInitialLocale(), "en");
+    },
+  );
+  withGlobals(
+    {
+      window: { localStorage: emptyStorage },
+      navigator: { languages: ["fr-FR", "zh-Hans"], language: "en-US" },
+    },
+    () => {
+      assert.equal(resolveInitialLocale(), "zh-CN");
+    },
+  );
+});
+
+test("getServerErrorMessage maps structured server error codes for both locales", () => {
+  for (const code of Object.keys(SERVER_ERROR_KEYS)) {
+    const enMsg = getServerErrorMessage(code, "fallback", "en");
+    const zhMsg = getServerErrorMessage(code, "fallback", "zh-CN");
+    assert.ok(enMsg && enMsg !== "fallback", `Missing en message for ${code}`);
+    assert.ok(zhMsg && zhMsg !== "fallback", `Missing zh-CN message for ${code}`);
+    assert.notEqual(enMsg, zhMsg);
+  }
+  assert.equal(
+    getServerErrorMessage("unknown_code", "Original server message", "en"),
+    "Original server message",
+  );
+  assert.equal(
+    getServerErrorMessage(undefined, "Original server message", "zh-CN"),
+    "Original server message",
+  );
+});
+

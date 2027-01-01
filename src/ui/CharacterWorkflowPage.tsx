@@ -76,6 +76,7 @@ import {
 } from "./character-workflow-guidance";
 import { VrmPreview, type VrmViewerSettings } from "./VrmPreview";
 import { PreviewState } from "./PreviewState";
+import { useI18n, type TranslationKey } from "./i18n";
 
 function triggerDownload(projectId: string, revisionId: string, index = 0) {
   const route = fileUrl(projectId, revisionId, index);
@@ -95,13 +96,14 @@ function RevisionModelViewer({
   revisionId: string;
   name: string;
 }) {
+  const { t } = useI18n();
   const { url, error, retry } = useAssetFileUrl(projectId, revisionId, 0);
   if (error) {
     return (
       <PreviewState
         kind="error"
         className="char-slot-placeholder"
-        message="无法加载 3D 模型"
+        message={t("charWf.modelLoadError")}
         detail={error}
         onRetry={retry}
       />
@@ -112,7 +114,7 @@ function RevisionModelViewer({
       <PreviewState
         kind="loading"
         className="char-slot-placeholder"
-        message="加载 3D 模型中…"
+        message={t("charWf.modelLoading")}
       />
     );
   }
@@ -140,13 +142,14 @@ function RevisionVrmViewer({
   settings: VrmViewerSettings;
   onSettingsChange: (change: Partial<VrmViewerSettings>) => void;
 }) {
+  const { t } = useI18n();
   const { url, error, retry } = useAssetFileUrl(projectId, revisionId, 0);
   if (error) {
     return (
       <PreviewState
         kind="error"
         className="char-slot-placeholder"
-        message="无法加载 VRM 文件"
+        message={t("charWf.vrmLoadError")}
         detail={error}
         onRetry={retry}
       />
@@ -157,7 +160,7 @@ function RevisionVrmViewer({
       <PreviewState
         kind="loading"
         className="char-slot-placeholder"
-        message="加载 VRM 文件中…"
+        message={t("charWf.vrmLoading")}
       />
     );
   }
@@ -196,20 +199,24 @@ const MONSTER_ARCHETYPE_OPTIONS: MonsterArchetype[] = [
   "aberrant",
 ];
 
-function formatMetricValue(value: string | number | boolean): string {
-  if (typeof value === "boolean") return value ? "是" : "否";
+function formatMetricValue(
+  value: string | number | boolean,
+  yesLabel: string,
+  noLabel: string,
+): string {
+  if (typeof value === "boolean") return value ? yesLabel : noLabel;
   return String(value);
 }
 
-const statusLabelMap: Record<string, string> = {
-  pending: "等待前置",
-  awaiting_agent: "待生成",
-  awaiting_manual: "待执行",
-  awaiting_review: "待审核把关",
-  running: "制作中",
-  succeeded: "已完成",
-  failed: "失败",
-  cancelled: "已取消",
+const statusLabelKeyMap: Record<string, TranslationKey> = {
+  pending: "charWf.status.pending",
+  awaiting_agent: "charWf.status.awaiting_agent",
+  awaiting_manual: "charWf.status.awaiting_manual",
+  awaiting_review: "charWf.status.awaiting_review",
+  running: "charWf.status.running",
+  succeeded: "charWf.status.succeeded",
+  failed: "charWf.status.failed",
+  cancelled: "charWf.status.cancelled",
 };
 
 function RevisionImageThumb({
@@ -225,6 +232,7 @@ function RevisionImageThumb({
   showGuides?: boolean;
   emptyState?: ReactNode;
 }) {
+  const { t } = useI18n();
   const { url, error, retry } = useAssetFileUrl(projectId, revisionId, 0);
   const [imgError, setImgError] = useState(false);
   const [imgAttempt, setImgAttempt] = useState(0);
@@ -239,7 +247,7 @@ function RevisionImageThumb({
         kind="empty"
         className="char-slot-placeholder"
         icon={<ImageIcon size={20} aria-hidden="true" />}
-        message={emptyState || "等待制作，请查看本阶段的操作指引。"}
+        message={emptyState || t("charWf.emptySlotDefault")}
       />
     );
   }
@@ -254,8 +262,8 @@ function RevisionImageThumb({
         <PreviewState
           kind="error"
           className="char-slot-placeholder"
-          message="无法加载图片"
-          detail={error || "图片加载或解码失败"}
+          message={t("charWf.imageLoadError")}
+          detail={error || t("charWf.imageDecodeError")}
           onRetry={handleRetry}
         />
       ) : url ? (
@@ -270,15 +278,18 @@ function RevisionImageThumb({
         <PreviewState
           kind="loading"
           className="char-slot-placeholder"
-          message="加载中…"
+          message={t("charWf.loading")}
         />
       )}
       {showGuides && url && !error && !imgError && (
         <div className="char-alignment-guides" aria-hidden="true">
-          <span className="guide-line eye" title="眼线基准 (Eye Line)" />
-          <span className="guide-line shoulder" title="肩线基准 (Shoulder)" />
-          <span className="guide-line waist" title="腰臀线基准 (Waist/Hip)" />
-          <span className="guide-line knee" title="膝/裙摆线基准 (Knee/Hem)" />
+          <span className="guide-line eye" title={t("charWf.guide.eye")} />
+          <span
+            className="guide-line shoulder"
+            title={t("charWf.guide.shoulder")}
+          />
+          <span className="guide-line waist" title={t("charWf.guide.waist")} />
+          <span className="guide-line knee" title={t("charWf.guide.knee")} />
         </div>
       )}
     </div>
@@ -300,17 +311,18 @@ function CharacterSourcePicker({
   onChange: (revisionId: string) => void;
   onUpload: (file: File) => Promise<void>;
 }) {
+  const { t } = useI18n();
   return (
     <div className="char-source-picker">
       <label className="field">
-        角色原画
+        {t("charWf.artPicker.label")}
         <select
-          aria-label="角色原画"
+          aria-label={t("charWf.artPicker.label")}
           value={value}
           disabled={disabled}
           onChange={(e) => onChange(e.target.value)}
         >
-          <option value="">请选择角色原画</option>
+          <option value="">{t("charWf.artPicker.placeholder")}</option>
           {assets.map((asset) => (
             <optgroup key={asset.id} label={asset.name}>
               {asset.revisions.map((rev) => (
@@ -323,9 +335,9 @@ function CharacterSourcePicker({
         </select>
       </label>
       <label className="field">
-        或上传原画
+        {t("charWf.artPicker.uploadLabel")}
         <input
-          aria-label="或上传原画"
+          aria-label={t("charWf.artPicker.uploadLabel")}
           type="file"
           accept="image/png,image/jpeg,image/webp"
           disabled={disabled}
@@ -340,7 +352,7 @@ function CharacterSourcePicker({
         <RevisionImageThumb
           projectId={projectId}
           revisionId={value}
-          alt="已选角色原画预览"
+          alt={t("charWf.artPicker.previewAlt")}
         />
       )}
     </div>
@@ -348,6 +360,7 @@ function CharacterSourcePicker({
 }
 
 function DagFlowNodeCard({ data }: NodeProps) {
+  const { t } = useI18n();
   const node = data.dagNode as CharacterDagNode;
   const active = Boolean(data.selectedNode);
   const isGate = node.mode === "review";
@@ -368,12 +381,12 @@ function DagFlowNodeCard({ data }: NodeProps) {
       <div className="char-dag-node-head">
         <span className="char-dag-mode-tag">
           {isGate
-            ? "人工审核"
+            ? t("charWf.mode.review")
             : node.mode === "agent"
-              ? "智能制作"
+              ? t("charWf.mode.agent")
               : node.mode === "local"
-                ? "本地处理"
-                : "手动步骤"}
+                ? t("charWf.mode.local")
+                : t("charWf.mode.manual")}
         </span>
         <span className={`char-dag-status-dot ${statusClass}`} />
       </div>
@@ -381,8 +394,10 @@ function DagFlowNodeCard({ data }: NodeProps) {
       <div className="char-dag-node-meta">
         <span>
           {node.stale
-            ? "需重新生成"
-            : statusLabelMap[node.status] || node.status}
+            ? t("charWf.staleBadge")
+            : statusLabelKeyMap[node.status]
+              ? t(statusLabelKeyMap[node.status])
+              : node.status}
         </span>
         {node.outputRevisionIds.length > 0 && (
           <span className="mono">×{node.outputRevisionIds.length}</span>
@@ -436,6 +451,7 @@ export function CharacterWorkflowPage({
   refresh: () => Promise<void>;
   notify: (msg: string) => void;
 }) {
+  const { t } = useI18n();
   const runs = useMemo(() => [...s.runs].reverse(), [s.runs]);
   const run: WorkflowRun | undefined = useMemo(
     () =>
@@ -495,12 +511,16 @@ export function CharacterWorkflowPage({
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [newTemplateId, setNewTemplateId] =
     useState<CharacterTemplateId>("character_whole");
-  const [newCharName, setNewCharName] = useState("新二次元角色");
-  const [newCharPrompt, setNewCharPrompt] = useState(
-    "日系二次元 3D 角色，MToon 赛璐璐材质，VRM 1.0 标准 55 骨骼 + SpringBone 物理摇摆",
+  const [newCharName, setNewCharName] = useState(() =>
+    t("charWf.defaultCharName"),
+  );
+  const [newCharPrompt, setNewCharPrompt] = useState(() =>
+    t("charWf.defaultCharSpec"),
   );
   const [newCharImageRevId, setNewCharImageRevId] = useState("");
-  const [newMonsterName, setNewMonsterName] = useState("四足熔岩巨兽");
+  const [newMonsterName, setNewMonsterName] = useState(() =>
+    t("charWf.defaultMonsterName"),
+  );
   const [newMonsterArchetype, setNewMonsterArchetype] =
     useState<MonsterArchetype>("quadruped");
   const [newMonsterModelRevId, setNewMonsterModelRevId] = useState("");
@@ -530,8 +550,8 @@ export function CharacterWorkflowPage({
     }
     onConsumeCreateDraft?.();
   }, [initialCreateDraft, onConsumeCreateDraft]);
-  const [newMonsterPrompt, setNewMonsterPrompt] = useState(
-    "拓扑契约骨架净化 + 0.9s 流形测地扩散蒙皮 + 双轨动作时空求解 + 10 项硬门禁",
+  const [newMonsterPrompt, setNewMonsterPrompt] = useState(() =>
+    t("charWf.defaultMonsterSpec"),
   );
   const [monsterPreviewRevId, setMonsterPreviewRevId] = useState<string>("");
   const [sourcePickerRunId, setSourcePickerRunId] = useState<string>();
@@ -669,10 +689,10 @@ export function CharacterWorkflowPage({
       <span className="character-empty-guidance">
         <strong>
           {guidance.running
-            ? "正在制作"
+            ? t("charWf.stepStatus.running")
             : guidance.blockedBy.length
-              ? "等待前置步骤"
-              : "等待制作"}
+              ? t("charWf.stepStatus.blocked")
+              : t("charWf.stepStatus.waiting")}
         </strong>
         <span>{guidance.reason}</span>
         <button
@@ -682,10 +702,10 @@ export function CharacterWorkflowPage({
           onClick={() => openNodeTask(key, slotKey)}
         >
           {guidance.blockedBy.length
-            ? "前往前置步骤"
+            ? t("charWf.stepAction.goUpstream")
             : key === "source_illustration"
-              ? "选择或生成原画"
-              : "与 Codex 制作"}
+              ? t("charWf.stepAction.pickArt")
+              : t("charWf.stepAction.withCodex")}
         </button>
       </span>
     );
@@ -734,7 +754,7 @@ export function CharacterWorkflowPage({
         archivePath: archivePath || customCharakitPath || undefined,
         characterName: name,
       },
-      "已从 Charakuru (.charakit) 完整迁移角色工作流与资产",
+      t("charWf.toast.migratedCharakit"),
     );
     if (imported?.id) {
       onSelectRun(imported.id);
@@ -743,18 +763,18 @@ export function CharacterWorkflowPage({
 
   async function handleCreateRun() {
     if (!newCharImageRevId) {
-      setErrorMsg("请先选择或上传角色原画");
+      setErrorMsg(t("charWf.err.selectArtFirst"));
       return;
     }
     const created = await invokeAction<WorkflowRun>(
       "create",
       {
         templateId: "character_whole",
-        characterName: newCharName.trim() || "新角色",
+        characterName: newCharName.trim() || t("charWf.fallbackCharName"),
         stylePrompt: newCharPrompt,
         sourceImageRevisionId: newCharImageRevId || undefined,
       },
-      `已创建角色：${newCharName}`,
+      t("charWf.toast.createdChar", { name: newCharName }),
     );
     if (created?.id) {
       onSelectRun(created.id);
@@ -766,19 +786,19 @@ export function CharacterWorkflowPage({
 
   async function handleCreateMonsterRun() {
     if (!newMonsterModelRevId) {
-      setErrorMsg("请先选择或上传静态怪物 .glb 模型");
+      setErrorMsg(t("charWf.err.selectMonsterFirst"));
       return;
     }
     const created = await invokeAction<WorkflowRun>(
       "create",
       {
         templateId: "monster_vnext",
-        characterName: newMonsterName.trim() || "新怪物",
+        characterName: newMonsterName.trim() || t("charWf.fallbackMonsterName"),
         stylePrompt: newMonsterPrompt,
         sourceModelRevisionId: newMonsterModelRevId,
         archetype: newMonsterArchetype,
       },
-      `已创建 Monster vNext 工作流：${newMonsterName}`,
+      t("charWf.toast.createdMonster", { name: newMonsterName }),
     );
     if (created?.id) {
       onSelectRun(created.id);
@@ -798,7 +818,7 @@ export function CharacterWorkflowPage({
   ) {
     if (!run) return;
     if (decision === "request_changes" && !gateComment.trim()) {
-      setErrorMsg("打回返修必须填写具体修改意见");
+      setErrorMsg(t("charWf.err.rejectNeedsComment"));
       return;
     }
     const updated = await invokeAction<WorkflowRun>(
@@ -838,7 +858,7 @@ export function CharacterWorkflowPage({
         idempotencyKey: `monster-export-${run.id}-${run.revision}`,
       });
       await refresh();
-      notify("已导出 Monster vNext 交付包并写入 .game-studio/exports");
+      notify(t("charWf.toast.exportedMonster"));
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : String(e));
     } finally {
@@ -895,11 +915,17 @@ export function CharacterWorkflowPage({
       if (res.branched) {
         onSelectRun(res.run.id);
         notify(
-          `已派生非破坏性新分支 (${res.run.id.slice(0, 8)}) 采用 ${candidateId}，原分支贴图完整保留`,
+          t("charWf.toast.branchedCandidate", {
+            id: res.run.id.slice(0, 8),
+            candidateId,
+          }),
         );
       } else {
         notify(
-          `已选定${source === "head" ? "头部" : "身体"}候选：${candidateId}`,
+          t("charWf.toast.selectedCandidate", {
+            part: t(source === "head" ? "charWf.part.head" : "charWf.part.body"),
+            candidateId,
+          }),
         );
       }
     }
@@ -927,7 +953,7 @@ export function CharacterWorkflowPage({
         });
       }
       await refresh();
-      notify("已生成 VRM 1.0 成品包并写入项目交付记录 (.game-studio/exports)");
+      notify(t("charWf.toast.exportedVrm"));
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : String(e));
     } finally {
@@ -946,10 +972,10 @@ export function CharacterWorkflowPage({
         <div className="char-page-title-block">
           <div className="char-title-row">
             <Workflow size={20} />
-            <h1>角色制作</h1>
+            <h1>{t("charWf.header.title")}</h1>
             <span className="char-badge accent">
               {completedDagCount} / {dagNodes.length || template.dag.length}{" "}
-              步骤已完成
+              {t("charWf.header.stepsDone")}
             </span>
             {isMonster && (
               <span className="char-badge branch">
@@ -961,31 +987,33 @@ export function CharacterWorkflowPage({
               <button
                 type="button"
                 className="char-badge branch"
-                title="点击切回父分支运行"
+                title={t("charWf.header.switchParentTitle")}
                 onClick={() => onSelectRun(run.branchFrom!.runId)}
               >
                 <GitBranch size={12} />
-                分支自 {run.branchFrom.runId.slice(0, 8)} (切换{" "}
+                {t("charWf.header.branchedFrom", {
+                  id: run.branchFrom.runId.slice(0, 8),
+                })}
                 {run.branchFrom.candidateId})
               </button>
             )}
             {state?.importedCharakit && (
               <span className="char-badge green">
-                已迁移 Charakuru 归档 ({state.importedCharakit.fileCount} 文件)
+                {t("charWf.header.migratedArchive", {
+                  count: state.importedCharakit.fileCount,
+                })}
               </span>
             )}
           </div>
           <p className="char-subtitle">
-            {isMonster
-              ? template.description
-              : "从单张角色立绘到可商用 VRM 1.0 成品：支持头/身并行多视图、4×2 候选分支选型、168+ 部件自动分群、5 路并行 4K 贴图、61 点关节 Marker 与 90 帧 SpringBone 物理验证。"}
+            {isMonster ? template.description : t("charWf.header.subtitle")}
           </p>
         </div>
 
         <div className="char-header-actions">
           {runs.length > 0 && (
             <select
-              aria-label="切换角色工作流运行"
+              aria-label={t("charWf.header.switchRunAria")}
               className="char-run-select"
               value={run?.id || ""}
               onChange={(e) => onSelectRun(e.target.value)}
@@ -995,14 +1023,22 @@ export function CharacterWorkflowPage({
                   {resolveWorkflowTemplateId(r) === "monster_vnext"
                     ? "[Monster vNext] "
                     : ""}
-                  {r.dagState?.characterName || "角色制作"} · {r.id.slice(0, 8)}
-                  {r.branchFrom ? ` [分支:${r.branchFrom.candidateId}]` : ""} (
+                  {r.dagState?.characterName || t("charWf.header.title")} ·{" "}
+                  {r.id.slice(0, 8)}
+                  {r.branchFrom
+                    ? t("charWf.header.branchTag", {
+                        id: r.branchFrom.candidateId,
+                      })
+                    : ""}{" "}
+                  (
                   {
                     (r.dag || []).filter(
                       (n) => n.status === "succeeded" && !n.stale,
                     ).length
                   }
-                  /{(r.dag || []).length} 节点)
+                  {t("charWf.header.nodesCount", {
+                    count: (r.dag || []).length,
+                  })}
                 </option>
               ))}
             </select>
@@ -1016,7 +1052,7 @@ export function CharacterWorkflowPage({
             }}
           >
             <Sparkles size={14} />
-            新建角色
+            {t("charWf.header.newCharBtn")}
           </button>
           {localCharakuru.length > 0 && (
             <button
@@ -1031,7 +1067,7 @@ export function CharacterWorkflowPage({
               }
             >
               <FolderOpen size={14} />
-              一键导入本机 Charakuru 角色
+              {t("charWf.header.importLocalCharakuru")}
             </button>
           )}
           <button
@@ -1039,7 +1075,8 @@ export function CharacterWorkflowPage({
             className="button small"
             onClick={handleSyncToCodex}
           >
-            <Copy size={14} />在 Codex 中处理当前步骤
+            <Copy size={14} />
+            {t("charWf.header.codexCurrentStep")}
           </button>
           {run && (
             <button
@@ -1049,7 +1086,7 @@ export function CharacterWorkflowPage({
               onClick={handleAutoAdvance}
             >
               <Play size={14} />
-              查看下一步
+              {t("charWf.header.viewNextStep")}
             </button>
           )}
         </div>
@@ -1067,11 +1104,11 @@ export function CharacterWorkflowPage({
         <div className="char-drawer-card">
           <div className="char-drawer-head">
             <div className="char-drawer-head-left">
-              <h3>新建工作流 / 导入归档</h3>
+              <h3>{t("charWf.createPanel.title")}</h3>
               <div
                 className="char-template-switcher"
                 role="group"
-                aria-label="工作流模板选择"
+                aria-label={t("charWf.createPanel.templateAria")}
               >
                 <button
                   type="button"
@@ -1079,7 +1116,7 @@ export function CharacterWorkflowPage({
                   aria-pressed={newTemplateId === "character_whole"}
                   onClick={() => setNewTemplateId("character_whole")}
                 >
-                  角色全流程 (23 节点)
+                  {t("charWf.createPanel.tplCharacter")}
                 </button>
                 <button
                   type="button"
@@ -1087,7 +1124,7 @@ export function CharacterWorkflowPage({
                   aria-pressed={newTemplateId === "monster_vnext"}
                   onClick={() => setNewTemplateId("monster_vnext")}
                 >
-                  怪物绑定与动作 (Monster vNext)
+                  {t("charWf.createPanel.tplMonster")}
                 </button>
               </div>
             </div>
@@ -1096,19 +1133,19 @@ export function CharacterWorkflowPage({
               className="button small"
               onClick={() => setShowCreateModal(false)}
             >
-              收起
+              {t("charWf.createPanel.collapse")}
             </button>
           </div>
           {newTemplateId === "character_whole" ? (
             <div className="char-create-grid">
               <div className="char-create-col">
-                <h4>选择原画，创建角色</h4>
+                <h4>{t("charWf.createPanel.charHeading")}</h4>
                 <label className="field">
-                  角色名称
+                  {t("charWf.createPanel.charNameLabel")}
                   <input
                     value={newCharName}
                     onChange={(e) => setNewCharName(e.target.value)}
-                    placeholder="例如：星铸巡林者"
+                    placeholder={t("charWf.createPanel.charNamePlaceholder")}
                   />
                 </label>
                 <CharacterSourcePicker
@@ -1122,7 +1159,7 @@ export function CharacterWorkflowPage({
                   }
                 />
                 <label className="field">
-                  风格与规格要求
+                  {t("charWf.createPanel.styleSpecLabel")}
                   <textarea
                     rows={2}
                     value={newCharPrompt}
@@ -1136,19 +1173,19 @@ export function CharacterWorkflowPage({
                   onClick={handleCreateRun}
                 >
                   <Play size={14} />
-                  创建角色
+                  {t("charWf.createPanel.createCharBtn")}
                 </button>
               </div>
               <div className="char-create-col">
-                <h4>从 Charakuru (.charakit) 归档迁移</h4>
+                <h4>{t("charWf.createPanel.charakitHeading")}</h4>
                 {localCharakuru.map((item) => (
                   <div key={item.id} className="char-local-project-item">
                     <div>
                       <strong>{item.name}</strong>
                       <code className="mono">{item.archivePath}</code>
                       <small>
-                        {item.hasVrm ? "含导出 avatar.vrm · " : ""}
-                        {item.hasBlend ? "含绑定 avatar.blend" : ""}
+                        {item.hasVrm ? t("charWf.createPanel.hasVrm") : ""}
+                        {item.hasBlend ? t("charWf.createPanel.hasBlend") : ""}
                       </small>
                     </div>
                     <button
@@ -1159,12 +1196,12 @@ export function CharacterWorkflowPage({
                         handleImportCharakit(item.archivePath, item.name)
                       }
                     >
-                      导入此项目
+                      {t("charWf.createPanel.importProjectBtn")}
                     </button>
                   </div>
                 ))}
                 <label className="field">
-                  或指定任意本地 .charakit 归档绝对路径
+                  {t("charWf.createPanel.charakitPathLabel")}
                   <div style={{ display: "flex", gap: "8px" }}>
                     <input
                       value={customCharakitPath}
@@ -1177,7 +1214,7 @@ export function CharacterWorkflowPage({
                       disabled={busy || !customCharakitPath.trim()}
                       onClick={() => handleImportCharakit(customCharakitPath)}
                     >
-                      导入归档
+                      {t("charWf.createPanel.importArchiveBtn")}
                     </button>
                   </div>
                 </label>
@@ -1186,20 +1223,20 @@ export function CharacterWorkflowPage({
           ) : (
             <div className="char-create-grid">
               <div className="char-create-col">
-                <h4>选择静态怪物 .glb 模型，创建 Monster vNext 工作流</h4>
+                <h4>{t("charWf.createPanel.monsterHeading")}</h4>
                 <label className="field">
-                  怪物名称
+                  {t("charWf.createPanel.monsterNameLabel")}
                   <input
-                    aria-label="怪物名称"
+                    aria-label={t("charWf.createPanel.monsterNameLabel")}
                     value={newMonsterName}
                     onChange={(e) => setNewMonsterName(e.target.value)}
-                    placeholder="例如：四足熔岩巨兽"
+                    placeholder={t("charWf.createPanel.monsterNamePlaceholder")}
                   />
                 </label>
                 <label className="field">
-                  生物原型 (Archetype)
+                  {t("charWf.createPanel.archetypeLabel")}
                   <select
-                    aria-label="生物原型"
+                    aria-label={t("charWf.createPanel.archetypeAria")}
                     value={newMonsterArchetype}
                     disabled={busy}
                     onChange={(e) =>
@@ -1214,14 +1251,16 @@ export function CharacterWorkflowPage({
                   </select>
                 </label>
                 <label className="field">
-                  静态怪物模型 (.glb)
+                  {t("charWf.createPanel.staticGlbLabel")}
                   <select
-                    aria-label="静态怪物模型"
+                    aria-label={t("charWf.createPanel.staticGlbAria")}
                     value={newMonsterModelRevId}
                     disabled={busy}
                     onChange={(e) => setNewMonsterModelRevId(e.target.value)}
                   >
-                    <option value="">请选择项目中的静态 .glb 模型</option>
+                    <option value="">
+                      {t("charWf.createPanel.staticGlbPlaceholder")}
+                    </option>
                     {modelAssets.map((asset) => (
                       <optgroup key={asset.id} label={asset.name}>
                         {asset.revisions.map((rev) => (
@@ -1234,9 +1273,9 @@ export function CharacterWorkflowPage({
                   </select>
                 </label>
                 <label className="field">
-                  或上传静态怪物模型 (.glb)
+                  {t("charWf.createPanel.uploadGlbLabel")}
                   <input
-                    aria-label="或上传静态怪物模型"
+                    aria-label={t("charWf.createPanel.uploadGlbAria")}
                     type="file"
                     accept=".glb,.gltf,model/gltf-binary"
                     disabled={busy}
@@ -1249,7 +1288,7 @@ export function CharacterWorkflowPage({
                   />
                 </label>
                 <label className="field">
-                  拓扑契约与动作目标
+                  {t("charWf.createPanel.monsterSpecLabel")}
                   <textarea
                     rows={2}
                     value={newMonsterPrompt}
@@ -1263,31 +1302,33 @@ export function CharacterWorkflowPage({
                   onClick={handleCreateMonsterRun}
                 >
                   <Play size={14} />
-                  创建 Monster vNext 工作流
+                  {t("charWf.createPanel.createMonsterBtn")}
                 </button>
               </div>
               <div className="char-create-col">
-                <h4>静态模型 3D 预览与 8 节点流程概览</h4>
+                <h4>{t("charWf.createPanel.monsterPreviewHeading")}</h4>
                 <div className="monster-preview-stage">
                   {newMonsterModelRevId ? (
                     <RevisionModelViewer
                       projectId={s.project.id}
                       revisionId={newMonsterModelRevId}
-                      name={newMonsterName || "静态怪物模型"}
+                      name={
+                        newMonsterName ||
+                        t("charWf.createPanel.monsterPreviewFallback")
+                      }
                     />
                   ) : (
                     <div className="char-slot-placeholder">
                       <Box size={24} />
-                      <span>选择或上传静态 .glb 模型后可实时旋转检视</span>
+                      <span>{t("charWf.createPanel.monsterPreviewEmpty")}</span>
                     </div>
                   )}
                 </div>
                 <p className="panel-hint">
-                  4 阶段 · 8 节点 · 2 道 3D 人工门禁：模型与拓扑契约 →
-                  骨架净化与 0.9s 流形测地扩散 → <strong>Gate 1</strong> →
-                  双轨动作（3D 重定向 ∥ Zero-Train 视频重建）→ PyTorch
-                  可微时空联合求解 → 10 项硬门禁审计 → <strong>Gate 2</strong>
-                  。
+                  {t("charWf.createPanel.monsterFlowSummary1")}
+                  <strong>Gate 1</strong>
+                  {t("charWf.createPanel.monsterFlowSummary2")}
+                  <strong>Gate 2</strong>.
                 </p>
               </div>
             </div>
@@ -1298,12 +1339,8 @@ export function CharacterWorkflowPage({
       {!run || !state ? (
         <div className="char-empty-hero">
           <Workflow size={40} />
-          <h2>创建你的第一个 3D 角色</h2>
-          <p>
-            支持直接从单张立绘启动 23 节点全流程制作，或一键导入本机 Charakuru
-            角色工程（含 8 向部位图、头/身 3D 候选、168
-            部件拆解、贴图引导图与导出 VRM）。
-          </p>
+          <h2>{t("charWf.empty.title")}</h2>
+          <p>{t("charWf.empty.desc")}</p>
           <div
             style={{ display: "flex", gap: "12px", justifyContent: "center" }}
           >
@@ -1314,7 +1351,7 @@ export function CharacterWorkflowPage({
               onClick={() => setShowCreateModal(true)}
             >
               <Sparkles size={15} />
-              新建角色
+              {t("charWf.header.newCharBtn")}
             </button>
             {localCharakuru.length > 0 && (
               <button
@@ -1324,42 +1361,43 @@ export function CharacterWorkflowPage({
                 onClick={() =>
                   handleImportCharakit(
                     localCharakuru[0].archivePath,
-                    "青绿衣装少女 (Charakuru 迁移)",
+                    t("charWf.empty.charakuruDefaultName"),
                   )
                 }
               >
                 <FolderOpen size={15} />
-                一键导入本机 Charakuru 角色 ({localCharakuru[0].id.slice(0, 8)})
+                {t("charWf.empty.importCharakuruBtn", {
+                  id: localCharakuru[0].id.slice(0, 8),
+                })}
               </button>
             )}
           </div>
         </div>
       ) : (
         <>
-          <section className="character-next-actions" aria-label="现在该做什么">
+          <section
+            className="character-next-actions"
+            aria-label={t("charWf.next.sectionAria")}
+          >
             {isMonster ? (
               <div>
                 <span className="character-guide-kicker">
-                  Monster vNext · 现在该做什么
+                  {t("charWf.next.monsterKicker")}
                 </span>
                 <h2>
                   {state.monster?.sourceModelRevisionId
-                    ? "推进绑定、双轨动作求解与两道 3D 门禁验收"
-                    : "先导入静态怪物 .glb 模型与拓扑契约"}
+                    ? t("charWf.next.monsterTitleReady")
+                    : t("charWf.next.monsterTitleInit")}
                 </h2>
-                <p>
-                  模型与拓扑契约 → 骨架净化与测地蒙皮 → Gate 1 形变审核 →
-                  双轨动作（3D 重定向 ∥ Zero-Train 视频重建）→ 时空联合求解 → 10
-                  项硬门禁 → Gate 2 入库放行
-                </p>
+                <p>{t("charWf.next.monsterPipeline")}</p>
                 {state.monster?.sourceModelRevisionId && (
                   <p>
-                    静态源模型：
+                    {t("charWf.next.staticSourceLabel")}
                     <strong>
                       {revLookup.get(state.monster.sourceModelRevisionId)?.asset
-                        .name || "已选 .glb 模型"}
-                    </strong>{" "}
-                    · 生物原型：
+                        .name || t("charWf.next.selectedGlbFallback")}
+                    </strong>
+                    {t("charWf.next.archetypePrefix")}
                     <strong>
                       {MONSTER_ARCHETYPE_LABELS[state.monster.archetype]}
                     </strong>
@@ -1370,29 +1408,28 @@ export function CharacterWorkflowPage({
                   className="button small"
                   onClick={() => focusNode("monster_intake")}
                 >
-                  查看模型与拓扑契约
+                  {t("charWf.next.viewModelContractBtn")}
                 </button>
               </div>
             ) : (
               <div>
-                <span className="character-guide-kicker">现在该做什么</span>
+                <span className="character-guide-kicker">
+                  {t("charWf.next.charKicker")}
+                </span>
                 <h2>
                   {state.views.original.revisionId
-                    ? "先确认原画，再完成下面的制作"
-                    : "先准备角色原画"}
+                    ? t("charWf.next.charTitleReady")
+                    : t("charWf.next.charTitleInit")}
                 </h2>
-                <p>
-                  左侧对话提出要求，制作结果会自动更新到这里。 原画 → 多视图 →
-                  3D 候选 → 拆解贴图 → 比例与绑定 → 动作检查 → 交付
-                </p>
+                <p>{t("charWf.next.charPipeline")}</p>
                 {state.views.original.revisionId && (
                   <p>
-                    当前原画：
+                    {t("charWf.next.currentArtLabel")}
                     <strong>
                       {revLookup.get(state.views.original.revisionId)?.asset
-                        .name || "已选图片"}
+                        .name || t("charWf.next.selectedImgFallback")}
                     </strong>
-                    。请确认它就是要制作的角色。
+                    {t("charWf.next.confirmArtSuffix")}
                   </p>
                 )}
                 <button
@@ -1400,7 +1437,7 @@ export function CharacterWorkflowPage({
                   className="button small"
                   onClick={openSourceDialog}
                 >
-                  查看或更换原画
+                  {t("charWf.next.viewOrChangeArtBtn")}
                 </button>
               </div>
             )}
@@ -1426,12 +1463,14 @@ export function CharacterWorkflowPage({
                       }
                     >
                       {node.mode === "review"
-                        ? "去检查并审核"
+                        ? t("charWf.next.goReviewBtn")
                         : node.key === "source_illustration"
-                          ? "选择或生成原画"
+                          ? t("charWf.stepAction.pickArt")
                           : node.key === "monster_intake"
-                            ? "导入静态怪物模型"
-                            : `与 Codex 制作${node.title.replace("生成", "")}`}
+                            ? t("charWf.next.importMonsterBtn")
+                            : t("charWf.next.codexMakeNode", {
+                                title: node.title.replace("生成", ""),
+                              })}
                     </button>
                   </div>
                 ))}
@@ -1441,13 +1480,11 @@ export function CharacterWorkflowPage({
               }) && (
                 <p>
                   {run.status === "succeeded"
-                    ? "制作已完成，可以前往交付页预览和下载。"
-                    : "当前任务正在制作，进度与结果会自动更新。"}
+                    ? t("charWf.next.doneBanner")
+                    : t("charWf.next.runningBanner")}
                 </p>
               )}
-              <p className="panel-hint">
-                与左侧 Codex 对话协作，制作进度和产物会自动同步到这里。
-              </p>
+              <p className="panel-hint">{t("charWf.next.collabHint")}</p>
             </div>
           </section>
           <button
@@ -1456,7 +1493,9 @@ export function CharacterWorkflowPage({
             aria-expanded={showFlow}
             onClick={() => setShowFlow(!showFlow)}
           >
-            {showFlow ? "收起流程图与步骤详情" : "查看流程图与步骤详情"}
+            {showFlow
+              ? t("charWf.dag.toggleHide")
+              : t("charWf.dag.toggleShow")}
           </button>
           {showFlow && (
             <>
@@ -1465,24 +1504,28 @@ export function CharacterWorkflowPage({
                 <div className="char-dag-flow-canvas">
                   <div className="char-dag-board-toolbar">
                     <span>
-                      <strong>DAG 拓扑图</strong> ·
-                      点击任意节点可定位对应工作台或单独指派 Agent
+                      <strong>{t("charWf.dag.title")}</strong> ·{" "}
+                      {t("charWf.dag.subtitle")}
                     </span>
                     <div className="char-dag-legend">
                       <span>
-                        <i className="dot succeeded" /> 已完成
+                        <i className="dot succeeded" />{" "}
+                        {t("charWf.dag.legendSucceeded")}
                       </span>
                       <span>
-                        <i className="dot ready" /> 就绪可认领
+                        <i className="dot ready" />{" "}
+                        {t("charWf.dag.legendReady")}
                       </span>
                       <span>
-                        <i className="dot running" /> Agent 执行中
+                        <i className="dot running" />{" "}
+                        {t("charWf.dag.legendRunning")}
                       </span>
                       <span>
-                        <i className="dot gate" /> 审核关卡 (Gate)
+                        <i className="dot gate" /> {t("charWf.dag.legendGate")}
                       </span>
                       <span>
-                        <i className="dot stale" /> 上游变更需重跑
+                        <i className="dot stale" />{" "}
+                        {t("charWf.dag.legendStale")}
                       </span>
                     </div>
                   </div>
@@ -1520,9 +1563,10 @@ export function CharacterWorkflowPage({
                         className={`char-badge ${selectedDagNode.status === "succeeded" && !selectedDagNode.stale ? "green" : "accent"}`}
                       >
                         {selectedDagNode.stale
-                          ? "上游已变更，需重跑"
-                          : statusLabelMap[selectedDagNode.status] ||
-                            selectedDagNode.status}
+                          ? t("charWf.dag.staleAlert")
+                          : statusLabelKeyMap[selectedDagNode.status]
+                            ? t(statusLabelKeyMap[selectedDagNode.status])
+                            : selectedDagNode.status}
                       </span>
                     </div>
                     <p className="char-node-desc">
@@ -1530,23 +1574,26 @@ export function CharacterWorkflowPage({
                     </p>
                     <div className="char-node-kv">
                       <div>
-                        <small>前置依赖节点</small>
+                        <small>{t("charWf.dag.depsLabel")}</small>
                         <code className="mono">
                           {selectedDagNode.dependsOn.length
                             ? selectedDagNode.dependsOn.join(", ")
-                            : "无 (起始节点)"}
+                            : t("charWf.dag.depsNone")}
                         </code>
                       </div>
                       <div>
-                        <small>绑定技能契约</small>
+                        <small>{t("charWf.dag.skillLabel")}</small>
                         <code className="mono">
-                          {selectedDagNode.agentSkill || "人工确认关卡"}
+                          {selectedDagNode.agentSkill ||
+                            t("charWf.dag.skillManual")}
                         </code>
                       </div>
                       <div>
-                        <small>输入/输出不可变版本</small>
+                        <small>{t("charWf.dag.ioLabel")}</small>
                         <code className="mono">
-                          输入 {selectedDagNode.inputRevisionIds.length} · 产出{" "}
+                          {t("charWf.dag.ioMeta", {
+                            inputs: selectedDagNode.inputRevisionIds.length,
+                          })}
                           {selectedDagNode.outputRevisionIds.length}
                         </code>
                       </div>
@@ -1559,7 +1606,11 @@ export function CharacterWorkflowPage({
                               <div key={mk}>
                                 <small>{mk}</small>
                                 <code className="mono">
-                                  {formatMetricValue(mv)}
+                                  {formatMetricValue(
+                                    mv,
+                                    t("charWf.boolYes"),
+                                    t("charWf.boolNo"),
+                                  )}
                                 </code>
                               </div>
                             ),
@@ -1569,7 +1620,9 @@ export function CharacterWorkflowPage({
                     {selectedDagNode.lease && (
                       <div className="char-node-lease-box">
                         <strong>
-                          当前租约：{selectedDagNode.lease.agentName} (
+                          {t("charWf.dag.leasePrefix", {
+                            agent: selectedDagNode.lease.agentName,
+                          })}
                           {selectedDagNode.lease.progress}%)
                         </strong>
                         <p>{selectedDagNode.lease.message}</p>
@@ -1583,7 +1636,7 @@ export function CharacterWorkflowPage({
                         className="monster-gate-input"
                         value={gateComment}
                         onChange={(e) => setGateComment(e.target.value)}
-                        placeholder="填写审核意见（打回返修时必填）…"
+                        placeholder={t("charWf.dag.reviewPlaceholder")}
                       />
                     )}
                     <div className="char-node-actions">
@@ -1599,12 +1652,12 @@ export function CharacterWorkflowPage({
                           <Cpu size={13} />
                           {nodeGuidance(run, selectedDagNode.key).blockedBy
                             .length
-                            ? "前往前置步骤"
+                            ? t("charWf.stepAction.goUpstream")
                             : selectedDagNode.key === "source_illustration"
-                              ? "选择或生成原画"
+                              ? t("charWf.stepAction.pickArt")
                               : selectedDagNode.key === "monster_intake"
-                                ? "查看模型与拓扑契约"
-                                : "与 Codex 制作此步骤"}
+                                ? t("charWf.next.viewModelContractBtn")
+                                : t("charWf.dag.codexThisStep")}
                         </button>
                       ) : (
                         <>
@@ -1620,13 +1673,17 @@ export function CharacterWorkflowPage({
                               handleGateDecision(
                                 selectedDagNode.key,
                                 "accept",
-                                `审核通过：${selectedDagNode.title}`,
-                                `已通过审核关卡：${selectedDagNode.title}`,
+                                t("charWf.dag.approveComment", {
+                                  title: selectedDagNode.title,
+                                }),
+                                t("charWf.dag.approveToast", {
+                                  title: selectedDagNode.title,
+                                }),
                               )
                             }
                           >
                             <CheckCircle2 size={13} />
-                            通过此审核关卡
+                            {t("charWf.dag.approveBtn")}
                           </button>
                           <button
                             type="button"
@@ -1642,12 +1699,14 @@ export function CharacterWorkflowPage({
                                 selectedDagNode.key,
                                 "request_changes",
                                 "",
-                                `已打回返修：${selectedDagNode.title}`,
+                                t("charWf.dag.rejectToast", {
+                                  title: selectedDagNode.title,
+                                }),
                               )
                             }
                           >
                             <AlertTriangle size={13} />
-                            打回返修
+                            {t("charWf.dag.rejectBtn")}
                           </button>
                         </>
                       )}
@@ -1690,17 +1749,17 @@ export function CharacterWorkflowPage({
           <section
             className="character-stage-guide"
             id="character-stage-guide"
-            aria-label="本阶段操作指引"
+            aria-label={t("charWf.stageGuide.aria")}
           >
             <h2>
               {stageTabs.find((tab) => tab.key === effectiveStage)?.title}
             </h2>
             <p>
-              <strong>你需要做：</strong>
+              <strong>{t("charWf.stageGuide.todo")}</strong>
               {CHARACTER_STAGE_GUIDANCE[effectiveStage].task}
             </p>
             <p>
-              <strong>完成后：</strong>
+              <strong>{t("charWf.stageGuide.after")}</strong>
               {CHARACTER_STAGE_GUIDANCE[effectiveStage].after}
             </p>
             <ol className="character-stage-checklist">
@@ -1727,7 +1786,9 @@ export function CharacterWorkflowPage({
                           <RefreshCw size={17} />
                         ) : (
                           <span>
-                            {node.mode === "review" ? "审核" : "制作"}
+                            {node.mode === "review"
+                              ? t("charWf.stageGuide.badgeReview")
+                              : t("charWf.stageGuide.badgeMake")}
                           </span>
                         )}
                       </span>
@@ -1746,18 +1807,18 @@ export function CharacterWorkflowPage({
                         }
                       >
                         {guidance.complete
-                          ? "查看 / 调整"
+                          ? t("charWf.stageGuide.btnAdjust")
                           : guidance.running
-                            ? "制作中"
+                            ? t("charWf.stageGuide.btnRunning")
                             : guidance.blockedBy.length
-                              ? "前往前置步骤"
+                              ? t("charWf.stepAction.goUpstream")
                               : node.mode === "review"
-                                ? "查看审核内容"
+                                ? t("charWf.stageGuide.btnReview")
                                 : node.key === "source_illustration"
-                                  ? "选择或生成"
+                                  ? t("charWf.stageGuide.btnSelectOrGen")
                                   : node.key === "monster_intake"
-                                    ? "配置模型"
-                                    : "与 Codex 制作"}
+                                    ? t("charWf.stageGuide.btnConfigModel")
+                                    : t("charWf.stepAction.withCodex")}
                       </button>
                     </li>
                   );
@@ -1770,10 +1831,8 @@ export function CharacterWorkflowPage({
             <div className="char-workbench-panel">
               <div className="char-workbench-head">
                 <div>
-                  <h2>阶段 1 · 静态怪物模型导入与拓扑契约 (Topology Spec)</h2>
-                  <p>
-                    导入静态怪物 .glb 模型并锁定生物原型、正朝向与肢体拓扑契约，为下游骨架净化与流形测地蒙皮提供统一基准。
-                  </p>
+                  <h2>{t("charWf.m1.title")}</h2>
+                  <p>{t("charWf.m1.desc")}</p>
                 </div>
                 <div className="char-workbench-controls">
                   {state.monster?.sourceModelRevisionId && (
@@ -1789,7 +1848,7 @@ export function CharacterWorkflowPage({
                       }
                     >
                       <Download size={14} />
-                      下载静态源模型
+                      {t("charWf.m1.downloadSource")}
                     </button>
                   )}
                   <button
@@ -1798,35 +1857,37 @@ export function CharacterWorkflowPage({
                     onClick={() => setActiveStage("monster_rig")}
                   >
                     <ChevronRight size={14} />
-                    前往绑定与测地蒙皮
+                    {t("charWf.m1.goStage2")}
                   </button>
                 </div>
               </div>
 
               <div className="char-split-two">
                 <div className="char-subpanel">
-                  <h3>静态怪物 3D 预览视口</h3>
+                  <h3>{t("charWf.m1.previewHeading")}</h3>
                   <div className="monster-preview-stage tall">
                     {state.monster?.sourceModelRevisionId ? (
                       <RevisionModelViewer
                         projectId={s.project.id}
                         revisionId={state.monster.sourceModelRevisionId}
-                        name={`${state.characterName} 静态模型`}
+                        name={t("charWf.m1.previewName", {
+                          name: state.characterName,
+                        })}
                       />
                     ) : (
                       <div className="char-slot-placeholder">
                         <Box size={28} />
-                        <span>尚未绑定静态 .glb 模型，请在右侧选择或上传</span>
+                        <span>{t("charWf.m1.previewEmpty")}</span>
                       </div>
                     )}
                   </div>
                 </div>
 
                 <div className="char-subpanel">
-                  <h3>生物原型与源模型配置</h3>
+                  <h3>{t("charWf.m1.configHeading")}</h3>
                   <div className="char-vrm-meta-form">
                     <label className="field">
-                      生物原型 (Archetype)
+                      {t("charWf.createPanel.archetypeLabel")}
                       <select
                         value={state.monster?.archetype || "quadruped"}
                         disabled={busy}
@@ -1838,7 +1899,7 @@ export function CharacterWorkflowPage({
                               archetype: e.target.value,
                               expectedRevision: run.revision,
                             },
-                            "已更新怪物生物原型契约",
+                            t("charWf.m1.toastArchetype"),
                           )
                         }
                       >
@@ -1850,7 +1911,7 @@ export function CharacterWorkflowPage({
                       </select>
                     </label>
                     <label className="field">
-                      更换静态怪物模型 (.glb)
+                      {t("charWf.m1.replaceGlbLabel")}
                       <select
                         value={state.monster?.sourceModelRevisionId || ""}
                         disabled={busy}
@@ -1863,11 +1924,13 @@ export function CharacterWorkflowPage({
                               sourceModelRevisionId: e.target.value,
                               expectedRevision: run.revision,
                             },
-                            "已更新静态怪物模型，下游节点已标记需重跑",
+                            t("charWf.m1.toastModelUpdated"),
                           );
                         }}
                       >
-                        <option value="">请选择静态 .glb 模型</option>
+                        <option value="">
+                          {t("charWf.m1.selectGlbPlaceholder")}
+                        </option>
                         {modelAssets.map((asset) => (
                           <optgroup key={asset.id} label={asset.name}>
                             {asset.revisions.map((rev) => (
@@ -1880,7 +1943,7 @@ export function CharacterWorkflowPage({
                       </select>
                     </label>
                     <label className="field">
-                      或上传新的静态 .glb 模型
+                      {t("charWf.m1.uploadNewGlbLabel")}
                       <input
                         type="file"
                         accept=".glb,.gltf,model/gltf-binary"
@@ -1897,7 +1960,7 @@ export function CharacterWorkflowPage({
                                 sourceModelRevisionId: revId,
                                 expectedRevision: run.revision,
                               },
-                              "已上传并采用新的静态怪物模型",
+                              t("charWf.m1.toastUploadedGlb"),
                             );
                           });
                         }}
@@ -1906,16 +1969,17 @@ export function CharacterWorkflowPage({
                   </div>
                   <div className="char-node-kv">
                     <div>
-                      <small>前向 / 上向基准轴</small>
+                      <small>{t("charWf.m1.axesLabel")}</small>
                       <code className="mono">
                         {state.monster?.topologySpec?.forwardAxis || "+Z"} /{" "}
                         {state.monster?.topologySpec?.upAxis || "+Y"}
                       </code>
                     </div>
                     <div>
-                      <small>静态模型版本 ID</small>
+                      <small>{t("charWf.m1.revIdLabel")}</small>
                       <code className="mono">
-                        {state.monster?.sourceModelRevisionId || "未绑定"}
+                        {state.monster?.sourceModelRevisionId ||
+                          t("charWf.m1.unbound")}
                       </code>
                     </div>
                   </div>
@@ -1953,25 +2017,25 @@ export function CharacterWorkflowPage({
                 isGlbRev(state.monster?.activePreviewRevisionId)
                   ? {
                       id: state.monster!.activePreviewRevisionId!,
-                      label: "绑定预览 GLB",
+                      label: t("charWf.m2.optRigPreview"),
                     }
                   : null,
                 isGlbRev(state.monster?.rigRevisionId)
                   ? {
                       id: state.monster!.rigRevisionId!,
-                      label: "绑定骨架与蒙皮 GLB",
+                      label: t("charWf.m2.optRigSkinned"),
                     }
                   : null,
                 isGlbRev(state.monster?.hullRevisionId)
                   ? {
                       id: state.monster!.hullRevisionId!,
-                      label: "3D ConvexHull 底壳",
+                      label: t("charWf.m2.optHull"),
                     }
                   : null,
                 isGlbRev(state.monster?.sourceModelRevisionId)
                   ? {
                       id: state.monster!.sourceModelRevisionId!,
-                      label: "静态源模型",
+                      label: t("charWf.m2.optSource"),
                     }
                   : null,
               ]
@@ -1987,15 +2051,8 @@ export function CharacterWorkflowPage({
                 <div className="char-workbench-panel">
                   <div className="char-workbench-head">
                     <div>
-                      <h2>
-                        阶段 2 · 拓扑契约骨架净化、流形测地蒙皮与 Gate 1
-                        形变门禁
-                      </h2>
-                      <p>
-                        0.9s 流形测地扩散 + Continuous Top-4 蒙皮 + 3D
-                        ConvexHull 底壳 + 16 帧形变压力审计；在 3D
-                        视口检视后决定放行或打回返修。
-                      </p>
+                      <h2>{t("charWf.m2.title")}</h2>
+                      <p>{t("charWf.m2.desc")}</p>
                     </div>
                     <div className="char-workbench-controls">
                       <button
@@ -2008,7 +2065,7 @@ export function CharacterWorkflowPage({
                         onClick={() => openNodeTask("monster_rig_skinning")}
                       >
                         <Bone size={14} />
-                        与 Codex 执行骨架净化与测地蒙皮
+                        {t("charWf.m2.runCodex")}
                       </button>
                       {state.monster?.rigRevisionId && (
                         <button
@@ -2023,7 +2080,7 @@ export function CharacterWorkflowPage({
                           }
                         >
                           <Download size={14} />
-                          下载绑定 GLB
+                          {t("charWf.m2.downloadRig")}
                         </button>
                       )}
                     </div>
@@ -2032,7 +2089,7 @@ export function CharacterWorkflowPage({
                   <div className="char-split-two">
                     <div className="char-subpanel">
                       <div className="char-subpanel-head">
-                        <h3>3D 绑定与底壳检视视口</h3>
+                        <h3>{t("charWf.m2.viewportHeading")}</h3>
                         <div className="monster-pill-bar">
                           {previewOptions.map((opt) => (
                             <button
@@ -2051,7 +2108,9 @@ export function CharacterWorkflowPage({
                           <RevisionModelViewer
                             projectId={s.project.id}
                             revisionId={activePreview}
-                            name={`${state.characterName} 绑定预览`}
+                            name={t("charWf.m2.viewportName", {
+                              name: state.characterName,
+                            })}
                           />
                         ) : (
                           <div className="char-slot-placeholder">
@@ -2062,7 +2121,7 @@ export function CharacterWorkflowPage({
                     </div>
 
                     <div className="char-subpanel monster-gate-column">
-                      <h3>骨架净化指标与 16 帧极限形变压力审计</h3>
+                      <h3>{t("charWf.m2.metricsHeading")}</h3>
                       {rigNode?.metrics &&
                       Object.keys(rigNode.metrics).length > 0 ? (
                         <div className="monster-metrics-grid">
@@ -2070,14 +2129,18 @@ export function CharacterWorkflowPage({
                             <div key={k} className="monster-metric-card">
                               <small>{k}</small>
                               <strong className="mono">
-                                {formatMetricValue(v)}
+                                {formatMetricValue(
+                                  v,
+                                  t("charWf.boolYes"),
+                                  t("charWf.boolNo"),
+                                )}
                               </strong>
                             </div>
                           ))}
                         </div>
                       ) : (
                         <p className="panel-hint">
-                          尚未回填骨架净化与形变指标；完成后会自动展示骨骼数、测地扩散耗时与最大拉伸比。
+                          {t("charWf.m2.metricsEmpty")}
                         </p>
                       )}
 
@@ -2085,8 +2148,10 @@ export function CharacterWorkflowPage({
                         state.monster.removedParasiticBones.length > 0 && (
                           <div className="monster-parasitic-box">
                             <small>
-                              已清理寄生骨清单 (
-                              {state.monster.removedParasiticBones.length} 根)
+                              {t("charWf.m2.parasiticBones", {
+                                count:
+                                  state.monster.removedParasiticBones.length,
+                              })}
                             </small>
                             <div className="monster-tag-list">
                               {state.monster.removedParasiticBones.map((b) => (
@@ -2101,19 +2166,19 @@ export function CharacterWorkflowPage({
                       <div className="monster-gate-card">
                         <div className="char-view-card-head">
                           <strong>
-                            <ShieldCheck size={14} /> Gate 1 ·
-                            绑定与极限形变人工门禁
+                            <ShieldCheck size={14} /> Gate 1 ·{" "}
+                            {t("charWf.m2.gateTitle")}
                           </strong>
                           <span
                             className={`char-badge ${gate1Guidance.complete ? "green" : gate1Node?.stale ? "" : "accent"}`}
                           >
                             {gate1Guidance.complete
-                              ? "已通过放行"
+                              ? t("charWf.m2.gateApproved")
                               : gate1Node?.stale
-                                ? "已打回返修"
+                                ? t("charWf.m2.gateRejected")
                                 : gate1Guidance.ready
-                                  ? "待人工决策"
-                                  : "等待绑定完成"}
+                                  ? t("charWf.m2.gatePending")
+                                  : t("charWf.m2.gateWaiting")}
                           </span>
                         </div>
                         <p className="panel-hint">{gate1Guidance.reason}</p>
@@ -2122,7 +2187,7 @@ export function CharacterWorkflowPage({
                           className="monster-gate-textarea"
                           value={gateComment}
                           onChange={(e) => setGateComment(e.target.value)}
-                          placeholder="填写 Gate 1 审核意见（通过时选填；打回返修时请写明具体问题，如：左前腿根部拉丝/寄生骨未清净）…"
+                          placeholder={t("charWf.m2.gatePlaceholder")}
                         />
                         <div className="monster-gate-actions">
                           <button
@@ -2137,13 +2202,13 @@ export function CharacterWorkflowPage({
                               handleGateDecision(
                                 "monster_rig_gate",
                                 "accept",
-                                "Gate 1 通过：净化骨架与 16 帧形变压力审计达标",
-                                "已通过 Gate 1 绑定审核，并行解锁双轨动作制作",
+                                t("charWf.m2.gateApproveComment"),
+                                t("charWf.m2.gateApproveToast"),
                               )
                             }
                           >
                             <Check size={14} />
-                            通过 Gate 1 绑定审核
+                            {t("charWf.m2.gateApproveBtn")}
                           </button>
                           <button
                             type="button"
@@ -2157,17 +2222,17 @@ export function CharacterWorkflowPage({
                                 "monster_rig_gate",
                                 "request_changes",
                                 "",
-                                "已打回 Gate 1，上游绑定与下游动作节点已标记返修",
+                                t("charWf.m2.gateRejectToast"),
                               )
                             }
                           >
                             <AlertTriangle size={14} />
-                            打回返修
+                            {t("charWf.dag.rejectBtn")}
                           </button>
                         </div>
                         {rigReviews.length > 0 && (
                           <div className="monster-review-history">
-                            <small>Gate 1 审计记录</small>
+                            <small>{t("charWf.m2.auditLog")}</small>
                             {rigReviews
                               .slice(-3)
                               .reverse()
@@ -2180,8 +2245,8 @@ export function CharacterWorkflowPage({
                                     className={`char-badge ${rev.decision === "accept" ? "green" : ""}`}
                                   >
                                     {rev.decision === "accept"
-                                      ? "通过"
-                                      : "打回返修"}
+                                      ? t("charWf.m2.decisionPass")
+                                      : t("charWf.dag.rejectBtn")}
                                   </span>
                                   <span>{rev.comment}</span>
                                 </div>
@@ -2223,26 +2288,32 @@ export function CharacterWorkflowPage({
                 isGlbRev(state.monster?.solvedMotionRevisionId)
                   ? {
                       id: state.monster!.solvedMotionRevisionId!,
-                      label: "时空联合求解动作 GLB",
+                      label: t("charWf.m3.optSolved"),
                     }
                   : null,
                 ...(state.monster?.retargetRevisionIds || [])
                   .filter((id) => isGlbRev(id))
                   .map((id, i) => ({
                     id,
-                    label: `轨道 A 重定向 #${i + 1}`,
+                    label: t("charWf.m3.optTrackA", { index: i + 1 }),
                   })),
                 ...(state.monster?.videoReconRevisionIds || [])
                   .filter((id) => isGlbRev(id))
                   .map((id, i) => ({
                     id,
-                    label: `轨道 B 视频重建 #${i + 1}`,
+                    label: t("charWf.m3.optTrackB", { index: i + 1 }),
                   })),
                 isGlbRev(state.monster?.rigRevisionId)
-                  ? { id: state.monster!.rigRevisionId!, label: "绑定骨架 GLB" }
+                  ? {
+                      id: state.monster!.rigRevisionId!,
+                      label: t("charWf.m3.optRig"),
+                    }
                   : null,
                 isGlbRev(state.monster?.sourceModelRevisionId)
-                  ? { id: state.monster!.sourceModelRevisionId!, label: "静态源模型 GLB" }
+                  ? {
+                      id: state.monster!.sourceModelRevisionId!,
+                      label: t("charWf.m3.optSource"),
+                    }
                   : null,
               ].filter((x): x is { id: string; label: string } => Boolean(x));
               const activePreview =
@@ -2256,11 +2327,8 @@ export function CharacterWorkflowPage({
                 <div className="char-workbench-panel">
                   <div className="char-workbench-head">
                     <div>
-                      <h2>阶段 3 · 双轨并行动作制作与 PyTorch 可微时空联合求解</h2>
-                      <p>
-                        轨道 A（3D 动作库跨形态重定向）与轨道 B（Zero-Train
-                        单/双视角视频 3D 重建）并行执行，汇聚到可微时空联合求解消除穿模、穿地与循环跳帧。
-                      </p>
+                      <h2>{t("charWf.m3.title")}</h2>
+                      <p>{t("charWf.m3.desc")}</p>
                     </div>
                     <div className="char-workbench-controls">
                       <button
@@ -2272,7 +2340,7 @@ export function CharacterWorkflowPage({
                         }
                         onClick={() => openNodeTask("monster_track_retarget")}
                       >
-                        轨道 A · 3D 重定向
+                        {t("charWf.m3.trackABtn")}
                       </button>
                       <button
                         type="button"
@@ -2285,7 +2353,7 @@ export function CharacterWorkflowPage({
                           openNodeTask("monster_track_video_recon")
                         }
                       >
-                        轨道 B · 视频 3D 重建
+                        {t("charWf.m3.trackBBtn")}
                       </button>
                       <button
                         type="button"
@@ -2300,7 +2368,7 @@ export function CharacterWorkflowPage({
                         }
                       >
                         <Cpu size={14} />
-                        执行时空联合求解
+                        {t("charWf.m3.solverBtn")}
                       </button>
                     </div>
                   </div>
@@ -2310,13 +2378,13 @@ export function CharacterWorkflowPage({
                       {
                         node: trackA,
                         key: "monster_track_retarget",
-                        badge: "并行轨道 A",
+                        badge: t("charWf.m3.badgeA"),
                         revs: state.monster?.retargetRevisionIds || [],
                       },
                       {
                         node: trackB,
                         key: "monster_track_video_recon",
-                        badge: "并行轨道 B",
+                        badge: t("charWf.m3.badgeB"),
                         revs: state.monster?.videoReconRevisionIds || [],
                       },
                     ].map(({ node, key, badge, revs }) => (
@@ -2329,8 +2397,10 @@ export function CharacterWorkflowPage({
                             className={`char-badge ${node?.status === "succeeded" && !node.stale ? "green" : "accent"}`}
                           >
                             {node?.stale
-                              ? "需重新生成"
-                              : statusLabelMap[node?.status || "pending"]}
+                              ? t("charWf.staleBadge")
+                              : statusLabelKeyMap[node?.status || "pending"]
+                                ? t(statusLabelKeyMap[node?.status || "pending"])
+                                : node?.status || "pending"}
                           </span>
                         </div>
                         <p className="panel-hint">{node?.description}</p>
@@ -2341,7 +2411,11 @@ export function CharacterWorkflowPage({
                                 <div key={k} className="monster-metric-card">
                                   <small>{k}</small>
                                   <strong className="mono">
-                                    {formatMetricValue(v)}
+                                    {formatMetricValue(
+                                      v,
+                                      t("charWf.boolYes"),
+                                      t("charWf.boolNo"),
+                                    )}
                                   </strong>
                                 </div>
                               ))}
@@ -2357,7 +2431,9 @@ export function CharacterWorkflowPage({
                                 onClick={() => setMonsterPreviewRevId(rid)}
                               >
                                 <Eye size={12} />
-                                预览产物 #{idx + 1}
+                                {t("charWf.m3.previewArtifact", {
+                                  index: idx + 1,
+                                })}
                               </button>
                             ))
                           ) : (
@@ -2381,14 +2457,16 @@ export function CharacterWorkflowPage({
                                   {
                                     runId: run.id,
                                     nodeKey: key,
-                                    reason: `单轨运行：跳过${badge}`,
+                                    reason: t("charWf.m3.skipReason", {
+                                      badge,
+                                    }),
                                     expectedRevision: run.revision,
                                   },
-                                  `已跳过${badge}，可仅凭另一轨进入时空联合求解`,
+                                  t("charWf.m3.skipToast", { badge }),
                                 )
                               }
                             >
-                              跳过此轨（单轨运行）
+                              {t("charWf.m3.skipBtn")}
                             </button>
                           )}
                         </div>
@@ -2399,7 +2477,7 @@ export function CharacterWorkflowPage({
                   <div className="char-split-two">
                     <div className="char-subpanel">
                       <div className="char-subpanel-head">
-                        <h3>动作 3D 预览视口</h3>
+                        <h3>{t("charWf.m3.viewportHeading")}</h3>
                         <div className="monster-pill-bar">
                           {motionCandidates.slice(0, 4).map((opt) => (
                             <button
@@ -2418,7 +2496,9 @@ export function CharacterWorkflowPage({
                           <RevisionModelViewer
                             projectId={s.project.id}
                             revisionId={activePreview}
-                            name={`${state.characterName} 动作预览`}
+                            name={t("charWf.m3.viewportName", {
+                              name: state.characterName,
+                            })}
                           />
                         ) : (
                           <div className="char-slot-placeholder">
@@ -2430,19 +2510,22 @@ export function CharacterWorkflowPage({
 
                     <div className="char-subpanel">
                       <div className="char-view-card-head">
-                        <h3>PyTorch 可微时空联合求解指标</h3>
+                        <h3>{t("charWf.m3.solverHeading")}</h3>
                         <span
                           className={`char-badge ${solveNode?.status === "succeeded" && !solveNode.stale ? "green" : "accent"}`}
                         >
                           {solveNode?.stale
-                            ? "需重新生成"
-                            : statusLabelMap[solveNode?.status || "pending"]}
+                            ? t("charWf.staleBadge")
+                            : statusLabelKeyMap[solveNode?.status || "pending"]
+                              ? t(
+                                  statusLabelKeyMap[
+                                    solveNode?.status || "pending"
+                                  ],
+                                )
+                              : solveNode?.status || "pending"}
                         </span>
                       </div>
-                      <p className="panel-hint">
-                        Swing-Twist 解剖限位 + 胶囊体防穿模 + 3D ConvexHull
-                        零穿地 + 傅里叶 C∞ 循环闭合。
-                      </p>
+                      <p className="panel-hint">{t("charWf.m3.solverDesc")}</p>
                       {solveNode?.metrics &&
                       Object.keys(solveNode.metrics).length > 0 ? (
                         <div className="monster-metrics-grid">
@@ -2450,7 +2533,11 @@ export function CharacterWorkflowPage({
                             <div key={k} className="monster-metric-card">
                               <small>{k}</small>
                               <strong className="mono">
-                                {formatMetricValue(v)}
+                                {formatMetricValue(
+                                  v,
+                                  t("charWf.boolYes"),
+                                  t("charWf.boolNo"),
+                                )}
                               </strong>
                             </div>
                           ))}
@@ -2473,7 +2560,7 @@ export function CharacterWorkflowPage({
                           }
                         >
                           <Download size={14} />
-                          下载联合求解动作 GLB
+                          {t("charWf.m3.downloadSolved")}
                         </button>
                       )}
                     </div>
@@ -2506,14 +2593,8 @@ export function CharacterWorkflowPage({
                 <div className="char-workbench-panel">
                   <div className="char-workbench-head">
                     <div>
-                      <h2>
-                        阶段 4 · 纯净 GLB 烘焙、10 项生产硬门禁与 Gate 2 入库放行
-                      </h2>
-                      <p>
-                        0 子骨平移/缩放轨纯净烘焙 + 独立重导入 10
-                        项硬门禁自动校验；在 3D
-                        视口播放验收最终动作并放行入库。
-                      </p>
+                      <h2>{t("charWf.m4.title")}</h2>
+                      <p>{t("charWf.m4.desc")}</p>
                     </div>
                     <div className="char-workbench-controls">
                       <button
@@ -2526,7 +2607,7 @@ export function CharacterWorkflowPage({
                         onClick={() => openNodeTask("monster_10gate_audit")}
                       >
                         <ShieldCheck size={14} />
-                        与 Codex 运行 10 项硬门禁审计
+                        {t("charWf.m4.runAuditBtn")}
                       </button>
                       {state.monster?.bakedGlbRevisionId && (
                         <button
@@ -2541,7 +2622,7 @@ export function CharacterWorkflowPage({
                           }
                         >
                           <Download size={14} />
-                          下载纯净烘焙 GLB
+                          {t("charWf.m4.downloadBaked")}
                         </button>
                       )}
                       {state.monster?.bakedGlbRevisionId && (
@@ -2552,7 +2633,7 @@ export function CharacterWorkflowPage({
                           onClick={handleExportMonsterBundle}
                         >
                           <PackageCheck size={14} />
-                          导出交付 Manifest
+                          {t("charWf.m4.exportManifest")}
                         </button>
                       )}
                     </div>
@@ -2560,13 +2641,15 @@ export function CharacterWorkflowPage({
 
                   <div className="char-split-two">
                     <div className="char-subpanel">
-                      <h3>最终 3D 动作实时播放视口</h3>
+                      <h3>{t("charWf.m4.viewportHeading")}</h3>
                       <div className="monster-preview-stage tall">
                         {finalRevId ? (
                           <RevisionModelViewer
                             projectId={s.project.id}
                             revisionId={finalRevId}
-                            name={`${state.characterName} 最终动作成品`}
+                            name={t("charWf.m4.viewportName", {
+                              name: state.characterName,
+                            })}
                           />
                         ) : (
                           <div className="char-slot-placeholder">
@@ -2578,13 +2661,22 @@ export function CharacterWorkflowPage({
 
                     <div className="char-subpanel monster-gate-column">
                       <div className="char-view-card-head">
-                        <h3>10 项生产硬门禁自动审计结果</h3>
+                        <h3>{t("charWf.m4.auditHeading")}</h3>
                         <span
                           className={`char-badge ${summary?.allPassed ? "green" : summary ? "" : "accent"}`}
                         >
                           {summary
-                            ? `${summary.passed} / ${summary.total} 项通过`
-                            : statusLabelMap[auditNode?.status || "pending"]}
+                            ? t("charWf.m4.passedCount", {
+                                passed: summary.passed,
+                                total: summary.total,
+                              })
+                            : statusLabelKeyMap[auditNode?.status || "pending"]
+                              ? t(
+                                  statusLabelKeyMap[
+                                    auditNode?.status || "pending"
+                                  ],
+                                )
+                              : auditNode?.status || "pending"}
                         </span>
                       </div>
 
@@ -2593,7 +2685,7 @@ export function CharacterWorkflowPage({
                           <div className="monster-metrics-grid compact">
                             {summary.maxStretchRatio !== undefined && (
                               <div className="monster-metric-card">
-                                <small>最大拉伸比</small>
+                                <small>{t("charWf.m4.metricStretch")}</small>
                                 <strong className="mono">
                                   {summary.maxStretchRatio}
                                 </strong>
@@ -2601,7 +2693,7 @@ export function CharacterWorkflowPage({
                             )}
                             {summary.minGroundClearanceMm !== undefined && (
                               <div className="monster-metric-card">
-                                <small>最小离地间隙</small>
+                                <small>{t("charWf.m4.metricGround")}</small>
                                 <strong className="mono">
                                   {summary.minGroundClearanceMm} mm
                                 </strong>
@@ -2609,7 +2701,7 @@ export function CharacterWorkflowPage({
                             )}
                             {summary.loopClosureErrorMm !== undefined && (
                               <div className="monster-metric-card">
-                                <small>循环闭合误差</small>
+                                <small>{t("charWf.m4.metricLoop")}</small>
                                 <strong className="mono">
                                   {summary.loopClosureErrorMm} mm
                                 </strong>
@@ -2617,7 +2709,7 @@ export function CharacterWorkflowPage({
                             )}
                             {summary.childTranslationTracks !== undefined && (
                               <div className="monster-metric-card">
-                                <small>子骨平移轨</small>
+                                <small>{t("charWf.m4.metricChildTrans")}</small>
                                 <strong className="mono">
                                   {summary.childTranslationTracks}
                                 </strong>
@@ -2625,7 +2717,7 @@ export function CharacterWorkflowPage({
                             )}
                             {summary.childScaleTracks !== undefined && (
                               <div className="monster-metric-card">
-                                <small>子骨缩放轨</small>
+                                <small>{t("charWf.m4.metricChildScale")}</small>
                                 <strong className="mono">
                                   {summary.childScaleTracks}
                                 </strong>
@@ -2633,7 +2725,7 @@ export function CharacterWorkflowPage({
                             )}
                             {summary.interpenetrationPairs !== undefined && (
                               <div className="monster-metric-card">
-                                <small>穿模对数</small>
+                                <small>{t("charWf.m4.metricPenetration")}</small>
                                 <strong className="mono">
                                   {summary.interpenetrationPairs}
                                 </strong>
@@ -2645,11 +2737,11 @@ export function CharacterWorkflowPage({
                               <table className="char-table">
                                 <thead>
                                   <tr>
-                                    <th>编号</th>
-                                    <th>门禁检查项</th>
-                                    <th>实测值</th>
-                                    <th>阈值</th>
-                                    <th>状态</th>
+                                    <th>{t("charWf.m4.colId")}</th>
+                                    <th>{t("charWf.m4.colCheck")}</th>
+                                    <th>{t("charWf.m4.colMeasured")}</th>
+                                    <th>{t("charWf.m4.colThreshold")}</th>
+                                    <th>{t("charWf.m4.colStatus")}</th>
                                   </tr>
                                 </thead>
                                 <tbody>
@@ -2684,7 +2776,11 @@ export function CharacterWorkflowPage({
                             <div key={k} className="monster-metric-card">
                               <small>{k}</small>
                               <strong className="mono">
-                                {formatMetricValue(v)}
+                                {formatMetricValue(
+                                  v,
+                                  t("charWf.boolYes"),
+                                  t("charWf.boolNo"),
+                                )}
                               </strong>
                             </div>
                           ))}
@@ -2698,19 +2794,19 @@ export function CharacterWorkflowPage({
                       <div className="monster-gate-card">
                         <div className="char-view-card-head">
                           <strong>
-                            <PackageCheck size={14} /> Gate 2 ·
-                            最终动作验收与入库放行
+                            <PackageCheck size={14} /> Gate 2 ·{" "}
+                            {t("charWf.m4.gateTitle")}
                           </strong>
                           <span
                             className={`char-badge ${gate2Guidance.complete ? "green" : gate2Node?.stale ? "" : "accent"}`}
                           >
                             {gate2Guidance.complete
-                              ? "已放行入库"
+                              ? t("charWf.m4.gateReleased")
                               : gate2Node?.stale
-                                ? "已打回返修"
+                                ? t("charWf.m2.gateRejected")
                                 : gate2Guidance.ready
-                                  ? "待人工放行"
-                                  : "等待 10 项审计"}
+                                  ? t("charWf.m4.gatePending")
+                                  : t("charWf.m4.gateWaiting")}
                           </span>
                         </div>
                         <p className="panel-hint">{gate2Guidance.reason}</p>
@@ -2719,7 +2815,7 @@ export function CharacterWorkflowPage({
                           className="monster-gate-textarea"
                           value={gateComment}
                           onChange={(e) => setGateComment(e.target.value)}
-                          placeholder="填写 Gate 2 验收意见（打回返修时必填，例如：尾部循环末帧存在轻微抖动）…"
+                          placeholder={t("charWf.m4.gatePlaceholder")}
                         />
                         <div className="monster-gate-actions">
                           <button
@@ -2734,13 +2830,13 @@ export function CharacterWorkflowPage({
                               handleGateDecision(
                                 "monster_delivery_gate",
                                 "accept",
-                                "Gate 2 通过：10 项硬门禁全绿，3D 动作播放验收合格，准予入库",
-                                "Gate 2 已放行入库，Monster vNext 工作流已完成",
+                                t("charWf.m4.gateApproveComment"),
+                                t("charWf.m4.gateApproveToast"),
                               )
                             }
                           >
                             <CheckCircle2 size={14} />
-                            通过 Gate 2 并入库放行
+                            {t("charWf.m4.gateApproveBtn")}
                           </button>
                           <button
                             type="button"
@@ -2754,17 +2850,17 @@ export function CharacterWorkflowPage({
                                 "monster_delivery_gate",
                                 "request_changes",
                                 "",
-                                "已打回 Gate 2，审计与烘焙节点已退回返修",
+                                t("charWf.m4.gateRejectToast"),
                               )
                             }
                           >
                             <AlertTriangle size={14} />
-                            打回返修
+                            {t("charWf.dag.rejectBtn")}
                           </button>
                         </div>
                         {deliveryReviews.length > 0 && (
                           <div className="monster-review-history">
-                            <small>Gate 2 放行记录</small>
+                            <small>{t("charWf.m4.releaseLog")}</small>
                             {deliveryReviews
                               .slice(-3)
                               .reverse()
@@ -2777,8 +2873,8 @@ export function CharacterWorkflowPage({
                                     className={`char-badge ${rev.decision === "accept" ? "green" : ""}`}
                                   >
                                     {rev.decision === "accept"
-                                      ? "放行入库"
-                                      : "打回返修"}
+                                      ? t("charWf.m4.decisionRelease")
+                                      : t("charWf.dag.rejectBtn")}
                                   </span>
                                   <span>{rev.comment}</span>
                                 </div>
@@ -2797,11 +2893,8 @@ export function CharacterWorkflowPage({
             <div className="char-workbench-panel">
               <div className="char-workbench-head">
                 <div>
-                  <h2>阶段 1 · 8向正交部位图与全身平衡三视图工作台</h2>
-                  <p>
-                    头部四视图（仅含头与发）与身体四视图（颈部以下去头
-                    A-Pose）并行生成，配合水平对齐参考线校验眼线、肩线、腰臀线与裙摆高度。
-                  </p>
+                  <h2>{t("charWf.c1.title")}</h2>
+                  <p>{t("charWf.c1.desc")}</p>
                 </div>
                 <div className="char-workbench-controls">
                   <label className="char-toggle">
@@ -2815,7 +2908,7 @@ export function CharacterWorkflowPage({
                         })
                       }
                     />
-                    显示水平对齐参考线 (Alignment Guides)
+                    {t("charWf.c1.showGuides")}
                   </label>
                   <button
                     type="button"
@@ -2827,11 +2920,11 @@ export function CharacterWorkflowPage({
                       invokeAction(
                         "advance-node",
                         { runId: run.id, nodeKey: "head_multiview" },
-                        "已生成头部四视图",
+                        t("charWf.c1.toastHead"),
                       )
                     }
                   >
-                    与 Codex 制作头部四视图
+                    {t("charWf.c1.btnHead")}
                   </button>
                   <button
                     type="button"
@@ -2843,11 +2936,11 @@ export function CharacterWorkflowPage({
                       invokeAction(
                         "advance-node",
                         { runId: run.id, nodeKey: "body_multiview" },
-                        "已生成身体四视图",
+                        t("charWf.c1.toastBody"),
                       )
                     }
                   >
-                    与 Codex 制作身体四视图
+                    {t("charWf.c1.btnBody")}
                   </button>
                   <button
                     type="button"
@@ -2864,21 +2957,20 @@ export function CharacterWorkflowPage({
                           runId: run.id,
                           nodeKey: "images_gate",
                           decision: "accept",
-                          comment:
-                            "8向部位视图与全身平衡三视图水平线对齐确认通过",
+                          comment: t("charWf.c1.approveComment"),
                         },
-                        "已确认多视图审核关卡，解锁头/身 3D 候选生成",
+                        t("charWf.c1.approveToast"),
                       )
                     }
                   >
                     <Check size={14} />
-                    确认多视图并进入 3D 候选
+                    {t("charWf.c1.approveBtn")}
                   </button>
                 </div>
               </div>
 
               <div className="char-views-section">
-                <h3>原画立绘 & 全身平衡参考三视图 (Balance 3-Views)</h3>
+                <h3>{t("charWf.c1.balanceHeading")}</h3>
                 <div className="char-views-grid four">
                   {(
                     [
@@ -2910,7 +3002,9 @@ export function CharacterWorkflowPage({
                               disabled={busy}
                               onClick={openSourceDialog}
                             >
-                              {slot.revisionId ? "更换原画" : "选择或生成原画"}
+                              {slot.revisionId
+                                ? t("charWf.c1.replaceArt")
+                                : t("charWf.stepAction.pickArt")}
                             </button>
                           </div>
                         ) : slot.revisionId ? (
@@ -2923,7 +3017,7 @@ export function CharacterWorkflowPage({
                                   [slotKey]: e.target.value,
                                 })
                               }
-                              placeholder="单图微调提示词 (如：修正袖口纹样)…"
+                              placeholder={t("charWf.c1.slotPromptPlaceholder")}
                             />
                             <button
                               type="button"
@@ -2937,13 +3031,15 @@ export function CharacterWorkflowPage({
                                     slotKey,
                                     editPrompt:
                                       slotEditPrompts[slotKey] ||
-                                      "局部重绘微调",
+                                      t("charWf.c1.slotDefaultPrompt"),
                                   },
-                                  `已更新视图槽位：${slot.label}`,
+                                  t("charWf.c1.slotUpdatedToast", {
+                                    label: slot.label,
+                                  }),
                                 )
                               }
                             >
-                              与 Codex 调整此视图
+                              {t("charWf.c1.adjustViewBtn")}
                             </button>
                           </div>
                         ) : null}
@@ -2952,9 +3048,7 @@ export function CharacterWorkflowPage({
                   })}
                 </div>
 
-                <h3>
-                  头部正交四视图 (Head 4-Views · 眼线/耳线/发际线水平对齐)
-                </h3>
+                <h3>{t("charWf.c1.headHeading")}</h3>
                 <div className="char-views-grid four">
                   {(
                     [
@@ -2988,7 +3082,7 @@ export function CharacterWorkflowPage({
                                   [slotKey]: e.target.value,
                                 })
                               }
-                              placeholder="单张头部视图微调指令…"
+                              placeholder={t("charWf.c1.headPromptPlaceholder")}
                             />
                             <button
                               type="button"
@@ -3002,13 +3096,15 @@ export function CharacterWorkflowPage({
                                     slotKey,
                                     editPrompt:
                                       slotEditPrompts[slotKey] ||
-                                      "头部视图微调",
+                                      t("charWf.c1.headDefaultPrompt"),
                                   },
-                                  `已更新头部视图：${slot.label}`,
+                                  t("charWf.c1.headUpdatedToast", {
+                                    label: slot.label,
+                                  }),
                                 )
                               }
                             >
-                              与 Codex 调整此视角
+                              {t("charWf.c1.adjustAngleBtn")}
                             </button>
                           </div>
                         )}
@@ -3017,10 +3113,7 @@ export function CharacterWorkflowPage({
                   })}
                 </div>
 
-                <h3>
-                  身体去头 A-Pose 正交四视图 (Body 4-Views ·
-                  肩线/腰臀线/裙摆水平对齐)
-                </h3>
+                <h3>{t("charWf.c1.bodyHeading")}</h3>
                 <div className="char-views-grid four">
                   {(
                     [
@@ -3054,7 +3147,7 @@ export function CharacterWorkflowPage({
                                   [slotKey]: e.target.value,
                                 })
                               }
-                              placeholder="单张身体视图微调指令…"
+                              placeholder={t("charWf.c1.bodyPromptPlaceholder")}
                             />
                             <button
                               type="button"
@@ -3068,13 +3161,15 @@ export function CharacterWorkflowPage({
                                     slotKey,
                                     editPrompt:
                                       slotEditPrompts[slotKey] ||
-                                      "身体视图微调",
+                                      t("charWf.c1.bodyDefaultPrompt"),
                                   },
-                                  `已更新身体视图：${slot.label}`,
+                                  t("charWf.c1.bodyUpdatedToast", {
+                                    label: slot.label,
+                                  }),
                                 )
                               }
                             >
-                              与 Codex 调整此视角
+                              {t("charWf.c1.adjustAngleBtn")}
                             </button>
                           </div>
                         )}
@@ -3091,13 +3186,8 @@ export function CharacterWorkflowPage({
             <div className="char-workbench-panel">
               <div className="char-workbench-head">
                 <div>
-                  <h2>
-                    阶段 2 · 头部 ×4 与身体 ×4 3D 候选对比与非破坏分支选型
-                  </h2>
-                  <p>
-                    浏览候选不会意外篡改选择；点击「采用此候选」显式锁定版本。若下游已完成重贴图，切换候选将自动派生新分支
-                    Run，原分支贴图不丢失。
-                  </p>
+                  <h2>{t("charWf.c2.title")}</h2>
+                  <p>{t("charWf.c2.desc")}</p>
                 </div>
                 <div className="char-workbench-controls">
                   <button
@@ -3110,11 +3200,11 @@ export function CharacterWorkflowPage({
                       invokeAction(
                         "advance-node",
                         { runId: run.id, nodeKey: "head_candidates" },
-                        "已生成 4 个头部 3D 候选",
+                        t("charWf.c2.toastHead"),
                       )
                     }
                   >
-                    与 Codex 制作头部 4 候选
+                    {t("charWf.c2.btnHead")}
                   </button>
                   <button
                     type="button"
@@ -3126,11 +3216,11 @@ export function CharacterWorkflowPage({
                       invokeAction(
                         "advance-node",
                         { runId: run.id, nodeKey: "body_candidates" },
-                        "已生成 4 个身体 3D 候选",
+                        t("charWf.c2.toastBody"),
                       )
                     }
                   >
-                    与 Codex 制作身体 4 候选
+                    {t("charWf.c2.btnBody")}
                   </button>
                   <button
                     type="button"
@@ -3149,21 +3239,24 @@ export function CharacterWorkflowPage({
                           runId: run.id,
                           nodeKey: "candidates_gate",
                           decision: "accept",
-                          comment: `选定头部 ${state.selectedHeadCandidateId} + 身体 ${state.selectedBodyCandidateId}`,
+                          comment: t("charWf.c2.approveComment", {
+                            head: state.selectedHeadCandidateId || "",
+                            body: state.selectedBodyCandidateId || "",
+                          }),
                         },
-                        "已确认头/身 3D 候选，进入网格拆解与 5 组重贴图",
+                        t("charWf.c2.approveToast"),
                       )
                     }
                   >
                     <Check size={14} />
-                    锁定选型并进入拆解贴图
+                    {t("charWf.c2.approveBtn")}
                   </button>
                 </div>
               </div>
 
               <h3>
-                头部 3D 候选 (Head Candidates 1–4) · 当前采用：
-                {state.selectedHeadCandidateId || "未选择"}
+                {t("charWf.c2.headHeading")}
+                {state.selectedHeadCandidateId || t("charWf.c2.unselected")}
               </h3>
               <div className="char-candidates-grid">
                 {state.headCandidates.map((cand) => {
@@ -3178,7 +3271,7 @@ export function CharacterWorkflowPage({
                         <span
                           className={`char-badge ${isSelected ? "green" : ""}`}
                         >
-                          {isSelected ? "★ 当前采用" : cand.status}
+                          {isSelected ? t("charWf.c2.selectedBadge") : cand.status}
                         </span>
                       </div>
                       <div className="char-candidate-preview">
@@ -3198,11 +3291,14 @@ export function CharacterWorkflowPage({
                         {cand.revisionId && (
                           <div className="char-candidate-overlay-stats">
                             <span>
-                              顶点:{" "}
-                              {cand.vertices?.toLocaleString() || "未统计"}
+                              {t("charWf.c2.verticesLabel")}
+                              {cand.vertices?.toLocaleString() ||
+                                t("charWf.c2.uncounted")}
                             </span>
                             <span>
-                              面数: {cand.faces?.toLocaleString() || "未统计"}
+                              {t("charWf.c2.facesLabel")}
+                              {cand.faces?.toLocaleString() ||
+                                t("charWf.c2.uncounted")}
                             </span>
                           </div>
                         )}
@@ -3210,7 +3306,7 @@ export function CharacterWorkflowPage({
                       <p className="char-cand-summary">
                         {cand.summary ||
                           cand.topologyGrade ||
-                          "完成头部四候选制作后，在此比较并采用一个。"}
+                          t("charWf.c2.headEmpty")}
                       </p>
                       <div className="char-cand-actions">
                         <button
@@ -3219,7 +3315,9 @@ export function CharacterWorkflowPage({
                           disabled={busy || isSelected || !cand.revisionId}
                           onClick={() => handleSelectCandidate("head", cand.id)}
                         >
-                          {isSelected ? "已采用此头部" : "采用此头部候选"}
+                          {isSelected
+                            ? t("charWf.c2.headSelectedBtn")
+                            : t("charWf.c2.headSelectBtn")}
                         </button>
                         {cand.revisionId && (
                           <button
@@ -3239,8 +3337,8 @@ export function CharacterWorkflowPage({
               </div>
 
               <h3>
-                身体 3D 候选 (Body Candidates 1–4) · 当前采用：
-                {state.selectedBodyCandidateId || "未选择"}
+                {t("charWf.c2.bodyHeading")}
+                {state.selectedBodyCandidateId || t("charWf.c2.unselected")}
               </h3>
               <div className="char-candidates-grid">
                 {state.bodyCandidates.map((cand) => {
@@ -3255,7 +3353,7 @@ export function CharacterWorkflowPage({
                         <span
                           className={`char-badge ${isSelected ? "green" : ""}`}
                         >
-                          {isSelected ? "★ 当前采用" : cand.status}
+                          {isSelected ? t("charWf.c2.selectedBadge") : cand.status}
                         </span>
                       </div>
                       <div className="char-candidate-preview">
@@ -3275,11 +3373,14 @@ export function CharacterWorkflowPage({
                         {cand.revisionId && (
                           <div className="char-candidate-overlay-stats">
                             <span>
-                              顶点:{" "}
-                              {cand.vertices?.toLocaleString() || "未统计"}
+                              {t("charWf.c2.verticesLabel")}
+                              {cand.vertices?.toLocaleString() ||
+                                t("charWf.c2.uncounted")}
                             </span>
                             <span>
-                              面数: {cand.faces?.toLocaleString() || "未统计"}
+                              {t("charWf.c2.facesLabel")}
+                              {cand.faces?.toLocaleString() ||
+                                t("charWf.c2.uncounted")}
                             </span>
                           </div>
                         )}
@@ -3287,7 +3388,7 @@ export function CharacterWorkflowPage({
                       <p className="char-cand-summary">
                         {cand.summary ||
                           cand.topologyGrade ||
-                          "完成身体四候选制作后，在此比较并采用一个。"}
+                          t("charWf.c2.bodyEmpty")}
                       </p>
                       <div className="char-cand-actions">
                         <button
@@ -3296,7 +3397,9 @@ export function CharacterWorkflowPage({
                           disabled={busy || isSelected || !cand.revisionId}
                           onClick={() => handleSelectCandidate("body", cand.id)}
                         >
-                          {isSelected ? "已采用此身体" : "采用此身体候选"}
+                          {isSelected
+                            ? t("charWf.c2.bodySelectedBtn")
+                            : t("charWf.c2.bodySelectBtn")}
                         </button>
                         {cand.revisionId && (
                           <button
@@ -3322,14 +3425,14 @@ export function CharacterWorkflowPage({
             <div className="char-workbench-panel">
               <div className="char-workbench-head">
                 <div>
-                  <h2>阶段 3 · 网格部件拆解、五分类 4K 重贴图与独立摇摆组</h2>
+                  <h2>{t("charWf.c3.title")}</h2>
                   <p>
-                    已拆解 {state.segmentation.components.length}{" "}
-                    个连通网格部件（共{" "}
-                    {state.segmentation.totalVertices.toLocaleString()} 顶点 /{" "}
-                    {state.segmentation.totalFaces.toLocaleString()} 面），归入
-                    5 大标准贴图组并行重贴图，同时将物理摇摆件拆入独立
-                    SpringGroups。
+                    {t("charWf.c3.desc1", {
+                      count: state.segmentation.components.length,
+                      verts: state.segmentation.totalVertices.toLocaleString(),
+                      faces: state.segmentation.totalFaces.toLocaleString(),
+                    })}
+                    SpringGroups.
                   </p>
                 </div>
                 <div className="char-workbench-controls">
@@ -3343,11 +3446,11 @@ export function CharacterWorkflowPage({
                       invokeAction(
                         "advance-node",
                         { runId: run.id, nodeKey: "mesh_segmentation" },
-                        "已完成网格部件连通域拆解",
+                        t("charWf.c3.toastSeg"),
                       )
                     }
                   >
-                    1. 部件拆解
+                    {t("charWf.c3.btnSeg")}
                   </button>
                   <button
                     type="button"
@@ -3357,11 +3460,11 @@ export function CharacterWorkflowPage({
                       invokeAction(
                         "advance-node",
                         { runId: run.id, nodeKey: "uv_guide_prep" },
-                        "已生成 5 组 UV 色块引导图",
+                        t("charWf.c3.toastUv"),
                       )
                     }
                   >
-                    2. 烘培 UV 引导图
+                    {t("charWf.c3.btnUv")}
                   </button>
                   <button
                     type="button"
@@ -3373,17 +3476,17 @@ export function CharacterWorkflowPage({
                       invokeAction(
                         "advance-node",
                         { runId: run.id, nodeKey: "mtoon_assembly" },
-                        "已完成 MToon 卡通材质转换与总装合并",
+                        t("charWf.c3.toastMtoon"),
                       )
                     }
                   >
                     <Layers size={14} />
-                    3. MToon 材质总装合并
+                    {t("charWf.c3.btnMtoon")}
                   </button>
                 </div>
               </div>
 
-              <h3>五分类并行 4K 贴图组 (5 Canonical Texture Groups)</h3>
+              <h3>{t("charWf.c3.groupsHeading")}</h3>
               <div className="char-texture-groups-grid">
                 {TEXTURE_GROUP_IDS.map((gid) => {
                   const tg = state.textureGroups[gid];
@@ -3395,15 +3498,15 @@ export function CharacterWorkflowPage({
                           className={`char-badge ${tg.status === "retextured" ? "green" : "accent"}`}
                         >
                           {tg.status === "retextured"
-                            ? "4K 已回传"
+                            ? t("charWf.c3.status4kDone")
                             : tg.status === "uv_ready"
-                              ? "UV 已就绪"
-                              : "待展开"}
+                              ? t("charWf.c3.statusUvReady")
+                              : t("charWf.c3.statusPending")}
                         </span>
                       </div>
                       <div className="char-tg-thumbs">
                         <div>
-                          <small>UV 引导图 (Guide)</small>
+                          <small>{t("charWf.c3.uvGuideLabel")}</small>
                           <RevisionImageThumb
                             projectId={s.project.id}
                             revisionId={tg.uvGuideRevisionId}
@@ -3412,7 +3515,7 @@ export function CharacterWorkflowPage({
                           />
                         </div>
                         <div>
-                          <small>参考图 / 4K 贴图</small>
+                          <small>{t("charWf.c3.refTexLabel")}</small>
                           <RevisionImageThumb
                             projectId={s.project.id}
                             revisionId={tg.textureImageRevisionId}
@@ -3422,10 +3525,17 @@ export function CharacterWorkflowPage({
                         </div>
                       </div>
                       <div className="char-tg-meta">
-                        <span>包含部件：{tg.componentNames.length} 个</span>
-                        <span>分辨率：{tg.resolution}</span>
                         <span>
-                          MToon 阴影色：<code>{tg.shadeColor}</code>
+                          {t("charWf.c3.partsCount", {
+                            count: tg.componentNames.length,
+                          })}
+                        </span>
+                        <span>
+                          {t("charWf.c3.resolution", { res: tg.resolution })}
+                        </span>
+                        <span>
+                          {t("charWf.c3.shadeColor")}
+                          <code>{tg.shadeColor}</code>
                         </span>
                       </div>
                       <button
@@ -3441,11 +3551,11 @@ export function CharacterWorkflowPage({
                               runId: run.id,
                               nodeKey: `retexture_${gid}`,
                             },
-                            `已完成 ${tg.label} 4K 重贴图`,
+                            t("charWf.c3.toastRetex", { label: tg.label }),
                           )
                         }
                       >
-                        单独执行 {gid} 4K 重贴图
+                        {t("charWf.c3.btnRetex", { gid })}
                       </button>
                     </div>
                   );
@@ -3456,13 +3566,17 @@ export function CharacterWorkflowPage({
                 <div className="char-subpanel">
                   <div className="char-subpanel-head">
                     <h3>
-                      部件分群清单 ({state.segmentation.components.length} 部件)
+                      {t("charWf.c3.partsTableSummary", {
+                        count: state.segmentation.components.length,
+                      })}
                     </h3>
                     <select
                       value={componentFilter}
                       onChange={(e) => setComponentFilter(e.target.value)}
                     >
-                      <option value="all">全部贴图组</option>
+                      <option value="all">
+                        {t("charWf.c3.allGroupsOption")}
+                      </option>
                       {TEXTURE_GROUP_IDS.map((gid) => (
                         <option key={gid} value={gid}>
                           {TEXTURE_GROUP_LABELS[gid]}
@@ -3474,11 +3588,11 @@ export function CharacterWorkflowPage({
                     <table className="char-table">
                       <thead>
                         <tr>
-                          <th>部件 ID / 名称</th>
-                          <th>来源</th>
-                          <th>顶点 / 面</th>
-                          <th>所属贴图组 (5分类)</th>
-                          <th>物理摇摆组</th>
+                          <th>{t("charWf.c3.colPart")}</th>
+                          <th>{t("charWf.c3.colSource")}</th>
+                          <th>{t("charWf.c3.colVertsFaces")}</th>
+                          <th>{t("charWf.c3.colTexGroup")}</th>
+                          <th>{t("charWf.c3.colSpringGroup")}</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -3493,7 +3607,9 @@ export function CharacterWorkflowPage({
                             <tr key={comp.id}>
                               <td className="mono">{comp.name}</td>
                               <td>
-                                {comp.source === "head" ? "头部" : "身体"}
+                                {comp.source === "head"
+                                  ? t("charWf.c3.sourceHead")
+                                  : t("charWf.c3.sourceBody")}
                               </td>
                               <td className="mono">
                                 {comp.vertices} / {comp.faces}
@@ -3527,7 +3643,9 @@ export function CharacterWorkflowPage({
                                     })
                                   }
                                 >
-                                  <option value="">固定 (不摇摆)</option>
+                                  <option value="">
+                                    {t("charWf.c3.fixedNoSpring")}
+                                  </option>
                                   {state.springGroups.map((sg) => (
                                     <option key={sg.id} value={sg.id}>
                                       {sg.name}
@@ -3543,19 +3661,21 @@ export function CharacterWorkflowPage({
                 </div>
 
                 <div className="char-subpanel">
-                  <h3>独立物理摇摆组 (SpringGroups · 与贴图组解耦)</h3>
+                  <h3>{t("charWf.c3.springHeading")}</h3>
                   <div className="char-spring-groups-list">
                     {state.springGroups.map((sg) => (
                       <div key={sg.id} className="char-spring-card">
                         <div className="char-view-card-head">
                           <strong>{sg.name}</strong>
                           <span className="char-badge">
-                            {sg.componentNames.length} 个摇摆部件
+                            {t("charWf.c3.springPartsCount", {
+                              count: sg.componentNames.length,
+                            })}
                           </span>
                         </div>
                         <div className="char-spring-sliders">
                           <label>
-                            刚度 (Stiffness: {sg.stiffness})
+                            {t("charWf.c3.stiffness", { value: sg.stiffness })}
                             <input
                               type="range"
                               min="0.1"
@@ -3574,7 +3694,7 @@ export function CharacterWorkflowPage({
                             />
                           </label>
                           <label>
-                            重力 (Gravity: {sg.gravityPower})
+                            {t("charWf.c3.gravity", { value: sg.gravityPower })}
                             <input
                               type="range"
                               min="0"
@@ -3593,7 +3713,7 @@ export function CharacterWorkflowPage({
                             />
                           </label>
                           <label>
-                            阻尼 (Drag: {sg.dragForce})
+                            {t("charWf.c3.drag", { value: sg.dragForce })}
                             <input
                               type="range"
                               min="0.05"
@@ -3613,7 +3733,9 @@ export function CharacterWorkflowPage({
                           </label>
                         </div>
                         <small className="muted">
-                          碰撞体组：{sg.colliderNames.join(", ")}
+                          {t("charWf.c3.colliders", {
+                            list: sg.colliderNames.join(", "),
+                          })}
                         </small>
                       </div>
                     ))}
@@ -3628,13 +3750,8 @@ export function CharacterWorkflowPage({
             <div className="char-workbench-panel">
               <div className="char-workbench-head">
                 <div>
-                  <h2>
-                    阶段 4 · 头身比例对齐、米制身高标尺与 61 点关节 Marker
-                  </h2>
-                  <p>
-                    对照半透明全身平衡三视图与米制身高标尺调节头/发/身位移与缩放，并校核
-                    21 个身体关节 + 40 个手指关节 Marker。
-                  </p>
+                  <h2>{t("charWf.c4.title")}</h2>
+                  <p>{t("charWf.c4.desc")}</p>
                 </div>
                 <div className="char-workbench-controls">
                   <button
@@ -3647,7 +3764,7 @@ export function CharacterWorkflowPage({
                       })
                     }
                   >
-                    61点 Marker 引导绑定模式
+                    {t("charWf.c4.markerRigMode")}
                   </button>
                   <button
                     type="button"
@@ -3659,7 +3776,7 @@ export function CharacterWorkflowPage({
                       })
                     }
                   >
-                    Tripo 自动绑定模式
+                    {t("charWf.c4.tripoRigMode")}
                   </button>
                   <button
                     type="button"
@@ -3676,47 +3793,50 @@ export function CharacterWorkflowPage({
                           runId: run.id,
                           nodeKey: "proportions_gate",
                           decision: "accept",
-                          comment: `确认总身高 ${state.placement.targetHeightMeters}m 及 ${state.placement.rigMode} 关节对位`,
+                          comment: t("charWf.c4.approveComment", {
+                            height: state.placement.targetHeightMeters,
+                            mode: state.placement.rigMode,
+                          }),
                         },
-                        "已确认头身比例与关节 Marker，进入骨骼蒙皮与物理验证",
+                        t("charWf.c4.approveToast"),
                       )
                     }
                   >
                     <Check size={14} />
-                    确认比例与 Marker 并进入绑定
+                    {t("charWf.c4.approveBtn")}
                   </button>
                 </div>
               </div>
 
               <div className="char-split-two">
                 <div className="char-subpanel">
-                  <h3>头/发/身空间对位与米制身高标尺</h3>
+                  <h3>{t("charWf.c4.rulerHeading")}</h3>
                   <div className="char-proportion-stage">
                     {state.placement.showHeightRuler && (
                       <div className="char-height-ruler">
                         <span>
-                          {state.placement.targetHeightMeters.toFixed(2)}m
-                          (头顶)
+                          {state.placement.targetHeightMeters.toFixed(2)}m{" "}
+                          {t("charWf.c4.rulerTop")}
                         </span>
                         <span>
                           {(state.placement.targetHeightMeters * 0.82).toFixed(
                             2,
                           )}
-                          m (肩颈)
+                          {t("charWf.c4.rulerNeck")}
                         </span>
                         <span>
                           {(state.placement.targetHeightMeters * 0.56).toFixed(
                             2,
                           )}
-                          m (骨盆)
+                          {t("charWf.c4.rulerPelvis")}
                         </span>
                         <span>
                           {(state.placement.targetHeightMeters * 0.28).toFixed(
                             2,
                           )}
-                          m (膝盖)
+                          {t("charWf.c4.rulerKnee")}
                         </span>
-                        <span>0.00m (地面)</span>
+                        <span>{t("charWf.c4.rulerGround")}</span>
                       </div>
                     )}
                     <div className="char-proportion-preview">
@@ -3727,7 +3847,7 @@ export function CharacterWorkflowPage({
                           "balance_three_views",
                           "balance_front",
                         )}
-                        alt="全身平衡对位参考"
+                        alt={t("charWf.c4.balanceRefAlt")}
                         showGuides={true}
                       />
                     </div>
@@ -3736,7 +3856,7 @@ export function CharacterWorkflowPage({
                   <div className="char-transform-controls">
                     <div className="char-transform-row">
                       <label>
-                        目标总身高 (米)
+                        {t("charWf.c4.targetHeight")}
                         <input
                           type="number"
                           step="0.01"
@@ -3762,7 +3882,7 @@ export function CharacterWorkflowPage({
                             })
                           }
                         />
-                        头发跟随头部同步缩放/位移
+                        {t("charWf.c4.hairFollowHead")}
                       </label>
                     </div>
 
@@ -3772,15 +3892,18 @@ export function CharacterWorkflowPage({
                         <div key={partKey} className="char-part-slider-box">
                           <strong>
                             {partKey === "head"
-                              ? "头部 (Head)"
+                              ? t("charWf.c4.partHead")
                               : partKey === "hair"
-                                ? "头发 (Hair)"
-                                : "身体 (Body)"}{" "}
-                            · 高度 Y={pt.y}m · 缩放={pt.scale}x
+                                ? t("charWf.c4.partHair")
+                                : t("charWf.c4.partBody")}
+                            {t("charWf.c4.partTransform", {
+                              y: pt.y,
+                              scale: pt.scale,
+                            })}
                           </strong>
                           <div className="char-part-inputs">
                             <label>
-                              高度 Y
+                              {t("charWf.c4.heightY")}
                               <input
                                 type="number"
                                 step="0.01"
@@ -3799,7 +3922,7 @@ export function CharacterWorkflowPage({
                               />
                             </label>
                             <label>
-                              缩放 Scale
+                              {t("charWf.c4.scaleLabel")}
                               <input
                                 type="number"
                                 step="0.05"
@@ -3826,18 +3949,19 @@ export function CharacterWorkflowPage({
 
                 <div className="char-subpanel">
                   <h3>
-                    关节 Marker 坐标校核 (21 身体关节 +{" "}
-                    {state.placement.fingerMarkers.length} 手部关节)
+                    {t("charWf.c4.markersSummary", {
+                      fingers: state.placement.fingerMarkers.length,
+                    })}
                   </h3>
                   <div className="char-component-table-wrap">
                     <table className="char-table">
                       <thead>
                         <tr>
-                          <th>关节部位</th>
-                          <th>X (左右)</th>
-                          <th>Y (高度)</th>
-                          <th>Z (前后)</th>
-                          <th>置信度</th>
+                          <th>{t("charWf.c4.colJoint")}</th>
+                          <th>{t("charWf.c4.colX")}</th>
+                          <th>{t("charWf.c4.colY")}</th>
+                          <th>{t("charWf.c4.colZ")}</th>
+                          <th>{t("charWf.c4.colConf")}</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -3869,14 +3993,13 @@ export function CharacterWorkflowPage({
             <div className="char-workbench-panel">
               <div className="char-workbench-head">
                 <div>
-                  <h2>
-                    阶段 5 · Humanoid 骨骼映射、素体权重传递与 90 帧物理自动检验
-                  </h2>
+                  <h2>{t("charWf.c5.title")}</h2>
                   <p>
-                    构建 {state.rigging.humanoidBoneCount} 根 VRM 1.0
-                    标准骨骼，从标准素体 (
+                    {t("charWf.c5.desc1", {
+                      count: state.rigging.humanoidBoneCount,
+                    })}
                     {state.rigging.weightTransfer.donorMesh})
-                    传递平滑蒙皮权重，并运行 90 帧物理开关对比模拟。
+                    {t("charWf.c5.desc2")}
                   </p>
                 </div>
                 <div className="char-workbench-controls">
@@ -3888,11 +4011,11 @@ export function CharacterWorkflowPage({
                       invokeAction(
                         "advance-node",
                         { runId: run.id, nodeKey: "humanoid_rig" },
-                        "已生成 55 根 Humanoid 标准骨骼映射",
+                        t("charWf.c5.toastRig"),
                       )
                     }
                   >
-                    1. 生成 Humanoid 骨架
+                    {t("charWf.c5.btnRig")}
                   </button>
                   <button
                     type="button"
@@ -3904,11 +4027,11 @@ export function CharacterWorkflowPage({
                       invokeAction(
                         "advance-node",
                         { runId: run.id, nodeKey: "weight_transfer" },
-                        "已完成素体蒙皮权重传递与接缝平滑",
+                        t("charWf.c5.toastWeights"),
                       )
                     }
                   >
-                    2. 素体权重传递
+                    {t("charWf.c5.btnWeights")}
                   </button>
                   <button
                     type="button"
@@ -3918,11 +4041,11 @@ export function CharacterWorkflowPage({
                       invokeAction(
                         "advance-node",
                         { runId: run.id, nodeKey: "spring_verify" },
-                        "已完成 90 帧 SpringBone 物理开关对比检验",
+                        t("charWf.c5.toastPhysics"),
                       )
                     }
                   >
-                    3. 运行 90 帧物理检验
+                    {t("charWf.c5.btnPhysics")}
                   </button>
                   <button
                     type="button"
@@ -3939,30 +4062,30 @@ export function CharacterWorkflowPage({
                           runId: run.id,
                           nodeKey: "motion_gate",
                           decision: "accept",
-                          comment: "变形与 90 帧物理防穿模审核通过",
+                          comment: t("charWf.c5.approveComment"),
                         },
-                        "已通过动作与物理审核，解锁 VRM 1.0 成品交付",
+                        t("charWf.c5.approveToast"),
                       )
                     }
                   >
                     <Check size={14} />
-                    通过变形与物理审核
+                    {t("charWf.c5.approveBtn")}
                   </button>
                 </div>
               </div>
 
               <div className="char-split-two">
                 <div className="char-subpanel">
-                  <h3>90 帧 SpringBone 物理 ON/OFF 自动对比检验报告</h3>
+                  <h3>{t("charWf.c5.physicsHeading")}</h3>
                   <table className="char-table">
                     <thead>
                       <tr>
-                        <th>摇摆物理链</th>
-                        <th>骨骼节数</th>
-                        <th>峰值位移 (m)</th>
-                        <th>收敛帧</th>
-                        <th>穿模碰撞</th>
-                        <th>检验结论</th>
+                        <th>{t("charWf.c5.colChain")}</th>
+                        <th>{t("charWf.c5.colBones")}</th>
+                        <th>{t("charWf.c5.colPeak")}</th>
+                        <th>{t("charWf.c5.colSettled")}</th>
+                        <th>{t("charWf.c5.colHits")}</th>
+                        <th>{t("charWf.c5.colVerdict")}</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -3971,17 +4094,29 @@ export function CharacterWorkflowPage({
                           <td>
                             <strong>{ch.name}</strong>
                           </td>
-                          <td className="mono">{ch.boneCount} 节</td>
+                          <td className="mono">
+                            {t("charWf.c5.boneCount", { count: ch.boneCount })}
+                          </td>
                           <td className="mono">
                             {ch.peakDisplacementMeters} m
                           </td>
-                          <td className="mono">第 {ch.settledFrame} 帧</td>
-                          <td className="mono">{ch.colliderHits} 次穿模</td>
+                          <td className="mono">
+                            {t("charWf.c5.settledFrame", {
+                              frame: ch.settledFrame,
+                            })}
+                          </td>
+                          <td className="mono">
+                            {t("charWf.c5.colliderHits", {
+                              count: ch.colliderHits,
+                            })}
+                          </td>
                           <td>
                             <span
                               className={`char-badge ${ch.passed ? "green" : "accent"}`}
                             >
-                              {ch.passed ? "✓ 90帧检验通过" : "待运行模拟"}
+                              {ch.passed
+                                ? t("charWf.c5.verdictPass")
+                                : t("charWf.c5.verdictPending")}
                             </span>
                           </td>
                         </tr>
@@ -3991,20 +4126,20 @@ export function CharacterWorkflowPage({
                 </div>
 
                 <div className="char-subpanel">
-                  <h3>VRM 1.0 Humanoid 核心骨骼映射 & 素体权重传递</h3>
+                  <h3>{t("charWf.c5.bonesHeading")}</h3>
                   <p className="muted">
-                    供体素体：
-                    <code>{state.rigging.weightTransfer.donorMesh}</code> ·
-                    接缝平滑：
+                    {t("charWf.c5.donorLabel")}
+                    <code>{state.rigging.weightTransfer.donorMesh}</code> ·{" "}
+                    {t("charWf.c5.seamLabel")}
                     {state.rigging.weightTransfer.smoothedSeams.join(", ")}
                   </p>
                   <div className="char-component-table-wrap">
                     <table className="char-table">
                       <thead>
                         <tr>
-                          <th>VRM Humanoid 骨骼槽位</th>
-                          <th>绑定源骨骼 (Blender Armature)</th>
-                          <th>状态</th>
+                          <th>{t("charWf.c5.colVrmBone")}</th>
+                          <th>{t("charWf.c5.colArmature")}</th>
+                          <th>{t("charWf.c5.colMappedStatus")}</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -4013,7 +4148,9 @@ export function CharacterWorkflowPage({
                             <td className="mono">{b.humanoidBone}</td>
                             <td className="mono">{b.sourceBone}</td>
                             <td>
-                              <span className="char-badge green">已映射</span>
+                              <span className="char-badge green">
+                                {t("charWf.c5.mapped")}
+                              </span>
                             </td>
                           </tr>
                         ))}
@@ -4030,12 +4167,8 @@ export function CharacterWorkflowPage({
             <div className="char-workbench-panel">
               <div className="char-workbench-head">
                 <div>
-                  <h2>阶段 6 · VRM 1.0 动作预览、商业授权元数据与成果交接</h2>
-                  <p>
-                    在线测试导出成品（内置人形动作、自定义
-                    VRMA、物理开关、骨骼与线框切换），写入 VRM 1.0
-                    元数据并打包不可变交付包。
-                  </p>
+                  <h2>{t("charWf.c6.title")}</h2>
+                  <p>{t("charWf.c6.desc")}</p>
                 </div>
                 <div className="char-workbench-controls">
                   {state.vrmDelivery.vrmRevisionId && (
@@ -4051,7 +4184,7 @@ export function CharacterWorkflowPage({
                       }
                     >
                       <Download size={14} />
-                      下载 avatar.vrm
+                      {t("charWf.c6.downloadVrm")}
                     </button>
                   )}
                   {state.vrmDelivery.blendRevisionId && (
@@ -4067,7 +4200,7 @@ export function CharacterWorkflowPage({
                       }
                     >
                       <Download size={14} />
-                      下载可编辑 avatar.blend
+                      {t("charWf.c6.downloadBlend")}
                     </button>
                   )}
                   <button
@@ -4077,14 +4210,14 @@ export function CharacterWorkflowPage({
                     onClick={handleExportVrmBundle}
                   >
                     <PackageCheck size={14} />
-                    导出 VRM 1.0 成品交付包
+                    {t("charWf.c6.exportBundle")}
                   </button>
                 </div>
               </div>
 
               <div className="char-split-two char-delivery-layout">
                 <div className="char-subpanel">
-                  <h3>3D VRM 实时动作与物理预览台</h3>
+                  <h3>{t("charWf.c6.stageHeading")}</h3>
                   {state.vrmDelivery.vrmRevisionId ? (
                     <RevisionVrmViewer
                       projectId={s.project.id}
@@ -4106,10 +4239,10 @@ export function CharacterWorkflowPage({
                 </div>
 
                 <div className="char-subpanel">
-                  <h3>VRM 1.0 标准元数据与商业授权配置 (VRMC_vrm)</h3>
+                  <h3>{t("charWf.c6.metaHeading")}</h3>
                   <div className="char-vrm-meta-form">
                     <label className="field">
-                      VRM 模型名称 (Avatar Name)
+                      {t("charWf.c6.avatarName")}
                       <input
                         value={state.vrmDelivery.meta.name}
                         onChange={(e) =>
@@ -4121,7 +4254,7 @@ export function CharacterWorkflowPage({
                       />
                     </label>
                     <label className="field">
-                      版本号 (Version)
+                      {t("charWf.c6.version")}
                       <input
                         value={state.vrmDelivery.meta.version}
                         onChange={(e) =>
@@ -4133,7 +4266,7 @@ export function CharacterWorkflowPage({
                       />
                     </label>
                     <label className="field">
-                      作者署名 (Authors)
+                      {t("charWf.c6.authors")}
                       <input
                         value={state.vrmDelivery.meta.authors.join(", ")}
                         onChange={(e) =>
@@ -4150,7 +4283,7 @@ export function CharacterWorkflowPage({
                       />
                     </label>
                     <label className="field">
-                      商业使用许可 (Commercial Usage)
+                      {t("charWf.c6.commercialUsage")}
                       <select
                         value={state.vrmDelivery.meta.commercialUsage}
                         onChange={(e) =>
@@ -4161,18 +4294,18 @@ export function CharacterWorkflowPage({
                         }
                       >
                         <option value="personalNonProfit">
-                          仅限个人非商业使用 (personalNonProfit)
+                          {t("charWf.c6.usagePersonalNonProfit")}
                         </option>
                         <option value="personalProfit">
-                          允许个人商业使用 (personalProfit)
+                          {t("charWf.c6.usagePersonalProfit")}
                         </option>
                         <option value="corporation">
-                          允许企业与商业项目使用 (corporation)
+                          {t("charWf.c6.usageCorporation")}
                         </option>
                       </select>
                     </label>
                     <label className="field">
-                      二次修改权限 (Modification)
+                      {t("charWf.c6.modification")}
                       <select
                         value={state.vrmDelivery.meta.modify}
                         onChange={(e) =>
@@ -4183,18 +4316,18 @@ export function CharacterWorkflowPage({
                         }
                       >
                         <option value="prohibited">
-                          禁止修改 (prohibited)
+                          {t("charWf.c6.modProhibited")}
                         </option>
                         <option value="allowModification">
-                          允许修改 (allowModification)
+                          {t("charWf.c6.modAllow")}
                         </option>
                         <option value="allowModificationRedistribution">
-                          允许修改并再分发 (allowModificationRedistribution)
+                          {t("charWf.c6.modRedist")}
                         </option>
                       </select>
                     </label>
                     <label className="field">
-                      版权声明 (Copyright)
+                      {t("charWf.c6.copyright")}
                       <input
                         value={state.vrmDelivery.meta.copyrightInformation}
                         onChange={(e) =>
@@ -4235,7 +4368,7 @@ export function CharacterWorkflowPage({
                 revisionId: replacementSourceRevId,
                 expectedRevision: run.revision,
               },
-              "已更换角色原画，下游制作需重新生成和审核",
+              t("charWf.toast.artReplaced"),
             );
             if (updated) setSourcePickerRunId(undefined);
           }}
