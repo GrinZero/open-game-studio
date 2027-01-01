@@ -27,14 +27,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from bone_taxonomy import (  # noqa: E402
-    JOINT_LIMITS_SCHEMA,
-    probe_rig_joint_limits,
-    validate_canonical_rig_bone_names,
-)
-from rig_skinning_artifact import load_probe_skinning  # noqa: E402
-from sop_formal_gate import verify_rig_formal_gate  # noqa: E402
 from sop_gate import (  # noqa: E402
+    WORKER_DIR,
     assert_gate,
     derive_invalidations,
     load_ledger,
@@ -43,6 +37,17 @@ from sop_gate import (  # noqa: E402
     save_ledger,
     sha256_file,
 )
+
+if str(WORKER_DIR) not in sys.path:
+    sys.path.insert(0, str(WORKER_DIR))
+
+from bone_taxonomy import (  # noqa: E402
+    JOINT_LIMITS_SCHEMA,
+    probe_rig_joint_limits,
+    validate_canonical_rig_bone_names,
+)
+from rig_skinning_artifact import load_probe_skinning  # noqa: E402
+from sop_formal_gate import verify_rig_formal_gate  # noqa: E402
 from sop_preflight import (  # noqa: E402
     _worker_command,
     resolve_scratch_dirs,

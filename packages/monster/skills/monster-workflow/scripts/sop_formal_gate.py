@@ -35,14 +35,19 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-import bone_taxonomy as tax  # noqa: E402
-import numpy as np  # noqa: E402
 from sop_gate import (  # noqa: E402
+    WORKER_DIR,
     assert_gate,
     load_ledger,
     now_taipei_iso,
     resolve_g1_candidate_files,
 )
+
+if str(WORKER_DIR) not in sys.path:
+    sys.path.insert(0, str(WORKER_DIR))
+
+import bone_taxonomy as tax  # noqa: E402
+import numpy as np  # noqa: E402
 from sop_preflight import resolve_scratch_dirs  # noqa: E402
 from surface_contact import (  # noqa: E402
     apply_surface_floor_constraints,

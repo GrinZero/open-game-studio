@@ -39,19 +39,24 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from bone_taxonomy import (  # noqa: E402
-    ARCHETYPE_SPECS,
-    G1_SYNC_VIEWS,
-    G1_VIEWS,
-    validate_canonical_rig_bone_names,
-)
 from sop_gate import (  # noqa: E402
+    WORKER_DIR,
     derive_invalidations,
     load_ledger,
     mark_awaiting_review,
     now_taipei_iso,
     save_ledger,
     sha256_file,
+)
+
+if str(WORKER_DIR) not in sys.path:
+    sys.path.insert(0, str(WORKER_DIR))
+
+from bone_taxonomy import (  # noqa: E402
+    ARCHETYPE_SPECS,
+    G1_SYNC_VIEWS,
+    G1_VIEWS,
+    validate_canonical_rig_bone_names,
 )
 from sop_preflight import (  # noqa: E402
     _worker_command,

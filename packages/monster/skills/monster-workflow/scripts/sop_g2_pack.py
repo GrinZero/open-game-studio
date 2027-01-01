@@ -29,6 +29,21 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from sop_gate import (  # noqa: E402
+    WORKER_DIR,
+    assert_gate,
+    load_ledger,
+    mark_awaiting_review,
+    now_taipei_iso,
+    resolve_g1_candidate_files,
+    save_ledger,
+    sha256_file,
+    sha256_json,
+)
+
+if str(WORKER_DIR) not in sys.path:
+    sys.path.insert(0, str(WORKER_DIR))
+
 import numpy as np  # noqa: E402
 from bone_taxonomy import (  # noqa: E402
     JOINT_LIMITS_SCHEMA,
@@ -48,16 +63,6 @@ from pose_features import (  # noqa: E402
     studio_view_order,
 )
 from sop_formal_gate import verify_rig_formal_gate  # noqa: E402
-from sop_gate import (  # noqa: E402
-    assert_gate,
-    load_ledger,
-    mark_awaiting_review,
-    now_taipei_iso,
-    resolve_g1_candidate_files,
-    save_ledger,
-    sha256_file,
-    sha256_json,
-)
 from sop_preflight import (  # noqa: E402
     _worker_command,
     resolve_scratch_dirs,

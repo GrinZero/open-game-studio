@@ -32,9 +32,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-import numpy as np  # noqa: E402
-from sop_formal_gate import _v3_bones, verify_trajectory_formal_gate  # noqa: E402
 from sop_gate import (  # noqa: E402
+    WORKER_DIR,
     assert_gate,
     load_ledger,
     mark_awaiting_review,
@@ -42,6 +41,12 @@ from sop_gate import (  # noqa: E402
     save_ledger,
     sha256_file,
 )
+
+if str(WORKER_DIR) not in sys.path:
+    sys.path.insert(0, str(WORKER_DIR))
+
+import numpy as np  # noqa: E402
+from sop_formal_gate import _v3_bones, verify_trajectory_formal_gate  # noqa: E402
 from sop_preflight import (  # noqa: E402
     _worker_command,
     resolve_scratch_dirs,
