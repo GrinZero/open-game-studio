@@ -1,9 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  AlertTriangle,
   Bone,
   Grid2X2,
-  Loader2,
   Pause,
   Play,
   RotateCcw,
@@ -11,6 +9,7 @@ import {
 } from "lucide-react";
 import type { StageSettings, StageStatus, VrmStage } from "./vrm-stage";
 import { TEST_DURATION, TEST_MOTIONS } from "./vrm-test-motion";
+import { PreviewState } from "./PreviewState";
 
 export type VrmViewerSettings = {
   motionClip: string;
@@ -23,14 +22,17 @@ export function VrmPreview({
   name,
   initialSettings,
   onSettingsChange,
+  onRetry,
 }: {
   src: string;
   name: string;
   initialSettings: VrmViewerSettings;
   onSettingsChange: (change: Partial<VrmViewerSettings>) => void;
+  onRetry?: () => void;
 }) {
   const hostRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<VrmStage | null>(null);
+  const [stageAttempt, setStageAttempt] = useState(0);
   const [motion, setMotion] = useState(
     initialSettings.motionClip in TEST_MOTIONS
       ? initialSettings.motionClip
@@ -65,6 +67,13 @@ export function VrmPreview({
   useEffect(() => {
     let active = true;
     let stage: VrmStage | undefined;
+    setStatus({
+      phase: "loading",
+      message: "",
+      springJoints: 0,
+      duration: TEST_DURATION,
+    });
+    setTime(0);
     import("./vrm-stage")
       .then(({ createVrmStage }) => {
         if (!active || !hostRef.current) return;
@@ -96,7 +105,11 @@ export function VrmPreview({
       stageRef.current = null;
       stage?.dispose();
     };
-  }, [src]);
+  }, [src, stageAttempt]);
+  const handleRetry = () => {
+    setStageAttempt((count) => count + 1);
+    onRetry?.();
+  };
   const loaded = status.phase === "ready";
   const frames = Math.max(1, Math.round(status.duration * 30));
   const frame = Math.min(frames, Math.floor(time * 30) + 1);
@@ -177,17 +190,13 @@ export function VrmPreview({
           </>
         )}
         {!loaded && (
-          <div
-            className={`vrm-preview-message ${status.phase === "error" ? "is-error" : ""}`}
-            role={status.phase === "error" ? "alert" : "status"}
-          >
-            {status.phase === "error" ? (
-              <AlertTriangle size={20} />
-            ) : (
-              <Loader2 size={20} className="spin" />
-            )}
-            <span>{status.message || "正在加载 VRM 与人形骨架…"}</span>
-          </div>
+          <PreviewState
+            kind={status.phase === "error" ? "error" : "loading"}
+            overlay
+            className="vrm-preview-message"
+            message={status.message || "正在加载 VRM 与人形骨架…"}
+            onRetry={status.phase === "error" ? handleRetry : undefined}
+          />
         )}
       </div>
       <div className="vrm-playback-controls">

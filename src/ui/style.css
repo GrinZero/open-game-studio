@@ -2609,6 +2609,7 @@ dialog form,
   position: absolute;
   inset: 0;
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
   gap: 6px;
@@ -2622,6 +2623,56 @@ dialog form,
 
 .model-preview-state.is-error {
   color: var(--accent-red);
+  pointer-events: auto;
+}
+
+.preview-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 16px;
+  color: var(--text-muted);
+  font-size: 12px;
+  text-align: center;
+}
+
+.preview-state.is-compact {
+  gap: 6px;
+  padding: 10px;
+  font-size: 11px;
+}
+
+.preview-state.is-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+}
+
+.preview-state.is-error {
+  color: var(--accent-red);
+  pointer-events: auto;
+}
+
+.preview-state-message {
+  line-height: 1.4;
+}
+
+.preview-state-detail {
+  max-width: 100%;
+  font-size: 11px;
+  color: var(--text-muted);
+  word-break: break-word;
+  opacity: 0.9;
+}
+
+.preview-state-retry {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 2px;
+  pointer-events: auto;
 }
 
 .model-preview-clips {
@@ -5640,6 +5691,21 @@ html[data-mcp-app] .workspace {
 }
 .project-live-sync.reconnecting {
   color: var(--accent-orange);
+}
+button.project-live-sync.is-interactive {
+  padding: 2px 8px;
+  border: 1px solid color-mix(in srgb, currentColor 35%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, currentColor 10%, transparent);
+  font: inherit;
+  cursor: pointer;
+}
+button.project-live-sync.is-interactive:hover {
+  background: color-mix(in srgb, currentColor 18%, transparent);
+}
+button.project-live-sync.is-interactive:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
 }
 
 /* Monster vNext Workflow Workbench */

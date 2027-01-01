@@ -114,6 +114,7 @@ import {
 } from "../shared/canvas-inputs";
 import {
   call,
+  fetchPreviewText,
   fileUrl,
   request,
   useAssetFileUrl,
@@ -122,6 +123,7 @@ import {
 } from "./api";
 import { ProjectCoverImage } from "./ProjectCoverImage";
 import { ModelPreview } from "./ModelPreview";
+import { PreviewState } from "./PreviewState";
 import { AssetPreviewSwitcher } from "./AssetPreviewSwitcher";
 import type { PreviewOption } from "./asset-preview-options";
 import { AssetGroups, AssetCategoryEditor } from "./AssetCategories";
@@ -2492,25 +2494,41 @@ function CanvasModelPreview({
     return () => observer.disconnect();
   }, []);
   // Do not transfer offscreen GLBs through the MCP bridge or keep their viewers mounted.
-  const { url, error } = useAssetFileUrl(
+  const { url, error, retry } = useAssetFileUrl(
     projectId,
     visible && index >= 0 ? revision.id : undefined,
     index,
   );
   return (
     <div ref={container} className="asset-thumb canvas-model-preview">
-      {index < 0 || error ? (
-        <div className="model-preview-state is-error" role="alert">
-          <AlertTriangle size={16} />
-          <span>{error ? "无法读取模型文件" : "此版本没有 GLB 文件"}</span>
-        </div>
+      {index < 0 ? (
+        <PreviewState
+          kind="error"
+          overlay
+          compact
+          className="model-preview-state"
+          message="此版本没有 GLB 文件"
+        />
+      ) : error ? (
+        <PreviewState
+          kind="error"
+          overlay
+          compact
+          className="model-preview-state"
+          message="无法读取模型文件"
+          detail={error}
+          onRetry={retry}
+        />
       ) : url ? (
-        <ModelPreview src={url} name={asset.name} />
+        <ModelPreview src={url} name={asset.name} onRetry={retry} />
       ) : (
-        <div className="model-preview-state" role="status">
-          <Loader2 className="spin" size={16} />
-          <span>等待预览模型…</span>
-        </div>
+        <PreviewState
+          kind="loading"
+          overlay
+          compact
+          className="model-preview-state"
+          message="等待预览模型…"
+        />
       )}
     </div>
   );
@@ -4272,60 +4290,113 @@ function AssetFilePreview({
   revision: AssetRevision;
   preview?: PreviewOption;
 }) {
-  const [text, setText] = useState("");
-  const [bad, setBad] = useState(false);
+  const [docState, setDocState] = useState<
+    | { phase: "idle" }
+    | { phase: "loading" }
+    | { phase: "empty" }
+    | { phase: "ready"; text: string }
+    | { phase: "error"; message: string }
+  >({ phase: "idle" });
+  const [mediaError, setMediaError] = useState("");
+  const [retryCount, setRetryCount] = useState(0);
   const i = preview?.index ?? 0;
   const kind = preview?.kind ?? asset.kind;
   const f = r.files[i];
-  const { url, error } = useAssetFileUrl(projectId, r.id, i);
+  const { url, error, retry } = useAssetFileUrl(projectId, r.id, i);
 
   useEffect(() => {
-    setBad(false);
-    setText("");
-    if (f.mime === "text/plain" && url)
-      fetch(url)
-        .then((x) => x.text())
-        .then((t) => setText(t.slice(0, 15000)))
-        .catch(() => setBad(true));
-  }, [url, f.mime]);
+    setMediaError("");
+    if (f?.mime !== "text/plain" || !url) {
+      setDocState({ phase: "idle" });
+      return;
+    }
+    const controller = new AbortController();
+    setDocState({ phase: "loading" });
+    fetchPreviewText(url, { signal: controller.signal })
+      .then((result) => {
+        if (controller.signal.aborted) return;
+        if (result.status === "empty") {
+          setDocState({ phase: "empty" });
+        } else {
+          setDocState({ phase: "ready", text: result.text });
+        }
+      })
+      .catch((fetchError) => {
+        if (controller.signal.aborted) return;
+        setDocState({
+          phase: "error",
+          message:
+            fetchError instanceof Error
+              ? fetchError.message
+              : String(fetchError),
+        });
+      });
+    return () => {
+      controller.abort();
+    };
+  }, [url, f?.mime, retryCount]);
+
+  const handleRetry = () => {
+    setMediaError("");
+    setRetryCount((count) => count + 1);
+    retry();
+  };
 
   return (
     <div className="asset-preview">
-      {bad || error ? (
-        <div
-          style={{
-            textAlign: "center",
-            color: "var(--accent-red)",
-            padding: "16px",
-          }}
-        >
-          <AlertTriangle size={20} />
-          <p style={{ marginTop: "6px", fontSize: "11px" }}>无法读取文件内容</p>
-        </div>
+      {mediaError || error ? (
+        <PreviewState
+          kind="error"
+          message="无法读取文件内容"
+          detail={error || mediaError}
+          onRetry={handleRetry}
+        />
       ) : !url ? (
-        <span>正在读取资源…</span>
+        <PreviewState kind="loading" message="正在读取资源…" />
       ) : kind === "image" ? (
-        <img src={url} alt={asset.name} onError={() => setBad(true)} />
+        <img
+          key={`${url}:${retryCount}`}
+          src={url}
+          alt={asset.name}
+          onError={() => setMediaError("图片加载失败")}
+        />
       ) : kind === "model" ? (
-        <ModelPreview src={url} name={asset.name} />
+        <ModelPreview src={url} name={asset.name} onRetry={handleRetry} />
       ) : kind === "document" ? (
-        <Markdown text={text || "正在读取文档…"} />
+        f?.mime !== "text/plain" ? (
+          <PreviewState kind="empty" message="此文档不支持文本预览" />
+        ) : docState.phase === "error" ? (
+          <PreviewState
+            kind="error"
+            message="无法读取文档内容"
+            detail={docState.message}
+            onRetry={handleRetry}
+          />
+        ) : docState.phase === "empty" ? (
+          <PreviewState kind="empty" message="空文档" detail="此文档当前没有内容。" />
+        ) : docState.phase === "ready" ? (
+          <Markdown text={docState.text} />
+        ) : (
+          <PreviewState kind="loading" message="正在读取文档…" />
+        )
       ) : kind === "video" ? (
         <video
+          key={`${url}:${retryCount}`}
           controls
           playsInline
           preload="metadata"
           src={url}
           aria-label={asset.name}
-          onError={() => setBad(true)}
+          onError={() => setMediaError("视频加载失败")}
         />
       ) : kind === "audio" ? (
         <audio
+          key={`${url}:${retryCount}`}
           controls
           preload="metadata"
           src={url}
           aria-label={asset.name}
-          onError={() => setBad(true)}
+          onError={() => setMediaError("音频加载失败")}
         />
       ) : (
         <div

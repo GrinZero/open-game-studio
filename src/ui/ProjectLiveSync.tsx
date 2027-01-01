@@ -1,6 +1,253 @@
 import { useEffect, useRef, useState } from "react";
 import { isEmbeddedApp, request } from "./api";
 
+export type LiveSyncStatus = "connecting" | "live" | "reconnecting";
+
+export interface EventSourceLike {
+  readonly readyState: number;
+  onopen: ((event: Event) => void) | null;
+  onmessage: ((event: MessageEvent<string>) => void) | null;
+  onerror: ((event: Event) => void) | null;
+  close(): void;
+}
+
+export interface ProjectLiveSyncControllerOptions {
+  projectId: string;
+  getAppliedVersion: () => string | undefined;
+  isPaused: () => boolean;
+  refresh: (options?: { verifyExternal?: boolean }) => Promise<void>;
+  onStatusChange: (status: LiveSyncStatus) => void;
+  embedded?: boolean;
+  requestVersion?: (
+    url: string,
+    init?: RequestInit,
+  ) => Promise<{ version: string }>;
+  createEventSource?: (url: string) => EventSourceLike;
+  documentRef?: Pick<
+    Document,
+    "visibilityState" | "addEventListener" | "removeEventListener"
+  >;
+  now?: () => number;
+  setIntervalFn?: (cb: () => void, ms: number) => unknown;
+  clearIntervalFn?: (id: unknown) => void;
+  browserFallbackVisibleMs?: number;
+  browserFallbackHiddenMs?: number;
+}
+
+const EVENT_SOURCE_CLOSED = 2;
+
+export function createProjectLiveSyncController(
+  options: ProjectLiveSyncControllerOptions,
+) {
+  const embedded = options.embedded ?? isEmbeddedApp();
+  const requestVersion =
+    options.requestVersion ??
+    ((url: string, init?: RequestInit) => request<{ version: string }>(url, init));
+  const createEventSource =
+    options.createEventSource ??
+    ((url: string) => new EventSource(url) as unknown as EventSourceLike);
+  const docRef =
+    options.documentRef ??
+    (typeof document !== "undefined" ? document : undefined);
+  const now = options.now ?? (() => Date.now());
+  const setIntervalFn =
+    options.setIntervalFn ?? ((cb: () => void, ms: number) => setInterval(cb, ms));
+  const clearIntervalFn =
+    options.clearIntervalFn ??
+    ((id: unknown) => clearInterval(id as ReturnType<typeof setInterval>));
+  const browserFallbackVisibleMs = options.browserFallbackVisibleMs ?? 5000;
+  const browserFallbackHiddenMs = options.browserFallbackHiddenMs ?? 15000;
+
+  let closed = false;
+  let loading = false;
+  let checking = false;
+  let pending = false;
+  let pendingVerifyExternal = false;
+  let targetVersion: string | undefined = options.getAppliedVersion();
+  let lastPollAt = 0;
+  let sseHealthy = false;
+  let events: EventSourceLike | undefined;
+  const abort = new AbortController();
+
+  const isHidden = () => docRef?.visibilityState === "hidden";
+
+  const needsSync = () =>
+    pending ||
+    Boolean(targetVersion && targetVersion !== options.getAppliedVersion());
+
+  const isSseClosed = () =>
+    !events || events.readyState === EVENT_SOURCE_CLOSED;
+
+  async function flush() {
+    if (closed || loading || !needsSync() || options.isPaused()) return;
+    loading = true;
+    pending = false;
+    const verifyExternal = pendingVerifyExternal;
+    pendingVerifyExternal = false;
+    try {
+      await options.refresh({ verifyExternal });
+      if (!closed) {
+        // If a newer request superseded or failed before applying targetVersion,
+        // keep pending so the next tick retries cleanly.
+        if (targetVersion && targetVersion !== options.getAppliedVersion()) {
+          pending = true;
+        }
+        if (embedded || sseHealthy) {
+          options.onStatusChange("live");
+        }
+      }
+    } catch {
+      if (!closed) {
+        pending = true;
+        pendingVerifyExternal = pendingVerifyExternal || verifyExternal;
+        options.onStatusChange("reconnecting");
+      }
+    } finally {
+      loading = false;
+    }
+  }
+
+  function connectEvents() {
+    if (closed || embedded) return;
+    events?.close();
+    sseHealthy = false;
+    const source = createEventSource(
+      `/api/projects/${options.projectId}/changes`,
+    );
+    events = source;
+    source.onopen = () => {
+      if (closed || events !== source) return;
+      sseHealthy = true;
+      options.onStatusChange("live");
+    };
+    source.onmessage = (event) => {
+      if (closed || events !== source) return;
+      sseHealthy = true;
+      let nextVersion: string | undefined;
+      try {
+        const parsed = JSON.parse(event.data) as { version?: string };
+        nextVersion = parsed.version;
+      } catch {}
+      if (nextVersion) {
+        targetVersion = nextVersion;
+        if (options.getAppliedVersion() === nextVersion) {
+          pending = false;
+          options.onStatusChange("live");
+          return;
+        }
+      }
+      pending = true;
+      if (!isHidden()) {
+        void flush();
+      }
+    };
+    source.onerror = () => {
+      if (closed || events !== source) return;
+      sseHealthy = false;
+      options.onStatusChange("reconnecting");
+    };
+  }
+
+  async function checkVersion(forceVerifyExternal = false) {
+    if (checking || closed) return;
+    checking = true;
+    lastPollAt = now();
+    try {
+      const suffix = forceVerifyExternal ? "?verifyExternal=1" : "";
+      const next = await requestVersion(
+        `/api/projects/${options.projectId}/change-version${suffix}`,
+        { signal: abort.signal },
+      );
+      if (closed) return;
+      targetVersion = next.version;
+      if (options.getAppliedVersion() !== next.version) {
+        pending = true;
+        if (forceVerifyExternal) pendingVerifyExternal = true;
+      } else {
+        pending = false;
+      }
+      if (embedded || sseHealthy) {
+        options.onStatusChange("live");
+      } else {
+        options.onStatusChange("reconnecting");
+      }
+    } catch {
+      if (!closed) options.onStatusChange("reconnecting");
+    } finally {
+      checking = false;
+    }
+  }
+
+  async function tick() {
+    if (closed) return;
+    const hidden = isHidden();
+    if (embedded) {
+      const minInterval = hidden ? 5000 : 1000;
+      if (now() - lastPollAt >= minInterval - 50) {
+        await checkVersion(false);
+      }
+    } else if (!sseHealthy || isSseClosed()) {
+      const minInterval = hidden
+        ? browserFallbackHiddenMs
+        : browserFallbackVisibleMs;
+      if (now() - lastPollAt >= minInterval - 50) {
+        if (isSseClosed() && !hidden) {
+          connectEvents();
+        }
+        await checkVersion(false);
+      }
+    }
+    if (!hidden) {
+      await flush();
+    }
+  }
+
+  async function reconnectNow() {
+    if (closed) return;
+    options.onStatusChange("reconnecting");
+    if (!embedded) {
+      connectEvents();
+    }
+    await checkVersion(true);
+    await flush();
+  }
+
+  function onVisibilityChange() {
+    if (closed || isHidden()) return;
+    if (!embedded && isSseClosed()) {
+      connectEvents();
+    }
+    void checkVersion(true).then(() => flush());
+  }
+
+  if (!embedded) {
+    connectEvents();
+  }
+  docRef?.addEventListener("visibilitychange", onVisibilityChange);
+
+  // Avoid redundant initial poll in HTTP SSE mode; in MCP embedded mode run first check.
+  if (embedded) {
+    void tick();
+  }
+  const timer = setIntervalFn(() => {
+    void tick();
+  }, 1000);
+
+  return {
+    tick,
+    checkVersion,
+    flush,
+    reconnectNow,
+    dispose() {
+      closed = true;
+      abort.abort();
+      clearIntervalFn(timer);
+      docRef?.removeEventListener("visibilitychange", onVisibilityChange);
+      events?.close();
+    },
+  };
+}
+
 export function ProjectLiveSync({
   projectId,
   initialVersion,
@@ -16,149 +263,47 @@ export function ProjectLiveSync({
   const pausedRef = useRef(paused);
   // Tracks the ACTUAL applied snapshot version in App.tsx (never advanced optimistically on SSE receipt).
   const appliedVersionRef = useRef(initialVersion);
+  const controllerRef = useRef<ReturnType<
+    typeof createProjectLiveSyncController
+  > | null>(null);
   refreshRef.current = refresh;
   pausedRef.current = paused;
   appliedVersionRef.current = initialVersion;
-  const [status, setStatus] = useState<"connecting" | "live" | "reconnecting">(
-    "connecting",
-  );
+  const [status, setStatus] = useState<LiveSyncStatus>("connecting");
+
   useEffect(() => {
-    let closed = false;
-    let loading = false;
-    let checking = false;
-    let pending = false;
-    let pendingVerifyExternal = false;
-    let targetVersion: string | undefined = appliedVersionRef.current;
-    let lastPollAt = 0;
-    const abort = new AbortController();
-
-    const isHidden = () =>
-      typeof document !== "undefined" && document.visibilityState === "hidden";
-
-    const needsSync = () =>
-      pending ||
-      Boolean(targetVersion && targetVersion !== appliedVersionRef.current);
-
-    async function flush() {
-      if (closed || loading || !needsSync() || pausedRef.current) return;
-      loading = true;
-      pending = false;
-      const verifyExternal = pendingVerifyExternal;
-      pendingVerifyExternal = false;
-      try {
-        await refreshRef.current({ verifyExternal });
-        if (!closed) {
-          // If a newer request superseded or failed before applying targetVersion,
-          // keep pending so the next tick retries cleanly.
-          if (targetVersion && targetVersion !== appliedVersionRef.current) {
-            pending = true;
-          }
-          setStatus("live");
-        }
-      } catch {
-        if (!closed) {
-          pending = true;
-          pendingVerifyExternal = pendingVerifyExternal || verifyExternal;
-          setStatus("reconnecting");
-        }
-      } finally {
-        loading = false;
-      }
-    }
-
-    let events: EventSource | undefined;
-    if (!isEmbeddedApp()) {
-      events = new EventSource(`/api/projects/${projectId}/changes`);
-      events.onmessage = (event) => {
-        if (closed) return;
-        let nextVersion: string | undefined;
-        try {
-          const parsed = JSON.parse(event.data) as { version?: string };
-          nextVersion = parsed.version;
-        } catch {}
-        if (nextVersion) {
-          targetVersion = nextVersion;
-          if (appliedVersionRef.current === nextVersion) {
-            pending = false;
-            setStatus("live");
-            return;
-          }
-        }
-        pending = true;
-        if (!isHidden()) {
-          void flush();
-        }
-      };
-      events.onerror = () => {
-        if (!closed) setStatus("reconnecting");
-      };
-    }
-
-    async function checkVersion(forceVerifyExternal = false) {
-      if (checking || closed) return;
-      checking = true;
-      lastPollAt = Date.now();
-      try {
-        const suffix = forceVerifyExternal ? "?verifyExternal=1" : "";
-        const next = await request<{ version: string }>(
-          `/api/projects/${projectId}/change-version${suffix}`,
-          { signal: abort.signal },
-        );
-        if (closed) return;
-        targetVersion = next.version;
-        if (appliedVersionRef.current !== next.version) {
-          pending = true;
-          if (forceVerifyExternal) pendingVerifyExternal = true;
-        } else {
-          pending = false;
-        }
-        setStatus("live");
-      } catch {
-        if (!closed) setStatus("reconnecting");
-      } finally {
-        checking = false;
-      }
-    }
-
-    async function tick() {
-      const hidden = isHidden();
-      if (isEmbeddedApp()) {
-        const minInterval = hidden ? 5000 : 1000;
-        if (Date.now() - lastPollAt >= minInterval - 50) {
-          await checkVersion(false);
-        }
-      }
-      if (!hidden) {
-        await flush();
-      }
-    }
-
-    function onVisibilityChange() {
-      if (closed || isHidden()) return;
-      void checkVersion(true).then(() => flush());
-    }
-
-    if (typeof document !== "undefined") {
-      document.addEventListener("visibilitychange", onVisibilityChange);
-    }
-
-    // Avoid redundant initial poll in HTTP SSE mode; in MCP embedded mode run first check.
-    if (isEmbeddedApp()) {
-      void tick();
-    }
-    const timer = setInterval(() => {
-      void tick();
-    }, 1000);
+    setStatus("connecting");
+    const controller = createProjectLiveSyncController({
+      projectId,
+      getAppliedVersion: () => appliedVersionRef.current,
+      isPaused: () => pausedRef.current,
+      refresh: (opts) => refreshRef.current(opts),
+      onStatusChange: setStatus,
+    });
+    controllerRef.current = controller;
     return () => {
-      closed = true;
-      abort.abort();
-      clearInterval(timer);
-      if (typeof document !== "undefined") {
-        document.removeEventListener("visibilitychange", onVisibilityChange);
-      }
-      events?.close();
+      controllerRef.current = null;
+      controller.dispose();
     };
   }, [projectId]);
+
+  if (status === "reconnecting") {
+    return (
+      <button
+        type="button"
+        className="project-live-sync reconnecting is-interactive"
+        aria-label="协作同步重连中，点击立即重连"
+        title="点击立即重连并刷新"
+        onClick={() => {
+          void controllerRef.current?.reconnectNow();
+        }}
+      >
+        <i aria-hidden="true" />
+        协作同步重连中 · 点击重试
+      </button>
+    );
+  }
+
   return (
     <span
       className={`project-live-sync ${status}`}
@@ -166,11 +311,7 @@ export function ProjectLiveSync({
       aria-label="协作同步状态"
     >
       <i aria-hidden="true" />
-      {status === "live"
-        ? "对话协作 · 自动同步"
-        : status === "reconnecting"
-          ? "协作同步重连中…"
-          : "正在连接协作同步…"}
+      {status === "live" ? "对话协作 · 自动同步" : "正在连接协作同步…"}
     </span>
   );
 }

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { AlertTriangle, Loader2, Maximize2, X } from "lucide-react";
+import { Maximize2, X } from "lucide-react";
+import { PreviewState } from "./PreviewState";
 
 type ViewerElement = HTMLElement & {
   loaded?: boolean;
@@ -15,20 +16,28 @@ export function ModelPreview({
   name,
   interactive = true,
   detailed = false,
+  onRetry,
 }: {
   src: string;
   name: string;
   interactive?: boolean;
   detailed?: boolean;
+  onRetry?: () => void;
 }) {
-  // A different immutable asset version gets its own load and animation state.
+  const [remountKey, setRemountKey] = useState(0);
+  const handleRetry = () => {
+    setRemountKey((count) => count + 1);
+    onRetry?.();
+  };
+  // A different immutable asset version or retry gets its own load and animation state.
   return (
     <ModelPreviewContent
-      key={src}
+      key={`${src}:${remountKey}`}
       src={src}
       name={name}
       interactive={interactive}
       detailed={detailed}
+      onRetry={handleRetry}
     />
   );
 }
@@ -38,11 +47,13 @@ function ModelPreviewContent({
   name,
   interactive,
   detailed,
+  onRetry,
 }: {
   src: string;
   name: string;
   interactive: boolean;
   detailed: boolean;
+  onRetry: () => void;
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [expanded, setExpanded] = useState(false);
@@ -92,7 +103,7 @@ function ModelPreviewContent({
       const type = (event as CustomEvent<{ type?: string }>).detail?.type;
       setError(
         type === "webglcontextlost"
-          ? "3D 预览已中断，请刷新重试"
+          ? "3D 预览 WebGL 上下文已丢失，请点击重试恢复"
           : "无法显示此模型，请检查 GLB 文件",
       );
     };
@@ -207,24 +218,21 @@ function ModelPreviewContent({
         </div>
       )}
       {(error || !loaded) && (
-        <div
-          className={`model-preview-state ${error ? "is-error" : ""}`}
-          role={error ? "alert" : "status"}
-        >
-          {error ? (
-            <AlertTriangle size={16} />
-          ) : (
-            <Loader2 className="spin" size={16} />
-          )}
-          <span>
-            {error ||
-              (!ready
-                ? "正在加载 3D 查看器…"
-                : progress > 0
-                  ? `正在加载模型 ${Math.round(progress * 100)}%`
-                  : "正在加载模型…")}
-          </span>
-        </div>
+        <PreviewState
+          kind={error ? "error" : "loading"}
+          overlay
+          compact
+          className="model-preview-state"
+          message={
+            error ||
+            (!ready
+              ? "正在加载 3D 查看器…"
+              : progress > 0
+                ? `正在加载模型 ${Math.round(progress * 100)}%`
+                : "正在加载模型…")
+          }
+          onRetry={error ? onRetry : undefined}
+        />
       )}
       {loaded && !error && (
         <>

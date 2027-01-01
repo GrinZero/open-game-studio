@@ -99,6 +99,7 @@ export function createVrmStage(
   scene.add(grid);
 
   let disposed = false;
+  let contextLost = false;
   let vrm: VRM | undefined;
   let skeleton: THREE.SkeletonHelper | undefined;
   let mixer: THREE.AnimationMixer | undefined;
@@ -177,6 +178,9 @@ export function createVrmStage(
       lastCameraQuat.copy(camera.quaternion);
       lastTarget.copy(controls.target);
       hasLastCamera = true;
+      if (contextLost) {
+        return { cameraMoving: false };
+      }
       renderer.render(scene, camera);
       host.dataset.renderedFrames = String(controller.renderedFrames + 1);
       return { cameraMoving };
@@ -240,6 +244,27 @@ export function createVrmStage(
       duration,
     });
   };
+  const onContextLost = (event: Event) => {
+    event.preventDefault?.();
+    if (disposed) return;
+    contextLost = true;
+    status("error", "WebGL 上下文已丢失，请点击重试恢复预览");
+  };
+  const onContextRestored = () => {
+    if (disposed) return;
+    contextLost = false;
+    if (vrm) {
+      status("ready");
+      controller.requestRender({ poseDirty: true, settleFrames: 2 });
+    } else {
+      status("loading");
+    }
+  };
+  renderer.domElement.addEventListener?.("webglcontextlost", onContextLost);
+  renderer.domElement.addEventListener?.(
+    "webglcontextrestored",
+    onContextRestored,
+  );
   const ResizeObs =
     deps?.ResizeObserverCtor ??
     (typeof ResizeObserver !== "undefined" ? ResizeObserver : undefined);
@@ -428,6 +453,14 @@ export function createVrmStage(
         ? grid.material
         : [grid.material])
         material.dispose();
+      renderer.domElement.removeEventListener?.(
+        "webglcontextlost",
+        onContextLost,
+      );
+      renderer.domElement.removeEventListener?.(
+        "webglcontextrestored",
+        onContextRestored,
+      );
       renderer.dispose();
       renderer.forceContextLoss();
       renderer.domElement.remove();
