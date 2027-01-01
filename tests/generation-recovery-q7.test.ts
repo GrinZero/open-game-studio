@@ -36,7 +36,7 @@ function createTask(core: StudioCore, projectId: string, key: string) {
   });
 }
 
-test("Q7 空闲项目 360 轮后台对账（模拟 1 小时）：全快照 0 次、state.json 写入 0 次，且走状态表达式索引", () => {
+test("Q7 空闲项目 360 轮后台对账（模拟 1 小时）：全快照 0 次、state.json 写入 0 次，且走状态表达式索引", async () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "studio-q7-idle-"));
   let exportWrites = 0;
   const core = new StudioCore(path.join(dir, "registry"), {
@@ -50,6 +50,7 @@ test("Q7 空闲项目 360 轮后台对账（模拟 1 小时）：全快照 0 次
       name: "空闲项目",
       root: path.join(dir, "idle-project"),
     });
+    await core.flushProjectExports(project.id);
     const stateFile = path.join(project.root, ".game-studio", "state.json");
     const past = new Date(Date.now() - 60_000);
     utimesSync(stateFile, past, past);

@@ -140,7 +140,7 @@ function setupMonsterRun(options?: { acceptGate1?: boolean }) {
   };
 }
 
-test("A1 P0-5 + P1-3：100 轮双实例竞争、同名重复认领拒绝、可控时钟自然超期全拒、心跳推进 projectChangeVersion 但不写 state.json", () => {
+test("A1 P0-5 + P1-3：100 轮双实例竞争、同名重复认领拒绝、可控时钟自然超期全拒、心跳推进 projectChangeVersion 但不写 state.json", async () => {
   const x = setupMonsterRun({ acceptGate1: true });
   try {
     let prevGen = 0;
@@ -222,6 +222,8 @@ test("A1 P0-5 + P1-3：100 轮双实例竞争、同名重复认领拒绝、可�
         .snapshot(x.project.id)
         .runs.find((r) => r.id === x.run.id)!.revision;
       const versionBeforeHb = projectChangeVersion(x.coreA, x.project.id).version;
+      await x.coreA.flushProjectExports(x.project.id);
+      await x.coreB.flushProjectExports(x.project.id);
       const past = new Date(Date.now() - 30_000);
       utimesSync(x.stateFile, past, past);
       const statBeforeHb = statSync(x.stateFile);

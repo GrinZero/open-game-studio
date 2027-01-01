@@ -60,7 +60,7 @@ function setup() {
   };
 }
 
-test("storage relocation preserves versions and provenance, updates frozen inputs and recovery state, and is repeatable", () => {
+test("storage relocation preserves versions and provenance, updates frozen inputs and recovery state, and is repeatable", async () => {
   const x = setup();
   try {
     const canvas = x.core.snapshot(x.project.id).canvases[0];
@@ -137,6 +137,7 @@ test("storage relocation preserves versions and provenance, updates frozen input
       .inputSnapshot.items[0].files![0];
     assert.equal(inputFile.relativePath, x.entries[0].to);
     assert.equal(inputFile.sha256, x.first.files[0].sha256);
+    await x.core.flushProjectExports(x.project.id);
     const state = JSON.parse(
       readFileSync(
         path.join(x.project.root, ".game-studio/state.json"),

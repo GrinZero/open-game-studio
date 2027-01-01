@@ -41,7 +41,7 @@ function makeMinimalGlb(): Buffer {
   return Buffer.concat([header, chunkHead, jsonBuf]);
 }
 
-test("A1 批提交：外部 4 个 fileRefs 与本地蒙皮 5 项产物均合并为单次原子提交（changeSeq +1、state.json 导出 1 次）", () => {
+test("A1 批提交：外部 4 个 fileRefs 与本地蒙皮 5 项产物均合并为单次原子提交（changeSeq +1、state.json 导出 1 次）", async () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "studio-stage2-a1-batch-"));
   let exportCount = 0;
   const core = new StudioCore(path.join(dir, "registry"), {
@@ -81,6 +81,7 @@ test("A1 批提交：外部 4 个 fileRefs 与本地蒙皮 5 项产物均合并�
     }
     void extDir;
 
+    await core.flushProjectExports(project.id);
     const seqBefore = core.readSyncCursor(project.id).changeSeq;
     exportCount = 0;
     const submitted = submitDagNodeOutput(core, {
@@ -93,6 +94,7 @@ test("A1 批提交：外部 4 个 fileRefs 与本地蒙皮 5 项产物均合并�
       fileRefs: refs,
       expectedRevision: claimed.revision,
     });
+    await core.flushProjectExports(project.id);
     const seqAfter = core.readSyncCursor(project.id).changeSeq;
     assert.equal(
       seqAfter - seqBefore,
@@ -164,6 +166,7 @@ test("A1 批提交：外部 4 个 fileRefs 与本地蒙皮 5 项产物均合并�
       sourceRef: "DAG:monster_rig_skinning",
     }));
 
+    await core.flushProjectExports(project.id);
     const mSeqBefore = core.readSyncCursor(project.id).changeSeq;
     exportCount = 0;
     const mSubmitted = submitDagNodeOutput(
@@ -179,6 +182,7 @@ test("A1 批提交：外部 4 个 fileRefs 与本地蒙皮 5 项产物均合并�
       },
       batchEntries,
     );
+    await core.flushProjectExports(project.id);
     const mSeqAfter = core.readSyncCursor(project.id).changeSeq;
     assert.equal(
       mSeqAfter - mSeqBefore,
@@ -199,7 +203,7 @@ test("A1 批提交：外部 4 个 fileRefs 与本地蒙皮 5 项产物均合并�
       : [];
     assert.deepEqual(leftovers, []);
   } finally {
-    core.close();
+    await core.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

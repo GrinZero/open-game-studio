@@ -22,5 +22,5 @@ try {
     ),
   );
 } finally {
-  core.close();
+  await core.close();
 }

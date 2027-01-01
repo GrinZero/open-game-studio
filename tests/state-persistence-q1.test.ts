@@ -20,7 +20,7 @@ import {
   type StudioStateHooks,
 } from "../src/server/core.js";
 
-function setupProject(hooks?: StudioStateHooks) {
+async function setupProject(hooks?: StudioStateHooks) {
   const dir = mkdtempSync(path.join(os.tmpdir(), "studio-q1-"));
   const registryDir = path.join(dir, "registry");
   const core = new StudioCore(registryDir, hooks);
@@ -29,6 +29,7 @@ function setupProject(hooks?: StudioStateHooks) {
     name: "Q1 状态可靠性",
     root: path.join(dir, "project"),
   });
+  await core.flushProjectExports(project.id);
   return {
     dir,
     registryDir,
@@ -36,8 +37,8 @@ function setupProject(hooks?: StudioStateHooks) {
     project,
     studioDir: path.join(project.root, ".game-studio"),
     stateFile: path.join(project.root, ".game-studio", "state.json"),
-    clean() {
-      core.close();
+    async clean() {
+      await core.close();
       rmSync(dir, { recursive: true, force: true });
     },
   };
@@ -54,10 +55,10 @@ function isSqlWriteOrCheckpoint(sql: string): boolean {
   );
 }
 
-test("Q1 附录 A + P1-8：真实 SQL 捕获验证 10 次纯读 0 导出、0 WAL TRUNCATE、0 DB 写语句", () => {
+test("Q1 附录 A + P1-8：真实 SQL 捕获验证 10 次纯读 0 导出、0 WAL TRUNCATE、0 DB 写语句", async () => {
   let exportWrites = 0;
   const capturedSql: string[] = [];
-  const x = setupProject({
+  const x = await setupProject({
     onStateExportWrite: () => {
       exportWrites++;
     },
@@ -69,6 +70,7 @@ test("Q1 附录 A + P1-8：真实 SQL 捕获验证 10 次纯读 0 导出、0 WAL
     const rev = x.core.importFiles(x.project.id, [
       { name: "doc1.md", bytes: Buffer.from("# v1") },
     ]);
+    await x.core.flushProjectExports(x.project.id);
     // 确认真实 SQL 捕获器确实生效（刚才的写提交一定捕获到了 INSERT）
     assert.ok(
       capturedSql.some((s) => s.toUpperCase().includes("INSERT")),
@@ -102,12 +104,12 @@ test("Q1 附录 A + P1-8：真实 SQL 捕获验证 10 次纯读 0 导出、0 WAL
     assert.equal(afterStat.mtimeMs, beforeStat.mtimeMs);
     assert.equal(afterStat.ino, beforeStat.ino);
   } finally {
-    x.clean();
+    await x.clean();
   }
 });
 
-test("Q1 P0-1：已发布 DB=2 还原旧 state.json(seq=1) 拒绝回退；外部导入遇并发 ENOSPC 提交不抹除资产", () => {
-  const x = setupProject();
+test("Q1 P0-1：已发布 DB=2 还原旧 state.json(seq=1) 拒绝回退；外部导入遇并发 ENOSPC 提交不抹除资产", async () => {
+  const x = await setupProject();
   try {
     const seq1Raw = readFileSync(x.stateFile, "utf8");
     const seq1Obj = JSON.parse(seq1Raw);
@@ -118,6 +120,7 @@ test("Q1 P0-1：已发布 DB=2 还原旧 state.json(seq=1) 拒绝回退；外部
     x.core.importFiles(x.project.id, [
       { name: "keep.md", bytes: Buffer.from("# keep") },
     ]);
+    await x.core.flushProjectExports(x.project.id);
     const seq2Obj = JSON.parse(readFileSync(x.stateFile, "utf8"));
     assert.equal(seq2Obj.changeSeq, 2);
     assert.equal(seq2Obj.assets.length, 1);
@@ -150,19 +153,13 @@ test("Q1 P0-1：已发布 DB=2 还原旧 state.json(seq=1) 拒绝回退；外部
     });
     const coreA = new StudioCore(x.registryDir, {
       onBeforeHydrateTransaction: () => {
-        // B 在 A 进入写事务前先读取该外部编辑，并提交新资产 + ENOSPC
+        // B 在 A 进入写事务前先读取该外部编辑，并提交新资产（后台导出将遇 ENOSPC）
         const snapB = coreB.snapshot(x.project.id);
         assert.equal(snapB.project.name, "A 与 B 同时看到的外部编辑");
         bFailEnospc = true;
-        assert.throws(
-          () =>
-            coreB.importFiles(x.project.id, [
-              { name: "b-commit.md", bytes: Buffer.from("# from B") },
-            ]),
-          (err: unknown) =>
-            err instanceof StudioError && err.code === "STATE_EXPORT_PENDING",
-        );
-        bFailEnospc = false;
+        coreB.importFiles(x.project.id, [
+          { name: "b-commit.md", bytes: Buffer.from("# from B") },
+        ]);
       },
     });
     try {
@@ -174,22 +171,28 @@ test("Q1 P0-1：已发布 DB=2 还原旧 state.json(seq=1) 拒绝回退；外部
           err.status === 409 &&
           err.code === "STATE_SYNC_CONFLICT",
       );
+      await assert.rejects(
+        () => coreB.flushProjectExports(x.project.id),
+        (err: unknown) =>
+          err instanceof StudioError && err.code === "STATE_EXPORT_PENDING",
+      );
+      bFailEnospc = false;
       // 显式修复后，B 提交的新资产完好保留！
-      const repaired = coreB.repairProjectState(x.project.id);
+      const repaired = await coreB.repairProjectState(x.project.id);
       assert.equal(repaired.exportedSeq, repaired.changeSeq);
       const afterSnap = coreB.snapshot(x.project.id);
       assert.equal(afterSnap.assets.length, 2);
       assert.ok(afterSnap.assets.some((a) => a.name === "b-commit"));
     } finally {
-      coreA.close();
-      coreB.close();
+      await coreA.close();
+      await coreB.close();
     }
   } finally {
-    x.clean();
+    await x.clean();
   }
 });
 
-test("Q1 P0-2：截断损坏 state.json 执行 create/link 中止且原件完好；外部改 project.name 后 snapshot 与后续写入保持新名", () => {
+test("Q1 P0-2：截断损坏 state.json 执行 create/link 中止且原件完好；外部改 project.name 后 snapshot 与后续写入保持新名", async () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "studio-q1-p02-"));
   const core = new StudioCore(path.join(dir, "registry"));
   try {
@@ -225,6 +228,7 @@ test("Q1 P0-2：截断损坏 state.json 执行 create/link 中止且原件完好
       name: "原项目名",
       root: path.join(dir, "rename-proj"),
     });
+    await core.flushProjectExports(project.id);
     const stateFile = path.join(project.root, ".game-studio", "state.json");
     const state = JSON.parse(readFileSync(stateFile, "utf8"));
     state.project.name = "外部协作改名";
@@ -239,18 +243,19 @@ test("Q1 P0-2：截断损坏 state.json 执行 create/link 中止且原件完好
     core.importFiles(project.id, [
       { name: "after-rename.md", bytes: Buffer.from("# ok") },
     ]);
+    await core.flushProjectExports(project.id);
     const diskAfterWrite = JSON.parse(readFileSync(stateFile, "utf8"));
     assert.equal(diskAfterWrite.project.name, "外部协作改名");
   } finally {
-    core.close();
+    await core.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("Q1 P0-3：导出前高序号外部文件立刻报 409 冲突；写盘替换窗口外部编辑不被覆盖", () => {
+test("Q1 P0-3：导出前高序号外部文件立刻报 409 冲突；写盘替换窗口外部编辑不被覆盖", async () => {
   // 1. 导出前磁盘出现更高序号外部文件（seq=123）-> 当场报 409 STATE_SYNC_CONFLICT，绝不虚报成功
   let injectHighSeq = false;
-  const x1 = setupProject({
+  const x1 = await setupProject({
     onStateExportWrite: () => {
       // 不应走到写盘，提前在磁盘摘要核验处拦截
     },
@@ -259,6 +264,7 @@ test("Q1 P0-3：导出前高序号外部文件立刻报 409 冲突；写盘替�
     const rev1 = x1.core.importFiles(x1.project.id, [
       { name: "v1.md", bytes: Buffer.from("# v1") },
     ]);
+    await x1.core.flushProjectExports(x1.project.id);
     // 准备一个外部高序号文件，在第二次 importFiles 的导出阶段前写入磁盘（通过先制造一次 DB 已提交或直接改盘）
     const curState = JSON.parse(readFileSync(x1.stateFile, "utf8"));
     curState.changeSeq = 123;
@@ -276,18 +282,18 @@ test("Q1 P0-3：导出前高序号外部文件立刻报 409 冲突；写盘替�
       },
     });
     try {
-      assert.throws(
-        () =>
-          cFail.importFiles(
-            x1.project.id,
-            [{ name: "v2.md", bytes: Buffer.from("# v2") }],
-            { assetId: rev1.assetId },
-          ),
+      cFail.importFiles(
+        x1.project.id,
+        [{ name: "v2.md", bytes: Buffer.from("# v2") }],
+        { assetId: rev1.assetId },
+      );
+      await assert.rejects(
+        () => cFail.flushProjectExports(x1.project.id),
         (err: unknown) =>
           err instanceof StudioError && err.code === "STATE_EXPORT_PENDING",
       );
       writeFileSync(x1.stateFile, highSeqRaw);
-      assert.throws(
+      await assert.rejects(
         () => cFail.repairProjectState(x1.project.id),
         (err: unknown) =>
           err instanceof StudioError &&
@@ -296,17 +302,17 @@ test("Q1 P0-3：导出前高序号外部文件立刻报 409 冲突；写盘替�
       );
       assert.equal(readFileSync(x1.stateFile, "utf8"), highSeqRaw);
     } finally {
-      cFail.close();
+      await cFail.close();
     }
     void injectHighSeq;
   } finally {
-    x1.clean();
+    await x1.clean();
   }
 
   // 2. 写盘替换窗口（tmpFile 写完 fsync 后、rename 前）发生外部编辑 -> 报 409 且外部编辑完好保留不被覆盖
   let externalEditInWindow = false;
   let externalExpectedRaw = "";
-  const x2 = setupProject({
+  const x2 = await setupProject({
     onBeforeStateSwap: ({ stateFile }) => {
       if (!externalEditInWindow) return;
       externalEditInWindow = false;
@@ -320,12 +326,13 @@ test("Q1 P0-3：导出前高序号外部文件立刻报 409 冲突；写盘替�
     x2.core.importFiles(x2.project.id, [
       { name: "init.md", bytes: Buffer.from("# init") },
     ]);
+    await x2.core.flushProjectExports(x2.project.id);
     externalEditInWindow = true;
-    assert.throws(
-      () =>
-        x2.core.importFiles(x2.project.id, [
-          { name: "second.md", bytes: Buffer.from("# second") },
-        ]),
+    x2.core.importFiles(x2.project.id, [
+      { name: "second.md", bytes: Buffer.from("# second") },
+    ]);
+    await assert.rejects(
+      () => x2.core.flushProjectExports(x2.project.id),
       (err: unknown) =>
         err instanceof StudioError &&
         err.status === 409 &&
@@ -333,16 +340,16 @@ test("Q1 P0-3：导出前高序号外部文件立刻报 409 冲突；写盘替�
     );
     assert.equal(readFileSync(x2.stateFile, "utf8"), externalExpectedRaw);
   } finally {
-    x2.clean();
+    await x2.clean();
   }
 });
 
-test("Q1 P0-4 + P1-1：待发布状态下纯读 0 写盘 0 写 meta；显式 repairProjectState 真实修复及重建缺失文件", () => {
+test("Q1 P0-4 + P1-1：待发布状态下纯读 0 写盘 0 写 meta；显式 repairProjectState 真实修复及重建缺失文件", async () => {
   let failExport = false;
   let exportWriteAttempts = 0;
   let crashAfterRename = false;
   const capturedSql: string[] = [];
-  const x = setupProject({
+  const x = await setupProject({
     onStateExportWrite: () => {
       exportWriteAttempts++;
       if (failExport) {
@@ -364,16 +371,17 @@ test("Q1 P0-4 + P1-1：待发布状态下纯读 0 写盘 0 写 meta；显式 rep
     const rev1 = x.core.importFiles(x.project.id, [
       { name: "doc1.md", bytes: Buffer.from("# rev 1") },
     ]);
+    await x.core.flushProjectExports(x.project.id);
 
     // 1. 导出失败后处于 pendingExportSeq > exportedSeq
     failExport = true;
-    assert.throws(
-      () =>
-        x.core.importFiles(
-          x.project.id,
-          [{ name: "doc2.md", bytes: Buffer.from("# rev 2") }],
-          { assetId: rev1.assetId },
-        ),
+    x.core.importFiles(
+      x.project.id,
+      [{ name: "doc2.md", bytes: Buffer.from("# rev 2") }],
+      { assetId: rev1.assetId },
+    );
+    await assert.rejects(
+      () => x.core.flushProjectExports(x.project.id),
       (err: unknown) =>
         err instanceof StudioError &&
         err.status === 500 &&
@@ -404,19 +412,19 @@ test("Q1 P0-4 + P1-1：待发布状态下纯读 0 写盘 0 写 meta；显式 rep
     assert.equal(JSON.parse(readFileSync(x.stateFile, "utf8")).revisions.length, 1);
 
     // 2. 显式调用 repairProjectState：真实补齐导出并确认序号
-    const repaired = x.core.repairProjectState(x.project.id);
+    const repaired = await x.core.repairProjectState(x.project.id);
     assert.equal(repaired.exportedSeq, repaired.changeSeq);
     assert.equal(JSON.parse(readFileSync(x.stateFile, "utf8")).revisions.length, 2);
 
     // 3. rename 后确认前崩溃：纯读 0 写 meta，显式修复后无冲突确认
     crashAfterRename = true;
-    assert.throws(
-      () =>
-        x.core.importFiles(
-          x.project.id,
-          [{ name: "doc3.md", bytes: Buffer.from("# rev 3") }],
-          { assetId: rev1.assetId },
-        ),
+    x.core.importFiles(
+      x.project.id,
+      [{ name: "doc3.md", bytes: Buffer.from("# rev 3") }],
+      { assetId: rev1.assetId },
+    );
+    await assert.rejects(
+      () => x.core.flushProjectExports(x.project.id),
       (err: unknown) =>
         err instanceof StudioError && err.code === "STATE_EXPORT_PENDING",
     );
@@ -429,13 +437,13 @@ test("Q1 P0-4 + P1-1：待发布状态下纯读 0 写盘 0 写 meta；显式 rep
       [],
       "rename 后未确认时纯读也不得写 meta",
     );
-    const confirmed = x.core.repairProjectState(x.project.id);
+    const confirmed = await x.core.repairProjectState(x.project.id);
     assert.equal(confirmed.exportedSeq, confirmed.changeSeq);
 
     // 4. P1-1：删除已确认发布的 state.json 后调用 repairProjectState 必须真实重建文件
     rmSync(x.stateFile);
     assert.equal(existsSync(x.stateFile), false);
-    const rebuilt = x.core.repairProjectState(x.project.id);
+    const rebuilt = await x.core.repairProjectState(x.project.id);
     assert.equal(rebuilt.exportedSeq, rebuilt.changeSeq);
     assert.equal(existsSync(x.stateFile), true, "repairProjectState 必须重建缺失的 state.json");
     const rebuiltJson = JSON.parse(readFileSync(x.stateFile, "utf8"));
@@ -447,12 +455,12 @@ test("Q1 P0-4 + P1-1：待发布状态下纯读 0 写盘 0 写 meta；显式 rep
     );
     assert.deepEqual(leftovers, []);
   } finally {
-    x.clean();
+    await x.clean();
   }
 });
 
-test("Q1 HTTP / MCP 双实例交错写入：单调序号不倒退、state.json 与 DB 最终完全一致", () => {
-  const x = setupProject();
+test("Q1 HTTP / MCP 双实例交错写入：单调序号不倒退、state.json 与 DB 最终完全一致", async () => {
+  const x = await setupProject();
   const mcpCore = new StudioCore(x.registryDir);
   try {
     let expectedAssets = 0;
@@ -463,6 +471,7 @@ test("Q1 HTTP / MCP 双实例交错写入：单调序号不倒退、state.json �
       writer.importFiles(x.project.id, [
         { name: `item-${i}.md`, bytes: Buffer.from(`# item ${i}`) },
       ]);
+      await writer.flushProjectExports(x.project.id);
       expectedAssets++;
 
       const fileState = JSON.parse(readFileSync(x.stateFile, "utf8"));
@@ -475,15 +484,15 @@ test("Q1 HTTP / MCP 双实例交错写入：单调序号不倒退、state.json �
     }
     assert.equal(existsSync(path.join(x.studioDir, ".state.export.lock")), false);
   } finally {
-    mcpCore.close();
-    x.clean();
+    await mcpCore.close();
+    await x.clean();
   }
 });
 
-test("Q1 R2 P0-1：导出改名后确认前抛错，纯读零写盘，清故障后直接再次 importFiles 不锁死项目", () => {
+test("Q1 R2 P0-1：导出改名后确认前抛错，纯读零写盘，清故障后直接再次 importFiles 不锁死项目", async () => {
   let crashAfterRename = false;
   const capturedSql: string[] = [];
-  const x = setupProject({
+  const x = await setupProject({
     onDbSql: (sql) => capturedSql.push(sql),
     onStateExportAfterRenameBeforeConfirm: () => {
       if (crashAfterRename) throw new Error("simulated crash after rename before confirm");
@@ -494,15 +503,16 @@ test("Q1 R2 P0-1：导出改名后确认前抛错，纯读零写盘，清故障�
     const rev1 = x.core.importFiles(x.project.id, [
       { name: "first.md", bytes: Buffer.from("# first") },
     ]);
+    await x.core.flushProjectExports(x.project.id);
     assert.equal(JSON.parse(readFileSync(x.stateFile, "utf8")).assets.length, 1);
 
     // 触发 seq=2 改名后、SQLite 确认前中断 -> 返回 STATE_EXPORT_PENDING
     crashAfterRename = true;
-    assert.throws(
-      () =>
-        x.core.importFiles(x.project.id, [
-          { name: "second.md", bytes: Buffer.from("# second") },
-        ]),
+    x.core.importFiles(x.project.id, [
+      { name: "second.md", bytes: Buffer.from("# second") },
+    ]);
+    await assert.rejects(
+      () => x.core.flushProjectExports(x.project.id),
       (err: unknown) =>
         err instanceof StudioError && err.code === "STATE_EXPORT_PENDING",
     );
@@ -526,24 +536,25 @@ test("Q1 R2 P0-1：导出改名后确认前抛错，纯读零写盘，清故障�
     const rev3 = x.core.importFiles(x.project.id, [
       { name: "third.md", bytes: Buffer.from("# third") },
     ]);
+    await x.core.flushProjectExports(x.project.id);
     assert.ok(rev3.id && rev3.id !== rev1.id);
 
     const snapAfter = x.core.snapshot(x.project.id);
     assert.equal(snapAfter.assets.length, 3);
-    const repaired = x.core.repairProjectState(x.project.id);
+    const repaired = await x.core.repairProjectState(x.project.id);
     assert.equal(repaired.exportedSeq, repaired.changeSeq);
     const diskState = JSON.parse(readFileSync(x.stateFile, "utf8"));
     assert.equal(diskState.assets.length, 3);
   } finally {
-    x.clean();
+    await x.clean();
   }
 });
 
-test("Q1 R2 P0-3：替换最后瞬间外部同目录原子改名与原位写均不静默覆盖，恢复失败保留唯一备份", () => {
+test("Q1 R2 P0-3：替换最后瞬间外部同目录原子改名与原位写均不静默覆盖，恢复失败保留唯一备份", async () => {
   // 1. 最后窗口外部同目录临时文件原子改名换入 external-atomic
   let injectMode: "none" | "atomic" | "inplace" | "restore-fail" = "none";
   let capturedBackupPath = "";
-  const x = setupProject({
+  const x = await setupProject({
     onBeforeAtomicSwap: ({ stateFile, backupFile }) => {
       capturedBackupPath = backupFile;
       if (injectMode === "none") return;
@@ -576,14 +587,15 @@ test("Q1 R2 P0-3：替换最后瞬间外部同目录原子改名与原位写均�
     x.core.importFiles(x.project.id, [
       { name: "base.md", bytes: Buffer.from("# base") },
     ]);
+    await x.core.flushProjectExports(x.project.id);
 
     // (a) 外部原子改名换入 -> 必须 409 STATE_SYNC_CONFLICT 且磁盘完整保留 external-atomic
     injectMode = "atomic";
-    assert.throws(
-      () =>
-        x.core.importFiles(x.project.id, [
-          { name: "ours-atomic.md", bytes: Buffer.from("# ours") },
-        ]),
+    x.core.importFiles(x.project.id, [
+      { name: "ours-atomic.md", bytes: Buffer.from("# ours") },
+    ]);
+    await assert.rejects(
+      () => x.core.flushProjectExports(x.project.id),
       (err: unknown) =>
         err instanceof StudioError &&
         err.status === 409 &&
@@ -595,12 +607,12 @@ test("Q1 R2 P0-3：替换最后瞬间外部同目录原子改名与原位写均�
       "外部同目录原子改名写入绝不可被静默覆盖",
     );
   } finally {
-    x.clean();
+    await x.clean();
   }
 
   // (b) 原位写对照：同样返回 409 且完整保留 external-inplace
   let mode2: "none" | "inplace" = "none";
-  const y = setupProject({
+  const y = await setupProject({
     onBeforeAtomicSwap: ({ stateFile }) => {
       if (mode2 !== "inplace") return;
       mode2 = "none";
@@ -613,12 +625,13 @@ test("Q1 R2 P0-3：替换最后瞬间外部同目录原子改名与原位写均�
     y.core.importFiles(y.project.id, [
       { name: "base2.md", bytes: Buffer.from("# base2") },
     ]);
+    await y.core.flushProjectExports(y.project.id);
     mode2 = "inplace";
-    assert.throws(
-      () =>
-        y.core.importFiles(y.project.id, [
-          { name: "ours-inplace.md", bytes: Buffer.from("# ours") },
-        ]),
+    y.core.importFiles(y.project.id, [
+      { name: "ours-inplace.md", bytes: Buffer.from("# ours") },
+    ]);
+    await assert.rejects(
+      () => y.core.flushProjectExports(y.project.id),
       (err: unknown) =>
         err instanceof StudioError &&
         err.status === 409 &&
@@ -629,13 +642,13 @@ test("Q1 R2 P0-3：替换最后瞬间外部同目录原子改名与原位写均�
       "external-inplace",
     );
   } finally {
-    y.clean();
+    await y.clean();
   }
 
   // (c) 恢复失败绝不能删掉唯一备份文件
   let mode3: "none" | "fail" = "none";
   let backup3 = "";
-  const z = setupProject({
+  const z = await setupProject({
     onBeforeAtomicSwap: ({ stateFile, backupFile }) => {
       if (mode3 !== "fail") return;
       mode3 = "none";
@@ -654,12 +667,13 @@ test("Q1 R2 P0-3：替换最后瞬间外部同目录原子改名与原位写均�
     z.core.importFiles(z.project.id, [
       { name: "base3.md", bytes: Buffer.from("# base3") },
     ]);
+    await z.core.flushProjectExports(z.project.id);
     mode3 = "fail";
-    assert.throws(
-      () =>
-        z.core.importFiles(z.project.id, [
-          { name: "ours3.md", bytes: Buffer.from("# ours3") },
-        ]),
+    z.core.importFiles(z.project.id, [
+      { name: "ours3.md", bytes: Buffer.from("# ours3") },
+    ]);
+    await assert.rejects(
+      () => z.core.flushProjectExports(z.project.id),
       (err: unknown) =>
         err instanceof StudioError &&
         err.status === 409 &&
@@ -671,19 +685,20 @@ test("Q1 R2 P0-3：替换最后瞬间外部同目录原子改名与原位写均�
       "external-sole-backup",
     );
   } finally {
-    z.clean();
+    await z.clean();
   }
   assert.ok(capturedBackupPath);
 });
 
-test("Q1 R2 P0-4：无 DB 克隆中 revisions 含重复主键 ID，link/create 立即报 STATE_FILE_CORRUPT 且原件完好", () => {
-  const src = setupProject();
+test("Q1 R2 P0-4：无 DB 克隆中 revisions 含重复主键 ID，link/create 立即报 STATE_FILE_CORRUPT 且原件完好", async () => {
+  const src = await setupProject();
   const cloneDir = mkdtempSync(path.join(os.tmpdir(), "studio-q1-dupid-"));
   const cloneCore = new StudioCore(path.join(cloneDir, "registry"));
   try {
     src.core.importFiles(src.project.id, [
       { name: "hero.md", bytes: Buffer.from("# hero doc") },
     ]);
+    await src.core.flushProjectExports(src.project.id);
     const validState = JSON.parse(readFileSync(src.stateFile, "utf8"));
     assert.equal(validState.revisions.length, 1);
 
@@ -727,18 +742,19 @@ test("Q1 R2 P0-4：无 DB 克隆中 revisions 含重复主键 ID，link/create �
     );
     assert.equal(cloneCore.listProjects().length, 0);
   } finally {
-    cloneCore.close();
+    await cloneCore.close();
     rmSync(cloneDir, { recursive: true, force: true });
-    src.clean();
+    await src.clean();
   }
 });
 
-test("Q1 R2 P1-1：连续两次外部编辑同一 seq=2 文件平滑同步不报 409，同时仍拒绝回滚至历史摘要", () => {
-  const x = setupProject();
+test("Q1 R2 P1-1：连续两次外部编辑同一 seq=2 文件平滑同步不报 409，同时仍拒绝回滚至历史摘要", async () => {
+  const x = await setupProject();
   try {
     x.core.importFiles(x.project.id, [
       { name: "doc.md", bytes: Buffer.from("# v1") },
     ]);
+    await x.core.flushProjectExports(x.project.id);
     const originalRaw = readFileSync(x.stateFile, "utf8");
     const originalObj = JSON.parse(originalRaw);
     assert.equal(originalObj.changeSeq, 2);
@@ -760,7 +776,7 @@ test("Q1 R2 P1-1：连续两次外部编辑同一 seq=2 文件平滑同步不报
 
     const snap2 = x.core.snapshot(x.project.id);
     assert.equal(snap2.project.name, "外部二次改名");
-    const rep2 = x.core.repairProjectState(x.project.id);
+    const rep2 = await x.core.repairProjectState(x.project.id);
     assert.equal(rep2.exportedSeq, 2);
 
     // 尝试回滚到历史摘要（originalRaw 或 edit1Raw）-> 仍必须报 409 STATE_SYNC_CONFLICT！
@@ -779,11 +795,12 @@ test("Q1 R2 P1-1：连续两次外部编辑同一 seq=2 文件平滑同步不报
     x.core.importFiles(x.project.id, [
       { name: "doc2.md", bytes: Buffer.from("# v2") },
     ]);
+    await x.core.flushProjectExports(x.project.id);
     const finalDisk = JSON.parse(readFileSync(x.stateFile, "utf8"));
     assert.equal(finalDisk.changeSeq, 3);
     assert.equal(finalDisk.project.name, "外部二次改名");
     assert.equal(finalDisk.assets.length, 2);
   } finally {
-    x.clean();
+    await x.clean();
   }
 });
