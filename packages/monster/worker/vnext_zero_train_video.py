@@ -421,9 +421,15 @@ def extract_shadow_stripped_silhouettes(
             m = f0_model_mask.copy()
 
         masks.append(m)
-        dt_outside.append(cv2.distanceTransform((m == 0).astype(np.uint8), cv2.DIST_L2, 5).astype(np.float32))
+        if np.any(m):
+            dt_outside.append(cv2.distanceTransform((m == 0).astype(np.uint8), cv2.DIST_L2, 5).astype(np.float32))
+        else:
+            dt_outside.append(np.zeros(m.shape, dtype=np.float32))
         edges = cv2.Canny(m, 50, 150)
-        dt_edge.append(cv2.distanceTransform((edges == 0).astype(np.uint8), cv2.DIST_L2, 5).astype(np.float32))
+        if np.any(edges):
+            dt_edge.append(cv2.distanceTransform((edges == 0).astype(np.uint8), cv2.DIST_L2, 5).astype(np.float32))
+        else:
+            dt_edge.append(np.zeros(m.shape, dtype=np.float32))
 
     return masks, np.stack(dt_outside, axis=0), np.stack(dt_edge, axis=0)
 

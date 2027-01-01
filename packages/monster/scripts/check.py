@@ -35,7 +35,7 @@ registered = {keyword.value.value for node in ast.walk(tree) if isinstance(node,
               for keyword in node.keywords if keyword.arg == "api_name"}
 assert registered == set(protocol["endpoints"]), "Protocol must describe the exposed Gradio endpoints"
 
-result = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", str(ROOT / "tests"), "-v"], cwd=ROOT)
+result = subprocess.run([sys.executable, "-X", "faulthandler", "-m", "unittest", "discover", "-s", str(ROOT / "tests"), "-v"], cwd=ROOT)
 if result.returncode:
     raise SystemExit(result.returncode)
 

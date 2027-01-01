@@ -20,3 +20,15 @@
 - 文档或配置更新也必须同步到对应的运行位置；无需为纯文档修改重复构建未变更的代码。
 - 优先使用已有服务的热更新方式，避免仅为更新界面重新安装整个插件或中断无关服务。
 - 如无法完成热更新，必须说明具体阻碍和当前未生效的部分，不能将仅完成源码修改描述为已完成更新。
+
+## Monster CI 本地验证一致性
+
+- 为与 `.github/workflows/monster.yml` 保持一致，在本地运行 Monster 纯 CPU 检查前，使用固定版本清单安装依赖：
+  ```sh
+  python3 -m pip install -r packages/monster/requirements-ci.txt
+  ```
+- 如使用独立虚拟环境，可通过 `MONSTER_PYTHON=/path/to/venv/bin/python` 或在 `packages/monster/.venv` 中安装上述依赖，再执行：
+  ```sh
+  npm run monster:check
+  ```
+- `packages/monster/requirements-ci.txt` 仅用于 CI 与本地纯 CPU 回归验证；Colab GPU worker 依赖仍维护在 `packages/monster/worker/requirements.txt`。

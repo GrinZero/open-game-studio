@@ -1,0 +1,10 @@
+# Pinned CPU-only dependencies for Monster CI and local `npm run monster:check` parity.
+# Colab GPU worker dependencies remain in packages/monster/worker/requirements.txt.
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.15.0+cpu
+numpy==2.4.6
+pillow==13.0.0
+scipy==1.17.1
+scikit-image==0.26.0
+threadpoolctl==3.8.0
+opencv-python-headless==4.14.0.94

@@ -16,15 +16,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: pip
+          cache-dependency-path: packages/monster/requirements-ci.txt
       - run: npm ci
-      - run: >-
-          python -m pip install numpy pillow "scipy>=1.11,<2"
-          "scikit-image>=0.24,<1" "threadpoolctl>=3,<4"
-          "opencv-python-headless>=4.10,<5"
-      # Reader regression tests use a tiny backbone and need no CUDA runtime.
-      - run: python -m pip install "torch>=2.4,<3" --index-url https://download.pytorch.org/whl/cpu
+      # Reader regression tests use a tiny CPU backbone and pinned wheels for deterministic CI.
+      - run: python -m pip install -r packages/monster/requirements-ci.txt
       - run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - run: npm run monster:check
+        env:
+          PYTHONFAULTHANDLER: "1"
       - run: npm run monster:package
       - uses: actions/upload-artifact@v4
         with:
