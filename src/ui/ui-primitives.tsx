@@ -1,39 +1,41 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { X } from "lucide-react";
 import studioIcon from "../../assets/icon.svg";
+import {
+  formatShortDate,
+  getEngineName,
+  getKindName,
+  getStatusName,
+  useLocale,
+} from "./i18n";
 export { WorkbenchLoadingFallback } from "./WorkbenchFallback";
+export { getEngineName, getKindName, getStatusName };
+
+export const ENGINE_IDS = ["godot", "unity", "unreal", "other"] as const;
 
 export const uuid = (p = "n") =>
   `${p}_${crypto.randomUUID?.() || Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
 
-export const stamp = (s: string) =>
-  new Date(s).toLocaleDateString("zh-CN", { month: "short", day: "numeric" });
+export const stamp = formatShortDate;
 
-export const engineName: Record<string, string> = {
-  godot: "Godot",
-  unity: "Unity",
-  unreal: "Unreal",
-  other: "通用",
-};
-
-export const kindName: Record<string, string> = {
-  image: "图片",
-  model: "3D 模型",
-  document: "文档",
-  source: "源文件",
-  audio: "音频",
-  video: "视频",
-};
-
-export const statusName: Record<string, string> = {
-  pending: "等待前置",
-  awaiting_agent: "等待 Codex",
-  awaiting_manual: "等待提交",
-  awaiting_review: "待审核",
-  succeeded: "已完成",
-  cancelled: "已取消",
-  active: "进行中",
-};
+export function LocaleSwitcher() {
+  const { locale, toggleLocale, t } = useLocale();
+  const label =
+    locale === "zh-CN" ? t("locale.switchToEn") : t("locale.switchToZh");
+  const text = locale === "zh-CN" ? t("locale.shortEn") : t("locale.shortZh");
+  return (
+    <button
+      type="button"
+      className="icon-button locale-switcher"
+      title={label}
+      aria-label={label}
+      data-locale-toggle=""
+      onClick={toggleLocale}
+    >
+      {text}
+    </button>
+  );
+}
 
 export function IconButton({
   children,
@@ -102,6 +104,7 @@ export function Modal({
   onClose: () => void;
   className?: string;
 }) {
+  const { t } = useLocale();
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     ref.current?.showModal();
@@ -118,7 +121,7 @@ export function Modal({
     >
       <div className="modal-head">
         <h2>{title}</h2>
-        <IconButton label="关闭" onClick={onClose}>
+        <IconButton label={t("common.close")} onClick={onClose}>
           <X size={16} />
         </IconButton>
       </div>

@@ -41,12 +41,15 @@ import { ProjectCoverImage } from "./ProjectCoverImage";
 import {
   Badge,
   Brand,
+  ENGINE_IDS,
+  LocaleSwitcher,
   Modal,
   WorkbenchLoadingFallback,
-  engineName,
+  getEngineName,
   stamp,
   useResponsivePanel,
 } from "./ui-primitives";
+import { useLocale } from "./i18n";
 import {
   getLoadedProjectCoverModal,
   getLoadedWorkspace,
@@ -64,6 +67,8 @@ import {
   takePrefetchedSnapshotPromise,
 } from "./workbench-bootstrap";
 import { ChunkErrorPanel, StableLazyView } from "./LazyBoundary";
+
+const ALL_PROJECTS_GROUP = "__all__";
 
 const loadWorkspaceDefault = () =>
   loadWorkspace().then((m) => ({ default: m.Workspace }));
@@ -99,6 +104,7 @@ function resolveInitialBootstrap(initialProjectId: string | undefined): {
 }
 
 export function App() {
+  const { locale, t } = useLocale();
   const { resolvedTheme, toggleTheme } = useTheme();
   const [projectId, setProjectId] = useState<string | undefined>(launchProject);
   const initialBoot = (() => {
@@ -148,7 +154,7 @@ export function App() {
   const [toast, setToast] = useState("");
   const [newProject, setNewProject] = useState<"create" | "link" | null>(null);
   const [coverProject, setCoverProject] = useState<Project>();
-  const [group, setGroup] = useState("全部项目");
+  const [group, setGroup] = useState(ALL_PROJECTS_GROUP);
   const [query, setQuery] = useState("");
   const [archived, setArchived] = useState(false);
 
@@ -371,9 +377,14 @@ export function App() {
   const filtered = projects.filter(
     (p) =>
       p.archived === archived &&
-      (group === "全部项目" || p.collection === group) &&
+      (group === ALL_PROJECTS_GROUP || p.collection === group) &&
       p.name.toLowerCase().includes(query.toLowerCase()),
   );
+  const currentGroupLabel = archived
+    ? t("nav.archivedProjects")
+    : group === ALL_PROJECTS_GROUP
+      ? t("nav.allProjects")
+      : group;
 
   const showingWorkspace = Boolean(
     snapshot && projectId && snapshot.project.id === projectId && loadedLaunch,
@@ -393,8 +404,8 @@ export function App() {
           key={`${projectId}:${loadedLaunch.epoch}`}
           getLoaded={() => getLoadedWorkspace()?.Workspace}
           load={loadWorkspaceDefault}
-          fallback={<WorkbenchLoadingFallback label="正在打开项目工作台…" />}
-          errorTitle="无法加载项目工作台"
+          fallback={<WorkbenchLoadingFallback label={t("nav.openingWorkspace")} />}
+          errorTitle={t("nav.workspaceLoadError")}
           onBack={returnToProjects}
           componentProps={{
             launch: loadedLaunch.target,
@@ -412,15 +423,15 @@ export function App() {
           <header className="home-top">
             <div className="home-location">
               <div className="breadcrumbs">
-                <span>工作台</span>
+                <span>{t("nav.workbench")}</span>
                 <ChevronRight size={13} />
-                <strong>加载中断</strong>
+                <strong>{t("nav.loadingInterrupted")}</strong>
               </div>
               <VersionBadge />
             </div>
           </header>
           <ChunkErrorPanel
-            title="无法加载项目工作台"
+            title={t("nav.workspaceLoadError")}
             error={workspaceLoadError}
             onRetry={() => setWorkspaceAttempt((n) => n + 1)}
             onReload={() => {
@@ -434,21 +445,21 @@ export function App() {
           <header className="home-top">
             <div className="home-location">
               <div className="breadcrumbs">
-                <span>工作台</span>
+                <span>{t("nav.workbench")}</span>
                 <ChevronRight size={13} />
-                <strong>正在打开项目…</strong>
+                <strong>{t("nav.openingProject")}</strong>
               </div>
               <VersionBadge />
             </div>
           </header>
-          <WorkbenchLoadingFallback label="正在打开项目工作台…" />
+          <WorkbenchLoadingFallback label={t("nav.openingWorkspace")} />
         </main>
       ) : (
         <>
           {homeNavigation && (
             <button
               className="home-backdrop"
-              aria-label="关闭项目列表导航"
+              aria-label={t("nav.closeProjectListNav")}
               tabIndex={-1}
               onClick={() => {
                 setHomeNavigation(false);
@@ -460,14 +471,14 @@ export function App() {
             className="home-sidebar"
             id="home-navigation"
             hidden={!homeNavigation}
-            aria-label="项目列表导航"
+            aria-label={t("nav.projectListNav")}
           >
             <div className="workspace-brand">
               <Brand />
               <button
                 ref={homeCloseRef}
                 className="icon-button"
-                aria-label="收起项目列表导航"
+                aria-label={t("nav.collapseProjectListNav")}
                 onClick={() => {
                   setHomeNavigation(false);
                   homeToggleRef.current?.focus();
@@ -478,20 +489,21 @@ export function App() {
             </div>
             <button
               className={
-                !archived && group === "全部项目"
+                !archived && group === ALL_PROJECTS_GROUP
                   ? "side-item active"
                   : "side-item"
               }
               onClick={() => {
-                setGroup("全部项目");
+                setGroup(ALL_PROJECTS_GROUP);
                 setArchived(false);
                 closeHomeNavigation();
               }}
             >
               <LayoutGrid size={15} />
-              全部项目<span>{projects.filter((p) => !p.archived).length}</span>
+              {t("nav.allProjects")}
+              <span>{projects.filter((p) => !p.archived).length}</span>
             </button>
-            <div className="side-heading">项目集</div>
+            <div className="side-heading">{t("nav.collections")}</div>
             {groups.map((g) => (
               <button
                 className={
@@ -512,12 +524,12 @@ export function App() {
               className={archived ? "side-item active" : "side-item"}
               onClick={() => {
                 setArchived(true);
-                setGroup("全部项目");
+                setGroup(ALL_PROJECTS_GROUP);
                 closeHomeNavigation();
               }}
             >
               <Archive size={15} />
-              已归档
+              {t("nav.archived")}
             </button>
             <div className="sidebar-bottom">
               <div
@@ -529,20 +541,23 @@ export function App() {
               >
                 <div className="local-status">
                   <i />
-                  本地工作台
+                  {t("nav.localWorkbench")}
                 </div>
-                <button
-                  className="icon-button"
-                  title="切换主题"
-                  aria-label="切换主题"
-                  onClick={toggleTheme}
-                >
-                  {resolvedTheme === "dark" ? (
-                    <Sun size={14} />
-                  ) : (
-                    <Moon size={14} />
-                  )}
-                </button>
+                <div className="sidebar-controls">
+                  <LocaleSwitcher />
+                  <button
+                    className="icon-button"
+                    title={t("theme.toggle")}
+                    aria-label={t("theme.toggle")}
+                    onClick={toggleTheme}
+                  >
+                    {resolvedTheme === "dark" ? (
+                      <Sun size={14} />
+                    ) : (
+                      <Moon size={14} />
+                    )}
+                  </button>
+                </div>
               </div>
               <span className="mono muted" style={{ fontSize: "10px" }}>
                 OPEN GAME STUDIO · ALPHA
@@ -556,7 +571,9 @@ export function App() {
                   ref={homeToggleRef}
                   className="icon-button"
                   aria-label={
-                    homeNavigation ? "收起项目列表导航" : "展开项目列表导航"
+                    homeNavigation
+                      ? t("nav.collapseProjectListNav")
+                      : t("nav.expandProjectListNav")
                   }
                   aria-expanded={homeNavigation}
                   aria-controls="home-navigation"
@@ -569,9 +586,9 @@ export function App() {
                   )}
                 </button>
                 <div className="breadcrumbs">
-                  <span>工作台</span>
+                  <span>{t("nav.workbench")}</span>
                   <ChevronRight size={13} />
-                  <strong>{archived ? "已归档项目" : group}</strong>
+                  <strong>{currentGroupLabel}</strong>
                 </div>
                 <VersionBadge />
               </div>
@@ -579,7 +596,7 @@ export function App() {
                 <label className="search compact">
                   <Search size={13} />
                   <input
-                    placeholder="搜索项目…"
+                    placeholder={t("projects.searchPlaceholder")}
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
                   />
@@ -589,28 +606,28 @@ export function App() {
                   onClick={() => setNewProject("link")}
                 >
                   <FolderOpen size={14} />
-                  关联已有项目
+                  {t("projects.linkExisting")}
                 </button>
                 <button
                   className="button small primary"
                   onClick={() => setNewProject("create")}
                 >
                   <Plus size={14} />
-                  新建项目
+                  {t("projects.newProject")}
                 </button>
               </div>
             </header>
             <section className="projects-section">
               <div className="section-head">
                 <h2>
-                  {archived ? "已归档项目" : group}
+                  {currentGroupLabel}
                   <span>({filtered.length})</span>
                 </h2>
               </div>
               {projectsLoading ? (
                 <div className="empty-state">
                   <Loader2 className="spin" size={20} />
-                  <p>正在读取工作台…</p>
+                  <p>{t("projects.loading")}</p>
                 </div>
               ) : (
                 <div className="project-grid">
@@ -627,9 +644,7 @@ export function App() {
                         onClick={() =>
                           p.available
                             ? setProjectId(p.id)
-                            : setError(
-                                "项目目录丢失。可在关联已有项目后恢复原路径，或使用 MCP project_manage 的 relocate 操作。",
-                              )
+                            : setError(t("projects.missingDirectoryError"))
                         }
                       >
                         <div className="project-card-cover">
@@ -637,7 +652,7 @@ export function App() {
                             projectId={p.id}
                             projectName={p.name}
                             cover={p.available ? p.cover : undefined}
-                            alt={`${p.name}封面`}
+                            alt={t("projects.coverAlt", { name: p.name })}
                           />
                         </div>
                         <div className="project-card-info">
@@ -649,17 +664,21 @@ export function App() {
                                 alignItems: "center",
                               }}
                             >
-                              <Badge tone="blue">{engineName[p.engine]}</Badge>
+                              <Badge tone="blue">
+                                {getEngineName(p.engine, locale)}
+                              </Badge>
                               {p.collection && <Badge>{p.collection}</Badge>}
                               {!p.available && (
-                                <Badge tone="amber">目录丢失</Badge>
+                                <Badge tone="amber">
+                                  {t("projects.missingDirectory")}
+                                </Badge>
                               )}
                             </div>
                             <span
                               className="muted mono"
                               style={{ fontSize: "11px" }}
                             >
-                              {stamp(p.updatedAt)}
+                              {stamp(p.updatedAt, locale)}
                             </span>
                           </div>
                           <div className="project-card-title">
@@ -676,12 +695,19 @@ export function App() {
                       </button>
                       <button
                         className="button small project-card-cover-action"
-                        aria-label={`${p.name}：${p.cover ? "更换封面" : "设置封面"}`}
+                        aria-label={t("projects.coverActionAria", {
+                          name: p.name,
+                          action: p.cover
+                            ? t("projects.changeCover")
+                            : t("projects.setCover"),
+                        })}
                         disabled={!p.available}
                         onClick={() => setCoverProject(p)}
                       >
                         <ImageIcon size={13} />
-                        {p.cover ? "更换封面" : "设置封面"}
+                        {p.cover
+                          ? t("projects.changeCover")
+                          : t("projects.setCover")}
                       </button>
                     </article>
                   ))}
@@ -691,7 +717,7 @@ export function App() {
                       onClick={() => setNewProject("create")}
                     >
                       <Plus size={20} />
-                      <strong>开始一个新项目</strong>
+                      <strong>{t("projects.startNewProject")}</strong>
                     </button>
                   )}
                 </div>
@@ -710,7 +736,7 @@ export function App() {
               await refreshProjects();
               setNewProject(null);
               setProjectId(p.id);
-              notify("项目已创建并打开");
+              notify(t("projects.createdToast"));
             } catch (e) {
               setError((e as Error).message);
             }
@@ -724,13 +750,13 @@ export function App() {
           load={loadProjectCoverModalDefault}
           fallback={
             <Modal
-              title="正在加载封面设置…"
+              title={t("projects.loadingCoverModal")}
               onClose={() => setCoverProject(undefined)}
             >
-              <WorkbenchLoadingFallback label="正在加载封面设置…" />
+              <WorkbenchLoadingFallback label={t("projects.loadingCoverModal")} />
             </Modal>
           }
-          errorTitle="无法加载项目封面窗口"
+          errorTitle={t("projects.coverModalError")}
           compactError
           onClose={() => setCoverProject(undefined)}
           componentProps={{
@@ -738,7 +764,7 @@ export function App() {
             onClose: () => setCoverProject(undefined),
             onSaved: async () => {
               await refreshProjects();
-              notify("项目封面已保存");
+              notify(t("projects.coverSavedToast"));
             },
           }}
         />
@@ -747,7 +773,7 @@ export function App() {
         <div className="error-toast" role="alert">
           <AlertTriangle size={15} />
           <div>{error}</div>
-          <button onClick={() => setError("")} aria-label="关闭错误">
+          <button onClick={() => setError("")} aria-label={t("projects.closeError")}>
             <X size={14} />
           </button>
         </div>
@@ -771,6 +797,7 @@ function ProjectModal({
   onCreate: (a: unknown) => Promise<void>;
   onClose: () => void;
 }) {
+  const { locale, t } = useLocale();
   const [name, setName] = useState("");
   const [root, setRoot] = useState("");
   const [createSubdirectory, setCreateSubdirectory] = useState(false);
@@ -824,7 +851,11 @@ function ProjectModal({
 
   return (
     <Modal
-      title={mode === "create" ? "新建项目" : "关联已有项目"}
+      title={
+        mode === "create"
+          ? t("projectModal.titleCreate")
+          : t("projectModal.titleLink")
+      }
       onClose={busy || picking ? () => {} : onClose}
     >
       <form
@@ -835,7 +866,7 @@ function ProjectModal({
         }}
       >
         <label className="field">
-          项目名称
+          {t("projectModal.nameLabel")}
           <input
             autoFocus
             required
@@ -843,12 +874,14 @@ function ProjectModal({
             maxLength={120}
             disabled={busy || picking}
             onChange={(e) => setName(e.target.value)}
-            placeholder="例如：星铸者"
+            placeholder={t("projectModal.namePlaceholder")}
           />
         </label>
         <div className="field">
           <label htmlFor="project-directory">
-            {mode === "create" && createSubdirectory ? "父目录" : "项目目录"}
+            {mode === "create" && createSubdirectory
+              ? t("projectModal.parentDirLabel")
+              : t("projectModal.projectDirLabel")}
           </label>
           <div className="directory-input">
             <input
@@ -862,9 +895,9 @@ function ProjectModal({
               placeholder={
                 mode === "create"
                   ? createSubdirectory
-                    ? "选择用于创建子文件夹的父目录"
-                    : "选择或填写项目文件夹"
-                  : "选择已有项目文件夹"
+                    ? t("projectModal.placeholderParent")
+                    : t("projectModal.placeholderCreate")
+                  : t("projectModal.placeholderLink")
               }
             />
             <button
@@ -878,15 +911,17 @@ function ProjectModal({
               ) : (
                 <FolderOpen size={14} />
               )}
-              {picking ? "选择中…" : "选择文件夹"}
+              {picking
+                ? t("projectModal.picking")
+                : t("projectModal.pickFolder")}
             </button>
           </div>
           <small id="project-directory-help">
             {mode === "create"
               ? createSubdirectory
-                ? "将在父目录内按项目名称创建子文件夹。"
-                : "直接使用此文件夹；目录不存在时会创建，已有文件保留。"
-              : "选择已有游戏目录进行关联，不移动或重排原有文件。"}
+                ? t("projectModal.helpSubdir")
+                : t("projectModal.helpCreate")
+              : t("projectModal.helpLink")}
           </small>
           {mode === "create" && (
             <label className="directory-option">
@@ -896,13 +931,13 @@ function ProjectModal({
                 disabled={busy || picking}
                 onChange={(e) => setCreateSubdirectory(e.target.checked)}
               />
-              按项目名称创建子文件夹
+              {t("projectModal.createSubdir")}
             </label>
           )}
           {root && (
             <div className="directory-preview">
-              <span>最终项目路径</span>
-              <output className="mono" aria-label="最终项目路径">
+              <span>{t("projectModal.finalPath")}</span>
+              <output className="mono" aria-label={t("projectModal.finalPath")}>
                 {finalRoot}
               </output>
             </div>
@@ -915,21 +950,21 @@ function ProjectModal({
         </div>
         <div className="form-row">
           <label className="field">
-            目标引擎
+            {t("projectModal.targetEngine")}
             <select value={engine} onChange={(e) => setEngine(e.target.value)}>
-              {Object.entries(engineName).map(([v, n]) => (
+              {ENGINE_IDS.map((v) => (
                 <option key={v} value={v}>
-                  {n}
+                  {getEngineName(v, locale)}
                 </option>
               ))}
             </select>
           </label>
           <label className="field">
-            项目集（可选）
+            {t("projectModal.collectionOptional")}
             <input
               value={collection}
               onChange={(e) => setCollection(e.target.value)}
-              placeholder="例如：主线制作"
+              placeholder={t("projectModal.collectionPlaceholder")}
             />
           </label>
         </div>
@@ -940,7 +975,7 @@ function ProjectModal({
             disabled={busy || picking}
             onClick={onClose}
           >
-            取消
+            {t("common.cancel")}
           </button>
           <button
             className="button small primary"
@@ -949,7 +984,9 @@ function ProjectModal({
             onClick={isEmbeddedApp() ? create : undefined}
           >
             {busy ? <Loader2 className="spin" size={14} /> : <Plus size={14} />}{" "}
-            {mode === "create" ? "创建项目" : "关联项目"}
+            {mode === "create"
+              ? t("projectModal.submitCreate")
+              : t("projectModal.submitLink")}
           </button>
         </div>
       </form>

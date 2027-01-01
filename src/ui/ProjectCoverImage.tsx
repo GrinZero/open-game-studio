@@ -2,6 +2,7 @@ import { useState, type CSSProperties } from "react";
 import { Image as ImageIcon, Loader2 } from "lucide-react";
 import type { ProjectCover } from "../shared/types";
 import { useAssetFileUrl } from "./api";
+import { useLocale } from "./i18n";
 
 const coverPalettes = [
   { background: "#183d4b", accent: "#67d6cb", text: "#e5faf5" },
@@ -13,7 +14,8 @@ const coverPalettes = [
 ];
 
 function ProjectNameCover({ name, alt }: { name: string; alt: string }) {
-  const title = name.trim() || "未命名项目";
+  const { t } = useLocale();
+  const title = name.trim() || t("cover.untitledProject");
   const characters = Array.from(title);
   // Derive the palette from the name so it stays the same across views/reloads.
   let hash = 2166136261;
@@ -58,6 +60,7 @@ export function ProjectCoverImage({
   cover?: ProjectCover | null;
   alt: string;
 }) {
+  const { t } = useLocale();
   const { url, error } = useAssetFileUrl(
     projectId,
     cover?.revisionId,
@@ -75,7 +78,9 @@ export function ProjectCoverImage({
         <ImageIcon size={28} strokeWidth={1.3} />
       )}
       <span>
-        {error || (url && failedUrl === url) ? "封面无法读取" : "正在读取封面…"}
+        {error || (url && failedUrl === url)
+          ? t("cover.unreadable")
+          : t("cover.loading")}
       </span>
     </span>
   );

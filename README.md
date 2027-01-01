@@ -16,7 +16,7 @@
 
 Bring references, documents, media and 3D assets onto one visual canvas. Keep their versions, production decisions and exports connected to the project files on your machine.
 
-> **Alpha · macOS installer · MIT License.** Local organization works on its own; AI production requires your own configured tools and accounts. README translations do not change the workbench UI, which currently uses Chinese labels.
+> **Alpha · macOS installer · MIT License.** Local organization works on its own; AI production requires your own configured tools and accounts. The workbench UI supports English and Simplified Chinese (auto-detected from your browser locale and switchable from the sidebar).
 
 [Try it](#try-it) · [Monster](#monster) · [Install](#install) · [Features](#features) · [Gallery](#gallery) · [Docs](#documentation) · [Limits](#limits)
 

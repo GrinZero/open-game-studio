@@ -6,8 +6,10 @@ import {
 import { useState } from "react";
 import { Loader2, RefreshCw } from "lucide-react";
 import { reloadWorkbench } from "./api";
+import { useLocale } from "./i18n";
 
 export function VersionBadge() {
+  const { t } = useLocale();
   const [reloading, setReloading] = useState(false);
   const [error, setError] = useState("");
   return (
@@ -15,8 +17,8 @@ export function VersionBadge() {
       <button
         type="button"
         className="studio-version"
-        aria-label={`${reloading ? "正在重新加载工作台" : "重新加载工作台"} · ${studioVersionMarker}`}
-        title={`Open Game Studio ${studioVersionMarker} · 点击强制重新加载整个工作台`}
+        aria-label={`${reloading ? t("version.reloading") : t("version.reload")} · ${studioVersionMarker}`}
+        title={t("version.title", { marker: studioVersionMarker })}
         disabled={reloading}
         onClick={async () => {
           if (reloading) return;
@@ -26,9 +28,7 @@ export function VersionBadge() {
             await reloadWorkbench();
           } catch {
             setReloading(false);
-            setError(
-              "重新加载失败，当前工作台仍可使用。请点击版本号重试；若宿主不支持刷新，请关闭并重新打开工作台。",
-            );
+            setError(t("version.reloadFailed"));
           }
         }}
       >
@@ -45,10 +45,10 @@ export function VersionBadge() {
           <span>{error}</span>
           <button
             className="button small"
-            aria-label="关闭刷新提示"
+            aria-label={t("version.dismissReloadNotice")}
             onClick={() => setError("")}
           >
-            关闭
+            {t("common.close")}
           </button>
         </div>
       )}

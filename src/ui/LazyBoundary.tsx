@@ -10,6 +10,7 @@ import {
 } from "react";
 import { AlertTriangle, RefreshCw, RotateCcw } from "lucide-react";
 import { reloadWorkbench } from "./api";
+import { translate, useLocale } from "./i18n";
 
 export function isChunkLoadError(error: unknown): boolean {
   const message =
@@ -36,11 +37,12 @@ export function ChunkErrorPanel({
   onClose?: () => void;
   compact?: boolean;
 }) {
+  const { t } = useLocale();
   const detail = isChunkLoadError(error)
-    ? "未能加载最新页面资源（可能是网络中断或工作台刚完成热更新）。项目与草稿数据均安全保留，可尝试重试或刷新页面。"
+    ? t("error.chunkLoad")
     : error instanceof Error && error.message
       ? error.message
-      : "界面模块加载失败，请重试或刷新页面。";
+      : t("error.moduleLoadFallback");
 
   return (
     <div
@@ -60,23 +62,23 @@ export function ChunkErrorPanel({
             onClick={onRetry}
           >
             <RotateCcw size={14} />
-            重试加载
+            {t("error.retryLoad")}
           </button>
         )}
         {onReload && (
           <button type="button" className="button small" onClick={onReload}>
             <RefreshCw size={14} />
-            刷新页面
+            {t("error.refreshPage")}
           </button>
         )}
         {onBack && (
           <button type="button" className="button small" onClick={onBack}>
-            返回项目列表
+            {t("nav.backToProjects")}
           </button>
         )}
         {onClose && (
           <button type="button" className="button small" onClick={onClose}>
-            关闭
+            {t("common.close")}
           </button>
         )}
       </div>
@@ -162,7 +164,7 @@ export class MarkdownErrorBoundary extends Component<
               this.props.onRetry();
             }}
           >
-            重试渲染 Markdown
+            {translate("error.retryMarkdown")}
           </button>
         </div>
       );

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { isEmbeddedApp, request } from "./api";
+import { useLocale } from "./i18n";
 
 export function ProjectLiveSync({
   projectId,
@@ -12,6 +13,7 @@ export function ProjectLiveSync({
   refresh: (options?: { verifyExternal?: boolean }) => Promise<void>;
   paused: boolean;
 }) {
+  const { t } = useLocale();
   const refreshRef = useRef(refresh);
   const pausedRef = useRef(paused);
   // Tracks the ACTUAL applied snapshot version in App.tsx (never advanced optimistically on SSE receipt).
@@ -163,14 +165,14 @@ export function ProjectLiveSync({
     <span
       className={`project-live-sync ${status}`}
       role="status"
-      aria-label="协作同步状态"
+      aria-label={t("sync.statusAria")}
     >
       <i aria-hidden="true" />
       {status === "live"
-        ? "对话协作 · 自动同步"
+        ? t("sync.live")
         : status === "reconnecting"
-          ? "协作同步重连中…"
-          : "正在连接协作同步…"}
+          ? t("sync.reconnecting")
+          : t("sync.connecting")}
     </span>
   );
 }

@@ -32,7 +32,10 @@ const projectDir = path.join(
 mkdirSync(projectDir);
 writeFileSync(path.join(projectDir, "existing.txt"), "preserve existing files");
 const browser = await chromium.launch({ headless: true });
-const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
+const page = await browser.newPage({
+  viewport: { width: 1440, height: 960 },
+  locale: "zh-CN",
+});
 const errors = [];
 page.on("pageerror", (e) => errors.push(e.message));
 page.on("response", async (response) => {

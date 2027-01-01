@@ -17,9 +17,9 @@ import {
   CanvasDocumentPreview,
   CanvasMediaPreview,
   Markdown,
-  resourceChoices,
-  generationLabels,
-  taskLabels,
+  getResourceChoices,
+  getGenerationLabel,
+  getTaskLabel,
   type AddResourceKind,
 } from "./ResourceComposer";
 import { VersionBadge } from "./VersionBadge";
@@ -141,16 +141,19 @@ import {
 import {
   Badge,
   Brand,
+  ENGINE_IDS,
   IconButton,
+  LocaleSwitcher,
   Modal,
   WorkbenchLoadingFallback,
-  engineName,
-  kindName,
+  getEngineName,
+  getKindName,
   stamp,
-  statusName,
+  getStatusName,
   useResponsivePanel,
   uuid,
 } from "./ui-primitives";
+import { getAssetCategoryLabel, useLocale } from "./i18n";
 import {
   getLoadedCharacterWorkflowPage,
   getLoadedCodexHandoff,
@@ -228,6 +231,7 @@ export function Workspace({
   resolvedTheme: "dark" | "light";
   toggleTheme: () => void;
 }) {
+  const { locale, t } = useLocale();
   const [view, setView] = useState<View>(launch.view || "canvas");
   const [canvasId, setCanvasId] = useState(
     launch.canvasId || s.canvases.find((c) => !c.archived)?.id || "",
@@ -741,7 +745,7 @@ export function Workspace({
           <span className="project-avatar">{s.project.name.slice(0, 1)}</span>
           <div>
             <strong>{s.project.name}</strong>
-            <small>{engineName[s.project.engine]}</small>
+            <small>{getEngineName(s.project.engine, locale)}</small>
           </div>
         </div>
         <nav>
@@ -798,20 +802,23 @@ export function Workspace({
           >
             <div className="local-status">
               <i />
-              Core 已连接
+              {t("nav.coreConnected")}
             </div>
-            <button
-              className="icon-button"
-              title="切换主题"
-              aria-label="切换主题"
-              onClick={toggleTheme}
-            >
-              {resolvedTheme === "dark" ? (
-                <Sun size={14} />
-              ) : (
-                <Moon size={14} />
-              )}
-            </button>
+            <div className="sidebar-controls">
+              <LocaleSwitcher />
+              <button
+                className="icon-button"
+                title={t("theme.toggle")}
+                aria-label={t("theme.toggle")}
+                onClick={toggleTheme}
+              >
+                {resolvedTheme === "dark" ? (
+                  <Sun size={14} />
+                ) : (
+                  <Moon size={14} />
+                )}
+              </button>
+            </div>
           </div>
           <p
             className="mono muted"
@@ -1075,7 +1082,7 @@ export function Workspace({
                       <span>
                         <strong>{a.name}</strong>
                         <small>
-                          {kindName[a.kind]} · v{a.revisions[0]?.number}
+                          {getKindName(a.kind, locale)} · v{a.revisions[0]?.number}
                         </small>
                       </span>
                       <Grip size={13} style={{ color: "var(--text-muted)" }} />
@@ -1236,7 +1243,7 @@ export function Workspace({
                     )
                     .map((category) => (
                       <option key={category} value={category}>
-                        {category}
+                        {getAssetCategoryLabel(category, locale)}
                       </option>
                     ))}
                 </select>
@@ -1285,7 +1292,7 @@ export function Workspace({
                   <div>
                     <h3>{a.name}</h3>
                     <span>
-                      {kindName[a.kind]}
+                      {getKindName(a.kind, locale)}
                       <Badge>v{a.revisions[0]?.number}</Badge>
                     </span>
                   </div>
@@ -1333,11 +1340,11 @@ export function Workspace({
                     <div>
                       <h3>{t.name}</h3>
                       <p>
-                        {generationLabels[t.kind]} · {stamp(t.createdAt)}
+                        {getGenerationLabel(t.kind, locale)} · {stamp(t.createdAt, locale)}
                       </p>
                     </div>
                     <Badge tone={t.status === "succeeded" ? "green" : "amber"}>
-                      {taskLabels[t.status]}
+                      {getTaskLabel(t.status, locale)}
                     </Badge>
                     <ChevronRight size={15} />
                   </button>
@@ -1375,8 +1382,8 @@ export function Workspace({
                       </h3>
                       <p>
                         {r.steps.find((s) => s.status.startsWith("awaiting"))
-                          ?.title || statusName[r.status]}{" "}
-                        · {stamp(r.createdAt)}
+                          ?.title || getStatusName(r.status, locale)}{" "}
+                        · {stamp(r.createdAt, locale)}
                       </p>
                     </div>
                     <div className="run-progress">
@@ -1394,7 +1401,7 @@ export function Workspace({
                       ))}
                     </div>
                     <Badge tone={r.status === "succeeded" ? "green" : "amber"}>
-                      {statusName[r.status]}
+                      {getStatusName(r.status, locale)}
                     </Badge>
                     <ChevronRight
                       size={15}
@@ -1412,7 +1419,7 @@ export function Workspace({
                 <h1>{s.project.name}</h1>
                 <p>游戏工作台状态与制作产物摘要。</p>
               </div>
-              <Badge tone="blue">{engineName[s.project.engine]}</Badge>
+              <Badge tone="blue">{getEngineName(s.project.engine, locale)}</Badge>
             </div>
             <div className="overview-stats">
               {[
@@ -1467,7 +1474,7 @@ export function Workspace({
               <div className="export-row" key={e.id}>
                 <Download size={16} />
                 <div>
-                  <strong>导出包 · {stamp(e.createdAt)}</strong>
+                  <strong>导出包 · {stamp(e.createdAt, locale)}</strong>
                   <code className="mono">{e.path}</code>
                 </div>
                 <Badge tone="green">文件完整性校验通过</Badge>
@@ -2517,12 +2524,13 @@ function CanvasModelPreview({
 }
 
 function AssetNode({ data, selected }: NodeProps) {
+  const { locale } = useLocale();
   const d = data as any;
   return (
     <div className={`studio-node asset-node ${selected ? "is-selected" : ""}`}>
       <Handle type="target" position={Position.Left} />
       <div className="node-heading">
-        <span>{kindName[d.asset?.kind] || "资源"}</span>
+        <span>{getKindName(d.asset?.kind, locale) || "资源"}</span>
         <MoreHorizontal size={14} />
       </div>
       {d.asset && d.revision ? (
@@ -2613,6 +2621,7 @@ function NoteNode({ data, selected }: NodeProps) {
 }
 
 function WorkflowNode({ data, selected }: NodeProps) {
+  const { locale } = useLocale();
   const run = data.run as WorkflowRun | undefined;
   const step = run?.steps.find((s) => s.status.startsWith("awaiting"));
   return (
@@ -2626,7 +2635,7 @@ function WorkflowNode({ data, selected }: NodeProps) {
           <strong>角色制作</strong>
           <small className="mono">8 阶段流水线</small>
         </div>
-        <Badge tone="blue">{run ? statusName[run.status] : "未开始"}</Badge>
+        <Badge tone="blue">{run ? getStatusName(run.status, locale) : "未开始"}</Badge>
       </div>
       <div className="workflow-node-steps">
         {(
@@ -2661,7 +2670,7 @@ function WorkflowNode({ data, selected }: NodeProps) {
             </span>
             {s.title}
             {s.status.startsWith("awaiting") && (
-              <small>{statusName[s.status]}</small>
+              <small>{getStatusName(s.status, locale)}</small>
             )}
           </div>
         ))}
@@ -2670,7 +2679,7 @@ function WorkflowNode({ data, selected }: NodeProps) {
         <div>
           <span className="status-dot" />
           {step
-            ? `${step.title} · ${statusName[step.status]}`
+            ? `${step.title} · ${getStatusName(step.status, locale)}`
             : run?.status === "succeeded"
               ? "已完成"
               : "点击展开制作"}
@@ -2814,6 +2823,7 @@ function CanvasBoard({
   onTask: (id: string) => void;
   onContext: (nodeIds: string[]) => void;
 }) {
+  const { locale } = useLocale();
   const [sizeEditor, setSizeEditor] = useState<{
     id: string;
     width: string;
@@ -3706,7 +3716,7 @@ function CanvasBoard({
             menu.kind === "node"
               ? [
                   ...menuGroups,
-                  resourceChoices
+                  getResourceChoices(locale)
                     .filter((choice) =>
                       [
                         "image",
@@ -3850,6 +3860,7 @@ function Inspector({
   onContext: () => void;
   onOpenCharacterWorkflow?: (runId?: string) => void;
 }) {
+  const { locale } = useLocale();
   const [tab, setTab] = useState("preview");
   const [previewRevisionId, setPreviewRevisionId] = useState(
     fixedRevisionId || asset?.revisions[0]?.id || "",
@@ -3901,7 +3912,7 @@ function Inspector({
           <div className="inspector-resource-name">
             <h3>{asset.name}</h3>
             <span>
-              {kindName[asset.kind]}
+              {getKindName(asset.kind, locale)}
               <Badge>v{r.number}</Badge>
             </span>
           </div>
@@ -3957,7 +3968,7 @@ function Inspector({
                 </div>
                 <div>
                   <span>导入时间</span>
-                  <strong>{stamp(r.createdAt)}</strong>
+                  <strong>{stamp(r.createdAt, locale)}</strong>
                 </div>
               </div>
               <div className="inspector-action-stack">
@@ -4053,7 +4064,7 @@ function Inspector({
                     )}
                   </div>
                   <small className="muted">
-                    {stamp(rev.createdAt)} · {rev.files.length} 个文件
+                    {stamp(rev.createdAt, locale)} · {rev.files.length} 个文件
                   </small>
                 </button>
               ))}
@@ -4458,6 +4469,7 @@ function WorkflowInspector({
   notify: (s: string) => void;
   onOpenCharacterWorkflow?: (runId?: string) => void;
 }) {
+  const { locale } = useLocale();
   const [chosen, setChosen] = useState<string[]>([]);
   const [comment, setComment] = useState("");
   const [busy, setBusy] = useState(false);
@@ -4621,7 +4633,7 @@ function WorkflowInspector({
               / 8 阶段完成
             </strong>
             <Badge tone={run.status === "succeeded" ? "green" : "amber"}>
-              {statusName[run.status]}
+              {getStatusName(run.status, locale)}
             </Badge>
           </div>
           <div className="step-timeline">
@@ -4653,7 +4665,7 @@ function WorkflowInspector({
                     )}
                   </span>
                   <strong>{st.title}</strong>
-                  <small>{statusName[st.status]}</small>
+                  <small>{getStatusName(st.status, locale)}</small>
                 </button>
                 {expanded === st.key && (
                   <div className="step-detail">
@@ -5081,6 +5093,7 @@ function ProjectSettings({
   notify: (s: string) => void;
   canvases: Canvas[];
 }) {
+  const { locale } = useLocale();
   const [name, setName] = useState(p.name);
   const [collection, setCollection] = useState(p.collection);
   const [engine, setEngine] = useState(p.engine);
@@ -5174,9 +5187,9 @@ function ProjectSettings({
               value={engine}
               onChange={(e) => setEngine(e.target.value as Project["engine"])}
             >
-              {Object.entries(engineName).map(([v, n]) => (
+              {ENGINE_IDS.map((v) => (
                 <option value={v} key={v}>
-                  {n}
+                  {getEngineName(v, locale)}
                 </option>
               ))}
             </select>

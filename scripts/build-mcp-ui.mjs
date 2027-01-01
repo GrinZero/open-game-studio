@@ -35,7 +35,7 @@ mkdirSync("dist/mcp", { recursive: true });
 writeFileSync(
   "dist/mcp/index.html",
   `<!doctype html>
-<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Open Game Studio</title><style>${css}</style></head><body><div id="root"></div>
 <script type="module">${script}</script></body></html>`,
 );

@@ -9,6 +9,7 @@ import {
   inferAssetCategory,
   type AssetCategory,
 } from "../shared/asset-categories";
+import { getAssetCategoryLabel, useLocale } from "./i18n";
 
 export function AssetGroups({
   assets,
@@ -21,6 +22,7 @@ export function AssetGroups({
   searching: boolean;
   renderAsset: (asset: Asset) => ReactNode;
 }) {
+  const { locale, t } = useLocale();
   const storageKey = `studio:asset-groups:${projectId}`;
   const [expanded, setExpanded] = useState<AssetCategory[]>(() => {
     try {
@@ -51,14 +53,16 @@ export function AssetGroups({
     <>
       {!!groups.length && (
         <div className="dock-group-toolbar">
-          <span>按用途分类</span>
+          <span>{t("category.groupByUsage")}</span>
           {!searching && (
             <button
               onClick={() =>
                 update(allExpanded ? [] : groups.map((group) => group.category))
               }
             >
-              {allExpanded ? "收起全部" : "展开全部"}
+              {allExpanded
+                ? t("category.collapseAll")
+                : t("category.expandAll")}
             </button>
           )}
         </div>
@@ -67,13 +71,17 @@ export function AssetGroups({
         {groups.map((group) => {
           const open = searching || expanded.includes(group.category);
           const id = `asset-group-${projectId}-${assetCategories.indexOf(group.category)}`;
+          const label = getAssetCategoryLabel(group.category, locale);
           return (
             <section className="dock-group" key={group.category}>
               <button
                 className="dock-group-title"
                 aria-expanded={open}
                 aria-controls={id}
-                aria-label={`${group.category}，${group.assets.length} 个资源`}
+                aria-label={t("category.groupAria", {
+                  category: label,
+                  count: group.assets.length,
+                })}
                 onClick={() => {
                   if (searching) return;
                   update(
@@ -85,7 +93,7 @@ export function AssetGroups({
               >
                 {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                 <Folder size={14} />
-                <strong>{group.category}</strong>
+                <strong>{label}</strong>
                 <span>{group.assets.length}</span>
               </button>
               <div id={id} className="dock-group-items" hidden={!open}>
@@ -96,9 +104,7 @@ export function AssetGroups({
         })}
         {!assets.length && (
           <p className="dock-empty">
-            {searching
-              ? "没有匹配的资源，试试其他名称或分类。"
-              : "暂无可用资源，点击下方导入。"}
+            {searching ? t("category.emptySearch") : t("category.emptyList")}
           </p>
         )}
       </div>
@@ -117,12 +123,13 @@ export function AssetCategoryEditor({
   mutate: (name: string, args: unknown) => Promise<any>;
   notify: (message: string) => void;
 }) {
+  const { locale, t } = useLocale();
   const [busy, setBusy] = useState(false);
   return (
     <label className="asset-category-editor">
-      <span>用途分类</span>
+      <span>{t("category.usageLabel")}</span>
       <select
-        aria-label="用途分类"
+        aria-label={t("category.usageLabel")}
         value={explicitAssetCategory(asset) ?? "auto"}
         disabled={busy}
         onChange={async (event) => {
@@ -139,18 +146,32 @@ export function AssetCategoryEditor({
               tags: assetCategoryTags(asset, category),
             });
             if (result)
-              notify(category ? `已归入${category}` : "已恢复自动分类");
+              notify(
+                category
+                  ? t("category.assignedToast", {
+                      category: getAssetCategoryLabel(category, locale),
+                    })
+                  : t("category.restoredAutoToast"),
+              );
           } catch (error) {
-            notify(error instanceof Error ? error.message : "分类保存失败");
+            notify(
+              error instanceof Error
+                ? error.message
+                : t("category.saveFailed"),
+            );
           } finally {
             setBusy(false);
           }
         }}
       >
-        <option value="auto">自动 · {inferAssetCategory(asset)}</option>
+        <option value="auto">
+          {t("category.autoOption", {
+            category: getAssetCategoryLabel(inferAssetCategory(asset), locale),
+          })}
+        </option>
         {assetCategories.map((category) => (
           <option key={category} value={category}>
-            {category}
+            {getAssetCategoryLabel(category, locale)}
           </option>
         ))}
       </select>
