@@ -3608,7 +3608,8 @@ function CanvasBoard({
       {sizeEditor && (
         <Modal
           title="设置节点大小"
-          onClose={() => !saving && setSizeEditor(undefined)}
+          dismissible={!saving}
+          onClose={() => setSizeEditor(undefined)}
         >
           <div
             onKeyDown={(event) => {
@@ -5014,7 +5015,11 @@ function WorkflowInspector({
         </Modal>
       )}
       {plan && !run && (
-        <Modal title="确认制作输入" onClose={() => !busy && setPlan(undefined)}>
+        <Modal
+          title="确认制作输入"
+          dismissible={!busy}
+          onClose={() => setPlan(undefined)}
+        >
           <div className="modal-body input-plan">
             <p className="panel-hint">
               本次使用以下固定版本、文档和便签。确认后冻结为运行输入，由 Codex

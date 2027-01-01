@@ -825,7 +825,8 @@ function ProjectModal({
   return (
     <Modal
       title={mode === "create" ? "新建项目" : "关联已有项目"}
-      onClose={busy || picking ? () => {} : onClose}
+      dismissible={!(busy || picking)}
+      onClose={onClose}
     >
       <form
         onSubmit={async (e) => {

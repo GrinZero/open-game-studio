@@ -6,7 +6,6 @@ import {
   Link2,
   Loader2,
   RefreshCw,
-  X,
 } from "lucide-react";
 import {
   call,
@@ -15,6 +14,7 @@ import {
   supportsCodexReferences,
 } from "./api";
 import { formatCodexContext, type CodexContext } from "./codex-context";
+import { Modal } from "./ui-primitives";
 
 export function CodexHandoff({
   projectId,
@@ -29,7 +29,6 @@ export function CodexHandoff({
   onClose: () => void;
   notify: (message: string) => void;
 }) {
-  const dialog = useRef<HTMLDialogElement>(null);
   const preview = useRef<HTMLTextAreaElement>(null);
   const [context, setContext] = useState<CodexContext>();
   const [error, setError] = useState("");
@@ -39,9 +38,6 @@ export function CodexHandoff({
   const [expanded, setExpanded] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const direct = supportsCodexReferences();
-  useEffect(() => {
-    dialog.current?.showModal();
-  }, []);
   useEffect(() => {
     let active = true;
     setContext(undefined);
@@ -105,29 +101,12 @@ export function CodexHandoff({
     }
   }, [clipboardError, expanded]);
   return (
-    <dialog
-      ref={dialog}
+    <Modal
+      title="添加对话引用"
       className="codex-handoff"
-      aria-label="添加对话引用"
-      onCancel={(event) => {
-        if (busy) event.preventDefault();
-        else onClose();
-      }}
-      onClick={(event) => {
-        if (!busy && event.target === event.currentTarget) onClose();
-      }}
+      dismissible={!busy}
+      onClose={onClose}
     >
-      <div className="modal-head">
-        <h2>添加对话引用</h2>
-        <button
-          className="icon-button"
-          aria-label="关闭"
-          disabled={busy}
-          onClick={onClose}
-        >
-          <X size={16} />
-        </button>
-      </div>
       <div className="handoff-body">
         <p className="handoff-description">
           引用所选素材后，可以直接在对话里说你想做什么。引用保留素材版本与关联输入。
@@ -250,6 +229,6 @@ export function CodexHandoff({
           )}
         </div>
       </div>
-    </dialog>
+    </Modal>
   );
 }
