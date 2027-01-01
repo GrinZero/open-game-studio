@@ -15,6 +15,7 @@ import {
 } from "./api";
 import { formatCodexContext, type CodexContext } from "./codex-context";
 import { Modal } from "./ui-primitives";
+import { useLocale } from "./i18n";
 
 export function CodexHandoff({
   projectId,
@@ -29,6 +30,7 @@ export function CodexHandoff({
   onClose: () => void;
   notify: (message: string) => void;
 }) {
+  const { t } = useLocale();
   const preview = useRef<HTMLTextAreaElement>(null);
   const [context, setContext] = useState<CodexContext>();
   const [error, setError] = useState("");
@@ -51,7 +53,9 @@ export function CodexHandoff({
       .catch((error) => {
         if (active)
           setError(
-            error instanceof Error ? error.message : "无法读取引用，请重试。",
+            error instanceof Error
+              ? error.message
+              : t("codex.handoff.readError"),
           );
       });
     return () => {
@@ -69,11 +73,11 @@ export function CodexHandoff({
     setError("");
     try {
       await codexReferences.add(context);
-      notify("已添加对话引用，可以直接向 Codex 描述需求");
+      notify(t("codex.handoff.addedToast"));
       onClose();
     } catch (error) {
       setError(
-        error instanceof Error ? error.message : "添加引用失败，请重试。",
+        error instanceof Error ? error.message : t("codex.handoff.addError"),
       );
     } finally {
       setBusy(false);
@@ -86,7 +90,7 @@ export function CodexHandoff({
     try {
       await navigator.clipboard.writeText(text);
       setCopied(true);
-      notify("已复制引用，粘贴到 Codex 对话即可");
+      notify(t("codex.handoff.copiedToast"));
     } catch {
       setExpanded(true);
       setClipboardError(true);
@@ -102,26 +106,24 @@ export function CodexHandoff({
   }, [clipboardError, expanded]);
   return (
     <Modal
-      title="添加对话引用"
+      title={t("codex.handoff.title")}
       className="codex-handoff"
       dismissible={!busy}
       onClose={onClose}
     >
       <div className="handoff-body">
-        <p className="handoff-description">
-          引用所选素材后，可以直接在对话里说你想做什么。引用保留素材版本与关联输入。
-        </p>
+        <p className="handoff-description">{t("codex.handoff.description")}</p>
         {!direct && (
           <p className="handoff-description" role="status">
             {isEmbeddedApp()
-              ? "当前宿主暂不支持直接添加引用。可复制引用后粘贴到 Codex 对话。"
-              : "浏览器工作台无法直接连接当前对话。请在 Codex 内打开工作台添加引用，或复制引用后粘贴。"}
+              ? t("codex.handoff.unsupportedEmbedded")
+              : t("codex.handoff.unsupportedBrowser")}
           </p>
         )}
         {!context && !error && (
           <div className="handoff-loading" role="status">
             <Loader2 size={16} className="spin" />
-            正在读取所选引用…
+            {t("codex.handoff.loading")}
           </div>
         )}
         {error && (
@@ -133,7 +135,7 @@ export function CodexHandoff({
                 onClick={() => setAttempt((n) => n + 1)}
               >
                 <RefreshCw size={13} />
-                重新读取
+                {t("codex.handoff.reload")}
               </button>
             )}
           </div>
@@ -146,8 +148,12 @@ export function CodexHandoff({
                   {context.project.name} / {context.canvas.name}
                 </span>
                 <small>
-                  已选 {context.selection.length} 项
-                  {upstream > 0 ? ` · 含 ${upstream} 项关联输入` : ""}
+                  {t("codex.handoff.selectedCount", {
+                    count: context.selection.length,
+                  })}
+                  {upstream > 0
+                    ? t("codex.handoff.upstreamCount", { count: upstream })
+                    : ""}
                 </small>
               </div>
               <div className="handoff-items">
@@ -163,8 +169,8 @@ export function CodexHandoff({
                         {input?.version
                           ? `v${input.version}`
                           : item.instanceId
-                            ? "制作流程"
-                            : "便签"}
+                            ? t("common.workflow")
+                            : t("common.note")}
                       </small>
                     </div>
                   );
@@ -177,12 +183,16 @@ export function CodexHandoff({
               onToggle={(event) => setExpanded(event.currentTarget.open)}
             >
               <summary>
-                查看引用详情
-                <span>{Array.from(text).length.toLocaleString()} 字</span>
+                {t("codex.handoff.detailsSummary")}
+                <span>
+                  {t("codex.handoff.charCount", {
+                    count: Array.from(text).length.toLocaleString(),
+                  })}
+                </span>
               </summary>
               <textarea
                 ref={preview}
-                aria-label="引用详情"
+                aria-label={t("codex.handoff.detailsAria")}
                 readOnly
                 value={text}
                 spellCheck={false}
@@ -192,17 +202,17 @@ export function CodexHandoff({
         )}
         {clipboardError && (
           <p className="handoff-error" role="alert">
-            剪贴板访问受限，已选中引用。按 ⌘C 或 Ctrl+C 复制，再粘贴到 Codex。
+            {t("codex.handoff.clipboardError")}
           </p>
         )}
       </div>
       <div className="handoff-footer">
         <span role="status">
           {copied
-            ? "已复制引用，等待粘贴到对话"
+            ? t("codex.handoff.statusCopied")
             : direct
-              ? "添加后随下一条消息提供给 Codex"
-              : "复制后粘贴即可引用"}
+              ? t("codex.handoff.statusDirect")
+              : t("codex.handoff.statusCopy")}
         </span>
         <div className="handoff-buttons">
           <button
@@ -211,7 +221,9 @@ export function CodexHandoff({
             onClick={copy}
           >
             {copied ? <Check size={14} /> : <Copy size={14} />}
-            {copied ? "已复制引用" : "复制引用"}
+            {copied
+              ? t("codex.handoff.copiedButton")
+              : t("codex.handoff.copyButton")}
           </button>
           {direct && (
             <button
@@ -224,7 +236,7 @@ export function CodexHandoff({
               ) : (
                 <Link2 size={14} />
               )}
-              添加引用
+              {t("codex.handoff.addButton")}
             </button>
           )}
         </div>

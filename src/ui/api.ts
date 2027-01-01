@@ -4,6 +4,7 @@ import type { App } from "@modelcontextprotocol/ext-apps";
 import { AssetFileCache, type AssetFile } from "./asset-file-cache";
 import { CodexReferenceStore } from "./codex-references";
 import { validateWorkbenchHtml } from "../shared/workbench-html";
+import { translate } from "./i18n";
 
 let appTransport: App | undefined;
 export function installAppTransport(app?: App) {
@@ -21,17 +22,16 @@ export function supportsCodexMessages() {
 }
 export async function sendCodexMessage(text: string) {
   if (!supportsCodexMessages())
-    throw new Error("当前窗口不支持发送到对话，请使用“打开 Codex 会话”。");
+    throw new Error(translate("api.codexMessageUnsupported"));
   const result = await appTransport!.sendMessage(
     { role: "user", content: [{ type: "text", text }] },
     { timeout: 15000 },
   );
-  if (result.isError)
-    throw new Error("Codex 未接受制作消息，请重试或打开独立会话。");
+  if (result.isError) throw new Error(translate("api.codexMessageRejected"));
 }
 export async function updateCodexReferences(text: string) {
   if (!supportsCodexReferences())
-    throw new Error("当前窗口无法直接添加对话引用，请复制引用后粘贴到 Codex。");
+    throw new Error(translate("api.codexReferencesUnsupported"));
   await appTransport!.updateModelContext(
     { content: [{ type: "text", text }] },
     { timeout: 15000 },
@@ -56,13 +56,13 @@ export async function reloadWorkbench() {
     (item) => item.uri === "ui://game-studio/workbench" && "text" in item,
   );
   if (!shell || !("text" in shell) || validateWorkbenchHtml(shell.text) !== null)
-    throw new Error("服务未返回完整的工作台页面，请重试。");
+    throw new Error(translate("api.incompleteWorkbenchHtml"));
   if (typeof DOMParser !== "undefined") {
     const parsed = new DOMParser().parseFromString(shell.text, "text/html");
     const rootEl = parsed.body?.querySelector("#root");
     const scriptEl = parsed.body?.querySelector("script");
     if (!rootEl || !scriptEl)
-      throw new Error("服务未返回完整的工作台页面，请重试。");
+      throw new Error(translate("api.incompleteWorkbenchHtml"));
   }
   const url = URL.createObjectURL(
     new Blob(
@@ -112,12 +112,12 @@ const singleShotUploadThreshold = 512 * 1024;
 function validateFormDataCollection(form: FormData): File[] {
   const files = form.getAll("files") as File[];
   if (!files.length || files.length > maxImportFiles)
-    throw new Error("每次提交 1 至 12 个文件");
+    throw new Error(translate("api.importFileCount"));
   let total = 0;
   for (const f of files) {
-    if (f.size === 0) throw new Error("不能导入空文件");
+    if (f.size === 0) throw new Error(translate("api.importEmptyFile"));
     total += f.size;
-    if (total > maxFileBytes) throw new Error("文件集超过 200 MB");
+    if (total > maxFileBytes) throw new Error(translate("api.importTooLarge"));
   }
   return files;
 }
@@ -257,18 +257,20 @@ export async function request<T>(url: string, init?: RequestInit): Promise<T> {
     ) {
       throw new Error((data as { error: string }).error.trim());
     }
-    const statusLabel = `请求失败 ${r.status}${r.statusText ? ` ${r.statusText}` : ""}`;
+    const statusLabel = r.statusText
+      ? translate("api.requestFailedWithText", {
+          status: r.status,
+          statusText: r.statusText,
+        })
+      : translate("api.requestFailed", { status: r.status });
     const excerpt = sanitizeErrorExcerpt(raw);
-    throw new Error(excerpt ? `${statusLabel}：${excerpt}` : statusLabel);
+    throw new Error(excerpt ? `${statusLabel}: ${excerpt}` : statusLabel);
   }
   if (!trimmed) return undefined as T;
   if (!parsedJson) {
     const excerpt = sanitizeErrorExcerpt(raw);
-    throw new Error(
-      excerpt
-        ? `响应格式无效 (${r.status})：${excerpt}`
-        : `响应格式无效 (${r.status})`,
-    );
+    const label = translate("api.invalidResponse", { status: r.status });
+    throw new Error(excerpt ? `${label}: ${excerpt}` : label);
   }
   return data as T;
 }
@@ -284,7 +286,12 @@ export async function fetchPreviewText(
   const fetchFn = options?.fetchImpl ?? fetch;
   const response = await fetchFn(url, { signal: options?.signal });
   if (!response.ok) {
-    const statusLabel = `文档请求失败 ${response.status}${response.statusText ? ` ${response.statusText}` : ""}`;
+    const statusLabel = response.statusText
+      ? translate("api.docRequestFailedWithText", {
+          status: response.status,
+          statusText: response.statusText,
+        })
+      : translate("api.docRequestFailed", { status: response.status });
     throw new Error(statusLabel);
   }
   const content = await response.text();
@@ -347,21 +354,24 @@ async function readFile(
     signal.throwIfAborted();
     if (file.total > maxFileBytes) {
       releaseTransferBestEffort(route, file.transferId);
-      throw new Error("文件超过 200 MB");
+      throw new Error(translate("api.fileTooLarge"));
     }
     const response = await fetch(file.url, {
       credentials: "omit",
       referrerPolicy: "no-referrer",
       signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]),
     });
-    if (!response.ok) throw new Error(`文件请求失败 ${response.status}`);
+    if (!response.ok)
+      throw new Error(
+        translate("api.fileRequestFailed", { status: response.status }),
+      );
     const blob = await response.blob();
     if (blob.size !== file.total || blob.type.split(";")[0] !== file.mime)
-      throw new Error("文件传输无效");
+      throw new Error(translate("api.fileTransferInvalid"));
     if (file.sha256) {
       const actualHash = await sha256Hex(blob);
       if (actualHash && actualHash !== file.sha256) {
-        throw new Error("文件完整性校验失败");
+        throw new Error(translate("api.fileIntegrityFailed"));
       }
     }
     releaseTransferBestEffort(route, file.transferId);
@@ -422,7 +432,7 @@ async function readBridgeFile(
           chunk.total !== expectedTotal ||
           (!chunk.eof && chunk.next <= offset)
         ) {
-          throw new Error("文件传输无效");
+          throw new Error(translate("api.fileTransferInvalid"));
         }
         chunks.push(
           Uint8Array.from(atob(chunk.base64), (c) => c.charCodeAt(0)),
@@ -438,12 +448,12 @@ async function readBridgeFile(
       }
       const blob = new Blob(chunks, { type: mime });
       if (expectedTotal !== undefined && blob.size !== expectedTotal) {
-        throw new Error("文件传输长度不一致");
+        throw new Error(translate("api.fileLengthMismatch"));
       }
       if (expectedSha256) {
         const actualHash = await sha256Hex(blob);
         if (actualHash && actualHash !== expectedSha256) {
-          throw new Error("源文件在传输期间发生变化，请重新获取");
+          throw new Error(translate("api.fileChangedDuringTransfer"));
         }
       }
       return { blob, name };
@@ -456,13 +466,15 @@ async function readBridgeFile(
       const message = error instanceof Error ? error.message : String(error);
       const retryable =
         attempt + 1 < maxAttempts &&
-        /发生变化|已过期|句柄无效|长度不一致/.test(message);
+        /发生变化|已过期|句柄无效|长度不一致|changed during transfer|length mismatch/i.test(
+          message,
+        );
       if (!retryable) throw error;
     } finally {
       signal.removeEventListener("abort", onAbort);
     }
   }
-  throw new Error("文件传输失败");
+  throw new Error(translate("api.fileTransferFailed"));
 }
 const fileCache = new AssetFileCache(readFile);
 export function formatAssetRetryUrl(route: string, attempt: number): string {

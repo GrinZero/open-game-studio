@@ -90,7 +90,7 @@ test("request() returns readable HTTP error instead of SyntaxError on non-JSON 5
       (error: unknown) => {
         assert.ok(error instanceof Error);
         assert.notEqual(error.name, "SyntaxError");
-        assert.match(error.message, /响应格式无效/);
+        assert.match(error.message, /响应格式无效|Invalid response format/);
         return true;
       },
     );
@@ -161,7 +161,7 @@ test("PreviewState renders accessible loading, empty, and retryable error states
   assert.match(errorHtml, /role="alert"/);
   assert.match(errorHtml, /无法加载 3D 模型/);
   assert.match(errorHtml, /请求失败 502/);
-  assert.match(errorHtml, /<button[^>]*type="button"[^>]*>.*重试.*<\/button>/);
+  assert.match(errorHtml, /<button[^>]*type="button"[^>]*>.*(重试|Retry).*<\/button>/);
 });
 
 test("fetchPreviewText handles empty (0-byte), ready, and non-2xx document responses", async () => {

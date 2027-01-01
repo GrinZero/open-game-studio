@@ -125,6 +125,7 @@ try {
     const label = embedded ? "mcp" : "http";
     const context = await browser.newContext({
       viewport: { width: 1440, height: 960 },
+      locale: "zh-CN",
     });
     const page = await context.newPage();
     const errors = [];

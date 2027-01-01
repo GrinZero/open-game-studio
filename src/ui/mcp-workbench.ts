@@ -13,6 +13,7 @@ import {
   preloadChunksForTarget,
 } from "./chunk-prefetch";
 import type { Project, ProjectSnapshot } from "../shared/types";
+import { applyLocale, resolveInitialLocale, translate } from "./i18n";
 import "./style.css";
 
 type StudioOpenServiceResponse = {
@@ -21,6 +22,7 @@ type StudioOpenServiceResponse = {
   project?: ProjectSnapshot;
 };
 
+applyLocale(resolveInitialLocale());
 document.documentElement.dataset.mcpApp = "true";
 // Hosts may omit the initial mode. Keep that case bounded like a chat embed.
 document.documentElement.dataset.mcpDisplayMode = "inline";
@@ -42,7 +44,7 @@ function renderBootShell(message: string) {
   root.replaceChildren(shell);
 }
 
-renderBootShell("正在连接工作台…");
+renderBootShell(translate("mcp.connecting"));
 
 // Initialize the service-independent React/UI mount shell concurrently with
 // host connection and studio_open compatibility verification.
@@ -122,18 +124,19 @@ if (service && service.build !== studioBuild) {
   const panel = document.createElement("div");
   panel.className = "workbench-reconnect";
   const title = document.createElement("h2");
-  title.textContent = "工作台已升级，需要重新连接";
+  title.textContent = translate("mcp.reconnectTitle");
   const detail = document.createElement("p");
-  detail.textContent =
-    "当前插件仍连接旧版服务。请重新连接 Open Game Studio 插件后打开工作台，也可以先使用浏览器中的新版。项目和资源均已保留。";
+  detail.textContent = translate("mcp.reconnectDetail");
   const button = document.createElement("button");
   button.className = "button primary";
-  button.textContent = "打开新版工作台";
+  button.textContent = translate("mcp.openNewWorkbench");
   button.onclick = async () => {
     try {
       await app.openLink({ url: fallbackUrl });
     } catch {
-      detail.textContent = `请打开 ${fallbackUrl} 使用新版工作台，或重新连接 Open Game Studio 插件。`;
+      detail.textContent = translate("mcp.openLinkFallback", {
+        url: fallbackUrl,
+      });
     }
   };
   panel.append(title, detail, button);

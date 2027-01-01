@@ -13,9 +13,10 @@ import { call, useAssetFileUrl } from "./api";
 import {
   Markdown,
   ResourceDialog,
-  generationLabels,
-  taskLabels,
+  getGenerationLabel,
+  getTaskLabel,
 } from "./ResourceComposer";
+import { getKindName, translate, useLocale } from "./i18n";
 
 export interface ResourceActionGuard {
   actionId: string;
@@ -41,11 +42,14 @@ export function DocumentEditor({
   onClose: () => void;
   onSaved: () => Promise<void>;
 }) {
+  const { t } = useLocale();
   const asset = s.assets.find((a) => a.id === node?.data.assetId);
   const r = asset?.revisions.find((r) => r.id === node?.data.revisionId);
   const { url, error: fileError } = useAssetFileUrl(s.project.id, r?.id);
-  const [name, setName] = useState(node?.data.title || "制作说明"),
-    [text, setText] = useState(node ? "" : "# 制作说明\n\n"),
+  const [name, setName] = useState(
+      () => node?.data.title || t("dialog.doc.defaultName"),
+    ),
+    [text, setText] = useState(() => (node ? "" : t("dialog.doc.defaultText"))),
     [mode, setMode] = useState("edit");
   const [busy, setBusy] = useState(false),
     [loading, setLoading] = useState(!!node),
@@ -56,7 +60,7 @@ export function DocumentEditor({
     const controller = new AbortController();
     fetch(url, { signal: controller.signal })
       .then((r) => {
-        if (!r.ok) throw new Error("文档读取失败");
+        if (!r.ok) throw new Error(translate("dialog.doc.fetchFailed"));
         return r.text();
       })
       .then((t) => {
@@ -102,15 +106,15 @@ export function DocumentEditor({
   };
   return (
     <ResourceDialog
-      title={node ? "编辑文档" : "新建文档"}
+      title={node ? t("dialog.doc.editTitle") : t("dialog.doc.createTitle")}
       onClose={onClose}
       wide
     >
       <div className="modal-body">
         <label className="field">
-          文档名称
+          {t("dialog.doc.nameLabel")}
           <input
-            aria-label="文档名称"
+            aria-label={t("dialog.doc.nameLabel")}
             maxLength={120}
             autoFocus
             value={name}
@@ -124,20 +128,20 @@ export function DocumentEditor({
               className={`button small ${mode === "edit" ? "primary" : ""}`}
               onClick={() => setMode("edit")}
             >
-              编辑
+              {t("dialog.doc.modeEdit")}
             </button>
             <button
               className={`button small ${mode === "preview" ? "primary" : ""}`}
               onClick={() => setMode("preview")}
             >
-              预览
+              {t("dialog.doc.modePreview")}
             </button>
           </div>
         </div>
         {mode === "edit" ? (
           <textarea
             className="document-editor-input"
-            aria-label="文档内容"
+            aria-label={t("dialog.doc.contentLabel")}
             value={text}
             disabled={loading}
             onChange={(e) => setText(e.target.value)}
@@ -148,11 +152,7 @@ export function DocumentEditor({
             <Markdown text={text} />
           </div>
         )}
-        {node && (
-          <p className="panel-hint">
-            保存为新版本，当前节点采用新版本；其他画布仍引用原版本。
-          </p>
-        )}
+        {node && <p className="panel-hint">{t("dialog.doc.versionHint")}</p>}
         {(error || fileError) && (
           <p role="alert" className="resource-error">
             {error || fileError}
@@ -161,14 +161,15 @@ export function DocumentEditor({
       </div>
       <div className="modal-footer">
         <button className="button small" onClick={onClose}>
-          取消
+          {t("common.cancel")}
         </button>
         <button
           className="button small primary"
           disabled={busy || loading || !name.trim()}
           onClick={save}
         >
-          {busy && <Loader2 size={14} className="spin" />}保存文档
+          {busy && <Loader2 size={14} className="spin" />}
+          {t("dialog.doc.save")}
         </button>
       </div>
     </ResourceDialog>
@@ -188,6 +189,7 @@ export function ResourceLibrary({
   onChoose: (asset: Asset, revision: AssetRevision) => Promise<void>;
   onClose: () => void;
 }) {
+  const { locale, t } = useLocale();
   const [query, setQuery] = useState(""),
     [kind, setKind] = useState("all"),
     [busy, setBusy] = useState(false),
@@ -203,38 +205,37 @@ export function ResourceLibrary({
   );
   return (
     <ResourceDialog
-      title={documentsOnly ? "引用已有文档" : "从资源库添加"}
+      title={
+        documentsOnly
+          ? t("dialog.library.documentsTitle")
+          : t("dialog.library.allTitle")
+      }
       onClose={onClose}
       wide
     >
       <div className="modal-body">
         <div className="resource-library-filters">
           <input
-            aria-label="搜索资源库"
+            aria-label={t("dialog.library.searchAria")}
             autoFocus
-            placeholder="搜索名称或标签…"
+            placeholder={t("dialog.library.searchPlaceholder")}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
           {!documentsOnly && (
             <select
-              aria-label="资源类型"
+              aria-label={t("dialog.library.kindAria")}
               value={kind}
               onChange={(e) => setKind(e.target.value)}
             >
-              <option value="all">全部类型</option>
-              {[
-                ["document", "文档"],
-                ["image", "图片"],
-                ["video", "视频"],
-                ["model", "3D 模型"],
-                ["audio", "音频"],
-                ["source", "源文件"],
-              ].map(([v, label]) => (
-                <option value={v} key={v}>
-                  {label}
-                </option>
-              ))}
+              <option value="all">{t("dialog.library.allKinds")}</option>
+              {["document", "image", "video", "model", "audio", "source"].map(
+                (v) => (
+                  <option value={v} key={v}>
+                    {getKindName(v, locale)}
+                  </option>
+                ),
+              )}
             </select>
           )}
         </div>
@@ -269,10 +270,10 @@ export function ResourceLibrary({
           {!assets.length && (
             <p className="dock-empty">
               {query
-                ? "没有匹配的资源。"
+                ? t("dialog.library.emptySearch")
                 : documentsOnly
-                  ? "项目内还没有文档，先新建文档或上传 Markdown 文件。"
-                  : "资源库为空，先上传素材或创建资源。"}
+                  ? t("dialog.library.emptyDocuments")
+                  : t("dialog.library.emptyAssets")}
             </p>
           )}
         </div>
@@ -281,9 +282,7 @@ export function ResourceLibrary({
             {error}
           </p>
         )}
-        <p className="panel-hint">
-          添加的是固定版本引用，同一资源可在多张画布复用。
-        </p>
+        <p className="panel-hint">{t("dialog.library.pinnedHint")}</p>
       </div>
     </ResourceDialog>
   );
@@ -298,6 +297,7 @@ function LibraryRow({
   busy: boolean;
   onChoose: (r: AssetRevision) => void;
 }) {
+  const { locale, t } = useLocale();
   const [revisionId, setRevisionId] = useState(asset.latestRevisionId);
   return (
     <div className="resource-library-row">
@@ -305,11 +305,14 @@ function LibraryRow({
       <span>
         <strong>{asset.name}</strong>
         <small>
-          {asset.kind} · {asset.revisions.length} 个版本
+          {getKindName(asset.kind, locale)} ·{" "}
+          {t("dialog.library.revisionCount", {
+            count: asset.revisions.length,
+          })}
         </small>
       </span>
       <select
-        aria-label={`${asset.name}版本`}
+        aria-label={t("dialog.library.versionAria", { name: asset.name })}
         value={revisionId}
         onChange={(e) => setRevisionId(e.target.value)}
       >
@@ -326,7 +329,7 @@ function LibraryRow({
           onChoose(asset.revisions.find((r) => r.id === revisionId)!)
         }
       >
-        添加引用
+        {t("dialog.library.addReference")}
       </button>
     </div>
   );
@@ -351,7 +354,11 @@ export function GenerationComposer({
   onClose: () => void;
   onSaved: () => Promise<void>;
 }) {
-  const [name, setName] = useState(`新${generationLabels[kind]}`),
+  const { locale, t } = useLocale();
+  const kindLabel = getGenerationLabel(kind, locale);
+  const [name, setName] = useState(() =>
+      t("dialog.gen.defaultName", { kind: kindLabel }),
+    ),
     [prompt, setPrompt] = useState(""),
     [refs, setRefs] = useState(inputNodeIds);
   const [ratio, setRatio] = useState("1:1"),
@@ -433,12 +440,15 @@ export function GenerationComposer({
     }
   };
   return (
-    <ResourceDialog title={`制作${generationLabels[kind]}`} onClose={onClose}>
+    <ResourceDialog
+      title={t("dialog.gen.title", { kind: kindLabel })}
+      onClose={onClose}
+    >
       <div className="modal-body">
         <label className="field">
-          资源名称
+          {t("dialog.gen.nameLabel")}
           <input
-            aria-label="资源名称"
+            aria-label={t("dialog.gen.nameLabel")}
             autoFocus
             value={name}
             maxLength={120}
@@ -447,14 +457,14 @@ export function GenerationComposer({
           />
         </label>
         <label className="field">
-          制作描述
+          {t("dialog.gen.promptLabel")}
           <textarea
-            aria-label="制作描述"
+            aria-label={t("dialog.gen.promptLabel")}
             rows={5}
             placeholder={
               kind === "animation"
-                ? "描述骨架类型、动作、是否原地播放…"
-                : "描述用途、风格、内容与质量要求…"
+                ? t("dialog.gen.promptPlaceholderAnimation")
+                : t("dialog.gen.promptPlaceholderDefault")
             }
             value={prompt}
             maxLength={30000}
@@ -465,9 +475,9 @@ export function GenerationComposer({
         <div className="resource-settings">
           {(kind === "image" || kind === "video") && (
             <label className="field">
-              画幅
+              {t("dialog.gen.aspectRatio")}
               <select
-                aria-label="画幅"
+                aria-label={t("dialog.gen.aspectRatio")}
                 value={ratio}
                 onChange={(e) => setRatio(e.target.value)}
               >
@@ -479,9 +489,9 @@ export function GenerationComposer({
           )}
           {(kind === "video" || kind === "audio") && (
             <label className="field">
-              时长（秒）
+              {t("dialog.gen.durationSeconds")}
               <input
-                aria-label="时长（秒）"
+                aria-label={t("dialog.gen.durationSeconds")}
                 type="number"
                 min={1}
                 max={60}
@@ -492,9 +502,9 @@ export function GenerationComposer({
           )}
           {kind === "animation" && (
             <label className="field">
-              动作
+              {t("dialog.gen.motions")}
               <input
-                aria-label="动作"
+                aria-label={t("dialog.gen.motions")}
                 value={animation}
                 onChange={(e) => setAnimation(e.target.value)}
               />
@@ -507,12 +517,12 @@ export function GenerationComposer({
                 checked={transparent}
                 onChange={(e) => setTransparent(e.target.checked)}
               />
-              透明背景
+              {t("dialog.gen.transparentBg")}
             </label>
           )}
         </div>
         <div className="resource-references">
-          <strong>参考素材与文字</strong>
+          <strong>{t("dialog.gen.referencesTitle")}</strong>
           {eligible.map((n) => (
             <label key={n.id}>
               <input
@@ -530,29 +540,30 @@ export function GenerationComposer({
               <span>{n.data.title}</span>
               <small>
                 {n.type === "note"
-                  ? "文本"
-                  : `固定版本 ${s.assets.find((a) => a.id === n.data.assetId)?.revisions.find((r) => r.id === n.data.revisionId)?.number || "?"}`}
+                  ? t("common.text")
+                  : t("dialog.gen.pinnedVersion", {
+                      version:
+                        s.assets
+                          .find((a) => a.id === n.data.assetId)
+                          ?.revisions.find((r) => r.id === n.data.revisionId)
+                          ?.number || "?",
+                    })}
               </small>
             </label>
           ))}
           {!eligible.length && (
-            <p className="panel-hint">
-              可先添加参考图、文档或文本，也可以直接根据描述制作。
-            </p>
+            <p className="panel-hint">{t("dialog.gen.referencesHint")}</p>
           )}
         </div>
         {kind === "animation" && !hasModel && (
           <p role="alert" className="resource-error">
-            选择一个 3D 模型作为动画输入。
+            {t("dialog.gen.animationNeedsModel")}
           </p>
         )}
-        <p className="panel-hint">
-          通过本机 Codex
-          和已配置工具制作。提示词、设置与参考版本会保存；模型服务的登录、费用与可用能力由对应工具检查。
-        </p>
+        <p className="panel-hint">{t("dialog.gen.codexHint")}</p>
         {available === false && (
           <p role="alert" className="resource-error">
-            本机 Codex 暂不可用，可以保存任务后继续。
+            {t("dialog.gen.codexUnavailable")}
           </p>
         )}
         {error && (
@@ -572,7 +583,7 @@ export function GenerationComposer({
           }
           onClick={() => create(false)}
         >
-          保存任务
+          {t("dialog.gen.saveTask")}
         </button>
         <button
           className="button small primary"
@@ -586,7 +597,7 @@ export function GenerationComposer({
           onClick={() => create(true)}
         >
           {busy ? <Loader2 size={14} className="spin" /> : <Play size={14} />}
-          开始制作
+          {t("dialog.gen.start")}
         </button>
       </div>
     </ResourceDialog>
@@ -606,6 +617,7 @@ export function GenerationDetails({
   onClose: () => void;
   onRefresh: () => Promise<void>;
 }) {
+  const { locale, t } = useLocale();
   const [busy, setBusy] = useState(false),
     [error, setError] = useState("");
   const action = async (name: string, extra: object = {}) => {
@@ -632,15 +644,15 @@ export function GenerationDetails({
       a.kind === (task.kind === "animation" ? "model" : task.kind),
   );
   const settingLabels: Record<string, string> = {
-    aspectRatio: "画幅比例",
-    duration: "时长",
-    durationSec: "时长",
-    animation: "动作内容",
-    transparent: "透明背景",
-    transparentBackground: "透明背景",
-    size: "分辨率",
-    quality: "质量",
-    style: "风格",
+    aspectRatio: t("dialog.gen.settingAspectRatio"),
+    duration: t("dialog.gen.settingDuration"),
+    durationSec: t("dialog.gen.settingDuration"),
+    animation: t("dialog.gen.settingAnimation"),
+    transparent: t("dialog.gen.settingTransparent"),
+    transparentBackground: t("dialog.gen.settingTransparent"),
+    size: t("dialog.gen.settingSize"),
+    quality: t("dialog.gen.settingQuality"),
+    style: t("dialog.gen.settingStyle"),
   };
   const formattedSettings = Object.entries(task.settings || {})
     .filter(([, value]) => value !== undefined && value !== null && value !== "")
@@ -648,12 +660,12 @@ export function GenerationDetails({
       const label = settingLabels[key] || key;
       let display: string;
       if (typeof value === "boolean") {
-        display = value ? "开启" : "关闭";
+        display = value ? t("dialog.gen.boolOn") : t("dialog.gen.boolOff");
       } else if (
         (key === "duration" || key === "durationSec") &&
         typeof value === "number"
       ) {
-        display = `${value} 秒`;
+        display = t("dialog.gen.durationValue", { value });
       } else if (typeof value === "object") {
         display = JSON.stringify(value);
       } else {
@@ -665,24 +677,24 @@ export function GenerationDetails({
     <ResourceDialog title={task.name} onClose={onClose}>
       <div className="modal-body">
         <div className="task-status-line">
-          <span>{generationLabels[task.kind]}</span>
-          <strong>{taskLabels[task.status]}</strong>
+          <span>{getGenerationLabel(task.kind, locale)}</span>
+          <strong>{getTaskLabel(task.status, locale)}</strong>
         </div>
         <Markdown text={task.prompt} />
         <p className="panel-hint">{task.summary}</p>
-        <h3>固定输入</h3>
+        <h3>{t("dialog.gen.pinnedInputs")}</h3>
         {task.inputSnapshot.items.map((i, n) => (
           <p key={n}>
             {i.title}
-            {i.version ? ` · v${i.version}` : " · 文本"}
+            {i.version ? ` · v${i.version}` : ` · ${t("common.text")}`}
           </p>
         ))}
         {!task.inputSnapshot.items.length && (
-          <p className="panel-hint">根据文字描述制作。</p>
+          <p className="panel-hint">{t("dialog.gen.textOnlyHint")}</p>
         )}
         {formattedSettings.length > 0 && (
           <>
-            <h3>制作参数</h3>
+            <h3>{t("dialog.gen.settingsTitle")}</h3>
             <dl className="task-settings-list">
               {formattedSettings.map((item) => (
                 <div key={item.key} className="task-settings-row">
@@ -699,20 +711,18 @@ export function GenerationDetails({
           </p>
         )}
         {(task.status === "failed" || task.status === "interrupted") && (
-          <p className="panel-hint">
-            本次制作未自动完成。如已有外部生成的成品，可在下方直接采用并回填结果；系统不会自动重复提交已发出的远端任务。
-          </p>
+          <p className="panel-hint">{t("dialog.gen.failedHint")}</p>
         )}
         <details className="task-technical-details">
-          <summary>技术详情</summary>
+          <summary>{t("dialog.gen.technicalDetails")}</summary>
           <div className="task-technical-body">
             <div>
-              <span>任务 ID</span>
+              <span>{t("dialog.gen.taskId")}</span>
               <code className="mono">{task.id}</code>
             </div>
             {(task.status === "failed" || task.status === "interrupted") && (
               <div>
-                <span>本地记录目录</span>
+                <span>{t("dialog.gen.localLogDir")}</span>
                 <code className="mono">.game-studio/generated/{task.id}</code>
               </div>
             )}
@@ -724,13 +734,13 @@ export function GenerationDetails({
         {["draft", "failed", "interrupted"].includes(task.status) && (
           <div className="resource-adopt">
             <label className="field">
-              采用已导入产物
+              {t("dialog.gen.adoptLabel")}
               <select
-                aria-label="采用已导入产物"
+                aria-label={t("dialog.gen.adoptLabel")}
                 value={adoptId}
                 onChange={(e) => setAdoptId(e.target.value)}
               >
-                <option value="">选择固定资源版本…</option>
+                <option value="">{t("dialog.gen.adoptPlaceholder")}</option>
                 {compatible.flatMap((a) =>
                   a.revisions.map((r) => (
                     <option key={r.id} value={r.id}>
@@ -748,7 +758,7 @@ export function GenerationDetails({
               }
             >
               <Check size={14} />
-              回填任务结果
+              {t("dialog.gen.adoptButton")}
             </button>
           </div>
         )}
@@ -761,7 +771,7 @@ export function GenerationDetails({
             onClick={() => action("generation_start")}
           >
             <Play size={14} />
-            开始制作
+            {t("dialog.gen.start")}
           </button>
         )}
         {["draft", "running"].includes(task.status) && (
@@ -770,11 +780,11 @@ export function GenerationDetails({
             disabled={busy}
             onClick={() => action("generation_control", { action: "cancel" })}
           >
-            停止本地制作
+            {t("dialog.gen.stop")}
           </button>
         )}
         <button className="button small" onClick={onClose}>
-          关闭
+          {t("common.close")}
         </button>
       </div>
     </ResourceDialog>

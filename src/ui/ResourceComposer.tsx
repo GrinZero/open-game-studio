@@ -37,6 +37,16 @@ import {
 } from "./chunk-prefetch";
 import { MarkdownErrorBoundary } from "./LazyBoundary";
 import { Modal } from "./ui-primitives";
+import {
+  getGenerationLabel,
+  getTaskLabel,
+  translate,
+  useLocale,
+  type Locale,
+  type TranslationKey,
+} from "./i18n";
+
+export { getGenerationLabel, getTaskLabel };
 
 export type AddResourceKind =
   | "document"
@@ -48,115 +58,110 @@ export type AddResourceKind =
   | "library"
   | "source";
 
-export const resourceChoices: {
+type ResourceChoiceSpec = {
   kind: AddResourceKind;
-  label: string;
-  detail: string;
+  labelKey: TranslationKey;
+  detailKey: TranslationKey;
   icon: typeof FileText;
-  section: string;
-}[] = [
+  sectionKey: TranslationKey;
+};
+
+const RESOURCE_CHOICE_SPECS: ResourceChoiceSpec[] = [
   {
     kind: "document",
-    label: "文档",
-    detail: "编写 Markdown 制作说明",
+    labelKey: "resource.choice.document.label",
+    detailKey: "resource.choice.document.detail",
     icon: FileText,
-    section: "文档",
+    sectionKey: "resource.section.documents",
   },
   {
     kind: "existing-document",
-    label: "已有文档",
-    detail: "引用项目内已有文档",
+    labelKey: "resource.choice.existingDocument.label",
+    detailKey: "resource.choice.existingDocument.detail",
     icon: FolderOpen,
-    section: "文档",
+    sectionKey: "resource.section.documents",
   },
   {
     kind: "text",
-    label: "文本",
-    detail: "可复用的提示词与便签",
+    labelKey: "resource.choice.text.label",
+    detailKey: "resource.choice.text.detail",
     icon: StickyNote,
-    section: "资源",
+    sectionKey: "resource.section.assets",
   },
   {
     kind: "image",
-    label: "图片",
-    detail: "根据描述与参考生成图片",
+    labelKey: "resource.choice.image.label",
+    detailKey: "resource.choice.image.detail",
     icon: Image,
-    section: "资源",
+    sectionKey: "resource.section.assets",
   },
   {
     kind: "video",
-    label: "视频",
-    detail: "根据描述与参考生成视频",
+    labelKey: "resource.choice.video.label",
+    detailKey: "resource.choice.video.detail",
     icon: Film,
-    section: "资源",
+    sectionKey: "resource.section.assets",
   },
   {
     kind: "model",
-    label: "3D 模型",
-    detail: "从文字或图片制作模型",
+    labelKey: "resource.choice.model.label",
+    detailKey: "resource.choice.model.detail",
     icon: Box,
-    section: "资源",
+    sectionKey: "resource.section.assets",
   },
   {
     kind: "animation",
-    label: "3D 动画",
-    detail: "给角色绑定骨架并添加动作",
+    labelKey: "resource.choice.animation.label",
+    detailKey: "resource.choice.animation.detail",
     icon: PersonStanding,
-    section: "资源",
+    sectionKey: "resource.section.assets",
   },
   {
     kind: "audio",
-    label: "音频",
-    detail: "制作音乐、音效或语音",
+    labelKey: "resource.choice.audio.label",
+    detailKey: "resource.choice.audio.detail",
     icon: Music2,
-    section: "资源",
+    sectionKey: "resource.section.assets",
   },
   {
     kind: "source",
-    label: "源文件",
-    detail: "导入代码或可编辑制作文件",
+    labelKey: "resource.choice.source.label",
+    detailKey: "resource.choice.source.detail",
     icon: Code2,
-    section: "资源",
+    sectionKey: "resource.section.assets",
   },
   {
     kind: "path",
-    label: "引用本地路径",
-    detail: "直接选择项目或本地文件路径，项目内零复制",
+    labelKey: "resource.choice.path.label",
+    detailKey: "resource.choice.path.detail",
     icon: FolderOpen,
-    section: "导入与引用",
+    sectionKey: "resource.section.import",
   },
   {
     kind: "upload",
-    label: "上传",
-    detail: "从本机导入素材",
+    labelKey: "resource.choice.upload.label",
+    detailKey: "resource.choice.upload.detail",
     icon: Upload,
-    section: "导入与引用",
+    sectionKey: "resource.section.import",
   },
   {
     kind: "library",
-    label: "从资源库添加",
-    detail: "复用项目资源的固定版本",
+    labelKey: "resource.choice.library.label",
+    detailKey: "resource.choice.library.detail",
     icon: FolderOpen,
-    section: "导入与引用",
+    sectionKey: "resource.section.import",
   },
 ];
 
-export const generationLabels: Record<GenerationKind, string> = {
-  image: "图片",
-  video: "视频",
-  model: "3D 模型",
-  animation: "3D 动画",
-  audio: "音频",
-};
-
-export const taskLabels: Record<GenerationTask["status"], string> = {
-  draft: "待制作",
-  running: "制作中",
-  succeeded: "已完成",
-  failed: "制作失败",
-  interrupted: "已中断",
-  cancelled: "已停止",
-};
+export function getResourceChoices(locale?: Locale) {
+  return RESOURCE_CHOICE_SPECS.map((spec) => ({
+    kind: spec.kind,
+    label: translate(spec.labelKey, undefined, locale),
+    detail: translate(spec.detailKey, undefined, locale),
+    icon: spec.icon,
+    section: translate(spec.sectionKey, undefined, locale),
+  }));
+}
 
 export function ResourceMenu({
   position,
@@ -167,6 +172,8 @@ export function ResourceMenu({
   onChoose: (kind: AddResourceKind) => void;
   onClose: () => void;
 }) {
+  const { locale, t } = useLocale();
+  const choices = useMemo(() => getResourceChoices(locale), [locale]);
   const ref = useRef<HTMLDivElement>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
@@ -185,7 +192,7 @@ export function ResourceMenu({
       ref={ref}
       className="resource-add-menu"
       role="menu"
-      aria-label="添加资源"
+      aria-label={t("resource.menuLabel")}
       style={{
         left: Math.max(8, Math.min(position.x, window.innerWidth - 308)),
         top: Math.max(8, Math.min(position.y, window.innerHeight - 610)),
@@ -214,9 +221,9 @@ export function ResourceMenu({
         }
       }}
     >
-      {resourceChoices.map((choice, i) => (
+      {choices.map((choice, i) => (
         <div key={choice.kind}>
-          {(i === 0 || resourceChoices[i - 1].section !== choice.section) && (
+          {(i === 0 || choices[i - 1].section !== choice.section) && (
             <div className="resource-menu-section">{choice.section}</div>
           )}
           <button
@@ -296,29 +303,36 @@ export function Markdown({ text }: { text: string }) {
 }
 
 export function GenerationNode({ data, selected }: NodeProps) {
+  const { locale, t } = useLocale();
   const d = data as unknown as { title: string; task?: GenerationTask };
-  const t = d.task;
+  const task = d.task;
   return (
     <div
       className={`studio-node generation-node ${selected ? "is-selected" : ""}`}
     >
       <Handle type="target" position={Position.Left} />
       <div className="node-heading">
-        <span>{t ? generationLabels[t.kind] : "资源制作"}</span>
-        {t?.status === "running" ? (
+        <span>
+          {task
+            ? getGenerationLabel(task.kind, locale)
+            : t("resource.node.defaultHeading")}
+        </span>
+        {task?.status === "running" ? (
           <Loader2 size={15} className="spin" />
-        ) : t?.status === "failed" ? (
+        ) : task?.status === "failed" ? (
           <AlertTriangle size={15} />
         ) : (
           <Box size={15} />
         )}
       </div>
       <strong>{d.title}</strong>
-      <p>{t?.prompt}</p>
+      <p>{task?.prompt}</p>
       <div className="generation-node-status">
-        {t ? taskLabels[t.status] : "读取任务…"}
+        {task
+          ? getTaskLabel(task.status, locale)
+          : t("resource.node.loadingTask")}
       </div>
-      {t?.error && <small>{t.error}</small>}
+      {task?.error && <small>{task.error}</small>}
     </div>
   );
 }
@@ -330,6 +344,7 @@ export function CanvasDocumentPreview({
   projectId: string;
   revision: AssetRevision;
 }) {
+  const { t } = useLocale();
   const { url, error } = useAssetFileUrl(projectId, revision.id);
   const [text, setText] = useState(""),
     [failed, setFailed] = useState(false);
@@ -352,11 +367,11 @@ export function CanvasDocumentPreview({
   return (
     <div className="canvas-document-preview nodrag nowheel">
       {error || failed ? (
-        "无法读取文档"
+        t("resource.doc.readFailed")
       ) : text ? (
         <Markdown text={text} />
       ) : (
-        "正在读取文档…"
+        t("resource.doc.loading")
       )}
     </div>
   );
@@ -373,6 +388,7 @@ export function CanvasMediaPreview({
   revision: AssetRevision;
   index: number;
 }) {
+  const { t } = useLocale();
   const { url, error } = useAssetFileUrl(projectId, revision.id, index);
   const [failedUrl, setFailedUrl] = useState<string>();
   return (
@@ -384,7 +400,7 @@ export function CanvasMediaPreview({
       onMouseDown={(e) => e.stopPropagation()}
     >
       {error || (url && failedUrl === url) ? (
-        <span role="alert">无法播放媒体，请检查文件格式或编码</span>
+        <span role="alert">{t("resource.media.playFailed")}</span>
       ) : !url ? (
         <Loader2 className="spin" size={20} />
       ) : revision.files[index]?.mime.startsWith("video/") ? (

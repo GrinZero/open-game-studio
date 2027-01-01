@@ -7,6 +7,7 @@ import type {
   ProjectSnapshot,
 } from "../shared/types";
 import { call, request } from "./api";
+import { useLocale } from "./i18n";
 import { ProjectCoverImage } from "./ProjectCoverImage";
 import { Modal } from "./ui-primitives";
 
@@ -23,6 +24,7 @@ export function ProjectCoverModal({
   onClose: () => void;
   onSaved: () => Promise<void>;
 }) {
+  const { t } = useLocale();
   const fileRef = useRef<HTMLInputElement>(null);
   const [selected, setSelected] = useState<ProjectCover | null>(
     project.cover || null,
@@ -73,11 +75,11 @@ export function ProjectCoverModal({
   async function upload(file: File) {
     setError("");
     if (!/\.(png|jpe?g|webp|gif)$/i.test(file.name)) {
-      setError("请选择 PNG、JPG、WebP 或 GIF 图片");
+      setError(t("cover.invalidFormat"));
       return;
     }
     if (file.size > 200 * 1024 * 1024) {
-      setError("图片超过 200 MB");
+      setError(t("cover.imageTooLarge"));
       return;
     }
     setBusy(true);
@@ -103,7 +105,7 @@ export function ProjectCoverModal({
     } catch (e) {
       setError(
         e instanceof Error && e.name === "EncodingError"
-          ? "无法读取这张图片，请选择有效的图片文件"
+          ? t("cover.decodeError")
           : (e as Error).message,
       );
     } finally {
@@ -131,25 +133,25 @@ export function ProjectCoverModal({
 
   return (
     <Modal
-      title="设置项目封面"
+      title={t("cover.modalTitle")}
       className="cover-modal"
       dismissible={!busy}
       onClose={onClose}
     >
       <div className="modal-body">
         <p className="modal-description">
-          {project.name} · 从已导入的图片中选择，或上传新的封面。
+          {t("cover.modalDescription", { name: project.name })}
         </p>
         <div className="cover-preview">
           <ProjectCoverImage
             projectId={project.id}
             projectName={project.name}
             cover={selected}
-            alt="项目封面预览"
+            alt={t("cover.previewAlt")}
           />
         </div>
         <div className="cover-picker-heading">
-          <h3>项目图片</h3>
+          <h3>{t("cover.projectImages")}</h3>
           <button
             className="button small"
             disabled={busy || loading}
@@ -160,14 +162,14 @@ export function ProjectCoverModal({
             ) : (
               <Upload size={14} />
             )}
-            上传图片
+            {t("cover.uploadImage")}
           </button>
         </div>
         <input
           ref={fileRef}
           className="hidden"
           type="file"
-          aria-label="上传封面图片"
+          aria-label={t("cover.uploadAria")}
           accept=".png,.jpg,.jpeg,.webp,.gif"
           onChange={(e) => {
             const file = e.target.files?.[0];
@@ -175,12 +177,10 @@ export function ProjectCoverModal({
             if (file) void upload(file);
           }}
         />
-        <p className="cover-help">
-          支持 PNG、JPG、WebP、GIF。上传的图片会加入项目资源，保存后作为封面。
-        </p>
+        <p className="cover-help">{t("cover.help")}</p>
         {loading ? (
           <p className="cover-help" role="status">
-            正在读取项目图片…
+            {t("cover.loadingImages")}
           </p>
         ) : choices.length ? (
           <div className="cover-image-grid">
@@ -222,9 +222,7 @@ export function ProjectCoverModal({
             })}
           </div>
         ) : (
-          <div className="cover-empty">
-            还没有可用图片，上传一张作为项目封面。
-          </div>
+          <div className="cover-empty">{t("cover.emptyImages")}</div>
         )}
         {error && (
           <p className="cover-error" role="alert">
@@ -237,17 +235,18 @@ export function ProjectCoverModal({
             disabled={!selected || busy}
             onClick={() => setSelected(null)}
           >
-            移除封面
+            {t("cover.remove")}
           </button>
           <button className="button small" disabled={busy} onClick={onClose}>
-            取消
+            {t("common.cancel")}
           </button>
           <button
             className="button small primary"
             disabled={busy || loading}
             onClick={() => void save()}
           >
-            {busy && <Loader2 size={14} className="spin" />}保存封面
+            {busy && <Loader2 size={14} className="spin" />}
+            {t("cover.save")}
           </button>
         </div>
       </div>

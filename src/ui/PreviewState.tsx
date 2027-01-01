@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { AlertTriangle, FileText, Loader2, RotateCcw } from "lucide-react";
+import { useLocale } from "./i18n";
 
 export type PreviewStateKind = "loading" | "error" | "empty";
 
@@ -20,12 +21,14 @@ export function PreviewState({
   message,
   detail,
   onRetry,
-  retryLabel = "重试",
+  retryLabel,
   icon,
   className = "",
   compact = false,
   overlay = false,
 }: PreviewStateProps) {
+  const { t } = useLocale();
+  const resolvedRetryLabel = retryLabel ?? t("common.retry");
   const iconSize = compact ? 16 : 20;
   const resolvedIcon =
     icon ??
@@ -63,7 +66,7 @@ export function PreviewState({
           }}
         >
           <RotateCcw size={13} aria-hidden="true" />
-          <span>{retryLabel}</span>
+          <span>{resolvedRetryLabel}</span>
         </button>
       ) : null}
     </div>

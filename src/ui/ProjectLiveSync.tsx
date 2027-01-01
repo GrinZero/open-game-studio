@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { isEmbeddedApp, request } from "./api";
+import { useLocale } from "./i18n";
 
 export type LiveSyncStatus = "connecting" | "live" | "reconnecting";
 
@@ -259,6 +260,7 @@ export function ProjectLiveSync({
   refresh: (options?: { verifyExternal?: boolean }) => Promise<void>;
   paused: boolean;
 }) {
+  const { t } = useLocale();
   const refreshRef = useRef(refresh);
   const pausedRef = useRef(paused);
   // Tracks the ACTUAL applied snapshot version in App.tsx (never advanced optimistically on SSE receipt).
@@ -292,14 +294,14 @@ export function ProjectLiveSync({
       <button
         type="button"
         className="project-live-sync reconnecting is-interactive"
-        aria-label="协作同步重连中，点击立即重连"
-        title="点击立即重连并刷新"
+        aria-label={t("sync.reconnectingAria")}
+        title={t("sync.reconnectingTitle")}
         onClick={() => {
           void controllerRef.current?.reconnectNow();
         }}
       >
         <i aria-hidden="true" />
-        协作同步重连中 · 点击重试
+        {t("sync.reconnectingAction")}
       </button>
     );
   }
@@ -308,10 +310,10 @@ export function ProjectLiveSync({
     <span
       className={`project-live-sync ${status}`}
       role="status"
-      aria-label="协作同步状态"
+      aria-label={t("sync.statusAria")}
     >
       <i aria-hidden="true" />
-      {status === "live" ? "对话协作 · 自动同步" : "正在连接协作同步…"}
+      {status === "live" ? t("sync.live") : t("sync.connecting")}
     </span>
   );
 }
