@@ -276,9 +276,8 @@ export function CharacterSourceDialog({
   return (
     <ResourceDialog
       title="更换原画"
-      onClose={() => {
-        if (!busy) onClose();
-      }}
+      dismissible={!busy}
+      onClose={onClose}
       wide
     >
       <div className="modal-body character-source-dialog">

@@ -20,7 +20,6 @@ import {
   Upload,
   Music2,
   Code2,
-  X,
   Loader2,
   AlertTriangle,
 } from "lucide-react";
@@ -37,6 +36,7 @@ import {
   loadMarkdownContent,
 } from "./chunk-prefetch";
 import { MarkdownErrorBoundary } from "./LazyBoundary";
+import { Modal } from "./ui-primitives";
 
 export type AddResourceKind =
   | "document"
@@ -244,40 +244,25 @@ export function ResourceDialog({
   onClose,
   children,
   wide = false,
+  dismissible = true,
 }: {
   title: string;
   onClose: () => void;
   children: ReactNode;
   wide?: boolean;
+  dismissible?: boolean;
 }) {
-  const ref = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
-    const dialog = ref.current;
-    dialog?.showModal();
-    return () => {
-      if (dialog?.open) dialog.close();
-    };
-  }, []);
   return (
-    <dialog
-      ref={ref}
+    <Modal
+      title={title}
+      onClose={onClose}
+      dismissible={dismissible}
       className={
         wide ? "resource-dialog resource-dialog-wide" : "resource-dialog"
       }
-      aria-label={title}
-      onCancel={(e) => {
-        e.preventDefault();
-        onClose();
-      }}
     >
-      <div className="modal-head">
-        <h2>{title}</h2>
-        <button className="icon-button" aria-label="关闭" onClick={onClose}>
-          <X size={18} />
-        </button>
-      </div>
       {children}
-    </dialog>
+    </Modal>
   );
 }
 

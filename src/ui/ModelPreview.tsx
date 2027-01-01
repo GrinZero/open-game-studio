@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { createPortal } from "react-dom";
 import { Maximize2, X } from "lucide-react";
 import { PreviewState } from "./PreviewState";
+import { Modal } from "./ui-primitives";
 
 type ViewerElement = HTMLElement & {
   loaded?: boolean;
@@ -55,13 +55,9 @@ function ModelPreviewContent({
   detailed: boolean;
   onRetry: () => void;
 }) {
-  const dialogRef = useRef<HTMLDialogElement>(null);
   const [expanded, setExpanded] = useState(false);
   const [rotating, setRotating] = useState(true);
   const [playing, setPlaying] = useState(true);
-  useEffect(() => {
-    if (expanded) dialogRef.current?.showModal();
-  }, [expanded]);
   const viewerRef = useRef<ViewerElement>(null);
   const [ready, setReady] = useState(!!customElements.get("model-viewer"));
   const [loaded, setLoaded] = useState(false);
@@ -153,20 +149,14 @@ function ModelPreviewContent({
           <Maximize2 size={16} />
         </button>
       )}
-      {expanded &&
-        createPortal(
-          <dialog
-            ref={dialogRef}
-            className="model-preview-dialog"
-            aria-label={`模型预览 ${name}`}
-            onCancel={() => setExpanded(false)}
-            onClose={() => setExpanded(false)}
-            onPointerDown={(event) => event.stopPropagation()}
-            onClick={(event) => {
-              event.stopPropagation();
-              if (event.target === event.currentTarget) setExpanded(false);
-            }}
-          >
+      {expanded && (
+        <Modal
+          title={`模型预览 ${name}`}
+          className="model-preview-dialog"
+          portal
+          stopPropagation
+          onClose={() => setExpanded(false)}
+          header={
             <header>
               <strong>{name}</strong>
               <button
@@ -176,10 +166,11 @@ function ModelPreviewContent({
                 <X size={20} />
               </button>
             </header>
-            <ModelPreview src={src} name={name} detailed />
-          </dialog>,
-          document.body,
-        )}
+          }
+        >
+          <ModelPreview src={src} name={name} detailed />
+        </Modal>
+      )}
       {detailed && (
         <div className="model-preview-tools">
           <button

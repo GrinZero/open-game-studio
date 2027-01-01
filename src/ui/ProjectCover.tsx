@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, Loader2, Upload, X } from "lucide-react";
+import { Check, Loader2, Upload } from "lucide-react";
 import type {
   AssetRevision,
   Project,
@@ -8,6 +8,7 @@ import type {
 } from "../shared/types";
 import { call, request } from "./api";
 import { ProjectCoverImage } from "./ProjectCoverImage";
+import { Modal } from "./ui-primitives";
 
 export { ProjectCoverImage };
 
@@ -22,7 +23,6 @@ export function ProjectCoverModal({
   onClose: () => void;
   onSaved: () => Promise<void>;
 }) {
-  const dialogRef = useRef<HTMLDialogElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const [selected, setSelected] = useState<ProjectCover | null>(
     project.cover || null,
@@ -32,7 +32,6 @@ export function ProjectCoverModal({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   useEffect(() => {
-    dialogRef.current?.showModal();
     let active = true;
     request<ProjectSnapshot>(`/api/projects/${project.id}`)
       .then((snapshot) => {
@@ -131,29 +130,12 @@ export function ProjectCoverModal({
   }
 
   return (
-    <dialog
-      ref={dialogRef}
+    <Modal
+      title="设置项目封面"
       className="cover-modal"
-      aria-labelledby="cover-modal-title"
-      onCancel={(event) => {
-        event.preventDefault();
-        if (!busy) onClose();
-      }}
-      onClick={(event) => {
-        if (event.target === event.currentTarget && !busy) onClose();
-      }}
+      dismissible={!busy}
+      onClose={onClose}
     >
-      <div className="modal-head">
-        <h2 id="cover-modal-title">设置项目封面</h2>
-        <button
-          className="icon-button"
-          aria-label="关闭"
-          disabled={busy}
-          onClick={onClose}
-        >
-          <X size={16} />
-        </button>
-      </div>
       <div className="modal-body">
         <p className="modal-description">
           {project.name} · 从已导入的图片中选择，或上传新的封面。
@@ -269,6 +251,6 @@ export function ProjectCoverModal({
           </button>
         </div>
       </div>
-    </dialog>
+    </Modal>
   );
 }

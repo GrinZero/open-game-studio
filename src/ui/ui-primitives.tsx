@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import studioIcon from "../../assets/icon.svg";
 export { WorkbenchLoadingFallback } from "./WorkbenchFallback";
@@ -96,35 +97,67 @@ export function Modal({
   children,
   onClose,
   className,
+  dismissible = true,
+  closeOnBackdrop = true,
+  portal = false,
+  stopPropagation = false,
+  header,
 }: {
   title: string;
   children: ReactNode;
   onClose: () => void;
   className?: string;
+  dismissible?: boolean;
+  closeOnBackdrop?: boolean;
+  portal?: boolean;
+  stopPropagation?: boolean;
+  header?: ReactNode;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
-    ref.current?.showModal();
+    const dialog = ref.current;
+    if (dialog && !dialog.open) dialog.showModal();
+    return () => {
+      if (dialog?.open) dialog.close();
+    };
   }, []);
-  return (
+  const content = (
     <dialog
       ref={ref}
       className={className}
       aria-label={title}
-      onCancel={onClose}
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+      onCancel={(event) => {
+        event.preventDefault();
+        if (dismissible) onClose();
+      }}
+      onPointerDown={
+        stopPropagation ? (event) => event.stopPropagation() : undefined
+      }
+      onClick={(event) => {
+        if (stopPropagation) event.stopPropagation();
+        if (
+          dismissible &&
+          closeOnBackdrop &&
+          event.target === event.currentTarget
+        ) {
+          onClose();
+        }
       }}
     >
-      <div className="modal-head">
-        <h2>{title}</h2>
-        <IconButton label="关闭" onClick={onClose}>
-          <X size={16} />
-        </IconButton>
-      </div>
+      {header !== undefined ? (
+        header
+      ) : (
+        <div className="modal-head">
+          <h2>{title}</h2>
+          <IconButton label="关闭" onClick={onClose} disabled={!dismissible}>
+            <X size={16} />
+          </IconButton>
+        </div>
+      )}
       {children}
     </dialog>
   );
+  return portal ? createPortal(content, document.body) : content;
 }
 
 export function Brand() {
