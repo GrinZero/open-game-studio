@@ -128,7 +128,11 @@ export class BoundedUploadSessionManager {
   }): { sessionId: string; chunkSize: number; expiresAt: number } {
     this.pruneExpired();
     if (this.sessions.size >= this.maxSessions) {
-      params.failFn("活跃分块上传会话已达上限，请稍后重试", 429, "UPLOAD_SESSION_LIMIT");
+      params.failFn(
+        "活跃分块上传会话已达上限，请稍后重试",
+        429,
+        "UPLOAD_SESSION_LIMIT",
+      );
     }
     if (!params.files.length || params.files.length > MAX_IMPORT_FILES) {
       params.failFn("每次提交 1 至 12 个文件", 400);
@@ -149,7 +153,9 @@ export class BoundedUploadSessionManager {
         !name ||
         name.length > 220 ||
         name.startsWith(".") ||
-        /[\x00-\x1f]/.test(name)
+        new RegExp(
+          `[${String.fromCharCode(0)}-${String.fromCharCode(31)}]`,
+        ).test(name)
       ) {
         params.failFn("文件名无效", 400);
       }

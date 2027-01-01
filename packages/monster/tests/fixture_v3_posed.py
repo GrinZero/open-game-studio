@@ -1,8 +1,8 @@
 """Real Blender regression for a posed, rolled, split-mesh source. No GPU is required."""
 
-from pathlib import Path
 import json
 import sys
+from pathlib import Path
 
 repo = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(repo / "packages/monster/worker"))
@@ -14,13 +14,13 @@ sys.path.append(
         / "site-packages"
     )
 )
-import bpy
-import numpy as np
-from mathutils import Euler
-import studio_bpy_worker as worker
-from video2rig_blender import prepare_candidate, _evaluated_vertices_world
-from rig_pose import start_pose_vertices
-from reprojection_solver import RigModel
+import bpy  # noqa: E402
+import numpy as np  # noqa: E402
+import studio_bpy_worker as worker  # noqa: E402
+from mathutils import Euler  # noqa: E402
+from reprojection_solver import RigModel  # noqa: E402
+from rig_pose import start_pose_vertices  # noqa: E402
+from video2rig_blender import _evaluated_vertices_world, prepare_candidate  # noqa: E402
 
 out = Path(sys.argv[sys.argv.index("--") + 1])
 out.mkdir(exist_ok=True)
@@ -72,9 +72,7 @@ for obj in (body, part):
             obj.vertex_groups["LowerArm.L"].add([vertex.index], 0.8, "REPLACE")
             obj.vertex_groups["Hips"].add([vertex.index], 0.2, "REPLACE")
         else:
-            obj.vertex_groups["Head" if vertex.co.z > 1.2 else "Hips"].add(
-                [vertex.index], 1.0, "REPLACE"
-            )
+            obj.vertex_groups["Head" if vertex.co.z > 1.2 else "Hips"].add([vertex.index], 1.0, "REPLACE")
     modifier = obj.modifiers.new("Armature", "ARMATURE")
     modifier.object = arm
 arm.pose.bones["Hips"].rotation_mode = "XYZ"
@@ -89,9 +87,7 @@ arm.pose.bones["LowerArm.L"].rotation_euler = Euler((0.45, 0.1, -0.1))
 bpy.context.view_layer.update()
 meshes = [body, part]
 expected = {obj.name: _evaluated_vertices_world(obj) for obj in meshes}
-_, raw = worker.classify_anonymous_bones_and_assign_limits(
-    body, arm, prune_digits=False, canonicalize_names=False
-)
+_, raw = worker.classify_anonymous_bones_and_assign_limits(body, arm, prune_digits=False, canonicalize_names=False)
 prepared, report = prepare_candidate(meshes, arm, out / "prepared", raw["bones"])
 hinge = report["hinges"]["LowerArm.L"]
 # The hinge must observe the restored p0, not the intermediate edited-rest armature.
@@ -102,13 +98,9 @@ b = np.array(arm.matrix_world.to_3x3() @ (parent.tail - parent.head), dtype=floa
 actual_bend = np.arccos(np.clip(a @ b / np.linalg.norm(a) / np.linalg.norm(b), -1, 1))
 np.testing.assert_allclose(hinge["rest_bend"], actual_bend, atol=1e-6)
 for obj in meshes:
-    np.testing.assert_allclose(
-        _evaluated_vertices_world(obj), expected[obj.name], atol=3e-6
-    )
+    np.testing.assert_allclose(_evaluated_vertices_world(obj), expected[obj.name], atol=3e-6)
 assert report["start_pose_rebind"]["surface_max_error"] < 3e-6
-meta = worker._classify_and_canonicalize_candidate_rig(
-    meshes, arm, prepared_bones=prepared
-)
+meta = worker._classify_and_canonicalize_candidate_rig(meshes, arm, prepared_bones=prepared)
 meta["reader_contract"] = "monster-reader-v3"
 assert meta["bones"]["LowerArm.L"]["hinge"] == hinge
 assert meta["bones"]["LowerArm.L"]["axis_roles"] == prepared["LowerArm.L"]["axis_roles"]
@@ -118,14 +110,10 @@ names = sorted(meta["bones"])
 skin = worker.extract_complete_rig_skinning(meshes, arm, names)
 for pb in arm.pose.bones:
     np.testing.assert_allclose(pb.matrix_basis, before[pb.name], atol=2e-7)
-np.testing.assert_allclose(
-    skin["start_verts"], np.concatenate(list(expected.values())), atol=3e-6
-)
+np.testing.assert_allclose(skin["start_verts"], np.concatenate(list(expected.values())), atol=3e-6)
 assert np.max(np.abs(skin["start_verts"] - skin["rest_verts"])) > 0.05
 # The pure CPU contract reproduces the same start mesh without stored frame-zero vertices.
-reconstructed = start_pose_vertices(
-    {k: v for k, v in skin.items() if k != "start_verts"}, meta["bones"]
-)
+reconstructed = start_pose_vertices({k: v for k, v in skin.items() if k != "start_verts"}, meta["bones"])
 np.testing.assert_allclose(reconstructed, skin["start_verts"], atol=2e-5)
 rig = RigModel(meta["bones"], names, skin)
 _, heads, rotations = rig.fk(rig.start_params())
@@ -161,9 +149,7 @@ observations = []
 def render(*args, **kwargs):
     if not observations:
         for name, vertices in expected.items():
-            np.testing.assert_allclose(
-                _evaluated_vertices_world(bpy.data.objects[name]), vertices, atol=3e-6
-            )
+            np.testing.assert_allclose(_evaluated_vertices_world(bpy.data.objects[name]), vertices, atol=3e-6)
     observations.append(True)
     return original_render(*args, **kwargs)
 
@@ -200,8 +186,7 @@ for sample in labels["samples"]:
     )
     np.testing.assert_allclose(
         sample["joints"]["Hips"]["head_3d"],
-        np.array(meta["bones"]["Hips"]["rest_head_world"])
-        + sample["v3_sampling"]["translation"],
+        np.array(meta["bones"]["Hips"]["rest_head_world"]) + sample["v3_sampling"]["translation"],
         atol=1e-5,
     )
 # Baking must preserve the movable pelvis below a fixed organizational Root.
@@ -209,9 +194,7 @@ parameters = rig.start_params()
 sl = rig.slices["Hips"]
 parameters[sl.start : sl.start + 3] = [0.2, -0.3, 1.4]
 parameters[sl.start + 3 : sl.stop] += [0.1, 0.3, 0.15]
-frames = rig.frames(
-    np.array([parameters, parameters]), np.ones((2, 2, len(rig.point_names)))
-)
+frames = rig.frames(np.array([parameters, parameters]), np.ones((2, 2, len(rig.point_names))))
 frames[0]["frame"] = 0.0
 frames[1]["frame"] = 1.5
 trajectory = {
@@ -248,8 +231,6 @@ _, rebound = prepare_candidate(meshes, arm, out / "rebound", meta["bones"])
 assert rebound["binding"]["method"] == "mesh_heat"
 assert rebound["binding"]["mesh_weighted_fraction"] >= 0.5, rebound["binding"]
 for obj in meshes:
-    np.testing.assert_allclose(
-        _evaluated_vertices_world(obj), targets[obj.name], atol=3e-6
-    )
+    np.testing.assert_allclose(_evaluated_vertices_world(obj), targets[obj.name], atol=3e-6)
     assert all(vertex.groups for vertex in obj.data.vertices)
 print("DIRECT_MESH_HEAT_PRESERVES_P0", json.dumps(rebound["binding"]))

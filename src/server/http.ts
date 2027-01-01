@@ -3,7 +3,7 @@ import { reconcileGenerations } from "./generation.js";
 import express from "express";
 import multer from "multer";
 import { createHash, randomUUID } from "node:crypto";
-import { createWriteStream, existsSync, mkdirSync, rmSync } from "node:fs";
+import { createWriteStream, mkdirSync, rmSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import { StudioCore, StudioError } from "./core.js";
@@ -392,7 +392,7 @@ if (
 }
 app.use(
   (
-    error: any,
+    error: unknown,
     _req: express.Request,
     res: express.Response,
     _next: express.NextFunction,
@@ -411,7 +411,9 @@ app.use(
         error:
           status === 500 && !(error instanceof StudioError && error.code)
             ? "本地服务操作失败；详情见服务日志"
-            : error.message,
+            : error instanceof Error
+              ? error.message
+              : String(error),
         ...(error instanceof StudioError && error.code
           ? { code: error.code }
           : {}),

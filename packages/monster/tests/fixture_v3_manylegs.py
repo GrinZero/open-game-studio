@@ -1,8 +1,8 @@
 """Actual multileg candidate preparation, trunk attachment and distal skin ownership."""
 
-from pathlib import Path
 import json
 import sys
+from pathlib import Path
 
 repo = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(repo / "packages/monster/worker"))
@@ -15,12 +15,12 @@ sys.path.append(
         / "site-packages"
     )
 )
-import bpy
-import numpy as np
-from skimage.measure import marching_cubes
-from test_v3_manylegs import creature
-from video2rig_blender import prepare_candidate
-import studio_bpy_worker as worker
+import bpy  # noqa: E402
+import numpy as np  # noqa: E402
+import studio_bpy_worker as worker  # noqa: E402
+from skimage.measure import marching_cubes  # noqa: E402
+from test_v3_manylegs import creature  # noqa: E402
+from video2rig_blender import prepare_candidate  # noqa: E402
 
 out = Path(sys.argv[sys.argv.index("--") + 1])
 out.mkdir(parents=True, exist_ok=True)
@@ -45,9 +45,7 @@ spine.head, spine.tail = (0, 0.5, 1.3), (0, -0.5, 1.3)
 spine.parent = root_bone
 bpy.ops.object.mode_set(mode="OBJECT")
 mesh.parent = arm
-mesh.vertex_groups.new(name="Root").add(
-    list(range(len(mesh.data.vertices))), 1, "REPLACE"
-)
+mesh.vertex_groups.new(name="Root").add(list(range(len(mesh.data.vertices))), 1, "REPLACE")
 mesh.modifiers.new("Armature", "ARMATURE").object = arm
 raw = {}
 for bone in arm.data.bones:
@@ -63,15 +61,8 @@ for bone in arm.data.bones:
     )
 prepared, report = prepare_candidate([mesh], arm, out / "prepared", raw)
 assert report["manylegs"] == 6, report
-meta = worker._classify_and_canonicalize_candidate_rig(
-    [mesh], arm, prepared_bones=prepared
-)
-names = [
-    f"{role}{k}.{side}"
-    for side in ("L", "R")
-    for k in (1, 2, 3)
-    for role in ("Coxa", "Femur", "Tibia", "Tarsus")
-]
+meta = worker._classify_and_canonicalize_candidate_rig([mesh], arm, prepared_bones=prepared)
+names = [f"{role}{k}.{side}" for side in ("L", "R") for k in (1, 2, 3) for role in ("Coxa", "Femur", "Tibia", "Tarsus")]
 assert all(n in meta["bones"] for n in names), sorted(meta["bones"])
 for side in ("L", "R"):
     for k in (1, 2, 3):
@@ -90,13 +81,8 @@ for side in ("L", "R"):
 ownership = {}
 for side, tip_group in (("L", tips[:3]), ("R", tips[3:])):
     for k, tip in enumerate(tip_group, 1):
-        chosen = sorted(
-            mesh.data.vertices, key=lambda v: np.linalg.norm(np.array(v.co) - tip)
-        )[:12]
-        groups = {
-            mesh.vertex_groups[f"{role}{k}.{side}"].index
-            for role in ("Coxa", "Femur", "Tibia", "Tarsus")
-        }
+        chosen = sorted(mesh.data.vertices, key=lambda v: np.linalg.norm(np.array(v.co) - tip))[:12]
+        groups = {mesh.vertex_groups[f"{role}{k}.{side}"].index for role in ("Coxa", "Femur", "Tibia", "Tarsus")}
         weights = [sum(g.weight for g in v.groups if g.group in groups) for v in chosen]
         ownership[f"{k}.{side}"] = float(np.mean(weights))
         assert np.mean(weights) > 0.5, (side, k, weights)

@@ -206,14 +206,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Pack the 2K benchmark fixture from star-maker into var/monster/evals/archives/fantasy_creature_2k_v2.tar.gz",
     )
     p_pack.add_argument("--benchmark-id", default=DEFAULT_BENCHMARK_ID)
-    p_pack.add_argument("--drive-file-id", default=None, help="Optional Google Drive file ID to record in manifest.json")
+    p_pack.add_argument(
+        "--drive-file-id", default=None, help="Optional Google Drive file ID to record in manifest.json"
+    )
 
     p_verify = ds_sub.add_parser("verify", help="Verify local fixture files against manifest.json SHA-256 digests")
     p_verify.add_argument("benchmark_id", nargs="?", default=DEFAULT_BENCHMARK_ID)
 
     p_pull = ds_sub.add_parser("pull", help="Extract or download a fixture archive and verify SHA-256 checksums")
     p_pull.add_argument("benchmark_id", nargs="?", default=DEFAULT_BENCHMARK_ID)
-    p_pull.add_argument("--archive-path", default=None, help="Local .tar.gz path (defaults to var/monster/evals/archives/<id>.tar.gz)")
+    p_pull.add_argument(
+        "--archive-path", default=None, help="Local .tar.gz path (defaults to var/monster/evals/archives/<id>.tar.gz)"
+    )
     p_pull.add_argument("--drive-file-id", default=None, help="Google Drive file ID override")
     p_pull.add_argument("--force", action="store_true", help="Re-download and re-extract even if already verified")
 
@@ -242,7 +246,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Dry-run and audit the 5,000-sample 4-regime decoupled pose sampler on a benchmark rig",
     )
     p_aud.add_argument("benchmark_id", nargs="?", default=DEFAULT_BENCHMARK_ID)
-    p_aud.add_argument("--samples", type=int, default=DEFAULT_SYNTH_SAMPLES, help="Number of poses to sample (default: 5000)")
+    p_aud.add_argument(
+        "--samples", type=int, default=DEFAULT_SYNTH_SAMPLES, help="Number of poses to sample (default: 5000)"
+    )
     p_aud.add_argument("--seed", type=int, default=42, help="Random seed")
 
     # vnext-audit subcommand
@@ -251,7 +257,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Run Monster vNext binary GLB hygiene check or full 10-gate production acceptance audit",
     )
     p_vn.add_argument("--glb", default=None, help="Path to baked GLB for zero-Blender binary channel audit")
-    p_vn.add_argument("--roundtrip-json", default=None, help="Path to Blender roundtrip metrics JSON for 10-gate evaluation")
+    p_vn.add_argument(
+        "--roundtrip-json", default=None, help="Path to Blender roundtrip metrics JSON for 10-gate evaluation"
+    )
     p_vn.add_argument("--solver-metrics-json", default=None, help="Optional solver metrics JSON")
     p_vn.add_argument("--loop", action="store_true", help="Evaluate loop-closure gates")
     p_vn.add_argument("--root-motion-mode", choices=("root_motion", "in_place"), default="root_motion")

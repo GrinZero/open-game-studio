@@ -215,7 +215,11 @@ test("D4 P1-5: 并发双原子替换（A→B→C）绝不把旧内容绑定到�
 
   const cache = new McpResourceCache("/virtual/dist/mcp/index.html", { fsOps });
   const result = cache.read();
-  assert.equal(readCalls, 3, "Must retry until path identity and fd identity match");
+  assert.equal(
+    readCalls,
+    3,
+    "Must retry until path identity and fd identity match",
+  );
   assert.equal(result.text, htmlC, "Must return C, never stale B bound to C");
   assert.equal(result.identity.ino, 103n);
   // Subsequent hit must ALSO return C (not B!)
@@ -292,7 +296,7 @@ test("D4 P1-5: 并发双原子替换（A→B→C）绝不把旧内容绑定到�
   }
 });
 
-test("D4 P1-5 (Round 2): 真实构建 dist/mcp/index.html 仅删首个 <div id=\"root\"></div> 时服务端连续拒收清槽、恢复后冷读再命中，绝不被内联脚本字面量冒充", () => {
+test('D4 P1-5 (Round 2): 真实构建 dist/mcp/index.html 仅删首个 <div id="root"></div> 时服务端连续拒收清槽、恢复后冷读再命中，绝不被内联脚本字面量冒充', () => {
   // 1. Inline script carrying a literal '<div id="root"></div>' and HTML comment in <body> must NOT pass
   const spoofedByScript =
     '<!doctype html><html lang="zh-CN"><head><title>spoof</title></head><body><!-- <div id="root"></div> --><script type="module">const x = "<div id=\\"root\\"></div>";</script></body></html>';
@@ -302,12 +306,19 @@ test("D4 P1-5 (Round 2): 真实构建 dist/mcp/index.html 仅删首个 <div id=\
   );
 
   // 2. Real built dist/mcp/index.html mutated with ONLY a single replace (never replaceAll!)
-  assert.ok(existsSync("dist/mcp/index.html"), "dist/mcp/index.html must exist");
+  assert.ok(
+    existsSync("dist/mcp/index.html"),
+    "dist/mcp/index.html must exist",
+  );
   const realHtml = readFileSync("dist/mcp/index.html", "utf8");
   assert.equal(validateWorkbenchHtml(realHtml), null);
 
   const brokenHtml = realHtml.replace('<div id="root"></div>', "");
-  assert.notEqual(brokenHtml, realHtml, "Single replace must remove the real <body> mount div");
+  assert.notEqual(
+    brokenHtml,
+    realHtml,
+    "Single replace must remove the real <body> mount div",
+  );
   assert.ok(
     validateWorkbenchHtml(brokenHtml) !== null,
     "Real built HTML missing <body> #root must fail validation even with inline script intact",
@@ -399,7 +410,11 @@ test("D4: 深链接分包预取计划与延迟闸门真并行预加载验证", a
   });
   wsGate.resolve();
   await Promise.resolve();
-  assert.equal(settled, false, "Must wait until characterWorkflow gate resolves too");
+  assert.equal(
+    settled,
+    false,
+    "Must wait until characterWorkflow gate resolves too",
+  );
   charGate.resolve();
   const plan = await preloadPromise;
   assert.equal(settled, true);
@@ -441,7 +456,7 @@ test("D4: 首屏引导缓存消费后立刻释放大快照引用，且 launchSeq
     exports: [],
     reviews: [],
     events: [],
-  } as any;
+  } as unknown as Parameters<typeof primeWorkbenchBootstrap>[0]["snapshot"];
 
   primeWorkbenchBootstrap({ projects: [fakeProject], snapshot: fakeSnapshot });
   assert.equal(peekBootstrapProjects()?.length, 1);
@@ -465,7 +480,10 @@ test("D4: 首屏引导缓存消费后立刻释放大快照引用，且 launchSeq
     receiveLaunch({ projectId: "projB", view: "character", runId: "runB" }),
     true,
   );
-  assert.ok(launchSequence() > seqBefore, "New host navigation must advance launchSequence");
+  assert.ok(
+    launchSequence() > seqBefore,
+    "New host navigation must advance launchSequence",
+  );
   assert.equal(launchRequest().projectId, "projB");
   assert.equal(launchRequest().view, "character");
   resetLaunchForTests({});
@@ -516,9 +534,16 @@ test("D4: 源码入口边界、HTTP 首取 JS 体积守门（≥20% 降幅）与
     "App.tsx must not statically import @xyflow/react",
   );
 
-  assert.ok(existsSync("dist/mcp/index.html"), "dist/mcp/index.html should exist");
+  assert.ok(
+    existsSync("dist/mcp/index.html"),
+    "dist/mcp/index.html should exist",
+  );
   const mcpHtml = readFileSync("dist/mcp/index.html", "utf8");
-  assert.equal(validateWorkbenchHtml(mcpHtml), null, "Built MCP HTML must pass integrity check");
+  assert.equal(
+    validateWorkbenchHtml(mcpHtml),
+    null,
+    "Built MCP HTML must pass integrity check",
+  );
   assert.ok(
     mcpHtml.includes(studioVersionMarker),
     "MCP single-file HTML must contain studioVersionMarker",
@@ -554,7 +579,10 @@ test("D4: 源码入口边界、HTTP 首取 JS 体积守门（≥20% 降幅）与
       }
     }
 
-    assert.ok(initialJsFiles.length > 0, "HTTP index.html must reference entry JS");
+    assert.ok(
+      initialJsFiles.length > 0,
+      "HTTP index.html must reference entry JS",
+    );
     assert.ok(
       entryContainsMarker,
       "HTTP entry JS must preserve studioVersionMarker for check-distribution",
@@ -613,7 +641,10 @@ test(
         { env, stdio: "pipe" },
       );
       await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error("HTTP startup timeout")), 15000);
+        const timer = setTimeout(
+          () => reject(new Error("HTTP startup timeout")),
+          15000,
+        );
         httpProc!.stdout?.on("data", (d) => {
           if (String(d).includes("Open Game Studio →")) {
             clearTimeout(timer);
@@ -638,44 +669,55 @@ test(
 
       browser = await chromium.launch({ headless: true });
       // Seed Project A (with 2 canvases) and Project B (with a character workflow run)
-      const callToolResult = async (name: string, args: Record<string, unknown>) =>
+      const callToolResult = async <T = Record<string, unknown>>(
+        name: string,
+        args: Record<string, unknown>,
+      ): Promise<T> =>
         (
           (await mcpClient!.callTool({ name, arguments: args }))
-            .structuredContent as { result: any }
+            .structuredContent as { result: T }
         ).result;
-      const projA = await callToolResult("project_manage", {
+      const projA = await callToolResult<{ id: string }>("project_manage", {
         action: "create",
         name: "项目甲A",
         root: path.join(dir, "projA"),
       });
-      const canvasB = await callToolResult("canvas_manage", {
+      const canvasB = await callToolResult<{ id: string }>("canvas_manage", {
         projectId: projA.id,
         action: "create",
         name: "画布乙B",
       });
-      const projB = await callToolResult("project_manage", {
+      const projB = await callToolResult<{ id: string }>("project_manage", {
         action: "create",
         name: "项目乙B",
         root: path.join(dir, "projB"),
       });
-      const runB = await callToolResult("studio_ui_request", {
+      const runB = await callToolResult<{
+        id: string;
+        dag: Array<{ key: string; stageGroup: string }>;
+      }>("studio_ui_request", {
         path: `/api/projects/${projB.id}/character-workflow/create`,
         method: "POST",
         body: { characterName: "目标角色乙" },
       });
-      const openB = await callToolResult("studio_open", {
+      const openB = await callToolResult<{ nodeKey: string }>("studio_open", {
         projectId: projB.id,
         runId: runB.id,
-        nodeKey: runB.dag.find((n: any) => n.stageGroup === "rig").key,
+        nodeKey: runB.dag.find((n) => n.stageGroup === "rig")!.key,
       });
 
       // === P1-1: ResourceMenu in viewport, fixed, auto-focused, ArrowDown works, wide dialog class ===
       {
-        const ctx = await browser.newContext({ locale: "zh-CN", viewport: { width: 1440, height: 960 } });
+        const ctx = await browser.newContext({
+          locale: "zh-CN",
+          viewport: { width: 1440, height: 960 },
+        });
         const page = await ctx.newPage();
         await page.goto(`${origin}/?projectId=${projA.id}&view=canvas`);
         await page.locator(".workspace").waitFor();
-        await page.getByRole("button", { name: "添加资源", exact: true }).click();
+        await page
+          .getByRole("button", { name: "添加资源", exact: true })
+          .click();
         const menu = page.getByRole("menu", { name: "添加资源", exact: true });
         await menu.waitFor();
         const geom = await menu.evaluate((el) => {
@@ -711,34 +753,61 @@ test(
         assert.equal(secondFocused, true);
         // Open DocumentEditor, verify wide dialog class, and verify unmount explicitly calls dialog.close()
         await page.keyboard.press("ArrowUp");
-        await menu.getByRole("menuitem", { name: /文档\s*编写 Markdown/ }).click();
-        const docDialog = page.getByRole("dialog", { name: "新建文档", exact: true });
+        await menu
+          .getByRole("menuitem", { name: /文档\s*编写 Markdown/ })
+          .click();
+        const docDialog = page.getByRole("dialog", {
+          name: "新建文档",
+          exact: true,
+        });
         await docDialog.waitFor();
-        assert.match(await docDialog.getAttribute("class") || "", /resource-dialog-wide/);
+        assert.match(
+          (await docDialog.getAttribute("class")) || "",
+          /resource-dialog-wide/,
+        );
         await docDialog.evaluate((el) => {
           const dialogEl = el as HTMLDialogElement;
-          (window as any).__dialogCloseCalls = 0;
+          const w = window as unknown as {
+            __dialogCloseCalls: number;
+            __closedDialogRef: HTMLDialogElement;
+          };
+          w.__dialogCloseCalls = 0;
           const origClose = dialogEl.close.bind(dialogEl);
           dialogEl.close = () => {
-            (window as any).__dialogCloseCalls += 1;
+            w.__dialogCloseCalls += 1;
             origClose();
           };
-          (window as any).__closedDialogRef = dialogEl;
+          w.__closedDialogRef = dialogEl;
         });
-        await docDialog.getByRole("button", { name: "取消", exact: true }).click();
+        await docDialog
+          .getByRole("button", { name: "取消", exact: true })
+          .click();
         assert.equal(await docDialog.count(), 0);
-        const closeState = await page.evaluate(() => ({
-          calls: (window as any).__dialogCloseCalls,
-          open: (window as any).__closedDialogRef?.open,
-        }));
-        assert.equal(closeState.calls, 1, "ResourceDialog cleanup must explicitly invoke dialog.close()");
+        const closeState = await page.evaluate(() => {
+          const w = window as unknown as {
+            __dialogCloseCalls: number;
+            __closedDialogRef?: HTMLDialogElement;
+          };
+          return {
+            calls: w.__dialogCloseCalls,
+            open: w.__closedDialogRef?.open,
+          };
+        });
+        assert.equal(
+          closeState.calls,
+          1,
+          "ResourceDialog cleanup must explicitly invoke dialog.close()",
+        );
         assert.equal(closeState.open, false);
         await ctx.close();
       }
 
       // === P1-2: Switching canvas while ResourceDialogs chunk is delayed cancels pending action ===
       {
-        const ctx = await browser.newContext({ locale: "zh-CN", viewport: { width: 1440, height: 960 } });
+        const ctx = await browser.newContext({
+          locale: "zh-CN",
+          viewport: { width: 1440, height: 960 },
+        });
         const page = await ctx.newPage();
         await page.route("**/assets/ResourceDialogs-*.js", async (route) => {
           await new Promise((r) => setTimeout(r, 900));
@@ -746,19 +815,28 @@ test(
         });
         await page.goto(`${origin}/?projectId=${projA.id}&view=canvas`);
         await page.locator(".workspace").waitFor();
-        await page.getByRole("button", { name: "添加资源", exact: true }).click();
+        await page
+          .getByRole("button", { name: "添加资源", exact: true })
+          .click();
         await page
           .getByRole("menu", { name: "添加资源", exact: true })
           .getByRole("menuitem", { name: /文档\s*编写 Markdown/ })
           .click();
         // Cancelable loading modal appears immediately while chunk is in flight
-        const loadingDialog = page.getByRole("dialog", { name: "正在加载…", exact: true });
+        const loadingDialog = page.getByRole("dialog", {
+          name: "正在加载…",
+          exact: true,
+        });
         await loadingDialog.waitFor();
-        await loadingDialog.getByRole("button", { name: "取消", exact: true }).click();
+        await loadingDialog
+          .getByRole("button", { name: "取消", exact: true })
+          .click();
         assert.equal(await loadingDialog.count(), 0);
 
         // Now trigger again and switch canvas BEFORE the delayed chunk resolves
-        await page.getByRole("button", { name: "添加资源", exact: true }).click();
+        await page
+          .getByRole("button", { name: "添加资源", exact: true })
+          .click();
         await page
           .getByRole("menu", { name: "添加资源", exact: true })
           .getByRole("menuitem", { name: /文档\s*编写 Markdown/ })
@@ -766,7 +844,9 @@ test(
         await loadingDialog.waitFor();
         // Switch canvas programmatically via select (simulating clicking sidebar canvas link)
         await page.evaluate((targetCanvasId) => {
-          const select = document.querySelector<HTMLSelectElement>('select[aria-label="切换画布"]');
+          const select = document.querySelector<HTMLSelectElement>(
+            'select[aria-label="切换画布"]',
+          );
           if (!select) throw new Error("missing canvas selector");
           const nativeSetter = Object.getOwnPropertyDescriptor(
             HTMLSelectElement.prototype,
@@ -778,13 +858,17 @@ test(
         await page.waitForTimeout(1100);
         // Must NOT open DocumentEditor on Canvas B!
         assert.equal(
-          await page.getByRole("dialog", { name: "新建文档", exact: true }).count(),
+          await page
+            .getByRole("dialog", { name: "新建文档", exact: true })
+            .count(),
           0,
           "Delayed document dialog from Canvas A must be cancelled on switching to Canvas B",
         );
-        const snapAfter = await (await fetch(`${origin}/api/projects/${projA.id}`)).json();
+        const snapAfter = (await (
+          await fetch(`${origin}/api/projects/${projA.id}`)
+        ).json()) as { canvases: Array<{ id: string; nodes: unknown[] }> };
         assert.equal(
-          snapAfter.canvases.find((c: any) => c.id === canvasB.id).nodes.length,
+          snapAfter.canvases.find((c) => c.id === canvasB.id)!.nodes.length,
           0,
         );
         await ctx.close();
@@ -793,7 +877,10 @@ test(
       // === P1-3: Workspace-*.js and CharacterWorkflowPage-*.js 404 show recoverable UI & retry ===
       {
         // Case A: Workspace-*.js 404 -> #root preserved + recoverable -> retry succeeds
-        const ctxA = await browser.newContext({ locale: "zh-CN", viewport: { width: 1440, height: 960 } });
+        const ctxA = await browser.newContext({
+          locale: "zh-CN",
+          viewport: { width: 1440, height: 960 },
+        });
         const pageA = await ctxA.newPage();
         let failWorkspace = true;
         await pageA.route(/\/assets\/Workspace-[^/?]+\.js/, async (route) => {
@@ -804,41 +891,57 @@ test(
           }
         });
         await pageA.goto(`${origin}/?projectId=${projA.id}`);
-        await pageA.locator(".workbench-chunk-error").waitFor({ timeout: 10000 });
+        await pageA
+          .locator(".workbench-chunk-error")
+          .waitFor({ timeout: 10000 });
         assert.ok(
           (await pageA.locator("#root > *").count()) > 0,
           "#root must NOT unmount to blank page on Workspace chunk 404",
         );
         assert.ok(
-          await pageA.getByRole("button", { name: "返回项目列表", exact: true }).isVisible(),
+          await pageA
+            .getByRole("button", { name: "返回项目列表", exact: true })
+            .isVisible(),
         );
         assert.ok(
-          await pageA.getByRole("button", { name: "刷新页面", exact: true }).isVisible(),
+          await pageA
+            .getByRole("button", { name: "刷新页面", exact: true })
+            .isVisible(),
         );
         failWorkspace = false;
-        await pageA.getByRole("button", { name: "重试加载", exact: true }).click();
+        await pageA
+          .getByRole("button", { name: "重试加载", exact: true })
+          .click();
         await pageA.locator(".workspace").waitFor({ timeout: 10000 });
         await ctxA.close();
 
         // Case B: CharacterWorkflowPage-*.js 404 -> Workspace stays intact + local ErrorBoundary -> retry succeeds
-        const ctxB = await browser.newContext({ locale: "zh-CN", viewport: { width: 1440, height: 960 } });
+        const ctxB = await browser.newContext({
+          locale: "zh-CN",
+          viewport: { width: 1440, height: 960 },
+        });
         const pageB = await ctxB.newPage();
         let failChar = true;
         await pageB.route(
           /\/assets\/CharacterWorkflowPage-[^/?]+\.js/,
           async (route) => {
-          if (failChar) {
-            await route.fulfill({ status: 404, body: "Not Found" });
-          } else {
-            await route.continue();
-          }
-        });
+            if (failChar) {
+              await route.fulfill({ status: 404, body: "Not Found" });
+            } else {
+              await route.continue();
+            }
+          },
+        );
         await pageB.goto(`${origin}/?projectId=${projB.id}&view=character`);
         await pageB.locator(".workspace").waitFor({ timeout: 10000 });
-        await pageB.locator(".workbench-chunk-error").waitFor({ timeout: 10000 });
+        await pageB
+          .locator(".workbench-chunk-error")
+          .waitFor({ timeout: 10000 });
         assert.ok((await pageB.locator("#root > *").count()) > 0);
         failChar = false;
-        await pageB.getByRole("button", { name: "重试加载", exact: true }).click();
+        await pageB
+          .getByRole("button", { name: "重试加载", exact: true })
+          .click();
         await pageB
           .getByRole("combobox", { name: "切换角色工作流运行" })
           .waitFor({ timeout: 10000 });
@@ -847,7 +950,10 @@ test(
 
       // === P1-4: Cold load CharacterWorkflowPage -> draft preserved across theme toggle re-render ===
       {
-        const ctx = await browser.newContext({ locale: "zh-CN", viewport: { width: 1440, height: 960 } });
+        const ctx = await browser.newContext({
+          locale: "zh-CN",
+          viewport: { width: 1440, height: 960 },
+        });
         const page = await ctx.newPage();
         let charakuruRequests = 0;
         page.on("request", (req) => {
@@ -855,27 +961,46 @@ test(
             charakuruRequests += 1;
           }
         });
-        await page.route("**/assets/CharacterWorkflowPage-*.js", async (route) => {
-          await new Promise((r) => setTimeout(r, 450));
-          await route.continue();
-        });
+        await page.route(
+          "**/assets/CharacterWorkflowPage-*.js",
+          async (route) => {
+            await new Promise((r) => setTimeout(r, 450));
+            await route.continue();
+          },
+        );
         await page.goto(`${origin}/?projectId=${projB.id}&view=canvas`);
         await page.locator(".workspace").waitFor();
-        await page.getByRole("button", { name: "角色工作流", exact: true }).click();
+        await page
+          .getByRole("button", { name: "角色工作流", exact: true })
+          .click();
         await page
           .getByRole("button", { name: "新建角色", exact: true })
           .waitFor({ timeout: 10000 });
-        await page.getByRole("button", { name: "新建角色", exact: true }).click();
-        const nameInput = page.locator("input[placeholder*='巡林者'], input[placeholder*='角色']").first();
+        await page
+          .getByRole("button", { name: "新建角色", exact: true })
+          .click();
+        const nameInput = page
+          .locator("input[placeholder*='巡林者'], input[placeholder*='角色']")
+          .first();
         await nameInput.waitFor();
         await nameInput.fill("MY DRAFT");
         const countBeforeTheme = charakuruRequests;
 
         // Toggle theme -> triggers App -> Workspace parent re-render!
-        await page.getByRole("button", { name: "切换主题", exact: true }).click();
+        await page
+          .getByRole("button", { name: "切换主题", exact: true })
+          .click();
         await page.waitForTimeout(200);
-        assert.equal(await nameInput.count(), 1, "Draft form must NOT unmount on parent re-render");
-        assert.equal(await nameInput.inputValue(), "MY DRAFT", "Unsaved draft text must survive parent re-render");
+        assert.equal(
+          await nameInput.count(),
+          1,
+          "Draft form must NOT unmount on parent re-render",
+        );
+        assert.equal(
+          await nameInput.inputValue(),
+          "MY DRAFT",
+          "Unsaved draft text must survive parent re-render",
+        );
         assert.equal(
           charakuruRequests,
           countBeforeTheme,
@@ -886,12 +1011,13 @@ test(
 
       // === P1-6: Delayed studio_open for Project A must NOT overwrite newer host navigation to Project B ===
       {
-        const resource = await mcpClient!.readResource({ uri: "ui://game-studio/workbench" });
+        const resource = await mcpClient!.readResource({
+          uri: "ui://game-studio/workbench",
+        });
         const savedLaunchScript = `<script type="application/json" id="studio-launch">${JSON.stringify({ projectId: projA.id, view: "canvas" })}</script>`;
-        const htmlWithSavedA = (resource.contents[0] as { text: string }).text.replace(
-          "</head>",
-          `${savedLaunchScript}</head>`,
-        );
+        const htmlWithSavedA = (
+          resource.contents[0] as { text: string }
+        ).text.replace("</head>", `${savedLaunchScript}</head>`);
         const hostBuild = await esbuild({
           stdin: {
             contents: `
@@ -922,7 +1048,10 @@ iframe.srcdoc = await (await fetch("/resource")).text();
         const csp = `default-src 'none'; script-src 'unsafe-inline' blob:; style-src 'unsafe-inline'; img-src blob: data:; font-src data:; connect-src blob: ${origin}; media-src blob:; worker-src blob:`;
         const polledProjectIds: string[] = [];
         const realMcpHtml = readFileSync("dist/mcp/index.html", "utf8");
-        const brokenReloadHtml = realMcpHtml.replace('<div id="root"></div>', "");
+        const brokenReloadHtml = realMcpHtml.replace(
+          '<div id="root"></div>',
+          "",
+        );
         let reloadReadCount = 0;
         let releaseOpenA!: () => void;
         const openAStarted = makeDeferred<void>();
@@ -960,7 +1089,9 @@ iframe.srcdoc = await (await fetch("/resource")).text();
               for await (const chunk of req) body += chunk;
               const args = JSON.parse(body);
               const reqPath: string = args.arguments?.path || "";
-              const pollMatch = reqPath.match(/^\/api\/projects\/([\w-]+)\/(change-version|delta)/);
+              const pollMatch = reqPath.match(
+                /^\/api\/projects\/([\w-]+)\/(change-version|delta)/,
+              );
               if (pollMatch) polledProjectIds.push(pollMatch[1]);
               if (
                 reqPath === "/api/tools/studio_open" &&
@@ -983,9 +1114,12 @@ iframe.srcdoc = await (await fetch("/resource")).text();
           }
         });
         await new Promise<void>((r) => hostServer!.listen(0, "127.0.0.1", r));
-        const hostOrigin = `http://127.0.0.1:${(hostServer.address() as any).port}`;
+        const hostOrigin = `http://127.0.0.1:${(hostServer.address() as { port: number }).port}`;
 
-        const ctx = await browser.newContext({ locale: "zh-CN", viewport: { width: 1440, height: 960 } });
+        const ctx = await browser.newContext({
+          locale: "zh-CN",
+          viewport: { width: 1440, height: 960 },
+        });
         const page = await ctx.newPage();
         const mcpPageErrors: string[] = [];
         page.on("pageerror", (err) => mcpPageErrors.push(err.message));
@@ -994,7 +1128,12 @@ iframe.srcdoc = await (await fetch("/resource")).text();
         await openAStarted.promise;
         // While A's studio_open is blocked, host navigates to Project B's character workflow
         await page.evaluate(
-          ({ args, result }) => (window as any).__sendLaunchB(args, result),
+          ({ args, result }) =>
+            (
+              window as unknown as {
+                __sendLaunchB: (a: unknown, r: unknown) => void;
+              }
+            ).__sendLaunchB(args, result),
           {
             args: {
               projectId: projB.id,
@@ -1010,7 +1149,9 @@ iframe.srcdoc = await (await fetch("/resource")).text();
 
         const ui = page.frameLocator("iframe");
         await ui
-          .locator(`[data-workflow-node="${openB.nodeKey}"][aria-current="step"]`)
+          .locator(
+            `[data-workflow-node="${openB.nodeKey}"][aria-current="step"]`,
+          )
           .waitFor({ timeout: 10000 });
         await page.waitForTimeout(1200);
         // Confirm UI stayed on Project B character view and never reverted to Project A
@@ -1033,18 +1174,26 @@ iframe.srcdoc = await (await fetch("/resource")).text();
           .filter({ hasText: "重新加载失败" })
           .waitFor({ timeout: 10000 });
         assert.equal(reloadReadCount, 1);
-        assert.deepEqual(mcpPageErrors, [], "Rejected broken reload must produce 0 page errors");
+        assert.deepEqual(
+          mcpPageErrors,
+          [],
+          "Rejected broken reload must produce 0 page errors",
+        );
         assert.ok(
           (await ui.locator("#root > *").count()) > 0,
           "Existing workbench #root must remain mounted after rejecting broken reload HTML",
         );
-        assert.equal(await ui.locator(".breadcrumb-project").textContent(), "项目乙B");
+        assert.equal(
+          await ui.locator(".breadcrumb-project").textContent(),
+          "项目乙B",
+        );
         assert.equal(await reloadBtn.isEnabled(), true);
         await ctx.close();
       }
     } finally {
       await browser?.close().catch(() => {});
-      if (hostServer) await new Promise<void>((r) => hostServer!.close(() => r()));
+      if (hostServer)
+        await new Promise<void>((r) => hostServer!.close(() => r()));
       await mcpClient?.close().catch(() => {});
       if (httpProc && httpProc.exitCode === null) {
         httpProc.kill("SIGTERM");

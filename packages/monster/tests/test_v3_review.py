@@ -1,12 +1,12 @@
 """G3 diagnostic visibility and decisions bound to actual review artifacts."""
 
-from copy import deepcopy
 import json
 import os
-from pathlib import Path
 import sys
 import tempfile
 import unittest
+from copy import deepcopy
+from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
@@ -14,11 +14,11 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills/monster-workflow/scripts"))
 sys.path.insert(0, str(ROOT / "worker"))
-import sop_gate as gate
-import sop_g3_exam as exam
-import sop_preflight
-from reprojection_solver import RigModel, aligned_rest_rotation
-from reading_pipeline import at_limit
+import sop_g3_exam as exam  # noqa: E402
+import sop_gate as gate  # noqa: E402
+import sop_preflight  # noqa: E402
+from reading_pipeline import at_limit  # noqa: E402
+from reprojection_solver import RigModel, aligned_rest_rotation  # noqa: E402
 
 
 def measured_prediction():
@@ -80,12 +80,8 @@ class ReviewBindingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             ledger, result = self.prepare(base)
-            gate.record_user_decision(
-                ledger, "G3", decision="approved", user_quote="TEST FIXTURE ONLY"
-            )
-            gate.mark_awaiting_review(
-                ledger, "final_batch", review_pack_path=result["review_html"]
-            )
+            gate.record_user_decision(ledger, "G3", decision="approved", user_quote="TEST FIXTURE ONLY")
+            gate.mark_awaiting_review(ledger, "final_batch", review_pack_path=result["review_html"])
             gate.record_user_decision(
                 ledger,
                 "final_batch",
@@ -115,9 +111,7 @@ class ReviewBindingTests(unittest.TestCase):
         candidates = work / "g1_candidates"
         candidates.mkdir(parents=True)
         meta_file = candidates / "candidate_0_rig_meta.json"
-        meta_file.write_text(
-            json.dumps({"bones": meta, "reader_contract": "monster-reader-v3"})
-        )
+        meta_file.write_text(json.dumps({"bones": meta, "reader_contract": "monster-reader-v3"}))
         blend = candidates / "candidate_0_full.blend"
         blend.write_bytes(b"disposable renderer input")
         source = base / "source.mp4"
@@ -135,9 +129,7 @@ class ReviewBindingTests(unittest.TestCase):
             "g3_silhouette_overlay.mp4",
         ):
             (g3 / name).write_bytes(("disposable " + name).encode())
-        (g3 / "glb_readback.json").write_text(
-            json.dumps({"passed": True, "fixture": "review binding only"})
-        )
+        (g3 / "glb_readback.json").write_text(json.dumps({"passed": True, "fixture": "review binding only"}))
         (g3 / "sync_frames").mkdir()
         (g3 / "sync_frames/sync_frame_0000.png").write_bytes(b"not decoded")
         ledger = gate.load_ledger("review-fixture", base, base / "drive")
@@ -149,9 +141,7 @@ class ReviewBindingTests(unittest.TestCase):
             selected_candidate_id=0,
             rig_meta_path=str(meta_file),
         )
-        gate.record_user_decision(
-            ledger, "G2", decision="approved", user_quote="TEST FIXTURE ONLY", seed=42
-        )
+        gate.record_user_decision(ledger, "G2", decision="approved", user_quote="TEST FIXTURE ONLY", seed=42)
         gate.save_ledger(ledger, base, base / "drive")
         with (
             patch.object(
@@ -201,21 +191,15 @@ class ReviewBindingTests(unittest.TestCase):
             )
             self.assertEqual(len(info["materials"]["g3_review_artifacts"]), 8)
             # A warning is review evidence, not an automatic fabricated approval or rejection.
-            gate.record_user_decision(
-                ledger, "G3", decision="approved", user_quote="TEST FIXTURE ONLY"
-            )
-            self.assertEqual(
-                gate.assert_gate(ledger, "G3")["user_decision"], "approved"
-            )
+            gate.record_user_decision(ledger, "G3", decision="approved", user_quote="TEST FIXTURE ONLY")
+            self.assertEqual(gate.assert_gate(ledger, "G3")["user_decision"], "approved")
 
     def test_artifact_edit_or_deletion_invalidates_g3_and_final_preserving_upstream(
         self,
     ):
         with tempfile.TemporaryDirectory() as tmp:
             ledger, _ = self.prepare(Path(tmp))
-            gate.record_user_decision(
-                ledger, "G3", decision="approved", user_quote="TEST FIXTURE ONLY"
-            )
+            gate.record_user_decision(ledger, "G3", decision="approved", user_quote="TEST FIXTURE ONLY")
             gate.mark_awaiting_review(
                 ledger,
                 "final_batch",
@@ -227,9 +211,7 @@ class ReviewBindingTests(unittest.TestCase):
                 decision="approved",
                 user_quote="TEST FIXTURE ONLY",
             )
-            for field, item in ledger["gates"]["G3"]["materials"][
-                "g3_review_artifacts"
-            ].items():
+            for field, item in ledger["gates"]["G3"]["materials"]["g3_review_artifacts"].items():
                 for delete in (False, True):
                     with self.subTest(field=field, delete=delete):
                         current = deepcopy(ledger)
@@ -242,24 +224,14 @@ class ReviewBindingTests(unittest.TestCase):
                                 path.write_bytes(original + b"changed")
                             with self.assertRaisesRegex(RuntimeError, "G3 审查材料"):
                                 gate.assert_gate(current, "final_batch")
-                            self.assertEqual(
-                                current["gates"]["G3"]["status"], "invalidated"
-                            )
-                            self.assertEqual(
-                                current["gates"]["final_batch"]["status"], "invalidated"
-                            )
-                            self.assertEqual(
-                                current["gates"]["G1"]["status"], "approved"
-                            )
-                            self.assertEqual(
-                                current["gates"]["G2"]["status"], "approved"
-                            )
+                            self.assertEqual(current["gates"]["G3"]["status"], "invalidated")
+                            self.assertEqual(current["gates"]["final_batch"]["status"], "invalidated")
+                            self.assertEqual(current["gates"]["G1"]["status"], "approved")
+                            self.assertEqual(current["gates"]["G2"]["status"], "approved")
                         finally:
                             path.write_bytes(original)
             current = deepcopy(ledger)
-            new_artifacts = deepcopy(
-                current["gates"]["G3"]["materials"]["g3_review_artifacts"]
-            )
+            new_artifacts = deepcopy(current["gates"]["G3"]["materials"]["g3_review_artifacts"])
             new_artifacts["exam_report_json"]["sha256"] = "new-result"
             result = gate.derive_invalidations(
                 current,
@@ -272,13 +244,9 @@ class ReviewBindingTests(unittest.TestCase):
             ledger, result = self.prepare(Path(tmp))
             Path(result["exam_report_json"]).write_text("{}")
             with self.assertRaisesRegex(RuntimeError, "G3 审查材料"):
-                gate.record_user_decision(
-                    ledger, "G3", decision="approved", user_quote="TEST FIXTURE ONLY"
-                )
+                gate.record_user_decision(ledger, "G3", decision="approved", user_quote="TEST FIXTURE ONLY")
             self.assertEqual(ledger["gates"]["G3"]["user_decision"], "pending")
-            report = json.loads(
-                (Path(tmp) / "checks/g3_review/glb_readback.json").read_text()
-            )
+            report = json.loads((Path(tmp) / "checks/g3_review/glb_readback.json").read_text())
             self.assertTrue(report["passed"])
             limits = exam.joint_limit_review({})
             self.assertFalse(limits["available"])
@@ -292,9 +260,7 @@ class ReviewBindingTests(unittest.TestCase):
                 {"bone": "", "share": 0.26},
             ):
                 with self.assertRaises(ValueError):
-                    exam.joint_limit_review(
-                        {"taxonomy_diagnostics": {"at_limit": [warning]}}
-                    )
+                    exam.joint_limit_review({"taxonomy_diagnostics": {"at_limit": [warning]}})
 
 
 if __name__ == "__main__":

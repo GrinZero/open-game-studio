@@ -141,13 +141,12 @@ export function App() {
   const [projectsLoading, setProjectsLoading] = useState(
     () => !initialBoot.initialProjects,
   );
-  const [targetLoading, setTargetLoading] = useState(
-    () =>
-      Boolean(
-        projectId &&
-          !initialBoot.resolved.snapshot &&
-          !initialBoot.resolved.error,
-      ),
+  const [targetLoading, setTargetLoading] = useState(() =>
+    Boolean(
+      projectId &&
+        !initialBoot.resolved.snapshot &&
+        !initialBoot.resolved.error,
+    ),
   );
   const [workspaceLoadError, setWorkspaceLoadError] = useState<unknown>();
   const [error, setError] = useState(() => initialBoot.resolved.error || "");
@@ -405,7 +404,9 @@ export function App() {
           key={`${projectId}:${loadedLaunch.epoch}`}
           getLoaded={() => getLoadedWorkspace()?.Workspace}
           load={loadWorkspaceDefault}
-          fallback={<WorkbenchLoadingFallback label={t("nav.openingWorkspace")} />}
+          fallback={
+            <WorkbenchLoadingFallback label={t("nav.openingWorkspace")} />
+          }
           errorTitle={t("nav.workspaceLoadError")}
           onBack={returnToProjects}
           componentProps={{
@@ -771,7 +772,9 @@ export function App() {
               title={t("projects.loadingCoverModal")}
               onClose={() => setCoverProject(undefined)}
             >
-              <WorkbenchLoadingFallback label={t("projects.loadingCoverModal")} />
+              <WorkbenchLoadingFallback
+                label={t("projects.loadingCoverModal")}
+              />
             </Modal>
           }
           errorTitle={t("projects.coverModalError")}
@@ -791,7 +794,10 @@ export function App() {
         <div className="error-toast" role="alert">
           <AlertTriangle size={15} />
           <div>{error}</div>
-          <button onClick={() => setError("")} aria-label={t("projects.closeError")}>
+          <button
+            onClick={() => setError("")}
+            aria-label={t("projects.closeError")}
+          >
             <X size={14} />
           </button>
         </div>

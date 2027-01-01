@@ -1,8 +1,8 @@
 """One timing contract for generation, source-frame fitting, GLB baking, and review."""
 
-from dataclasses import dataclass
 import math
 import os
+from dataclasses import dataclass
 
 TIMING_CONTRACT = "monster-video-timing-v1"
 
@@ -60,9 +60,7 @@ class VideoTiming:
             data.get("time_scale", saved.get("time_scale", 1)),
         )
         for key in ("fps", "time_scale"):
-            if key in saved and not math.isclose(
-                _positive(saved[key], key), getattr(timing, key), rel_tol=1e-9
-            ):
+            if key in saved and not math.isclose(_positive(saved[key], key), getattr(timing, key), rel_tol=1e-9):
                 raise ValueError(f"Conflicting {key} in trajectory timing")
         return timing
 
@@ -92,11 +90,7 @@ class VideoTiming:
         return float(scene_frame) / self.fps
 
     def preview_fps(self, source_fps=None):
-        rate = (
-            self.fps
-            if source_fps is None
-            else _positive(source_fps, "Source video FPS")
-        )
+        rate = self.fps if source_fps is None else _positive(source_fps, "Source video FPS")
         result = rate * self.time_scale
         if not math.isfinite(result):
             raise ValueError("Preview FPS is not finite")

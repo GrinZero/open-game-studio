@@ -5,6 +5,8 @@
   "description": "Monster rigging, pose training and animation worker, Colab deployment and client integration",
   "scripts": {
     "check": "node scripts/run-python.mjs scripts/check.py",
+    "lint": "ruff check .",
+    "format:check": "ruff format --check .",
     "doctor": "node scripts/run-python.mjs --doctor",
     "formal-gate": "node scripts/run-python.mjs skills/monster-workflow/scripts/sop_formal_gate.py",
     "package": "node scripts/run-python.mjs scripts/package-release.py",

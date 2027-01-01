@@ -102,7 +102,9 @@ for (const [name, tool] of Object.entries(tools)) {
           | undefined,
       });
       return {
-        content: [{ type: "text", text: formatMcpToolText(name, result, compact) }],
+        content: [
+          { type: "text", text: formatMcpToolText(name, result, compact) },
+        ],
         structuredContent: { schemaVersion: 1, result },
       };
     } catch (error) {

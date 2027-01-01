@@ -178,7 +178,9 @@ test("20 次快速突发 canvasPatch 写入合并为少于 5 次 state.json 导�
 
     const disk = JSON.parse(readFileSync(x.stateFile, "utf8"));
     assert.equal(disk.changeSeq, status.changeSeq);
-    const node = disk.canvases[0].nodes.find((n: any) => n.id === "drag-node");
+    const node = disk.canvases[0].nodes.find(
+      (n: { id: string }) => n.id === "drag-node",
+    );
     assert.deepEqual(node.position, { x: 200, y: 300 });
   } finally {
     await x.clean();
@@ -188,7 +190,6 @@ test("20 次快速突发 canvasPatch 写入合并为少于 5 次 state.json 导�
 test("进行中导出期间到达的新提交触发单次尾部刷盘，保留最新已提交状态", async () => {
   let injectMidFlight = false;
   let exportWrites = 0;
-  let coreRef!: StudioCore;
   let projectIdRef = "";
   let canvasIdRef = "";
   let layoutRevRef = 0;
@@ -199,7 +200,7 @@ test("进行中导出期间到达的新提交触发单次尾部刷盘，保留�
       if (!injectMidFlight) return;
       injectMidFlight = false;
       // Commit a newer layout patch while the first export is actively in-flight
-      const next = coreRef.canvasPatch({
+      const next = x.core.canvasPatch({
         projectId: projectIdRef,
         canvasId: canvasIdRef,
         target: "layout",
@@ -209,7 +210,6 @@ test("进行中导出期间到达的新提交触发单次尾部刷盘，保留�
       layoutRevRef = next.layoutRevision;
     },
   });
-  coreRef = x.core;
   projectIdRef = x.project.id;
 
   try {
@@ -258,7 +258,9 @@ test("进行中导出期间到达的新提交触发单次尾部刷盘，保留�
     assert.equal(status.exportedSeq, status.changeSeq);
     const disk = JSON.parse(readFileSync(x.stateFile, "utf8"));
     assert.equal(disk.changeSeq, status.changeSeq);
-    const node = disk.canvases[0].nodes.find((n: any) => n.id === "trail-node");
+    const node = disk.canvases[0].nodes.find(
+      (n: { id: string }) => n.id === "trail-node",
+    );
     assert.deepEqual(node.position, { x: 999, y: 888 });
   } finally {
     await x.clean();
@@ -452,7 +454,11 @@ test("StudioCore.close() 干净排空所有进行中和待处理导出，无泄�
     ] as const) {
       const studioDir = path.join(root, ".game-studio");
       const stateFile = path.join(studioDir, "state.json");
-      assert.equal(existsSync(stateFile), true, "close() 必须将待处理 state.json 刷盘");
+      assert.equal(
+        existsSync(stateFile),
+        true,
+        "close() 必须将待处理 state.json 刷盘",
+      );
       const disk = JSON.parse(readFileSync(stateFile, "utf8"));
       assert.equal(disk.assets.length, 1);
       assert.equal(disk.assets[0].name, expectedName);
@@ -463,7 +469,11 @@ test("StudioCore.close() 干净排空所有进行中和待处理导出，无泄�
           n.startsWith(".state.json.prev.") ||
           n === ".state.export.lock",
       );
-      assert.deepEqual(leftovers, [], "close() 后不得残留临时文件、备份文件或锁文件");
+      assert.deepEqual(
+        leftovers,
+        [],
+        "close() 后不得残留临时文件、备份文件或锁文件",
+      );
     }
   } finally {
     await core.close();
@@ -561,7 +571,9 @@ test("1,000 实体项目基准测试：50 次顺序与并发 canvasPatch 延迟�
     assert.equal(disk.revisions.length, 1000);
     assert.equal(disk.canvases[0].nodes.length, 1000);
     for (let i = 0; i < 50; i++) {
-      const node = disk.canvases[0].nodes.find((n: any) => n.id === `n_${i}`);
+      const node = disk.canvases[0].nodes.find(
+        (n: { id: string }) => n.id === `n_${i}`,
+      );
       assert.deepEqual(node.position, { x: i * 10, y: i * 20 });
     }
   } finally {

@@ -1,13 +1,14 @@
 """Observation disambiguation, first-frame calibration and reading-backed postprocessing."""
 
-from dataclasses import replace
 import math
+from dataclasses import replace
+
 import numpy as np
+from reprojection_solver import exp_so3
 from scipy import ndimage
 from scipy.optimize import minimize
 from scipy.spatial import cKDTree
 from studio_camera import triangulate
-from reprojection_solver import exp_so3
 
 NO_EFFECTS = (
     "No smoke, dust, sparks, glowing trails, blade light, particles, motion graphics, "
@@ -69,9 +70,7 @@ def fix_twins_viterbi(
         for t in range(T):
             errors = []
             for state in (0, 1):
-                obs = (
-                    uv[t, :, ids].transpose(1, 0, 2).copy()
-                )  # advanced indexing places K before V
+                obs = uv[t, :, ids].transpose(1, 0, 2).copy()  # advanced indexing places K before V
                 weights = conf[t, :, ids].T.copy()
                 if state:
                     obs[side_index] = uv[t, side_index, flip]
@@ -81,10 +80,7 @@ def fix_twins_viterbi(
                 for v, c in enumerate(cameras):
                     good = np.isfinite(X).all(-1) & (weights[v] > 0.3)
                     if good.any():
-                        error += np.sum(
-                            np.linalg.norm(c.project(X[good]) - obs[v, good], axis=-1)
-                            * weights[v, good]
-                        )
+                        error += np.sum(np.linalg.norm(c.project(X[good]) - obs[v, good], axis=-1) * weights[v, good])
                 errors.append(error)
             keep, swap = errors
             emission = 0.0
@@ -94,12 +90,8 @@ def fix_twins_viterbi(
                 emission = -1.0
             if no_cut_tracks and t > 0 and emission > 0:
                 # Veto a twin swap that breaks a smooth, confident side-view track (> 15% H jump).
-                step_keep = np.linalg.norm(
-                    uv[t, side_index, ids] - uv[t - 1, side_index, ids], axis=-1
-                ).mean()
-                step_swap = np.linalg.norm(
-                    uv[t, side_index, flip] - uv[t - 1, side_index, ids], axis=-1
-                ).mean()
+                step_keep = np.linalg.norm(uv[t, side_index, ids] - uv[t - 1, side_index, ids], axis=-1).mean()
+                step_swap = np.linalg.norm(uv[t, side_index, flip] - uv[t - 1, side_index, ids], axis=-1).mean()
                 if (
                     step_keep < 0.05 * height_px
                     and step_swap > 0.15 * height_px
@@ -110,11 +102,7 @@ def fix_twins_viterbi(
                 max(0, emission),
                 max(0, -emission) + (lean if emission == 0 else 0),
             ]
-        dp = (
-            cost[0] + np.array([0.0, float(switch_cost)])
-            if T >= 2
-            else cost[0].copy()
-        )
+        dp = cost[0] + np.array([0.0, float(switch_cost)]) if T >= 2 else cost[0].copy()
         paths = np.zeros((T, 2), int)
         for t in range(1, T):
             matrix = dp[:, None] + np.array([[0, switch_cost], [switch_cost, 0]])
@@ -134,30 +122,23 @@ def fix_twins_viterbi(
                     if 0 <= prev_t and edge_t < T:
                         sep = float(
                             np.linalg.norm(
-                                uv[edge_t, side_index, left]
-                                - uv[edge_t, side_index, right],
+                                uv[edge_t, side_index, left] - uv[edge_t, side_index, right],
                                 axis=-1,
                             ).mean()
                         )
                         step_keep = float(
                             np.linalg.norm(
-                                uv[edge_t, side_index, ids]
-                                - uv[prev_t, side_index, ids],
+                                uv[edge_t, side_index, ids] - uv[prev_t, side_index, ids],
                                 axis=-1,
                             ).mean()
                         )
                         step_swap = float(
                             np.linalg.norm(
-                                uv[edge_t, side_index, flip]
-                                - uv[prev_t, side_index, ids],
+                                uv[edge_t, side_index, flip] - uv[prev_t, side_index, ids],
                                 axis=-1,
                             ).mean()
                         )
-                        if (
-                            sep > 0.08 * height_px
-                            and step_keep < 0.05 * height_px
-                            and step_swap > 0.12 * height_px
-                        ):
+                        if sep > 0.08 * height_px and step_keep < 0.05 * height_px and step_swap > 0.12 * height_px:
                             cut = True
                             break
                 if cut:
@@ -217,9 +198,7 @@ def _jump_pass_one_way(
                 expected = 2 * uv[t - 1, v, ids] - uv[t - 2, v, ids]
                 keep = np.linalg.norm(uv[t, v, ids] - expected, axis=-1).mean()
                 swap = np.linalg.norm(uv[t, v, flip] - expected, axis=-1).mean()
-                next_error = np.linalg.norm(
-                    uv[t + 1, v, ids] - uv[t, v, flip], axis=-1
-                ).mean()
+                next_error = np.linalg.norm(uv[t + 1, v, ids] - uv[t, v, flip], axis=-1).mean()
                 if swap < 0.5 * keep and next_error < keep:
                     uv[t, v, ids] = uv[t, v, flip]
                     conf[t, v, ids] = conf[t, v, flip]
@@ -325,9 +304,7 @@ def jump_pass_constant_velocity(
 def fix_all_twins_viterbi(rig, cameras, uv, conf, no_cut_tracks=False):
     changes = []
     for side in range(1, len(cameras)):
-        uv, conf, report = fix_twins_viterbi(
-            rig, cameras, uv, conf, side_index=side, no_cut_tracks=no_cut_tracks
-        )
+        uv, conf, report = fix_twins_viterbi(rig, cameras, uv, conf, side_index=side, no_cut_tracks=no_cut_tracks)
         changes.extend([{**item, "side_index": side} for item in report])
     return uv, conf, changes
 
@@ -353,19 +330,15 @@ def downweight_overlapping_twins(rig, uv_or_cameras, conf_or_uv, height_px_or_co
             near_thresh = 0.06 * heights[v]
             dist = np.linalg.norm(uv[:, v, left] - uv[:, v, right], axis=-1)
             near = dist < near_thresh
-            for i, (l, r) in enumerate(zip(left, right)):
+            for i, (left_idx, right_idx) in enumerate(zip(left, right)):
                 adj = [j for j in (i - 1, i + 1) if 0 <= j < n_pts]
                 for t in np.flatnonzero(near[:, i]):
                     if adj:
-                        apart = [
-                            float(dist[t, j])
-                            for j in adj
-                            if np.isfinite(dist[t, j])
-                        ]
+                        apart = [float(dist[t, j]) for j in adj if np.isfinite(dist[t, j])]
                         if apart and 0.0 < max(apart) <= 3.0 * near_thresh:
                             continue
-                    conf[t, v, l] *= 0.4
-                    conf[t, v, r] *= 0.4
+                    conf[t, v, left_idx] *= 0.4
+                    conf[t, v, right_idx] *= 0.4
     return conf
 
 
@@ -395,9 +368,7 @@ def downweight_flipped_limbs(
 
     for i, name in enumerate(rig.names):
         kind = rig.meta.get(name, {}).get("kind", "")
-        if kind in ("root", "spine", "head", "tail", "ear", "loose", "rigid") or name in getattr(
-            rig, "loose", ()
-        ):
+        if kind in ("root", "spine", "head", "tail", "ear", "loose", "rigid") or name in getattr(rig, "loose", ()):
             continue
         kh, kt = 2 * i, 2 * i + 1
         if kt >= uv_arr.shape[2]:
@@ -406,12 +377,7 @@ def downweight_flipped_limbs(
             stay_px = stay_frac * heights[min(v, len(heights) - 1)]
             vec = uv_arr[:, v, kt] - uv_arr[:, v, kh]
             vlen = np.linalg.norm(vec, axis=-1)
-            valid = (
-                (conf_out[:, v, kh] > 0.3)
-                & (conf_out[:, v, kt] > 0.3)
-                & np.isfinite(vlen)
-                & (vlen > 2.0)
-            )
+            valid = (conf_out[:, v, kh] > 0.3) & (conf_out[:, v, kt] > 0.3) & np.isfinite(vlen) & (vlen > 2.0)
             unit = np.zeros_like(vec)
             unit[valid] = vec[valid] / vlen[valid, None]
             t = 1
@@ -419,9 +385,7 @@ def downweight_flipped_limbs(
                 if not (valid[t - 1] and valid[t]):
                     t += 1
                     continue
-                head_step = float(
-                    np.linalg.norm(uv_arr[t, v, kh] - uv_arr[t - 1, v, kh])
-                )
+                head_step = float(np.linalg.norm(uv_arr[t, v, kh] - uv_arr[t - 1, v, kh]))
                 dot_enter = float(np.dot(unit[t - 1], unit[t]))
                 if head_step <= stay_px and dot_enter < cos_flip:
                     # Search for return within bridge_max frames
@@ -447,17 +411,13 @@ def bridge_unsure_stretches(uv, conf, max_gap=24):
     for v in range(uv.shape[1]):
         for k in range(uv.shape[2]):
             good = (conf[:, v, k] >= 0.4) & np.isfinite(uv[:, v, k]).all(-1)
-            starts = np.flatnonzero(
-                np.diff(np.r_[False, ~good, False].astype(int)) == 1
-            )
+            starts = np.flatnonzero(np.diff(np.r_[False, ~good, False].astype(int)) == 1)
             ends = np.flatnonzero(np.diff(np.r_[False, ~good, False].astype(int)) == -1)
             for a, b in zip(starts, ends):
                 if a == 0 or b == len(uv) or b - a > max_gap:
                     continue
                 alpha = np.arange(1, b - a + 1) / (b - a + 1)
-                uv[a:b, v, k] = (1 - alpha[:, None]) * uv[a - 1, v, k] + alpha[
-                    :, None
-                ] * uv[b, v, k]
+                uv[a:b, v, k] = (1 - alpha[:, None]) * uv[a - 1, v, k] + alpha[:, None] * uv[b, v, k]
                 conf[a:b, v, k] = np.maximum(conf[a:b, v, k], 0.25)
     return uv, conf
 
@@ -470,8 +430,7 @@ def panel_drift(rig, cameras, uv, conf):
     midline = [
         k
         for k, owner in enumerate(rig.point_bones)
-        if rig.meta.get(owner, {}).get("kind") in ("root", "spine", "head")
-        and not owner.endswith((".L", ".R"))
+        if rig.meta.get(owner, {}).get("kind") in ("root", "spine", "head") and not owner.endswith((".L", ".R"))
     ]
     if not midline:
         return uv_out, []
@@ -537,9 +496,7 @@ def downweight_contradicting_far_limb(
     previous = rest
     groups = _twin_groups(rig)
     midline = [
-        k
-        for k, owner in enumerate(rig.point_bones)
-        if rig.meta.get(owner, {}).get("kind") in ("root", "spine", "head")
+        k for k, owner in enumerate(rig.point_bones) if rig.meta.get(owner, {}).get("kind") in ("root", "spine", "head")
     ]
     T = len(uv)
     bad_mask = np.zeros(conf.shape, dtype=bool)
@@ -568,21 +525,11 @@ def downweight_contradicting_far_limb(
             thresh = 0.12 * heights[v] + 1e-10
             if midline_ratio is not None and midline and np.isfinite(error[midline]).all():
                 thresh = max(thresh, float(midline_ratio) * float(np.median(error[midline])))
-            bad = (
-                far[v]
-                & ~far[0]
-                & (conf[t, 0] > 0.7)
-                & (conf[t, v] < 0.5)
-                & (error > thresh)
-            )
+            bad = far[v] & ~far[0] & (conf[t, 0] > 0.7) & (conf[t, v] < 0.5) & (error > thresh)
             bad_mask[t, v] = bad
         previous = X
     if window_expand and T >= 3:
-        bad_mask = (
-            bad_mask
-            | np.r_[bad_mask[:1], bad_mask[:-1]]
-            | np.r_[bad_mask[1:], bad_mask[-1:]]
-        )
+        bad_mask = bad_mask | np.r_[bad_mask[:1], bad_mask[:-1]] | np.r_[bad_mask[1:], bad_mask[-1:]]
     conf[bad_mask] *= 0.1
     return conf
 
@@ -613,9 +560,7 @@ def preprocess_readings(
         twoway = twoway_jump_enabled()
     if correct_panel_drift is None:
         correct_panel_drift = panel_drift_enabled()
-    uv, conf, swaps = fix_all_twins_viterbi(
-        rig, cameras, uv, conf, no_cut_tracks=no_cut_tracks
-    )
+    uv, conf, swaps = fix_all_twins_viterbi(rig, cameras, uv, conf, no_cut_tracks=no_cut_tracks)
     uv, conf = jump_pass_constant_velocity(rig, uv, conf, twoway=twoway)
     drifts = []
     if correct_panel_drift:
@@ -625,9 +570,7 @@ def preprocess_readings(
     if check_flipped_limbs:
         conf = downweight_flipped_limbs(rig, cameras, uv, conf)
     uv, conf = bridge_unsure_stretches(uv, conf)
-    conf = downweight_contradicting_far_limb(
-        rig, cameras, uv, conf, H, midline_ratio=2.0, window_expand=True
-    )
+    conf = downweight_contradicting_far_limb(rig, cameras, uv, conf, H, midline_ratio=2.0, window_expand=True)
     return uv, conf, {"twins": swaps, "bridge_max_frames": 24, "panel_drifts": drifts}
 
 
@@ -636,9 +579,9 @@ def despike_reading_backed(rig, params, cameras, uv, confidence, despike_limbs=T
     out = params.copy()
     for t in range(1, len(params) - 1):
         average = (params[t - 1] + params[t + 1]) / 2
-        entries = list(rig.slices.values()) if despike_limbs else [
-            s for s in rig.slices.values() if isinstance(s, slice)
-        ]
+        entries = (
+            list(rig.slices.values()) if despike_limbs else [s for s in rig.slices.values() if isinstance(s, slice)]
+        )
         for entry in entries:
             if isinstance(entry, slice):
                 rot_idx = np.arange(entry.start, entry.start + 3)
@@ -649,9 +592,7 @@ def despike_reading_backed(rig, params, cameras, uv, confidence, despike_limbs=T
                 ]
             else:
                 indices = entry[0]
-                spike = indices[
-                    abs(params[t, indices] - average[indices]) > math.radians(6)
-                ]
+                spike = indices[abs(params[t, indices] - average[indices]) > math.radians(6)]
             if not len(spike):
                 continue
             original = out[t].copy()
@@ -669,10 +610,7 @@ def despike_reading_backed(rig, params, cameras, uv, confidence, despike_limbs=T
 
             def error(points):
                 residual = np.stack(
-                    [
-                        np.linalg.norm(camera.project(points) - uv[t, v], axis=-1)
-                        for v, camera in enumerate(cameras)
-                    ]
+                    [np.linalg.norm(camera.project(points) - uv[t, v], axis=-1) for v, camera in enumerate(cameras)]
                 )
                 return float(np.median(residual[trusted])) if trusted.any() else 0.0
 
@@ -684,16 +622,8 @@ def despike_reading_backed(rig, params, cameras, uv, confidence, despike_limbs=T
 def _physical_frame_times(count, fps, frame_times):
     if not np.isfinite(fps) or fps <= 0:
         raise ValueError("Postprocessing FPS must be finite and positive")
-    times = (
-        np.arange(count, dtype=float) / fps
-        if frame_times is None
-        else np.asarray(frame_times, float)
-    )
-    if (
-        times.shape != (count,)
-        or not np.isfinite(times).all()
-        or (np.diff(times) < 0).any()
-    ):
+    times = np.arange(count, dtype=float) / fps if frame_times is None else np.asarray(frame_times, float)
+    if times.shape != (count,) or not np.isfinite(times).all() or (np.diff(times) < 0).any():
         raise ValueError("Postprocessing needs ordered finite times in seconds")
     return times
 
@@ -711,14 +641,10 @@ def _lowpass_in_seconds(values, times, fps, cutoff=2.0):
     count = max(4, int(min(4 * len(unique), (unique[-1] - unique[0]) * fps)) + 1)
     uniform = np.linspace(unique[0], unique[-1], count)
     sample_fps = (count - 1) / (uniform[-1] - uniform[0])
-    interpolated = np.column_stack(
-        [np.interp(uniform, unique, samples[:, i]) for i in range(values.shape[1])]
-    )
+    interpolated = np.column_stack([np.interp(uniform, unique, samples[:, i]) for i in range(values.shape[1])])
     sos = butter(2, min(cutoff, sample_fps * 0.4), fs=sample_fps, output="sos")
     filtered = sosfiltfilt(sos, interpolated, axis=0, padlen=min(count - 1, 9))
-    return np.column_stack(
-        [np.interp(times, uniform, filtered[:, i]) for i in range(values.shape[1])]
-    )
+    return np.column_stack([np.interp(times, uniform, filtered[:, i]) for i in range(values.shape[1])])
 
 
 def _adaptive_cutoff_hz(
@@ -762,8 +688,8 @@ def smooth_turn(
     lowpass_burst_hz=5.0,
 ):
     """Smooth root rotation via sign-continuous quaternions, 1-frame spike removal, and adaptive low-pass."""
-    from scipy.spatial.transform import Rotation
     from reprojection_solver import unwrap_rotvecs
+    from scipy.spatial.transform import Rotation
 
     out = np.asarray(params, float).copy()
     if len(out) < 4:
@@ -784,9 +710,7 @@ def smooth_turn(
                 continue
             mid = mid / norm_mid
             ang_deg = math.degrees(2.0 * math.acos(float(np.clip(abs(np.dot(quats[t], mid)), -1.0, 1.0))))
-            span_deg = math.degrees(
-                2.0 * math.acos(float(np.clip(abs(np.dot(quats[t - 1], quats[t + 1])), -1.0, 1.0)))
-            )
+            span_deg = math.degrees(2.0 * math.acos(float(np.clip(abs(np.dot(quats[t - 1], quats[t + 1])), -1.0, 1.0))))
             if ang_deg > turn_spike_deg and ang_deg > 1.5 * span_deg:
                 quats[t] = mid if float(np.dot(mid, quats[t - 1])) >= 0.0 else -mid
         cutoff = _adaptive_cutoff_hz(
@@ -801,9 +725,7 @@ def smooth_turn(
         filtered_q = _lowpass_in_seconds(quats, times, fps, cutoff=cutoff)
         norms = np.linalg.norm(filtered_q, axis=-1, keepdims=True)
         filtered_q = filtered_q / np.maximum(norms, 1e-12)
-        out[:, sl.start : sl.start + 3] = unwrap_rotvecs(
-            Rotation.from_quat(filtered_q).as_rotvec()
-        )
+        out[:, sl.start : sl.start + 3] = unwrap_rotvecs(Rotation.from_quat(filtered_q).as_rotvec())
     return out
 
 
@@ -835,9 +757,7 @@ def lowpass_motion_adaptive(
                     lowpass_slow_hz=lowpass_slow_hz,
                     lowpass_burst_hz=lowpass_burst_hz,
                 )
-                out[:, col] = _lowpass_in_seconds(
-                    out[:, col : col + 1], times, fps, cutoff=cutoff
-                )[:, 0]
+                out[:, col] = _lowpass_in_seconds(out[:, col : col + 1], times, fps, cutoff=cutoff)[:, 0]
         else:
             indices, _ = entry
             for col in indices:
@@ -850,9 +770,7 @@ def lowpass_motion_adaptive(
                     lowpass_slow_hz=lowpass_slow_hz,
                     lowpass_burst_hz=lowpass_burst_hz,
                 )
-                out[:, col] = _lowpass_in_seconds(
-                    out[:, col : col + 1], times, fps, cutoff=cutoff
-                )[:, 0]
+                out[:, col] = _lowpass_in_seconds(out[:, col : col + 1], times, fps, cutoff=cutoff)[:, 0]
     return np.clip(out, rig.lower, rig.upper)
 
 
@@ -861,9 +779,7 @@ def floor_bend_and_smooth_lift(rig, params, cameras=None, floor_bend="still"):
     out = np.asarray(params, float).copy()
     if not len(out):
         return out
-    actor_mask = np.array(
-        [not str(b).startswith("Prop_") for b in rig.point_bones], dtype=bool
-    )
+    actor_mask = np.array([not str(b).startswith("Prop_") for b in rig.point_bones], dtype=bool)
     if floor_bend == "still":
         for t in range(len(out)):
             X, J, _, _ = rig.fk(out[t], jac=True)
@@ -881,25 +797,24 @@ def floor_bend_and_smooth_lift(rig, params, cameras=None, floor_bend="still"):
                     curr = rig.parents.get(curr)
             limb_cols = sorted(set(limb_cols))
             if limb_cols:
-                dz = (rig.floor - X[below, 2])
+                dz = rig.floor - X[below, 2]
                 Jz = J[below, 2][:, limb_cols]
                 if cameras:
                     proj_rows = []
                     for cam in cameras:
                         _, P = cam.project(X, jac=True)
-                        proj_rows.append((P @ J[:, :, limb_cols]).reshape(-1, len(limb_cols)) * (0.05 * rig.height / max(rig.height_px(cam), 1.0)))
+                        proj_rows.append(
+                            (P @ J[:, :, limb_cols]).reshape(-1, len(limb_cols))
+                            * (0.05 * rig.height / max(rig.height_px(cam), 1.0))
+                        )
                     A = np.vstack([Jz * 10.0, *proj_rows, np.eye(len(limb_cols)) * 0.2])
                     b = np.r_[dz * 10.0, np.zeros(A.shape[0] - len(dz))]
                 else:
                     A = np.vstack([Jz * 10.0, np.eye(len(limb_cols)) * 0.2])
                     b = np.r_[dz * 10.0, np.zeros(len(limb_cols))]
                 step, *_ = np.linalg.lstsq(A, b, rcond=None)
-                out[t, limb_cols] = np.clip(
-                    out[t, limb_cols] + step, rig.lower[limb_cols], rig.upper[limb_cols]
-                )
-    roots = [
-        s for n, s in rig.slices.items() if isinstance(s, slice) and not n.startswith("Prop_")
-    ]
+                out[t, limb_cols] = np.clip(out[t, limb_cols] + step, rig.lower[limb_cols], rig.upper[limb_cols])
+    roots = [s for n, s in rig.slices.items() if isinstance(s, slice) and not n.startswith("Prop_")]
     if roots and np.any(actor_mask):
         need = np.array(
             [max(0.0, float(rig.floor - rig.fk(p)[0][actor_mask, 2].min())) for p in out],
@@ -918,22 +833,12 @@ def floor_bend_and_smooth_lift(rig, params, cameras=None, floor_bend="still"):
     return out
 
 
-def recover_root_translation_from_steps(
-    rig, params, fps=24.0, frame_times=None, steps_steady=0.5
-):
+def recover_root_translation_from_steps(rig, params, fps=24.0, frame_times=None, steps_steady=0.5):
     times = _physical_frame_times(len(params), fps, frame_times)
     if len(params) < 4:
         return params, {"applied": False, "reason": "short_clip"}
-    ids = [
-        2 * rig.index[n] + 1
-        for n in rig.names
-        if n.startswith(("Foot", "FrontPaw", "HindPaw", "Tarsus"))
-    ]
-    roots = [
-        (n, s)
-        for n, s in rig.slices.items()
-        if isinstance(s, slice) and not n.startswith("Prop_")
-    ]
+    ids = [2 * rig.index[n] + 1 for n in rig.names if n.startswith(("Foot", "FrontPaw", "HindPaw", "Tarsus"))]
+    roots = [(n, s) for n, s in rig.slices.items() if isinstance(s, slice) and not n.startswith("Prop_")]
     if not ids or not roots:
         return params, {"applied": False, "reason": "no_feet_or_body_root"}
     root, root_slice = roots[0]
@@ -947,9 +852,7 @@ def recover_root_translation_from_steps(
         out=np.zeros((len(dt), len(ids), 2)),
         where=advancing[:, None, None],
     )
-    contact = (feet[:-1, :, 2] < rig.floor + 0.05 * rig.height) & (
-        feet[1:, :, 2] < rig.floor + 0.05 * rig.height
-    )
+    contact = (feet[:-1, :, 2] < rig.floor + 0.05 * rig.height) & (feet[1:, :, 2] < rig.floor + 0.05 * rig.height)
     v = np.zeros((len(dt), 2))
     for t in range(len(v)):
         if contact[t].any():
@@ -993,18 +896,12 @@ def recover_root_translation_from_steps(
     shift = np.vstack([np.zeros(2), np.cumsum(smooth * dt[:, None], axis=0)])
     out = params.copy()
     out[:, root_slice.start + 3 : root_slice.start + 5] += shift
-    hands = [
-        2 * rig.index[n] + 1
-        for n in rig.names
-        if n.startswith(("Hand", "FrontPaw", "WingHand"))
-    ]
+    hands = [2 * rig.index[n] + 1 for n in rig.names if n.startswith(("Hand", "FrontPaw", "WingHand"))]
     translated = []
     for n, s in rig.slices.items():
         if not isinstance(s, slice) or not n.startswith("Prop_") or not hands:
             continue
-        distance = np.linalg.norm(
-            points[:, 2 * rig.index[n], None] - points[:, hands], axis=-1
-        ).min(-1)
+        distance = np.linalg.norm(points[:, 2 * rig.index[n], None] - points[:, hands], axis=-1).min(-1)
         if np.mean(distance < 0.08 * rig.height) >= 0.55:
             out[:, s.start + 3 : s.start + 5] += shift
             translated.append(n)
@@ -1035,19 +932,15 @@ def lock_feet(
     dt = np.maximum(np.diff(times, prepend=times[0] - 1.0 / max(fps, 1.0)), 1e-6)
     X_seq = np.array([rig.fk(p)[0] for p in out])
     X_rest = rig.fk(rig.start_params())[0]
-    foot_bones = [
-        n
-        for n in rig.names
-        if n.startswith(("Foot.", "FrontPaw.", "HindPaw.", "Tarsus"))
-    ]
+    foot_bones = [n for n in rig.names if n.startswith(("Foot.", "FrontPaw.", "HindPaw.", "Tarsus"))]
     locked_reports = []
     for fname in foot_bones:
         fi = 2 * rig.index[fname]
         ends = [fi, fi + 1]
         rest_z = X_rest[ends, 2]
-        near_floor = np.all(
-            np.abs(X_seq[:, ends, 2] - rest_z[None, :]) <= 0.03 * rig.height, axis=-1
-        ) | np.all(X_seq[:, ends, 2] <= rig.floor + 0.035 * rig.height, axis=-1)
+        near_floor = np.all(np.abs(X_seq[:, ends, 2] - rest_z[None, :]) <= 0.03 * rig.height, axis=-1) | np.all(
+            X_seq[:, ends, 2] <= rig.floor + 0.035 * rig.height, axis=-1
+        )
         vel_3d = np.linalg.norm(np.diff(X_seq[:, ends], axis=0, prepend=X_seq[:1, ends]), axis=-1) / dt[:, None]
         slow_3d = np.all(vel_3d < 0.20 * rig.height, axis=-1)
         slow_2d = np.ones(T, dtype=bool)
@@ -1055,12 +948,7 @@ def lock_feet(
             for v, cam in enumerate(cameras):
                 h_px = max(rig.height_px(cam), 1.0)
                 vis = np.all(confidence[:, v, ends] > 0.4, axis=-1)
-                vel_uv = (
-                    np.linalg.norm(
-                        np.diff(uv[:, v, ends], axis=0, prepend=uv[:1, v, ends]), axis=-1
-                    )
-                    / dt[:, None]
-                )
+                vel_uv = np.linalg.norm(np.diff(uv[:, v, ends], axis=0, prepend=uv[:1, v, ends]), axis=-1) / dt[:, None]
                 slow_2d &= (~vis) | np.all(vel_uv < 0.20 * h_px, axis=-1)
         stance = near_floor & slow_3d & slow_2d
         # Close 1-frame gaps inside a stance stretch
@@ -1124,12 +1012,7 @@ def simulate_damped_spring_chains(
     from scipy.linalg import expm
 
     times = _physical_frame_times(len(params), fps, frame_times)
-    if (
-        not np.isfinite(frequency)
-        or frequency <= 0
-        or not np.isfinite(damping)
-        or damping < 0
-    ):
+    if not np.isfinite(frequency) or frequency <= 0 or not np.isfinite(damping) or damping < 0:
         raise ValueError("Spring frequency must be positive and damping nonnegative")
     out = params.copy()
     tips = {}
@@ -1139,9 +1022,7 @@ def simulate_damped_spring_chains(
     chain = [
         n
         for n in rig.order
-        if n.startswith(("Tail", "Ear", "Flex"))
-        and n in rig.slices
-        and not isinstance(rig.slices[n], slice)
+        if n.startswith(("Tail", "Ear", "Flex")) and n in rig.slices and not isinstance(rig.slices[n], slice)
     ]
     chain_depth = {}
     chain_len = {}
@@ -1174,8 +1055,7 @@ def simulate_damped_spring_chains(
                 key = (float(interval), float(omega))
                 if key not in matrices:
                     matrices[key] = expm(
-                        np.array([[0.0, 1.0], [-omega * omega, -2 * damping * omega]])
-                        * (interval / 4)
+                        np.array([[0.0, 1.0], [-omega * omega, -2 * damping * omega]]) * (interval / 4)
                     )
                 transition = matrices[key]
             index = 2 * rig.index[name] + 1
@@ -1188,26 +1068,15 @@ def simulate_damped_spring_chains(
                 velocity[name] = np.zeros(3)
                 previous_heads[name] = head.copy()
                 previous_targets[name] = target.copy()
-            anchor_velocity = (
-                (head - previous_heads[name]) / interval
-                if interval > 0
-                else np.zeros(3)
-            )
+            anchor_velocity = (head - previous_heads[name]) / interval if interval > 0 else np.zeros(3)
             for substep in range(4):
                 fraction = (substep + 1) / 4
                 anchor = previous_heads[name] * (1 - fraction) + head * fraction
                 goal = previous_targets[name] * (1 - fraction) + target * fraction
                 if transition is not None:
                     displacement = tips[name] - goal
-                    tips[name] = (
-                        goal
-                        + transition[0, 0] * displacement
-                        + transition[0, 1] * velocity[name]
-                    )
-                    velocity[name] = (
-                        transition[1, 0] * displacement
-                        + transition[1, 1] * velocity[name]
-                    )
+                    tips[name] = goal + transition[0, 0] * displacement + transition[0, 1] * velocity[name]
+                    velocity[name] = transition[1, 0] * displacement + transition[1, 1] * velocity[name]
                 direction = tips[name] - anchor
                 norm = np.linalg.norm(direction)
                 if norm < 1e-10:
@@ -1233,8 +1102,7 @@ def keep_out(rig, params):
         {
             int(c)
             for n, entry in rig.slices.items()
-            if not isinstance(entry, slice)
-            and rig.meta.get(n, {}).get("kind") not in ("root", "spine", "head")
+            if not isinstance(entry, slice) and rig.meta.get(n, {}).get("kind") not in ("root", "spine", "head")
             for c in entry[0]
         }
     )
@@ -1303,9 +1171,7 @@ def clean_motion(
             frame_times=frame_times,
             lock_blend=lock_blend,
         )
-    out = simulate_damped_spring_chains(
-        rig, out, fps=fps, frame_times=frame_times, spring_soft=spring_soft
-    )
+    out = simulate_damped_spring_chains(rig, out, fps=fps, frame_times=frame_times, spring_soft=spring_soft)
     out, keep_out_repairs = keep_out(rig, out)
     return out, {
         "steps_applied": [
@@ -1332,10 +1198,7 @@ def at_limit(rig, params):
         ix, _ = s
         if not len(ix):
             continue
-        near = (
-            np.minimum(params[:, ix] - rig.lower[ix], rig.upper[ix] - params[:, ix])
-            <= np.deg2rad(2) + 1e-12
-        )
+        near = np.minimum(params[:, ix] - rig.lower[ix], rig.upper[ix] - params[:, ix]) <= np.deg2rad(2) + 1e-12
         share = float(near.any(1).mean()) if len(params) else 0
         if share > 0.25:
             warnings.append({"bone": n, "share": share})
@@ -1358,9 +1221,7 @@ def learn_frame0_shadow_table(render_rgb, video_rgb, render_mask, bins=32):
     return {
         "bins": bins,
         "shadow_probability": probability,
-        "background": np.median(render[~mask], axis=0)
-        if (~mask).any()
-        else np.array([255, 255, 255]),
+        "background": np.median(render[~mask], axis=0) if (~mask).any() else np.array([255, 255, 255]),
     }
 
 
@@ -1373,9 +1234,7 @@ def strip_shadow(rgb, table):
     return out
 
 
-def align_frame0_camera_chamfer(
-    camera, points, target_mask, triangles=None, maxiter=80
-):
+def align_frame0_camera_chamfer(camera, points, target_mask, triangles=None, maxiter=80):
     """Six camera extrinsic DOFs, bidirectional silhouette Chamfer plus rasterized IoU."""
     mask = np.asarray(target_mask, bool)
     H, W = mask.shape
@@ -1397,9 +1256,7 @@ def align_frame0_camera_chamfer(
         fitted, report = align_frame0_camera_chamfer(
             small,
             points,
-            cv2.resize(
-                mask.astype(np.uint8), (width, height), interpolation=cv2.INTER_NEAREST
-            ).astype(bool),
+            cv2.resize(mask.astype(np.uint8), (width, height), interpolation=cv2.INTER_NEAREST).astype(bool),
             triangles,
             maxiter,
         )
@@ -1453,9 +1310,7 @@ def align_frame0_camera_chamfer(
                     )
             canvas = filled.astype(bool)
         else:
-            canvas = ndimage.binary_fill_holes(
-                ndimage.binary_closing(canvas, iterations=2)
-            )
+            canvas = ndimage.binary_fill_holes(ndimage.binary_closing(canvas, iterations=2))
         edge = canvas & ~ndimage.binary_erosion(canvas)
         source = np.argwhere(edge)[:, ::-1]
         if not len(source):
@@ -1486,8 +1341,7 @@ def align_frame0_camera_chamfer(
         "chamfer_px_before": before_chamfer,
         "chamfer_px_after": after_chamfer,
         "analysis_resolution": [W, H],
-        "optimized_parameters": ["rx", "ry", "rz", "tx", "ty"]
-        + (["tz"] if camera.type == "persp" else []),
+        "optimized_parameters": ["rx", "ry", "rz", "tx", "ty"] + (["tz"] if camera.type == "persp" else []),
         "unobservable_parameters": ["tz"] if camera.type == "ortho" else [],
         "rasterized_faces": len(triangles) if triangles is not None else 0,
     }
@@ -1505,9 +1359,7 @@ def cadence_from_flow_steps(speeds, fps=24.0):
     speeds = np.asarray(speeds, float)
     if not np.isfinite(fps) or fps <= 0 or not np.isfinite(speeds).all():
         raise ValueError("Cadence needs finite flow speeds and a positive FPS")
-    trend = np.array(
-        [np.median(speeds[max(0, i - 3) : i + 4]) for i in range(len(speeds))]
-    )
+    trend = np.array([np.median(speeds[max(0, i - 3) : i + 4]) for i in range(len(speeds))])
     relative = speeds / np.maximum(trend, 1e-3)
     moving = trend > 0.05
     period, phase, content_fps = None, None, float(fps)
@@ -1516,9 +1368,7 @@ def cadence_from_flow_steps(speeds, fps=24.0):
         groups = []
         for remainder in range(candidate):
             selected = moving & (np.arange(len(speeds)) % candidate == remainder)
-            groups.append(
-                float(np.median(relative[selected])) if selected.sum() >= 3 else 1.0
-            )
+            groups.append(float(np.median(relative[selected])) if selected.sum() >= 3 else 1.0)
         scores[str(candidate)] = groups
         winner = int(np.argmax(groups))
         high = moving & (np.arange(len(speeds)) % candidate == winner)
@@ -1549,11 +1399,7 @@ def detect_video_cadence_optical_flow(frames, fps=24.0, masks=None):
 
     images = [np.asarray(im) for im in frames]
     if len(images) < 2:
-        return (
-            cadence_from_flow_steps([], fps)
-            if images
-            else {"frame_times": [], "cadence": 1.0}
-        )
+        return cadence_from_flow_steps([], fps) if images else {"frame_times": [], "cadence": 1.0}
     flow = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_FAST)
     speeds = []
 
@@ -1568,9 +1414,7 @@ def detect_video_cadence_optical_flow(frames, fps=24.0, masks=None):
         if masks is not None:
             subject = (
                 cv2.resize(
-                    (np.asarray(masks[index]) | np.asarray(masks[index + 1])).astype(
-                        np.uint8
-                    ),
+                    (np.asarray(masks[index]) | np.asarray(masks[index + 1])).astype(np.uint8),
                     (320, 192),
                 )
                 > 0
@@ -1578,9 +1422,7 @@ def detect_video_cadence_optical_flow(frames, fps=24.0, masks=None):
         else:
             # Ignore the empty studio, whose zero flow can swamp small hands/feet.
             bg = np.median(np.r_[previous[0], previous[-1], current[0], current[-1]])
-            subject = (abs(previous.astype(float) - bg) > 12) | (
-                abs(current.astype(float) - bg) > 12
-            )
+            subject = (abs(previous.astype(float) - bg) > 12) | (abs(current.astype(float) - bg) > 12)
         speed = np.linalg.norm(field, axis=-1)
         # A stationary trunk can occupy most subject pixels while a hand or foot
         # moves. Use the subject's mean displacement, as the upstream cadence

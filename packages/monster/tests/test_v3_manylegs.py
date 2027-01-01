@@ -1,11 +1,11 @@
 """Weighted volume routes and asymmetric multileg anatomical joint placement."""
 
-from pathlib import Path
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -35,13 +35,7 @@ def creature(left=3, right=3, radius=3):
     shape = (81, 101, 91)
     xyz = np.indices(shape)
     center = np.array([40, 50, 65])
-    torso = (
-        sum(
-            ((xyz[i] - center[i]) / radius) ** 2
-            for i, radius in enumerate((12, 34, 14))
-        )
-        <= 1
-    )
+    torso = sum(((xyz[i] - center[i]) / radius) ** 2 for i, radius in enumerate((12, 34, 14))) <= 1
     lines = np.zeros(shape, bool)
     tips = []
     for sign, count in ((1, left), (-1, right)):
@@ -60,15 +54,11 @@ def creature(left=3, right=3, radius=3):
                 ]
             )
             for a, b in zip(path, path[1:]):
-                samples = np.rint(a + np.linspace(0, 1, 180)[:, None] * (b - a)).astype(
-                    int
-                )
+                samples = np.rint(a + np.linspace(0, 1, 180)[:, None] * (b - a)).astype(int)
                 lines[tuple(samples.T)] = True
             tips.append(path[-1])
     x, y, z = np.mgrid[-radius : radius + 1, -radius : radius + 1, -radius : radius + 1]
-    solid = torso | ndimage.binary_dilation(
-        lines, structure=x * x + y * y + z * z <= radius**2
-    )
+    solid = torso | ndimage.binary_dilation(lines, structure=x * x + y * y + z * z <= radius**2)
     shell = make_shell(solid)
     return (
         shell,
@@ -80,16 +70,10 @@ def creature(left=3, right=3, radius=3):
 def bent_path(fractions, side=1, offset=0):
     distances = np.diff(np.r_[0, fractions, 1])
     directions = np.array([[1, 0, 0], [0, 0, -1], [1, 0, 0], [0, 0, -1]])
-    corners = np.r_[
-        np.zeros((1, 3)), np.cumsum(distances[:, None] * directions, axis=0)
-    ]
+    corners = np.r_[np.zeros((1, 3)), np.cumsum(distances[:, None] * directions, axis=0)]
     points = np.concatenate(
         [
-            a
-            + np.linspace(0, 1, max(2, int(np.ceil(length / 0.002))), endpoint=False)[
-                :, None
-            ]
-            * (b - a)
+            a + np.linspace(0, 1, max(2, int(np.ceil(length / 0.002))), endpoint=False)[:, None] * (b - a)
             for a, b, length in zip(corners, corners[1:], distances)
         ]
         + [corners[-1:]]
@@ -132,9 +116,7 @@ class ManyLegTests(unittest.TestCase):
         solid[60:67, 17:32, 12:19] = True
         solid[8:67, 25:34, 11:20] = True
         shell = make_shell(solid, step=1, origin=(0, 0, 0))
-        path = _interior_paths(shell, np.array([11, 17, 15]), np.array([[63, 17, 15]]))[
-            0
-        ]
+        path = _interior_paths(shell, np.array([11, 17, 15]), np.array([[63, 17, 15]]))[0]
         self.assertGreater(
             path[:, 1].max(),
             25,
@@ -160,9 +142,7 @@ class ManyLegTests(unittest.TestCase):
     def test_paired_fractions_are_mean_of_both_measured_shapes(self):
         left = np.array([0.15, 0.49, 0.84])
         right = np.array([0.29, 0.57, 0.74])
-        paths = [bent_path(left, 1, y) for y in (-0.3, 0, 0.3)] + [
-            bent_path(right, -1, y) for y in (-0.3, 0, 0.3)
-        ]
+        paths = [bent_path(left, 1, y) for y in (-0.3, 0, 0.3)] + [bent_path(right, -1, y) for y in (-0.3, 0, 0.3)]
         solid = np.ones((170, 90, 120), bool)
         shell = make_shell(solid, step=0.01, origin=(-0.8, -0.45, 0))
         shell.distance[:] = 1
@@ -188,12 +168,8 @@ class ManyLegTests(unittest.TestCase):
                 self.assertGreater(co["rest_head_world"][2], 0.9)
                 end = np.array(bones[f"Tarsus{k}.{side}"]["rest_tail_world"])
                 self.assertLess(np.linalg.norm(tips - end, axis=1).min(), 0.07)
-                for a, b in zip(
-                    ("Coxa", "Femur", "Tibia"), ("Femur", "Tibia", "Tarsus")
-                ):
-                    self.assertEqual(
-                        bones[f"{b}{k}.{side}"]["parent"], f"{a}{k}.{side}"
-                    )
+                for a, b in zip(("Coxa", "Femur", "Tibia"), ("Femur", "Tibia", "Tarsus")):
+                    self.assertEqual(bones[f"{b}{k}.{side}"]["parent"], f"{a}{k}.{side}")
                     np.testing.assert_allclose(
                         bones[f"{a}{k}.{side}"]["rest_tail_world"],
                         bones[f"{b}{k}.{side}"]["rest_head_world"],
@@ -208,11 +184,7 @@ class ManyLegTests(unittest.TestCase):
         bones = manylegs_build(shell, root)
         self.assertEqual(len(bones), 24)
         self.assertTrue(
-            all(
-                f"{role}{k}.L" in bones
-                for role in ("Coxa", "Femur", "Tibia", "Tarsus")
-                for k in (1, 2, 3, 4)
-            )
+            all(f"{role}{k}.L" in bones for role in ("Coxa", "Femur", "Tibia", "Tarsus") for k in (1, 2, 3, 4))
         )
         self.assertTrue(all(f"Coxa{k}.R" in bones for k in (1, 4)))
         self.assertNotIn("Coxa2.R", bones)
@@ -233,11 +205,7 @@ class ManyLegTests(unittest.TestCase):
         bones = manylegs_build(shell, root)
         self.assertEqual(len(bones), 24)
         self.assertTrue(
-            all(
-                np.linalg.norm(np.array(b["rest_tail_world"]) - b["rest_head_world"])
-                > 0.03
-                for b in bones.values()
-            )
+            all(np.linalg.norm(np.array(b["rest_tail_world"]) - b["rest_head_world"]) > 0.03 for b in bones.values())
         )
 
     def test_dense_sampling_does_not_count_one_path_as_multiple_shared_branches(self):

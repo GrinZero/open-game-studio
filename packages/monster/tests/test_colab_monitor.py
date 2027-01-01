@@ -1,4 +1,5 @@
 """Targeted regression tests for the Monster Colab monitor, persistence, cancellation, and compatibility workflow."""
+
 from __future__ import annotations
 
 import importlib.util
@@ -235,9 +236,7 @@ class ColabMonitorRegressionTests(unittest.TestCase):
                         out_json = Path(cmd[cmd.index("--out_json") + 1])
                         ex_dir = Path(cmd[cmd.index("--exam_dir") + 1])
                         out_json.parent.mkdir(parents=True, exist_ok=True)
-                        out_json.write_text(
-                            json.dumps({"exam_passed": True, "mpjre_deg": 2.1}), encoding="utf-8"
-                        )
+                        out_json.write_text(json.dumps({"exam_passed": True, "mpjre_deg": 2.1}), encoding="utf-8")
                         (ex_dir / "exam_pred_traj.json").write_text("{}", encoding="utf-8")
                     elif mode == "bake_ik":
                         out_glb = Path(cmd[cmd.index("--out_glb") + 1])
@@ -258,16 +257,20 @@ class ColabMonitorRegressionTests(unittest.TestCase):
                         )
                 return None
 
-            with patch.object(server, "DRIVE_ROOT", drive), \
-                 patch.object(server, "WORK_ROOT", work), \
-                 patch.object(server, "_run_managed_subprocess", side_effect=fake_subproc), \
-                 patch.dict(os.environ, {"MONSTER_DRIVE_ROOT": str(drive), "MONSTER_WORK_ROOT": str(work)}):
+            with (
+                patch.object(server, "DRIVE_ROOT", drive),
+                patch.object(server, "WORK_ROOT", work),
+                patch.object(server, "_run_managed_subprocess", side_effect=fake_subproc),
+                patch.dict(os.environ, {"MONSTER_DRIVE_ROOT": str(drive), "MONSTER_WORK_ROOT": str(work)}),
+            ):
                 raw_report = server.api_reexam_only("wolf_01", rerender_exam=True, auto_shutdown_after=False)
                 self.assertTrue(json.loads(raw_report)["exam_passed"])
 
                 # Must have emitted progress through all 4 re-exam sub-stages.
                 stage_names = [s[0] for s in observed_stages]
-                self.assertEqual(stage_names, ["reexam_rendering", "reexam_inference", "reexam_baking", "reexam_verifying"])
+                self.assertEqual(
+                    stage_names, ["reexam_rendering", "reexam_inference", "reexam_baking", "reexam_verifying"]
+                )
                 self.assertTrue(all(st == "running" for _, st, _ in observed_stages))
 
                 # Terminal state must remain completed (NOT reset to idle!), while worker is READY.
@@ -335,8 +338,10 @@ class ColabMonitorRegressionTests(unittest.TestCase):
                 raise OSError("Google Drive mount temporarily disconnected")
             return dict(good_payload)
 
-        with patch.dict(sys.modules, {"IPython": fake_ipython_mod, "IPython.display": fake_display_mod}), \
-             patch.object(self.runtime, "get_progress_data", side_effect=flaky_get_progress):
+        with (
+            patch.dict(sys.modules, {"IPython": fake_ipython_mod, "IPython.display": fake_display_mod}),
+            patch.object(self.runtime, "get_progress_data", side_effect=flaky_get_progress),
+        ):
             self.runtime.show_progress(monster_id="wolf_01", interval=0.05, snapshot_only=False)
             deadline = time.time() + 2.0
             while len(updates) < 3 and time.time() < deadline:
@@ -361,7 +366,9 @@ class ColabMonitorRegressionTests(unittest.TestCase):
                 started_flag = threading.Event()
                 pid_holder: dict[str, int] = {}
 
-                def run_real_child(monster_id, rerender_exam=False, auto_shutdown_after=False, *, job_id=None, cancel_ctx=None):
+                def run_real_child(
+                    monster_id, rerender_exam=False, auto_shutdown_after=False, *, job_id=None, cancel_ctx=None
+                ):
                     script = (
                         "import os, sys, time; "
                         f"open({str(root / 'child.pid')!r}, 'w').write(str(os.getpid())); "
@@ -406,7 +413,10 @@ class ColabMonitorRegressionTests(unittest.TestCase):
                         self.assertEqual(panel_cancel["status"], "cancelled")
                         self.assertTrue(panel_cancel["cancel_confirmed"])
                         server_next = self._load_fresh_server("cancel_after_restart")
-                        with patch.object(server_next, "DRIVE_ROOT", drive), patch.object(server_next, "WORK_ROOT", work):
+                        with (
+                            patch.object(server_next, "DRIVE_ROOT", drive),
+                            patch.object(server_next, "WORK_ROOT", work),
+                        ):
                             server_next.reconcile_persisted_state_on_startup()
                             panel_after_restart = self.runtime.get_progress_data(job_id=jid)
                             self.assertEqual(panel_after_restart["status"], "cancelled")
@@ -426,7 +436,9 @@ class ColabMonitorRegressionTests(unittest.TestCase):
                 allow_finish = threading.Event()
                 entered = threading.Event()
 
-                def uninterruptible_finish(monster_id, rerender_exam=False, auto_shutdown_after=False, *, job_id=None, cancel_ctx=None):
+                def uninterruptible_finish(
+                    monster_id, rerender_exam=False, auto_shutdown_after=False, *, job_id=None, cancel_ctx=None
+                ):
                     entered.set()
                     allow_finish.wait(timeout=3.0)
                     # Finishes its work normally instead of aborting.
@@ -532,9 +544,11 @@ class ColabMonitorRegressionTests(unittest.TestCase):
             # Boot 2: brand new Worker process with a different WORKER_BOOT_ID.
             server2 = self._load_fresh_server("boot2")
             self.assertNotEqual(server1.WORKER_BOOT_ID, server2.WORKER_BOOT_ID)
-            with patch.object(server2, "DRIVE_ROOT", drive), \
-                 patch.object(server2, "WORK_ROOT", work), \
-                 patch.dict(os.environ, {"MONSTER_DRIVE_ROOT": str(drive), "MONSTER_WORK_ROOT": str(work)}):
+            with (
+                patch.object(server2, "DRIVE_ROOT", drive),
+                patch.object(server2, "WORK_ROOT", work),
+                patch.dict(os.environ, {"MONSTER_DRIVE_ROOT": str(drive), "MONSTER_WORK_ROOT": str(work)}),
+            ):
                 summary = server2.reconcile_persisted_state_on_startup()
                 self.assertIn(crashed_jid, summary["interrupted_jobs"])
 
@@ -639,7 +653,9 @@ class ColabMonitorRegressionTests(unittest.TestCase):
     def test_idle_release_defaults_and_docs_alignment(self):
         server = self._load_fresh_server("defaults")
         self.assertEqual(inspect.signature(self.runtime.configure).parameters["idle_timeout"].default, 0)
-        self.assertEqual(inspect.signature(server.ColabLifecycleGuard.__init__).parameters["idle_timeout_sec"].default, 0)
+        self.assertEqual(
+            inspect.signature(server.ColabLifecycleGuard.__init__).parameters["idle_timeout_sec"].default, 0
+        )
         self.assertFalse(inspect.signature(server.api_train_monster_probe).parameters["auto_shutdown_after"].default)
         self.assertFalse(inspect.signature(server.api_reexam_only).parameters["auto_shutdown_after"].default)
         self.assertFalse(inspect.signature(server.api_generate_actions_batch).parameters["auto_shutdown_after"].default)
@@ -700,7 +716,9 @@ class ColabMonitorRegressionTests(unittest.TestCase):
                 rebuilt_idx = json.loads((drive / "runtime" / "jobs_index.json").read_text(encoding="utf-8"))
                 self.assertIn("mjob_rebuild_ok", rebuilt_idx["jobs"])
                 dup = json.loads(
-                    server.api_submit_job("train_monster_probe", "wolf_01", json.dumps({"idempotency_key": "idem_rebuild_1"}))
+                    server.api_submit_job(
+                        "train_monster_probe", "wolf_01", json.dumps({"idempotency_key": "idem_rebuild_1"})
+                    )
                 )
                 self.assertEqual(dup["job_id"], "mjob_rebuild_ok")
                 self.assertTrue(dup.get("deduplicated"))

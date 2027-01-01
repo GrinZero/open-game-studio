@@ -34,11 +34,12 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from sop_gate import (  # noqa: E402
     MONSTER_ROOT,
+    assert_gate,
     load_ledger,
     now_taipei_iso,
     save_ledger,
-    assert_gate,
 )
+
 REPO_ROOT = MONSTER_ROOT.parents[1]
 INTEGRATION_DIR = MONSTER_ROOT / "integration"
 if str(INTEGRATION_DIR) not in sys.path:
@@ -232,11 +233,7 @@ def evaluate_safe_shutdown(
         }
 
     proj = Path(project_root or os.environ.get("MONSTER_PROJECT_ROOT") or Path.cwd()).resolve()
-    drv = Path(
-        drive_root
-        or os.environ.get("MONSTER_DRIVE_ROOT")
-        or "/content/drive/MyDrive/MonsterStudio"
-    ).resolve()
+    drv = Path(drive_root or os.environ.get("MONSTER_DRIVE_ROOT") or "/content/drive/MyDrive/MonsterStudio").resolve()
     sid = session_id or os.environ.get("MONSTER_SESSION_ID") or f"session_{monster_id}"
     blockers: list[str] = []
 
@@ -249,9 +246,7 @@ def evaluate_safe_shutdown(
         )
     elif isinstance(worker_status, dict):
         if worker_status.get("status") == "BUSY":
-            blockers.append(
-                f"远端 Worker 正在执行任务 ({worker_status.get('current_job')})，严禁中断释放"
-            )
+            blockers.append(f"远端 Worker 正在执行任务 ({worker_status.get('current_job')})，严禁中断释放")
         if worker_status.get("active_job") or int(worker_status.get("active_job_count") or 0) > 0:
             blockers.append(
                 f"远端 Worker 存在活动作业 (active_job_count={worker_status.get('active_job_count')})，严禁中断释放"
@@ -271,11 +266,10 @@ def evaluate_safe_shutdown(
     # 2. Check cross-session active leases & queued jobs (fail CLOSED on lease file read/parse EIO!)
     sessions, lease_errors = load_active_sessions_with_diagnostics(drv)
     if lease_errors:
-        blockers.append(
-            f"跨会话租约文件读取失败（无法确认无其他活跃会话，拒绝关机）：{'; '.join(lease_errors)}"
-        )
+        blockers.append(f"跨会话租约文件读取失败（无法确认无其他活跃会话，拒绝关机）：{'; '.join(lease_errors)}")
     other_sessions = [
-        s for k, s in sessions.items()
+        s
+        for k, s in sessions.items()
         if k != sid and str(s.get("status") or "").upper() in ("ACTIVE", "QUEUED", "SHUTDOWN_UNVERIFIED")
     ]
     if other_sessions:
@@ -310,7 +304,7 @@ def evaluate_safe_shutdown(
 
     elif reason == "final_batch_approved":
         try:
-            assert_gate(ledger, 'final_batch')
+            assert_gate(ledger, "final_batch")
         except RuntimeError as exc:
             blockers.append(str(exc))
         fb_gate = ledger.get("gates", {}).get("final_batch", {})
@@ -376,11 +370,7 @@ def dispose_unverified_lease(
 ) -> dict[str, Any]:
     """Explicit user action to dispose a retained unverified lease after manual Colab verification."""
     proj = Path(project_root or os.environ.get("MONSTER_PROJECT_ROOT") or Path.cwd()).resolve()
-    drv = Path(
-        drive_root
-        or os.environ.get("MONSTER_DRIVE_ROOT")
-        or "/content/drive/MyDrive/MonsterStudio"
-    ).resolve()
+    drv = Path(drive_root or os.environ.get("MONSTER_DRIVE_ROOT") or "/content/drive/MyDrive/MonsterStudio").resolve()
     rel = release_session_lease(session_id, drive_root=drv)
     ledger = load_ledger(monster_id, project_root=proj, drive_root=drv)
     ledger["colab_instance_state"] = {
@@ -417,11 +407,7 @@ def execute_safe_shutdown(
     from monster_client import MonsterClient, discover_registry_path
 
     proj = Path(project_root or os.environ.get("MONSTER_PROJECT_ROOT") or Path.cwd()).resolve()
-    drv = Path(
-        drive_root
-        or os.environ.get("MONSTER_DRIVE_ROOT")
-        or "/content/drive/MyDrive/MonsterStudio"
-    ).resolve()
+    drv = Path(drive_root or os.environ.get("MONSTER_DRIVE_ROOT") or "/content/drive/MyDrive/MonsterStudio").resolve()
     sid = session_id or os.environ.get("MONSTER_SESSION_ID") or f"session_{monster_id}"
     manual_hint = (
         "请在 Google Colab Runtime -> Manage sessions 人工核实实例已真正断开；"
@@ -482,7 +468,9 @@ def execute_safe_shutdown(
     if not check["allowed"]:
         if worker_error or worker_status is None:
             now_iso = now_taipei_iso()
-            _mark_lease_unverified(sid, drive_root=drv, termination_state="unverified", note=worker_error or "worker_unreachable")
+            _mark_lease_unverified(
+                sid, drive_root=drv, termination_state="unverified", note=worker_error or "worker_unreachable"
+            )
             ledger = load_ledger(monster_id, project_root=proj, drive_root=drv)
             ledger["colab_instance_state"] = {
                 "status": "UNVERIFIED_RETAINED",
@@ -562,7 +550,9 @@ def execute_safe_shutdown(
     # Shutdown RPC failed / timed out / disconnected: NEVER treat network disconnect as proof of termination!
     if shutdown_err is not None or shutdown_resp is None:
         now_iso = now_taipei_iso()
-        _mark_lease_unverified(sid, drive_root=drv, termination_state="unverified", note=shutdown_err or "shutdown_rpc_failed")
+        _mark_lease_unverified(
+            sid, drive_root=drv, termination_state="unverified", note=shutdown_err or "shutdown_rpc_failed"
+        )
         ledger = load_ledger(monster_id, project_root=proj, drive_root=drv)
         ledger["colab_instance_state"] = {
             "status": "UNVERIFIED_RETAINED",
@@ -589,9 +579,11 @@ def execute_safe_shutdown(
 
     # Shutdown request succeeded: ONLY mark verified & RELEASED with trusted external confirmation!
     verified_terminated = False
-    termination_state = str(
-        (shutdown_resp.get("termination_state") if isinstance(shutdown_resp, dict) else None) or "requested"
-    ).strip().lower()
+    termination_state = (
+        str((shutdown_resp.get("termination_state") if isinstance(shutdown_resp, dict) else None) or "requested")
+        .strip()
+        .lower()
+    )
     if termination_state not in ("requested", "terminating", "unverified", "verified"):
         termination_state = "terminating"
 
@@ -608,7 +600,11 @@ def execute_safe_shutdown(
         except Exception:
             verified_terminated = False
         termination_state = "verified" if verified_terminated else "unverified"
-    elif isinstance(shutdown_resp, dict) and shutdown_resp.get("verified_terminated") is True and termination_state == "verified":
+    elif (
+        isinstance(shutdown_resp, dict)
+        and shutdown_resp.get("verified_terminated") is True
+        and termination_state == "verified"
+    ):
         verified_terminated = True
     else:
         # Without an external runtime status confirmation API, remain terminating/unverified (NEVER fake verified!).
@@ -639,7 +635,9 @@ def execute_safe_shutdown(
 
     # Unverified / terminating: retain lease & warn clearly — NEVER claim RELEASED or CU stopped!
     now_iso = now_taipei_iso()
-    _mark_lease_unverified(sid, drive_root=drv, termination_state=termination_state, note=f"shutdown_{termination_state}")
+    _mark_lease_unverified(
+        sid, drive_root=drv, termination_state=termination_state, note=f"shutdown_{termination_state}"
+    )
     ledger["colab_instance_state"] = {
         "status": "TERMINATING_UNVERIFIED",
         "termination_state": termination_state,
@@ -681,11 +679,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("release-lease", help="Remove current session lease without shutting down the instance")
 
-    p_shut = sub.add_parser("safe-shutdown", help="Run cross-session & stage safety checks and release instance if allowed")
+    p_shut = sub.add_parser(
+        "safe-shutdown", help="Run cross-session & stage safety checks and release instance if allowed"
+    )
     p_shut.add_argument("--reason", required=True, choices=VALID_RELEASE_REASONS)
-    p_shut.add_argument("--dry-run", action="store_true", help="Only evaluate safety checks without calling shutdown or mutating ledger")
+    p_shut.add_argument(
+        "--dry-run", action="store_true", help="Only evaluate safety checks without calling shutdown or mutating ledger"
+    )
 
-    p_disp = sub.add_parser("dispose-unverified", help="Explicitly dispose a retained unverified lease after manual Colab confirmation")
+    p_disp = sub.add_parser(
+        "dispose-unverified", help="Explicitly dispose a retained unverified lease after manual Colab confirmation"
+    )
     p_disp.add_argument("--note", default="用户已在 Colab 页面人工核实实例状态")
 
     return parser

@@ -67,7 +67,7 @@ const source = read("src/server/operations.ts");
 const names = [
   ...source
     .slice(0, source.indexOf("export function dispatch"))
-    .matchAll(/^  ([a-z_]+): \{/gm),
+    .matchAll(/^ {2}([a-z_]+): \{/gm),
 ].map((m) => m[1]);
 const skillCount = readdirSync("skills").filter((name) =>
   existsSync(`skills/${name}/SKILL.md`),

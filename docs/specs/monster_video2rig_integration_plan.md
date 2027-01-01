@@ -50,6 +50,7 @@ flowchart TB
 
 > [!IMPORTANT]
 > **1. `monster-bone-taxonomy-v3` 解剖学语义命名体系（默认 `fold_digits=False`）**
+>
 > - **中轴躯干与头尾**：`Root`、`Hips`、`Spine1..N`、`Neck1..N`、`Head`、`Jaw`、`Tail1..10`（长体生物自适应扩展至最多 10 节）。
 > - **分类肢体计划（`LEG_PLANS`，带 `.L` / `.R` 后缀）**：
 >   - 二足下肢：`Thigh.L/.R, Shin.L/.R, Foot.L/.R, Toes.L/.R`
@@ -75,7 +76,9 @@ flowchart TB
 ### Phase 1：模型前置清洗、体素双壳提取、自动朝向与十二步骨架几何精修（M1/M2 + A1~A5）
 
 #### [NEW] [`packages/monster/worker/skeleton_postprocess.py`](../../packages/monster/worker/skeleton_postprocess.py)
+
 新建几何后处理引擎（约 850 行），完整实现：
+
 1. **`voxelize` & `find_facing`**：构建 $1\%$ 身高体素网格与欧氏距离变换，通过镜像重叠度确定左右轴，结合 97% 顶分位（头）与底部 $4\%$ vs $6\sim 15\%$（脚尖相对脚踝）前伸量自动识别 `-Y / +Y / -X / +X` 朝向。
 2. **`manylegs_build`（含 A4）**：$\ge 6$ 条细腿触地时，用表皮排斥代价 $w = \text{step}\big(1 + \frac{3.0}{0.5(d_a+d_b)+0.5}\big)$ 的 Dijkstra 最短路追踪腿中心线；**强制将左右配对腿的 3 个中间关节在弧长上的比例 `fractions` 取左右均值（A4）**，生成 `Coxa/Femur/Tibia/Tarsus<k>.L/.R`。
 3. **`postprocess_skintokens_skeleton`（十二步精修）**：
@@ -96,10 +99,12 @@ flowchart TB
 ### Phase 2：全新 `v3` 解剖学语义命名体系、`+X=left` 局部轴对齐、体素外壳兜底蒙皮与刚性骨/6-DoF 道具系统（M3/M4）
 
 #### [MODIFY] [`packages/monster/worker/bone_taxonomy.py`](../../packages/monster/worker/bone_taxonomy.py) (`L54-760`)
+
 - 将 `BONE_TAXONOMY_SCHEMA` 升级为 `"monster-bone-taxonomy-v3"`，更新 `_CANONICAL_NAME_RE`、[`infer_kind_and_side_from_name`](../../packages/monster/worker/bone_taxonomy.py)、[`classify_rig_bones`](../../packages/monster/worker/bone_taxonomy.py)、[`canonicalize_rig_bone_names_in_blender`](../../packages/monster/worker/bone_taxonomy.py) 与 [`validate_canonical_rig_bone_names`](../../packages/monster/worker/bone_taxonomy.py)。
 - 在 `classify_rig_bones` 中同时对离线历史评测数据（`v2` schema）保留只读解析兼容。
 
 #### [MODIFY] [`packages/monster/worker/studio_bpy_worker.py`](../../packages/monster/worker/studio_bpy_worker.py) (`L113-540`, `L2336-2766`, `L3089-3418`)
+
 - 在预检与 G1 候选构建中导出 `shell.npz`（原始薄网格 + $0.012 H$ 体素水密壳）。
 - 强制对齐所有 EditBone 局部轴：$+Y$ 沿骨向量，$+X$ 对齐角色水平左向 `left`（使 `rx=bend, ry=twist, rz=side`）。
 - 合入 `solid_copy`（当 `ARMATURE_AUTO` 获权顶点 $<50\%$ 时，构建 $100^3$ 洪水填充外表面跑 Bone Heat 再经 `KDTree` 映射回原双层网格）与 `loose_weights`（$<2\%$ 碎块按 $1/d^4$ 赋权，伸出 $>0.10 H$ 的长武器赋 `1.0` 刚性权重，清理跨肢体串权重）。
@@ -110,6 +115,7 @@ flowchart TB
 ### Phase 3：根骨骼轴角（Axis-Angle）与全链路解析雅可比、正/反关节单向铰链自动探测（`find_hinges`）与躯干胶囊自碰撞（M5/M6 + C1.3 基础）
 
 #### [MODIFY] [`packages/monster/worker/bone_taxonomy.py`](../../packages/monster/worker/bone_taxonomy.py) (`L1083-1640`, `L2860-3857`)
+
 1. **有效骨骼筛选（`fit_bones`）、根骨骼轴角参数化与全链路正向运动学解析雅可比（`fk(..., jac=True)`）**：
    - 标记蒙皮质量占比 $>0.4\%$ 的骨骼及其祖先为有效运动通道（`Rigid*` 与空根骨除外）。
    - 主根骨（`Hips` / `Root`）旋转支持 3D 轴角向量 $\boldsymbol{\omega} \in \mathbb{R}^3$、罗德里格斯指数映射 `exp_so3`、右雅可比解析导数 $J_r(\boldsymbol{\omega})$ 与跨帧连续解缠绕 `unwrap_rotvecs`。
@@ -124,6 +130,7 @@ flowchart TB
 ### Phase 4：表皮 98% 叶尖 `.tip`、横截面离轴侧点 `.sidea/.sideb`、全向/自遮挡采样、正交+透视相机与条带/堆叠渲染（M7/M8 + A6/A7 + C1.4）
 
 #### [MODIFY] [`studio_bpy_worker.py`](../../packages/monster/worker/studio_bpy_worker.py), [`bone_taxonomy.py`](../../packages/monster/worker/bone_taxonomy.py), [`pose_features.py`](../../packages/monster/worker/pose_features.py), [`pose_visibility.py`](../../packages/monster/worker/pose_visibility.py)
+
 1. **关键点定义升级**：
    - 叶骨骼末端移至主导蒙皮顶点（$w>0.3$）沿骨轴的 **98% 分位处（`.tip`）**；
    - 肢体末段（`Hand, Foot, FrontPaw, HindPaw, Head`）横截面主次轴 1% 与 99% 分位处提取 **离轴表面侧点（`.sidea1/2, .sideb1/2`）**，连同道具点（`.end1/.end2/.mid`）追加在 $2N_{\text{bones}}$ 槽位之后，直接为末端骨与父骨提供轴向扭转（Twist/Roll）观测。
@@ -139,6 +146,7 @@ flowchart TB
 ### Phase 5：DINOv2 后 8 层微调、双遍时序上下文热图、动态窗口离散部件密集头、挥击残影增强与手爪放大精修器（B1~B3 + C1.1/C1.2）
 
 #### [MODIFY] [`packages/monster/worker/dinov2_pose_trainer.py`](../../packages/monster/worker/dinov2_pose_trainer.py) & [`pose_features.py`](../../packages/monster/worker/pose_features.py)
+
 1. **DINOv2 后 8 层微调 + 浅层 RGB 边缘分支 + 遮挡全 0 热图（B3）+ 双遍时序上下文热图输入（`context=True`，C1.2）**：
    - 支持冻结 `embeddings` 与前 4 个 Transformer block（`torch.no_grad()`），以 $0.1\times$ 解码器学习率微调后 8 个 block；
    - 将浅层高分辨率 RGB 卷积边缘特征（`rgb_detail_branch`）设为默认常驻开启；完全被非邻接骨骼遮挡的关键点目标热图峰值衰减至 0；
@@ -159,6 +167,7 @@ flowchart TB
 ### Phase 6：视频生成禁特效/慢动作、第 0 帧三大自动校准、2-Pass 移动窗口/时序上下文与 8x TTA 推理（B4~B5 + C1.1/C1.2）
 
 #### [MODIFY] [`packages/monster/worker/pipeline_runner.py`](../../packages/monster/worker/pipeline_runner.py), [`pose_features.py`](../../packages/monster/worker/pose_features.py), [`dinov2_pose_trainer.py`](../../packages/monster/worker/dinov2_pose_trainer.py)
+
 1. **视频生成 Prompt 自动禁烟尘/刀光尾句（`NO_EFFECTS`）与慢动作生成 + `time_scale` 倍速回放（B5）**：
    - 在 [`pipeline_runner.py:build_split_screen_prompt`](../../packages/monster/worker/pipeline_runner.py) 中默认追加 `NO_EFFECTS` 禁视觉特效约束；支持 `slow_motion_scale` 半速生成与 `time_scale` 倍速烘焙。
 2. **第 0 帧接触阴影剥离（`learn_shadow`）、第 0 帧双向 Chamfer + IoU 6-DoF 相机重对齐（`align`）与 DIS 光流抽帧节奏检测（`cadence`）（B5）**：
@@ -174,6 +183,7 @@ flowchart TB
 ### Phase 7：Viterbi 左右消歧、逐帧多起点 Cauchy 2D 重投影最小二乘求解器、弹簧/踏步后处理与 SOP 门禁（B6~B8 + C1.3）
 
 #### [MODIFY] [`pose_features.py`](../../packages/monster/worker/pose_features.py), [`bone_taxonomy.py`](../../packages/monster/worker/bone_taxonomy.py), [`studio_bpy_worker.py`](../../packages/monster/worker/studio_bpy_worker.py), [`packages/monster/skills/monster-workflow/scripts/*`](../../packages/monster/skills/monster-workflow/scripts)
+
 1. **多视图左右双生肢体消歧与长短遮挡预处理管线（B6）**：
    - 在 [`pose_features.py`](../../packages/monster/worker/pose_features.py) 中按序执行：
      1. **`fix_twins_viterbi`**：利用正视图与侧视图的双视图正交/透视三角化残差对比「保持 vs 交换侧视图 `.L/.R` 肢体读数」，运行 **2 状态 Viterbi 动态规划**（切换代价 `6.0` 帧）全局纠正侧视图左右肢体互换；
@@ -202,7 +212,9 @@ flowchart TB
 ## 验证计划（Verification Plan）
 
 ### 自动化测试与门禁校验
+
 每个 Phase 完成后运行对应单测，全部完成后执行全量门禁与热更新验证：
+
 ```bash
 # 1. Monster 全量语法、Notebook 契约、单元测试与形式化数学门禁 (P1-P4)
 npm run monster:check
@@ -220,22 +232,22 @@ npm run build
 npm run check:distribution
 npm test
 ```
-最后将构建产物热同步至本地运行目录 `/Users/bugyaluwang/.local/share/codex-integrations/game-studio-local/runtime` 并核验生效。
 
+最后将构建产物热同步至本地运行目录 `/Users/bugyaluwang/.local/share/codex-integrations/game-studio-local/runtime` 并核验生效。
 
 > 以下为代码入口索引，不代表每项需求均已验收。逐项差异、已验证机制和剩余工作以 [完成度复核](monster_video2rig_completion_audit.md) 为准；原 Plan 范围保持完整。
 
 ## 落地入口与兼容边界（2026-10-26）
 
-| 阶段 | 实际模块与接入点 |
-| --- | --- |
-| 1 | `worker/skeleton_postprocess.py`；预检写出 `shell.npz`，G1 四候选与云端 audit 调用几何精修；`pose_basis` 与逆 LBS 导出保留起始态/静息坐标的区分 |
-| 2 | `worker/anatomical_names.py`、`video2rig_blender.py`；新候选输出 v3 名称，旧 v2 名称只读解析；局部轴对齐、100 格外壳 Heat、松散部件/武器赋权与 `Prop_*` 独立根通道 |
-| 3 | `worker/reprojection_solver.py`；SO(3) 根、完整解析 FK 雅可比、测量单向铰链、有效通道与躯干胶囊 |
-| 4 | `studio_camera.py`、`video2rig_blender.py`；表皮/离轴标签、reacher/全向采样、透视/堆叠、相机导出与 16 姿态正交条带 |
-| 5 | `reader_v3.py` + `dinov2_pose_trainer.py`；448 输入、骨骼分类/局部坐标/深度头、上下文、GPU 增强、共享权重的 224 手爪精修和末 8 层微调 |
-| 6 | `video2rig_pipeline.py`、`reading_pipeline.py`；首帧校准、双遍动态窗口/上下文、8x 热图逆 TTA、禁特效与慢动作时间映射 |
-| 7 | 同上 + `sop_g3_exam.py`、`sop_formal_gate.py`；观测消歧、多起点像素求解、后处理、卡限诊断，以及实际 GLB 回读、3/4 和轮廓叠加审查 |
+| 阶段 | 实际模块与接入点                                                                                                                                                   |
+| ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 1    | `worker/skeleton_postprocess.py`；预检写出 `shell.npz`，G1 四候选与云端 audit 调用几何精修；`pose_basis` 与逆 LBS 导出保留起始态/静息坐标的区分                    |
+| 2    | `worker/anatomical_names.py`、`video2rig_blender.py`；新候选输出 v3 名称，旧 v2 名称只读解析；局部轴对齐、100 格外壳 Heat、松散部件/武器赋权与 `Prop_*` 独立根通道 |
+| 3    | `worker/reprojection_solver.py`；SO(3) 根、完整解析 FK 雅可比、测量单向铰链、有效通道与躯干胶囊                                                                    |
+| 4    | `studio_camera.py`、`video2rig_blender.py`；表皮/离轴标签、reacher/全向采样、透视/堆叠、相机导出与 16 姿态正交条带                                                 |
+| 5    | `reader_v3.py` + `dinov2_pose_trainer.py`；448 输入、骨骼分类/局部坐标/深度头、上下文、GPU 增强、共享权重的 224 手爪精修和末 8 层微调                              |
+| 6    | `video2rig_pipeline.py`、`reading_pipeline.py`；首帧校准、双遍动态窗口/上下文、8x 热图逆 TTA、禁特效与慢动作时间映射                                               |
+| 7    | 同上 + `sop_g3_exam.py`、`sop_formal_gate.py`；观测消歧、多起点像素求解、后处理、卡限诊断，以及实际 GLB 回读、3/4 和轮廓叠加审查                                   |
 
 新数据/权重显式保存 `monster-reader-v3`。旧 checkpoint 继续走原有推理路径；改名、局部轴、蒙皮及标签变更不能复用旧权重或旧审批。`anatomical_reader_v3_migration` 使 G1/G2/G3/最终批次重新审查；仅 Reader 标签更改用 `reader_label_contract_change`，重新生成标签、训练及 G3。未迁移任何用户角色目录、审核账本或生产文件。
 
@@ -245,13 +257,11 @@ npm test
 
 验证证据和本机热更新记录见 [monster_video2rig_integration_verification.md](monster_video2rig_integration_verification.md)。本地合成夹具验证不等于真实角色 GPU 训练质量验证；新契约应在固定角色版本上重新完成 G1/G2、训练和独立 G3。
 
-
 ## 2026-10-27 本地代码落地验收
 
 七阶段M1–M8、A1–A7、B1–B8、C1.1–C1.4已完成代码接入和本地逐项验证，发布0.3.16并热同步实际运行目录。最终252项检查、零跳过，Node73项、历史九探针与实际HTTP/MCP/原Chrome主窗口版本一致性通过；以[0.3.16交接](monster_video2rig_0316_handoff.md)与[完成度复核](monster_video2rig_completion_audit.md)中的逐项证据为准。
 
 验收口径澄清：A2单轴Tail1..10不扩展为多根/分叉尾的重切协议，后者保留原拓扑；单线程BLAS只验证固定环境可重复，不能独自保证原文所说跨硬件100%位级一致。真实角色的GPU训练、用户审核及远端运行进程部署属于使用此实现时的独立生产步骤，本次没有伪造相应通过记录。
-
 
 ## 2026-10-27 审查后的修订
 

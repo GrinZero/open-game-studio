@@ -1,5 +1,11 @@
 import { createHash } from "node:crypto";
-import { closeSync, fstatSync, openSync, readFileSync, statSync } from "node:fs";
+import {
+  closeSync,
+  fstatSync,
+  openSync,
+  readFileSync,
+  statSync,
+} from "node:fs";
 import { fileURLToPath } from "node:url";
 import { validateWorkbenchHtml } from "../shared/workbench-html.js";
 
@@ -71,10 +77,7 @@ const defaultFsOps: McpResourceFsOps = {
   closeFd: (fd) => closeSync(fd),
 };
 
-function sameIdentity(
-  a: McpResourceIdentity,
-  b: McpResourceIdentity,
-): boolean {
+function sameIdentity(a: McpResourceIdentity, b: McpResourceIdentity): boolean {
   return (
     a.dev === b.dev &&
     a.ino === b.ino &&

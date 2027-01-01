@@ -6009,8 +6009,6 @@ button.project-live-sync.is-interactive:focus-visible {
   color: var(--text-secondary);
 }
 
-
-
 /* D4 lightweight boot & lazy-load placeholders */
 .workbench-boot-shell,
 .workbench-lazy-fallback {

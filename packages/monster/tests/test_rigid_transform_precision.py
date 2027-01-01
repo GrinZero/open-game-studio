@@ -7,8 +7,8 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "worker"))
-from rig_pose import rigid_pose_basis, start_pose_matrices, start_pose_vertices
 from reprojection_solver import RigModel
+from rig_pose import rigid_pose_basis, start_pose_matrices, start_pose_vertices
 from v3_verification import verify_v3_numerics
 
 
@@ -23,7 +23,7 @@ def exported_chain():
         basis[:3, :3] = Rotation.from_rotvec([0.03, -0.02, 0.01]).as_matrix()
         basis[:3, :3] *= np.float32(1.0 - 5e-6)
         bones[name] = {
-            "parent": None if i == 0 else ("Root" if i == 1 else f"Spine{i-1}"),
+            "parent": None if i == 0 else ("Root" if i == 1 else f"Spine{i - 1}"),
             "kind": "root" if i == 0 else "spine",
             "rest_head_world": [0.01 * i, 0.0, 0.1 * i],
             "rest_tail_world": [0.01 * i, 0.0, 0.1 * i + 0.1],
@@ -57,15 +57,21 @@ class RigidTransformPrecisionTests(unittest.TestCase):
         for bone in bones.values():
             bone["pose_basis"] = np.eye(4).tolist()
         rest = np.array([[0.2, 0.3, 0.4], [0.4, 0.5, 0.6]])
-        skin = {"rest_verts": rest, "bone_names": ["Root"],
-                "skin_indices": np.zeros((2, 1), dtype=int),
-                "skin_weights": np.ones((2, 1))}
+        skin = {
+            "rest_verts": rest,
+            "bone_names": ["Root"],
+            "skin_indices": np.zeros((2, 1), dtype=int),
+            "skin_weights": np.ones((2, 1)),
+        }
         np.testing.assert_allclose(start_pose_vertices(skin, bones), rest, atol=1e-12)
 
     def test_material_scale_shear_reflection_and_nonfinite_are_rejected(self):
-        for bad in [np.diag([1.02, 1, 1]), np.diag([-1, 1, 1]),
-                    np.array([[1, 0.02, 0], [0, 1, 0], [0, 0, 1]]),
-                    np.full((3, 3), np.nan)]:
+        for bad in [
+            np.diag([1.02, 1, 1]),
+            np.diag([-1, 1, 1]),
+            np.array([[1, 0.02, 0], [0, 1, 0], [0, 0, 1]]),
+            np.full((3, 3), np.nan),
+        ]:
             bones = exported_chain()
             bones["Spine4"]["rest_rot_mat_world"] = bad.tolist()
             with self.assertRaises(ValueError):

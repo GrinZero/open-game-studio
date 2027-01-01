@@ -354,7 +354,9 @@ export function requiredMonsterContactQuadrants(
 export function isFlexibleTrackJoinNode(
   node: Pick<CharacterDagNode, "key" | "dependsOn">,
 ): boolean {
-  return node.key === "monster_spatiotemporal_solve" && node.dependsOn.length >= 2;
+  return (
+    node.key === "monster_spatiotemporal_solve" && node.dependsOn.length >= 2
+  );
 }
 
 export function areDagDependenciesSatisfied(
@@ -433,7 +435,9 @@ export function validateMonsterGate10Summary(
     );
   }
   if (options.hasAnimationData === false) {
-    errors.push("烘焙 GLB 缺少非空动画通道与采样数据（channels/samplers），禁止放行");
+    errors.push(
+      "烘焙 GLB 缺少非空动画通道与采样数据（channels/samplers），禁止放行",
+    );
   }
   if (!summary) {
     errors.push("缺少 10 项门禁审计报告（gate10Summary），禁止放行 Gate 2");
@@ -460,7 +464,9 @@ export function validateMonsterGate10Summary(
     errors.push(`门禁项存在未授权的未知键名：${unknownIds.join(", ")}`);
   }
   if (dupIds.length > 0) {
-    errors.push(`门禁项存在重复或长短键冲突 ID：${[...new Set(dupIds)].join(", ")}`);
+    errors.push(
+      `门禁项存在重复或长短键冲突 ID：${[...new Set(dupIds)].join(", ")}`,
+    );
   }
   const missingGateIds = requiredGateIds.filter((id) => !seenIds.has(id));
   if (items.length === 0 || missingGateIds.length > 0) {
@@ -474,7 +480,9 @@ export function validateMonsterGate10Summary(
   });
   if (badItems.length > 0) {
     const bad = badItems
-      .map((i) => `${i.id}(status=${String(i.status)},passed=${String(i.passed)})`)
+      .map(
+        (i) => `${i.id}(status=${String(i.status)},passed=${String(i.passed)})`,
+      )
       .join(", ");
     errors.push(`存在未通过、非法或证据缺失的门禁项：${bad}`);
   }
@@ -493,7 +501,9 @@ export function validateMonsterGate10Summary(
     );
   }
   if (summary.solverEvidencePresent !== true) {
-    errors.push("缺少真实求解器证据（solverEvidencePresent !== true），禁止放行 G08–G10");
+    errors.push(
+      "缺少真实求解器证据（solverEvidencePresent !== true），禁止放行 G08–G10",
+    );
   }
   if (
     options.actualGlbSha256 &&
@@ -507,9 +517,11 @@ export function validateMonsterGate10Summary(
   const req = requiredMonsterContactQuadrants(options.archetype);
   const cov = summary.contactPadCoverage;
   const samples =
-    typeof cov?.stanceSampleCount === "number" && Number.isFinite(cov.stanceSampleCount)
+    typeof cov?.stanceSampleCount === "number" &&
+    Number.isFinite(cov.stanceSampleCount)
       ? cov.stanceSampleCount
-      : typeof summary.stanceSampleCount === "number" && Number.isFinite(summary.stanceSampleCount)
+      : typeof summary.stanceSampleCount === "number" &&
+          Number.isFinite(summary.stanceSampleCount)
         ? summary.stanceSampleCount
         : 0;
   if (
@@ -552,7 +564,9 @@ export function validateMonsterGate10Summary(
     !Number.isFinite(summary.p95FootSlipMms) ||
     summary.p95FootSlipMms < 0
   ) {
-    errors.push("缺少有效的支撑相足端滑速 P95 指标（p95FootSlipMms），禁止放行");
+    errors.push(
+      "缺少有效的支撑相足端滑速 P95 指标（p95FootSlipMms），禁止放行",
+    );
   } else if (summary.p95FootSlipMms > 35.0) {
     errors.push(
       `支撑相足端滑速 P95 超限（${summary.p95FootSlipMms} mm/s > 35.0 mm/s）`,
@@ -645,33 +659,216 @@ export const MULTIVIEW_SLOT_META: Array<{
   { key: "body_left", label: "身体左侧", group: "body", angle: "left" },
   { key: "body_right", label: "身体右侧", group: "body", angle: "right" },
   { key: "body_back", label: "身体背面", group: "body", angle: "back" },
-  { key: "balance_front", label: "全身平衡正面", group: "balance", angle: "front" },
-  { key: "balance_left", label: "全身平衡侧面", group: "balance", angle: "left" },
-  { key: "balance_back", label: "全身平衡背面", group: "balance", angle: "back" },
+  {
+    key: "balance_front",
+    label: "全身平衡正面",
+    group: "balance",
+    angle: "front",
+  },
+  {
+    key: "balance_left",
+    label: "全身平衡侧面",
+    group: "balance",
+    angle: "left",
+  },
+  {
+    key: "balance_back",
+    label: "全身平衡背面",
+    group: "balance",
+    angle: "back",
+  },
 ];
 
 export const DEFAULT_BODY_MARKERS: JointMarkerPoint[] = [
-  { key: "head", label: "头顶 (Head)", group: "body", x: 0.0, y: 1.46, z: 0.0, confidence: 0.99 },
-  { key: "neck", label: "颈部 (Neck)", group: "body", x: 0.0, y: 1.31, z: 0.0, confidence: 0.99 },
-  { key: "chest", label: "上胸 (Chest)", group: "body", x: 0.0, y: 1.18, z: 0.0, confidence: 0.98 },
-  { key: "spine", label: "脊椎 (Spine)", group: "body", x: 0.0, y: 1.03, z: 0.0, confidence: 0.98 },
-  { key: "hips", label: "骨盆 (Hips)", group: "body", x: 0.0, y: 0.89, z: 0.0, confidence: 0.99 },
-  { key: "leftShoulder", label: "左肩 (L.Shoulder)", group: "body", x: 0.09, y: 1.28, z: 0.0, confidence: 0.97 },
-  { key: "leftUpperArm", label: "左上臂 (L.UpperArm)", group: "body", x: 0.16, y: 1.25, z: 0.0, confidence: 0.97 },
-  { key: "leftLowerArm", label: "左前臂 (L.LowerArm)", group: "body", x: 0.31, y: 1.09, z: 0.0, confidence: 0.96 },
-  { key: "leftHand", label: "左腕 (L.Hand)", group: "body", x: 0.45, y: 0.93, z: 0.02, confidence: 0.95 },
-  { key: "rightShoulder", label: "右肩 (R.Shoulder)", group: "body", x: -0.09, y: 1.28, z: 0.0, confidence: 0.97 },
-  { key: "rightUpperArm", label: "右上臂 (R.UpperArm)", group: "body", x: -0.16, y: 1.25, z: 0.0, confidence: 0.97 },
-  { key: "rightLowerArm", label: "右前臂 (R.LowerArm)", group: "body", x: -0.31, y: 1.09, z: 0.0, confidence: 0.96 },
-  { key: "rightHand", label: "右腕 (R.Hand)", group: "body", x: -0.45, y: 0.93, z: 0.02, confidence: 0.95 },
-  { key: "leftUpperLeg", label: "左大腿 (L.UpperLeg)", group: "body", x: 0.09, y: 0.85, z: 0.0, confidence: 0.98 },
-  { key: "leftLowerLeg", label: "左膝 (L.LowerLeg)", group: "body", x: 0.09, y: 0.48, z: 0.01, confidence: 0.98 },
-  { key: "leftFoot", label: "左踝 (L.Foot)", group: "body", x: 0.09, y: 0.09, z: -0.01, confidence: 0.97 },
-  { key: "leftToes", label: "左趾 (L.Toes)", group: "body", x: 0.09, y: 0.02, z: 0.09, confidence: 0.95 },
-  { key: "rightUpperLeg", label: "右大腿 (R.UpperLeg)", group: "body", x: -0.09, y: 0.85, z: 0.0, confidence: 0.98 },
-  { key: "rightLowerLeg", label: "右膝 (R.LowerLeg)", group: "body", x: -0.09, y: 0.48, z: 0.01, confidence: 0.98 },
-  { key: "rightFoot", label: "右踝 (R.Foot)", group: "body", x: -0.09, y: 0.09, z: -0.01, confidence: 0.97 },
-  { key: "rightToes", label: "右趾 (R.Toes)", group: "body", x: -0.09, y: 0.02, z: 0.09, confidence: 0.95 },
+  {
+    key: "head",
+    label: "头顶 (Head)",
+    group: "body",
+    x: 0.0,
+    y: 1.46,
+    z: 0.0,
+    confidence: 0.99,
+  },
+  {
+    key: "neck",
+    label: "颈部 (Neck)",
+    group: "body",
+    x: 0.0,
+    y: 1.31,
+    z: 0.0,
+    confidence: 0.99,
+  },
+  {
+    key: "chest",
+    label: "上胸 (Chest)",
+    group: "body",
+    x: 0.0,
+    y: 1.18,
+    z: 0.0,
+    confidence: 0.98,
+  },
+  {
+    key: "spine",
+    label: "脊椎 (Spine)",
+    group: "body",
+    x: 0.0,
+    y: 1.03,
+    z: 0.0,
+    confidence: 0.98,
+  },
+  {
+    key: "hips",
+    label: "骨盆 (Hips)",
+    group: "body",
+    x: 0.0,
+    y: 0.89,
+    z: 0.0,
+    confidence: 0.99,
+  },
+  {
+    key: "leftShoulder",
+    label: "左肩 (L.Shoulder)",
+    group: "body",
+    x: 0.09,
+    y: 1.28,
+    z: 0.0,
+    confidence: 0.97,
+  },
+  {
+    key: "leftUpperArm",
+    label: "左上臂 (L.UpperArm)",
+    group: "body",
+    x: 0.16,
+    y: 1.25,
+    z: 0.0,
+    confidence: 0.97,
+  },
+  {
+    key: "leftLowerArm",
+    label: "左前臂 (L.LowerArm)",
+    group: "body",
+    x: 0.31,
+    y: 1.09,
+    z: 0.0,
+    confidence: 0.96,
+  },
+  {
+    key: "leftHand",
+    label: "左腕 (L.Hand)",
+    group: "body",
+    x: 0.45,
+    y: 0.93,
+    z: 0.02,
+    confidence: 0.95,
+  },
+  {
+    key: "rightShoulder",
+    label: "右肩 (R.Shoulder)",
+    group: "body",
+    x: -0.09,
+    y: 1.28,
+    z: 0.0,
+    confidence: 0.97,
+  },
+  {
+    key: "rightUpperArm",
+    label: "右上臂 (R.UpperArm)",
+    group: "body",
+    x: -0.16,
+    y: 1.25,
+    z: 0.0,
+    confidence: 0.97,
+  },
+  {
+    key: "rightLowerArm",
+    label: "右前臂 (R.LowerArm)",
+    group: "body",
+    x: -0.31,
+    y: 1.09,
+    z: 0.0,
+    confidence: 0.96,
+  },
+  {
+    key: "rightHand",
+    label: "右腕 (R.Hand)",
+    group: "body",
+    x: -0.45,
+    y: 0.93,
+    z: 0.02,
+    confidence: 0.95,
+  },
+  {
+    key: "leftUpperLeg",
+    label: "左大腿 (L.UpperLeg)",
+    group: "body",
+    x: 0.09,
+    y: 0.85,
+    z: 0.0,
+    confidence: 0.98,
+  },
+  {
+    key: "leftLowerLeg",
+    label: "左膝 (L.LowerLeg)",
+    group: "body",
+    x: 0.09,
+    y: 0.48,
+    z: 0.01,
+    confidence: 0.98,
+  },
+  {
+    key: "leftFoot",
+    label: "左踝 (L.Foot)",
+    group: "body",
+    x: 0.09,
+    y: 0.09,
+    z: -0.01,
+    confidence: 0.97,
+  },
+  {
+    key: "leftToes",
+    label: "左趾 (L.Toes)",
+    group: "body",
+    x: 0.09,
+    y: 0.02,
+    z: 0.09,
+    confidence: 0.95,
+  },
+  {
+    key: "rightUpperLeg",
+    label: "右大腿 (R.UpperLeg)",
+    group: "body",
+    x: -0.09,
+    y: 0.85,
+    z: 0.0,
+    confidence: 0.98,
+  },
+  {
+    key: "rightLowerLeg",
+    label: "右膝 (R.LowerLeg)",
+    group: "body",
+    x: -0.09,
+    y: 0.48,
+    z: 0.01,
+    confidence: 0.98,
+  },
+  {
+    key: "rightFoot",
+    label: "右踝 (R.Foot)",
+    group: "body",
+    x: -0.09,
+    y: 0.09,
+    z: -0.01,
+    confidence: 0.97,
+  },
+  {
+    key: "rightToes",
+    label: "右趾 (R.Toes)",
+    group: "body",
+    x: -0.09,
+    y: 0.02,
+    z: 0.09,
+    confidence: 0.95,
+  },
 ];
 
 export function createDefaultFingerMarkers(): JointMarkerPoint[] {
@@ -764,7 +961,8 @@ export const CHARACTER_DAG_TEMPLATE: DagNodeTemplateSpec[] = [
     parallelGroup: "multiview",
     legacyStepKey: "reference",
     agentSkill: "charakuru-multi-view-images",
-    description: "生成前/左/右/后 4 张仅含头部与头发的正交白底图（眼线/耳线严格水平对齐）。",
+    description:
+      "生成前/左/右/后 4 张仅含头部与头发的正交白底图（眼线/耳线严格水平对齐）。",
   },
   {
     key: "body_multiview",
@@ -775,7 +973,8 @@ export const CHARACTER_DAG_TEMPLATE: DagNodeTemplateSpec[] = [
     parallelGroup: "multiview",
     legacyStepKey: "reference",
     agentSkill: "charakuru-multi-view-images",
-    description: "生成前/左/右/后 4 张颈部以下去头 A-Pose 正交白底图（肩/腰/臀/裙摆水平对齐）。",
+    description:
+      "生成前/左/右/后 4 张颈部以下去头 A-Pose 正交白底图（肩/腰/臀/裙摆水平对齐）。",
   },
   {
     key: "balance_three_views",
@@ -785,7 +984,8 @@ export const CHARACTER_DAG_TEMPLATE: DagNodeTemplateSpec[] = [
     dependsOn: ["head_multiview", "body_multiview"],
     legacyStepKey: "reference",
     agentSkill: "charakuru-multi-view-images",
-    description: "合成全身前/左/后 3 张头身比例平衡图，供后续 3D 对位与身高标尺对齐。",
+    description:
+      "合成全身前/左/后 3 张头身比例平衡图，供后续 3D 对位与身高标尺对齐。",
   },
   {
     key: "images_gate",
@@ -794,7 +994,8 @@ export const CHARACTER_DAG_TEMPLATE: DagNodeTemplateSpec[] = [
     mode: "review",
     dependsOn: ["balance_three_views"],
     legacyStepKey: "reference",
-    description: "使用水平对齐参考线审核 8 张部位视图与 3 张全身平衡图；支持单张重绘或替换。",
+    description:
+      "使用水平对齐参考线审核 8 张部位视图与 3 张全身平衡图；支持单张重绘或替换。",
   },
   {
     key: "head_candidates",
@@ -805,7 +1006,8 @@ export const CHARACTER_DAG_TEMPLATE: DagNodeTemplateSpec[] = [
     parallelGroup: "candidates_3d",
     legacyStepKey: "candidate",
     agentSkill: "charakuru-tripo-3d-candidates",
-    description: "基于头部四视图并行生成 4 个高模头部 3D 候选（head-1 ~ head-4）。",
+    description:
+      "基于头部四视图并行生成 4 个高模头部 3D 候选（head-1 ~ head-4）。",
   },
   {
     key: "body_candidates",
@@ -816,7 +1018,8 @@ export const CHARACTER_DAG_TEMPLATE: DagNodeTemplateSpec[] = [
     parallelGroup: "candidates_3d",
     legacyStepKey: "candidate",
     agentSkill: "charakuru-tripo-3d-candidates",
-    description: "基于身体四视图并行生成 4 个高模 A-Pose 身体 3D 候选（body-1 ~ body-4）。",
+    description:
+      "基于身体四视图并行生成 4 个高模 A-Pose 身体 3D 候选（body-1 ~ body-4）。",
   },
   {
     key: "candidates_gate",
@@ -825,7 +1028,8 @@ export const CHARACTER_DAG_TEMPLATE: DagNodeTemplateSpec[] = [
     mode: "review",
     dependsOn: ["head_candidates", "body_candidates"],
     legacyStepKey: "appearance",
-    description: "显式选定采用哪一个头部候选与身体候选；贴图后切换候选会自动派生非破坏性新分支。",
+    description:
+      "显式选定采用哪一个头部候选与身体候选；贴图后切换候选会自动派生非破坏性新分支。",
   },
   {
     key: "mesh_segmentation",
@@ -835,7 +1039,8 @@ export const CHARACTER_DAG_TEMPLATE: DagNodeTemplateSpec[] = [
     dependsOn: ["candidates_gate"],
     legacyStepKey: "assembly",
     agentSkill: "charakuru-3d-part-segmentation",
-    description: "对选定的头部与身体网格执行部件边界拆解，统计每个连通部件的顶点数、面数与包围盒。",
+    description:
+      "对选定的头部与身体网格执行部件边界拆解，统计每个连通部件的顶点数、面数与包围盒。",
   },
   {
     key: "part_classification",
@@ -845,7 +1050,8 @@ export const CHARACTER_DAG_TEMPLATE: DagNodeTemplateSpec[] = [
     dependsOn: ["mesh_segmentation"],
     legacyStepKey: "assembly",
     agentSkill: "charakuru-part-classification",
-    description: "将全部网格部件归入 5 个标准贴图组（hair/head/upper_body/lower_body/accessories）并提取独立物理摇摆组。",
+    description:
+      "将全部网格部件归入 5 个标准贴图组（hair/head/upper_body/lower_body/accessories）并提取独立物理摇摆组。",
   },
   {
     key: "uv_guide_prep",
@@ -855,7 +1061,8 @@ export const CHARACTER_DAG_TEMPLATE: DagNodeTemplateSpec[] = [
     dependsOn: ["part_classification"],
     legacyStepKey: "assembly",
     agentSkill: "charakuru-blender-texture-prep",
-    description: "按 5 大贴图组整理无重叠单材质 UV，导出色块引导图（Guide）与参考拼图。",
+    description:
+      "按 5 大贴图组整理无重叠单材质 UV，导出色块引导图（Guide）与参考拼图。",
   },
   {
     key: "retexture_hair",
@@ -925,7 +1132,8 @@ export const CHARACTER_DAG_TEMPLATE: DagNodeTemplateSpec[] = [
       "retexture_accessories",
     ],
     legacyStepKey: "assembly",
-    description: "将 5 组 4K 贴图装配为二次元 MToon 材质（含阴影色与描边），输出可编辑总装模型。",
+    description:
+      "将 5 组 4K 贴图装配为二次元 MToon 材质（含阴影色与描边），输出可编辑总装模型。",
   },
   {
     key: "proportions_gate",
@@ -934,7 +1142,8 @@ export const CHARACTER_DAG_TEMPLATE: DagNodeTemplateSpec[] = [
     mode: "review",
     dependsOn: ["mtoon_assembly"],
     legacyStepKey: "assembly",
-    description: "对照半透明全身平衡三视图与米制身高标尺调节头/发/身位移缩放，并校核 21 体关节 + 40 手指 Marker。",
+    description:
+      "对照半透明全身平衡三视图与米制身高标尺调节头/发/身位移缩放，并校核 21 体关节 + 40 手指 Marker。",
   },
   {
     key: "humanoid_rig",
@@ -944,7 +1153,8 @@ export const CHARACTER_DAG_TEMPLATE: DagNodeTemplateSpec[] = [
     dependsOn: ["proportions_gate"],
     legacyStepKey: "rig",
     agentSkill: "charakuru-blender-rig-vrm",
-    description: "依据关节 Marker 或 Tripo 自动骨骼构建 55 根 VRM 1.0 Humanoid 标准骨架映射。",
+    description:
+      "依据关节 Marker 或 Tripo 自动骨骼构建 55 根 VRM 1.0 Humanoid 标准骨架映射。",
   },
   {
     key: "weight_transfer",
@@ -954,7 +1164,8 @@ export const CHARACTER_DAG_TEMPLATE: DagNodeTemplateSpec[] = [
     dependsOn: ["humanoid_rig"],
     legacyStepKey: "rig",
     agentSkill: "charakuru-blender-rig-vrm",
-    description: "从标准人形素体传递肩/肘/髋/膝平滑蒙皮权重，消除跨部件破面与顶点撕裂。",
+    description:
+      "从标准人形素体传递肩/肘/髋/膝平滑蒙皮权重，消除跨部件破面与顶点撕裂。",
   },
   {
     key: "spring_verify",
@@ -964,7 +1175,8 @@ export const CHARACTER_DAG_TEMPLATE: DagNodeTemplateSpec[] = [
     dependsOn: ["weight_transfer"],
     legacyStepKey: "rig",
     agentSkill: "charakuru-blender-rig-vrm",
-    description: "为独立摇摆组绑定 SpringBone 骨骼链与防穿模碰撞体，运行 90 帧物理开关对比测试。",
+    description:
+      "为独立摇摆组绑定 SpringBone 骨骼链与防穿模碰撞体，运行 90 帧物理开关对比测试。",
   },
   {
     key: "motion_gate",
@@ -973,7 +1185,8 @@ export const CHARACTER_DAG_TEMPLATE: DagNodeTemplateSpec[] = [
     mode: "review",
     dependsOn: ["spring_verify"],
     legacyStepKey: "deformation",
-    description: "加载步行与自定义 VRMA 动作，在线切换物理 ON/OFF、骨骼显示与线框模式，确认変形与摇摆自然。",
+    description:
+      "加载步行与自定义 VRMA 动作，在线切换物理 ON/OFF、骨骼显示与线框模式，确认変形与摇摆自然。",
   },
   {
     key: "vrm_export",
@@ -982,7 +1195,8 @@ export const CHARACTER_DAG_TEMPLATE: DagNodeTemplateSpec[] = [
     mode: "local",
     dependsOn: ["motion_gate"],
     legacyStepKey: "delivery",
-    description: "写入 VRM 1.0 作者、商业授权与缩略图元数据，打包导出 .vrm、.blend 与不可变交付清单。",
+    description:
+      "写入 VRM 1.0 作者、商业授权与缩略图元数据，打包导出 .vrm、.blend 与不可变交付清单。",
   },
 ];
 
@@ -1401,7 +1615,8 @@ export function createInitialCharacterWorkflowState(
       label: meta.label,
       group: meta.group,
       angle: meta.angle,
-      resolution: meta.key === "original" ? "2048x2048" : "2048x2048 (1:1 白底)",
+      resolution:
+        meta.key === "original" ? "2048x2048" : "2048x2048 (1:1 白底)",
       alignmentScore: meta.key === "original" ? 1 : 0.98,
     };
   }
@@ -1412,22 +1627,29 @@ export function createInitialCharacterWorkflowState(
     views.original.updatedAt = new Date().toISOString();
   }
 
-  const headCandidates: CharacterCandidateSlot[] = [1, 2, 3, 4].map((index) => ({
-    id: `head-${index}`,
-    index,
-    source: "head",
-    label: `头部候选 #${index}`,
-    status: "pending",
-  }));
-  const bodyCandidates: CharacterCandidateSlot[] = [1, 2, 3, 4].map((index) => ({
-    id: `body-${index}`,
-    index,
-    source: "body",
-    label: `身体候选 #${index}`,
-    status: "pending",
-  }));
+  const headCandidates: CharacterCandidateSlot[] = [1, 2, 3, 4].map(
+    (index) => ({
+      id: `head-${index}`,
+      index,
+      source: "head",
+      label: `头部候选 #${index}`,
+      status: "pending",
+    }),
+  );
+  const bodyCandidates: CharacterCandidateSlot[] = [1, 2, 3, 4].map(
+    (index) => ({
+      id: `body-${index}`,
+      index,
+      source: "body",
+      label: `身体候选 #${index}`,
+      status: "pending",
+    }),
+  );
 
-  const textureGroups = {} as Record<TextureGroupId, CharacterTextureGroupState>;
+  const textureGroups = {} as Record<
+    TextureGroupId,
+    CharacterTextureGroupState
+  >;
   const defaultShades: Record<TextureGroupId, string> = {
     hair: "#5a4d7a",
     head: "#f2cbbd",
@@ -1439,7 +1661,12 @@ export function createInitialCharacterWorkflowState(
     textureGroups[id] = {
       id,
       label: TEXTURE_GROUP_LABELS[id],
-      source: id === "hair" || id === "head" ? "head" : id === "accessories" ? "mixed" : "body",
+      source:
+        id === "hair" || id === "head"
+          ? "head"
+          : id === "accessories"
+            ? "mixed"
+            : "body",
       componentNames: [],
       status: "pending",
       resolution: "4096x4096",
@@ -1482,7 +1709,11 @@ export function createInitialCharacterWorkflowState(
       gravityPower: 0.15,
       dragForce: 0.5,
       hitRadius: 0.032,
-      colliderNames: ["hips_sphere", "upper_leg_l_capsule", "upper_leg_r_capsule"],
+      colliderNames: [
+        "hips_sphere",
+        "upper_leg_l_capsule",
+        "upper_leg_r_capsule",
+      ],
     },
   ];
 
@@ -1552,7 +1783,12 @@ export function createInitialCharacterWorkflowState(
       weightTransfer: {
         donorMesh: "VRM1_Standard_Female_BaseBody",
         method: "nearest_surface_smoothed",
-        smoothedSeams: ["neck_head_seam", "shoulder_sleeve_l", "shoulder_sleeve_r", "waist_skirt_seam"],
+        smoothedSeams: [
+          "neck_head_seam",
+          "shoulder_sleeve_l",
+          "shoulder_sleeve_r",
+          "waist_skirt_seam",
+        ],
         maxInfluences: 4,
         status: "pending",
       },
@@ -1716,7 +1952,11 @@ export function recomputeCharacterDag(run: WorkflowRun): void {
     const anyParentStale = parentDeps.some((d) => d.stale);
     const allParentsSucceeded = areDagDependenciesSatisfied(node, byKey);
 
-    if (node.status === "succeeded" && !node.stale && !node.completedInputStamp) {
+    if (
+      node.status === "succeeded" &&
+      !node.stale &&
+      !node.completedInputStamp
+    ) {
       node.completedInputStamp = node.inputStamp;
     }
 
@@ -1730,7 +1970,10 @@ export function recomputeCharacterDag(run: WorkflowRun): void {
     }
 
     if (allParentsSucceeded) {
-      if (node.status === "pending" || (node.status === "succeeded" && node.stale)) {
+      if (
+        node.status === "pending" ||
+        (node.status === "succeeded" && node.stale)
+      ) {
         if (node.status === "pending") {
           node.status =
             node.mode === "review"
@@ -1785,8 +2028,7 @@ export function syncDagToMacroSteps(run: WorkflowRun): void {
     const allSucceeded =
       groupNodes.some((n) => n.status === "succeeded" && !n.stale) &&
       groupNodes.every(
-        (n) =>
-          (n.status === "succeeded" || n.status === "skipped") && !n.stale,
+        (n) => (n.status === "succeeded" || n.status === "skipped") && !n.stale,
       );
     const anyStale = groupNodes.some((n) => n.stale);
     const outputs = [
@@ -1796,7 +2038,11 @@ export function syncDagToMacroSteps(run: WorkflowRun): void {
           .flatMap((n) => n.outputRevisionIds),
       ),
     ];
-    if (outputs.length > 0 || anyStale || groupNodes.some((n) => n.status === "skipped")) {
+    if (
+      outputs.length > 0 ||
+      anyStale ||
+      groupNodes.some((n) => n.status === "skipped")
+    ) {
       step.outputRevisionIds = outputs;
     }
     if (

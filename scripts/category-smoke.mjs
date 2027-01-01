@@ -162,9 +162,7 @@ try {
       .getByRole("button", { name: "道具，1 个资源", exact: true })
       .waitFor();
     await dock.getByPlaceholder("搜索资源…").fill("道具");
-    await dock
-      .getByRole("button", { name: "主角 · 法杖 图片 · v1" })
-      .click();
+    await dock.getByRole("button", { name: "主角 · 法杖 图片 · v1" }).click();
     assert.equal(await dock.locator(".dock-asset").count(), 1);
     await ui.getByLabel("用途分类", { exact: true }).selectOption("auto");
     await dock.getByPlaceholder("搜索资源…").fill("植被");

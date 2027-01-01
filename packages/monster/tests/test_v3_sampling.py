@@ -4,15 +4,16 @@ import math
 import random
 import sys
 import unittest
-from pathlib import Path
 from dataclasses import replace
+from pathlib import Path
+
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "worker"))
 from pose_sampling_v3 import (
-    sampling_events,
-    sample_roaming_translation,
     body_surface_targets,
+    sample_roaming_translation,
+    sampling_events,
 )
 from reprojection_solver import RigModel, aligned_rest_rotation, sample_v3_pose
 from studio_camera import cameras_from_calibration
@@ -76,18 +77,7 @@ def sampling_fixture():
         ("Hand.R", [-1.1, 0, 1.3], [0.2, 0.1, 0.1]),
         ("Prop_sword", [0, 0.6, 1.35], [0.04, 0.04, 0.7]),
     ]:
-        verts = (
-            np.array(
-                [
-                    [x, y, z]
-                    for x in (-0.5, 0.5)
-                    for y in (-0.5, 0.5)
-                    for z in (-0.5, 0.5)
-                ]
-            )
-            * scale
-            + center
-        )
+        verts = np.array([[x, y, z] for x in (-0.5, 0.5) for y in (-0.5, 0.5) for z in (-0.5, 0.5)]) * scale + center
         triangles.extend((faces + len(vertices)).tolist())
         vertices.extend(verts.tolist())
         owners.extend([names.index(owner)] * 8)
@@ -154,17 +144,10 @@ class SamplingAcceptanceTests(unittest.TestCase):
             ("strike", 0.25),
             ("lunge", 0.30),
         ]:
-            self.assertAlmostEqual(
-                counts[name] / 50000, expected, delta=0.006, msg=name
-            )
+            self.assertAlmostEqual(counts[name] / 50000, expected, delta=0.006, msg=name)
         for _ in range(100):
             event = sampling_events(rng, calm=True, motion_blur=False)
-            self.assertFalse(
-                any(
-                    event[k]
-                    for k in ("yaw", "pitch", "roam", "jump", "strike", "lunge")
-                )
-            )
+            self.assertFalse(any(event[k] for k in ("yaw", "pitch", "roam", "jump", "strike", "lunge")))
 
     def test_roaming_stays_inside_every_shifted_panel_for_all_camera_modes(self):
         for order in (["front", "side"], ["left", "front", "right"], ["side", "top"]):
@@ -180,16 +163,11 @@ class SamplingAcceptanceTests(unittest.TestCase):
                 ).values()
             )
             for kind in ("ortho", "persp"):
-                cameras = [
-                    replace(c, type=kind, focal_px=700, shift_px=(17, -11))
-                    for c in native
-                ]
+                cameras = [replace(c, type=kind, focal_px=700, shift_px=(17, -11)) for c in native]
                 rng = random.Random(7)
                 xy = []
                 for _ in range(200):
-                    translation = sample_roaming_translation(
-                        cameras, [0, 0, 1.15], 2.0, rng
-                    )
+                    translation = sample_roaming_translation(cameras, [0, 0, 1.15], 2.0, rng)
                     xy.append(translation[:2])
                     for c in cameras:
                         uv = c.project(np.array([0, 0, 1.15]) + translation) / [
@@ -228,18 +206,14 @@ class SamplingAcceptanceTests(unittest.TestCase):
                 events={"reach": mode},
                 diagnostics=report,
             )
-            self.assertEqual(
-                len(report["reach_targets"]), 1 if mode == "onto_body" else 2
-            )
+            self.assertEqual(len(report["reach_targets"]), 1 if mode == "onto_body" else 2)
             self.assertLess(max(report["reach_error_H"].values()), 0.035, report)
             targets = np.array(list(report["reach_targets"].values()))
             if mode == "onto_body":
                 normalized = (targets - [0, 0, 1]) / [0.25, 0.2, 1]
                 np.testing.assert_allclose(abs(normalized).max(1), 1, atol=1e-10)
             else:
-                self.assertAlmostEqual(
-                    np.linalg.norm(targets[0] - targets[1]) / 2, 0.04
-                )
+                self.assertAlmostEqual(np.linalg.norm(targets[0] - targets[1]) / 2, 0.04)
 
     def test_held_props_have_independent_rotation_and_sub_three_percent_grip_distance(
         self,
@@ -280,19 +254,20 @@ class SamplingAcceptanceTests(unittest.TestCase):
                     }
                 ).values()
             )
-            self.assertEqual(
-                observation_view_permutation({"view_order": order}, c), expected
-            )
+            self.assertEqual(observation_view_permutation({"view_order": order}, c), expected)
 
 
 class ReadingLayoutAcceptanceTests(unittest.TestCase):
     def test_stacked_protocol_uses_original_network_ids_and_repairs_side_swaps(self):
         import tempfile
         from unittest.mock import patch
+
+        import dinov2_pose_trainer
+        import pose_finetuning
+        import reader_v3
         from PIL import Image
         from test_video2rig_v3 import fixture
         from video2rig_pipeline import infer_v3_frames
-        import reader_v3, dinov2_pose_trainer, pose_finetuning
 
         rig, _ = fixture()
         order = ["side", "top"]
@@ -322,8 +297,8 @@ class ReadingLayoutAcceptanceTests(unittest.TestCase):
 
         def predict(model, panels, view, device, *args, **kwargs):
             calls.append(view)
-            if not kwargs.get('coarse_only'):
-                self.assertEqual(kwargs['window'], checkpoint['reader_window'])
+            if not kwargs.get("coarse_only"):
+                self.assertEqual(kwargs["window"], checkpoint["reader_window"])
             self.assertEqual(int(panels[0][0, 0, 0]), 17 if view == 0 else 83)
             return (
                 observed[view][None],
@@ -343,7 +318,12 @@ class ReadingLayoutAcceptanceTests(unittest.TestCase):
 
         checkpoint = {
             "start_pose_contract": "monster-start-pose-v1",
-            "reader_window": {"contract": "monster-reader-training-p95-window-v1", "side_px": 64, "panel_width": 64, "panel_height": 64},
+            "reader_window": {
+                "contract": "monster-reader-training-p95-window-v1",
+                "side_px": 64,
+                "panel_width": 64,
+                "panel_height": 64,
+            },
             "calibration": calibration,
             "bone_names": rig.names,
             "bones_meta": rig.meta,
@@ -366,19 +346,15 @@ class ReadingLayoutAcceptanceTests(unittest.TestCase):
         frame = result["frames"][0]
         for name in ("Arm.L", "Arm.R"):
             i = 2 * rig.index[name]
-            np.testing.assert_allclose(
-                frame["bones"][name]["reader_uv_side_tail"], clean[0, i + 1], atol=1e-9
-            )
-            np.testing.assert_allclose(
-                frame["bones"][name]["reader_uv_top_tail"], clean[1, i + 1], atol=1e-9
-            )
+            np.testing.assert_allclose(frame["bones"][name]["reader_uv_side_tail"], clean[0, i + 1], atol=1e-9)
+            np.testing.assert_allclose(frame["bones"][name]["reader_uv_top_tail"], clean[1, i + 1], atol=1e-9)
         self.assertEqual(result["calibration"]["view_order"], order)
 
     def test_solver_treats_nonfinite_readings_as_missing_and_holds_an_occluded_pose(
         self,
     ):
-        from test_video2rig_v3 import fixture
         from reprojection_solver import fit_clip_2d_reprojection
+        from test_video2rig_v3 import fixture
 
         rig, cameras = fixture()
         X = rig.fk(rig.zero())[0]
@@ -388,9 +364,7 @@ class ReadingLayoutAcceptanceTests(unittest.TestCase):
         uv[2, 0] = np.inf
         uv[3] = np.nan
         confidence[3] = np.nan
-        parameters, report = fit_clip_2d_reprojection(
-            rig, cameras, uv, confidence, max_nfev=30
-        )
+        parameters, report = fit_clip_2d_reprojection(rig, cameras, uv, confidence, max_nfev=30)
         self.assertTrue(np.isfinite(parameters).all())
         np.testing.assert_allclose(parameters, 0, atol=1e-7)
         self.assertEqual(report["frames"][3]["observed_points"], 0)
@@ -401,8 +375,8 @@ class ReadingLayoutAcceptanceTests(unittest.TestCase):
         json.dumps(report, allow_nan=False)
 
     def test_overlap_threshold_only_downweights_the_secondary_view(self):
-        from test_video2rig_v3 import fixture
         from reading_pipeline import downweight_overlapping_twins
+        from test_video2rig_v3 import fixture
 
         rig, _ = fixture()
         left = 2 * rig.index["Arm.L"] + 1
@@ -417,23 +391,23 @@ class ReadingLayoutAcceptanceTests(unittest.TestCase):
             self.assertEqual(out[0, 0, left], 1.0)
 
     def test_jump_repair_transports_confidence_with_its_observation(self):
-        from test_video2rig_v3 import fixture
         from reading_pipeline import jump_pass_constant_velocity
+        from test_video2rig_v3 import fixture
 
         rig, _ = fixture()
-        l = [2 * rig.index["Arm.L"], 2 * rig.index["Arm.L"] + 1]
-        r = [2 * rig.index["Arm.R"], 2 * rig.index["Arm.R"] + 1]
+        left_pts = [2 * rig.index["Arm.L"], 2 * rig.index["Arm.L"] + 1]
+        right_pts = [2 * rig.index["Arm.R"], 2 * rig.index["Arm.R"] + 1]
         uv = np.zeros((5, 2, len(rig.point_names), 2))
         confidence = np.ones(uv.shape[:-1])
         for t in range(5):
-            uv[t, :, l, 0] = t
-            uv[t, :, r, 0] = 40 + t
-            confidence[t, :, l] = 0.8
-            confidence[t, :, r] = 0.9
+            uv[t, :, left_pts, 0] = t
+            uv[t, :, right_pts, 0] = 40 + t
+            confidence[t, :, left_pts] = 0.8
+            confidence[t, :, right_pts] = 0.9
         clean = uv.copy()
         expected = confidence.copy()
-        uv[2, 1, l + r] = uv[2, 1, r + l]
-        confidence[2, 1, l + r] = confidence[2, 1, r + l]
+        uv[2, 1, left_pts + right_pts] = uv[2, 1, right_pts + left_pts]
+        confidence[2, 1, left_pts + right_pts] = confidence[2, 1, right_pts + left_pts]
         out, weights = jump_pass_constant_velocity(rig, uv, confidence)
         np.testing.assert_array_equal(out, clean)
         np.testing.assert_array_equal(weights, expected)

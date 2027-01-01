@@ -20,7 +20,10 @@ function hasSpecificTarget(t: WorkbenchTarget): boolean {
 }
 
 // Per-window launch intent. Never use a global last-opened project.
-function initialTarget(): { target: WorkbenchTarget; restoredFromReload: boolean } {
+function initialTarget(): {
+  target: WorkbenchTarget;
+  restoredFromReload: boolean;
+} {
   const saved =
     typeof document !== "undefined"
       ? document.getElementById("studio-launch")?.textContent

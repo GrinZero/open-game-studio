@@ -1,4 +1,5 @@
 """Comprehensive P0/P1 regression suite covering Q2, Q3, Q4, Q5, Q6, Q10, and D1."""
+
 from __future__ import annotations
 
 import importlib.util
@@ -74,7 +75,10 @@ class P0P1MonsterHardeningTests(unittest.TestCase):
                 "created_at": "2026-12-31T00:00:00+08:00",
                 "updated_unix": time.time(),
             }
-            for p in (work / "runtime" / "jobs" / "mjob_live_other.json", drive / "runtime" / "jobs" / "mjob_live_other.json"):
+            for p in (
+                work / "runtime" / "jobs" / "mjob_live_other.json",
+                drive / "runtime" / "jobs" / "mjob_live_other.json",
+            ):
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text(json.dumps(active_job), encoding="utf-8")
 
@@ -87,7 +91,9 @@ class P0P1MonsterHardeningTests(unittest.TestCase):
                 self.assertTrue(len(summary["warnings"]) > 0)
                 # Job on disk was NOT overwritten to failed/interrupted!
                 self.assertEqual(
-                    json.loads((drive / "runtime" / "jobs" / "mjob_live_other.json").read_text(encoding="utf-8"))["status"],
+                    json.loads((drive / "runtime" / "jobs" / "mjob_live_other.json").read_text(encoding="utf-8"))[
+                        "status"
+                    ],
                     "running",
                 )
 
@@ -113,10 +119,12 @@ class P0P1MonsterHardeningTests(unittest.TestCase):
                 release.wait(timeout=2.0)
                 return json.dumps({"exam_passed": True, "verification_complete": True, "execution_status": "completed"})
 
-            with patch.object(server, "DRIVE_ROOT", drive), \
-                 patch.object(server, "WORK_ROOT", work), \
-                 patch.object(server, "atomic_write_json", side_effect=flaky_write), \
-                 patch.object(server, "_run_reexam_only", side_effect=controlled_reexam):
+            with (
+                patch.object(server, "DRIVE_ROOT", drive),
+                patch.object(server, "WORK_ROOT", work),
+                patch.object(server, "atomic_write_json", side_effect=flaky_write),
+                patch.object(server, "_run_reexam_only", side_effect=controlled_reexam),
+            ):
                 sub = json.loads(
                     server.api_submit_job("reexam_only", "wolf_01", json.dumps({"idempotency_key": "idem_keep_res"}))
                 )
@@ -159,13 +167,20 @@ class P0P1MonsterHardeningTests(unittest.TestCase):
             for idx in range(4):
                 (cand_dir / f"candidate_{idx}.glb").write_bytes(b"glb")
 
-            with patch.object(self.guard, "REPO_ROOT", root / "repo"), \
-                 patch.dict(os.environ, {"MONSTER_SKIP_PS_SCAN": "1"}):
+            with (
+                patch.object(self.guard, "REPO_ROOT", root / "repo"),
+                patch.dict(os.environ, {"MONSTER_SKIP_PS_SCAN": "1"}),
+            ):
                 # 1. dry-run MUST be strictly read-only (does NOT write ledger!)
                 ledger_before = self.guard.load_ledger("A", project_root=proj, drive_root=drive)
                 self.assertNotIn("colab_instance_state", ledger_before)
                 dry = self.guard.execute_safe_shutdown(
-                    "A", "stage1_candidates_fetched", session_id="sess_A", project_root=proj, drive_root=drive, dry_run=True
+                    "A",
+                    "stage1_candidates_fetched",
+                    session_id="sess_A",
+                    project_root=proj,
+                    drive_root=drive,
+                    dry_run=True,
                 )
                 self.assertTrue(dry["allowed"])
                 self.assertFalse(dry["executed"])
@@ -177,8 +192,18 @@ class P0P1MonsterHardeningTests(unittest.TestCase):
                 self.guard.acquire_session_lease("A", session_id="sess_A", drive_root=drive, workspace_dir=proj)
                 self.guard.acquire_session_lease("B", session_id="sess_B", drive_root=drive, workspace_dir=proj)
                 fake_ok_client = types.SimpleNamespace(
-                    heartbeat=lambda: {"status": "READY", "active_job_count": 0, "queued_job_count": 0, "worker_boot_id": "boot_1"},
-                    shutdown=lambda **kw: {"allowed": True, "status": "TERMINATING", "termination_state": "terminating", "verified_terminated": False},
+                    heartbeat=lambda: {
+                        "status": "READY",
+                        "active_job_count": 0,
+                        "queued_job_count": 0,
+                        "worker_boot_id": "boot_1",
+                    },
+                    shutdown=lambda **kw: {
+                        "allowed": True,
+                        "status": "TERMINATING",
+                        "termination_state": "terminating",
+                        "verified_terminated": False,
+                    },
                 )
                 fake_mod = types.SimpleNamespace(
                     MonsterClient=types.SimpleNamespace(from_registry=lambda *a, **kw: fake_ok_client),
@@ -192,7 +217,9 @@ class P0P1MonsterHardeningTests(unittest.TestCase):
                     self.assertFalse(res_multi["executed"])
                     self.assertFalse(res_multi["verified_terminated"])
                     self.assertNotEqual(
-                        self.guard.load_ledger("A", project_root=proj, drive_root=drive)["colab_instance_state"]["status"],
+                        self.guard.load_ledger("A", project_root=proj, drive_root=drive)["colab_instance_state"][
+                            "status"
+                        ],
                         "RELEASED",
                     )
 
@@ -200,7 +227,12 @@ class P0P1MonsterHardeningTests(unittest.TestCase):
 
                 # 3. Queued job on worker blocks shutdown
                 fake_queued_client = types.SimpleNamespace(
-                    heartbeat=lambda: {"status": "READY", "active_job_count": 1, "queued_job_count": 1, "worker_boot_id": "boot_1"},
+                    heartbeat=lambda: {
+                        "status": "READY",
+                        "active_job_count": 1,
+                        "queued_job_count": 1,
+                        "worker_boot_id": "boot_1",
+                    },
                     shutdown=lambda **kw: {"allowed": True, "status": "TERMINATING"},
                 )
                 fake_mod_q = types.SimpleNamespace(
@@ -219,7 +251,12 @@ class P0P1MonsterHardeningTests(unittest.TestCase):
                     raise TimeoutError("connection dropped during shutdown")
 
                 fake_drop_client = types.SimpleNamespace(
-                    heartbeat=lambda: {"status": "READY", "active_job_count": 0, "queued_job_count": 0, "worker_boot_id": "boot_1"},
+                    heartbeat=lambda: {
+                        "status": "READY",
+                        "active_job_count": 0,
+                        "queued_job_count": 0,
+                        "worker_boot_id": "boot_1",
+                    },
                     shutdown=failing_shutdown,
                 )
                 fake_mod_drop = types.SimpleNamespace(
@@ -235,7 +272,9 @@ class P0P1MonsterHardeningTests(unittest.TestCase):
                     self.assertFalse(res_drop["verified_terminated"])
                     self.assertIn("sess_A", self.guard.load_active_sessions(drive, prune_expired=False))
                     self.assertNotEqual(
-                        self.guard.load_ledger("A", project_root=proj, drive_root=drive)["colab_instance_state"]["status"],
+                        self.guard.load_ledger("A", project_root=proj, drive_root=drive)["colab_instance_state"][
+                            "status"
+                        ],
                         "RELEASED",
                     )
 
@@ -249,7 +288,9 @@ class P0P1MonsterHardeningTests(unittest.TestCase):
                     self.assertIn(res_unver["termination_state"], ("terminating", "unverified"))
                     self.assertTrue(res_unver["lease_retained"])
                     self.assertEqual(
-                        self.guard.load_ledger("A", project_root=proj, drive_root=drive)["colab_instance_state"]["status"],
+                        self.guard.load_ledger("A", project_root=proj, drive_root=drive)["colab_instance_state"][
+                            "status"
+                        ],
                         "TERMINATING_UNVERIFIED",
                     )
 
@@ -268,7 +309,9 @@ class P0P1MonsterHardeningTests(unittest.TestCase):
                     self.assertFalse(res_ver["lease_retained"])
                     self.assertNotIn("sess_A", self.guard.load_active_sessions(drive, prune_expired=False))
                     self.assertEqual(
-                        self.guard.load_ledger("A", project_root=proj, drive_root=drive)["colab_instance_state"]["status"],
+                        self.guard.load_ledger("A", project_root=proj, drive_root=drive)["colab_instance_state"][
+                            "status"
+                        ],
                         "RELEASED",
                     )
 
@@ -333,11 +376,12 @@ class P0P1MonsterHardeningTests(unittest.TestCase):
                 return real_write(target, data)
 
             latencies_ms: list[float] = []
-            with patch.object(server, "DRIVE_ROOT", sentinel_drive), \
-                 patch.object(server, "WORK_ROOT", sentinel_work):
-                with patch.object(server, "DRIVE_ROOT", drive), \
-                     patch.object(server, "WORK_ROOT", work), \
-                     patch.object(server, "atomic_write_json", side_effect=slow_drive_write):
+            with patch.object(server, "DRIVE_ROOT", sentinel_drive), patch.object(server, "WORK_ROOT", sentinel_work):
+                with (
+                    patch.object(server, "DRIVE_ROOT", drive),
+                    patch.object(server, "WORK_ROOT", work),
+                    patch.object(server, "atomic_write_json", side_effect=slow_drive_write),
+                ):
                     try:
                         for i in range(10):
                             jid = f"mjob_lat_{i}"
@@ -355,7 +399,9 @@ class P0P1MonsterHardeningTests(unittest.TestCase):
                                 "updated_unix": time.time(),
                             }
                             server.ASYNC_CANCEL_CTXS[jid] = types.SimpleNamespace(
-                                request_cancel=lambda reason="", holder=sig_time: holder.__setitem__("t", time.monotonic())
+                                request_cancel=lambda reason="", holder=sig_time: holder.__setitem__(
+                                    "t", time.monotonic()
+                                )
                             )
                             t_req = time.monotonic()
                             resp = json.loads(server.api_cancel_job(jid))
@@ -400,7 +446,9 @@ class P0P1MonsterHardeningTests(unittest.TestCase):
                         stale_cancelling = {**completed_rec, "seq": 4, "status": "cancelling"}
                         res_stale = server._persist_job_record(stale_cancelling)
                         self.assertTrue(res_stale["skipped_stale"])
-                        on_disk = json.loads((work / "runtime" / "jobs" / "mjob_order.json").read_text(encoding="utf-8"))
+                        on_disk = json.loads(
+                            (work / "runtime" / "jobs" / "mjob_order.json").read_text(encoding="utf-8")
+                        )
                         self.assertEqual(on_disk["status"], "completed")
                     finally:
                         stall_gate.set()
@@ -413,7 +461,9 @@ class P0P1MonsterHardeningTests(unittest.TestCase):
 
             latencies_ms.sort()
             p95_ms = latencies_ms[int(0.95 * (len(latencies_ms) - 1))]
-            self.assertLess(p95_ms, 100.0, f"Expected cancel signal p95 < 100ms under 3s Drive stall, got {p95_ms:.2f}ms")
+            self.assertLess(
+                p95_ms, 100.0, f"Expected cancel signal p95 < 100ms under 3s Drive stall, got {p95_ms:.2f}ms"
+            )
 
     def test_q4_commit_point_exit_zero_before_late_cancel_succeeds(self):
         server = self._fresh_server("q4_commit")
@@ -463,17 +513,19 @@ class P0P1MonsterHardeningTests(unittest.TestCase):
             tr_a = work / "work" / "alpha" / "training_progress.json"
             tr_a.parent.mkdir(parents=True, exist_ok=True)
             tr_a.write_text(
-                json.dumps({
-                    "schema_version": 2,
-                    "monster_id": "alpha",
-                    "job_id": "mjob_a",
-                    "stage": "stage3_dinov2_done",
-                    "status": "stage_completed",
-                    "training_completed": True,
-                    "stage_pct": 100.0,
-                    "overall_pct": 100.0,
-                    "updated_unix": now,
-                }),
+                json.dumps(
+                    {
+                        "schema_version": 2,
+                        "monster_id": "alpha",
+                        "job_id": "mjob_a",
+                        "stage": "stage3_dinov2_done",
+                        "status": "stage_completed",
+                        "training_completed": True,
+                        "stage_pct": 100.0,
+                        "overall_pct": 100.0,
+                        "updated_unix": now,
+                    }
+                ),
                 encoding="utf-8",
             )
 
@@ -502,12 +554,14 @@ class P0P1MonsterHardeningTests(unittest.TestCase):
 
                 def predict(self, *args, api_name):
                     if api_name == "/heartbeat":
-                        return json.dumps({
-                            "protocol_version": 1,
-                            "status": "READY",
-                            "worker_boot_id": server.WORKER_BOOT_ID,
-                            "orientation_contract": self.client_mod.PROTOCOL["orientation_contract"],
-                        })
+                        return json.dumps(
+                            {
+                                "protocol_version": 1,
+                                "status": "READY",
+                                "worker_boot_id": server.WORKER_BOOT_ID,
+                                "orientation_contract": self.client_mod.PROTOCOL["orientation_contract"],
+                            }
+                        )
                     raise ValueError("Cannot find a function with `api_name`: /get_progress.")
 
                 client_mod = self.client_mod
@@ -526,9 +580,11 @@ class P0P1MonsterHardeningTests(unittest.TestCase):
                 ("beta", "mjob_b", "completed", "pending"),
                 ("gamma_unseen", None, "idle", "not_required"),
             ]
-            with patch.object(server, "DRIVE_ROOT", drive), \
-                 patch.object(server, "WORK_ROOT", work), \
-                 patch.dict(os.environ, {"MONSTER_DRIVE_ROOT": str(drive), "MONSTER_WORK_ROOT": str(work)}):
+            with (
+                patch.object(server, "DRIVE_ROOT", drive),
+                patch.object(server, "WORK_ROOT", work),
+                patch.dict(os.environ, {"MONSTER_DRIVE_ROOT": str(drive), "MONSTER_WORK_ROOT": str(work)}),
+            ):
                 for q_mid, q_jid, exp_status, exp_review in queries:
                     s_res = server._read_best_progress_snapshot(q_mid or "", q_jid or "")
                     n_res = self.runtime.get_progress_data(monster_id=q_mid, job_id=q_jid)
@@ -603,10 +659,12 @@ class P0P1MonsterHardeningTests(unittest.TestCase):
                     )
                 return None
 
-            with patch.object(server, "DRIVE_ROOT", drive), \
-                 patch.object(server, "WORK_ROOT", work), \
-                 patch.object(server, "_run_managed_subprocess", side_effect=full_subproc), \
-                 patch.dict(os.environ, {"MONSTER_DRIVE_ROOT": str(drive), "MONSTER_WORK_ROOT": str(work)}):
+            with (
+                patch.object(server, "DRIVE_ROOT", drive),
+                patch.object(server, "WORK_ROOT", work),
+                patch.object(server, "_run_managed_subprocess", side_effect=full_subproc),
+                patch.dict(os.environ, {"MONSTER_DRIVE_ROOT": str(drive), "MONSTER_WORK_ROOT": str(work)}),
+            ):
                 # Attempt 1: full re-exam creates exam_input_manifest + attempt_manifest
                 rep1 = json.loads(server.api_reexam_only("wolf_q6", rerender_exam=True))
                 self.assertTrue(rep1["verification_complete"])
@@ -644,7 +702,10 @@ class P0P1MonsterHardeningTests(unittest.TestCase):
                         exam_dir_arg = Path(cmd[cmd.index("--exam_dir") + 1])
                         out_json.write_text(json.dumps({"exam_passed": True}), encoding="utf-8")
                         # Delete trajectory so bake/verify cannot run; old roundtrip report still sits in m_drive!
-                        for traj in (exam_dir_arg / "exam_pred_traj.json", m_work / "studio_exam" / "exam_pred_traj.json"):
+                        for traj in (
+                            exam_dir_arg / "exam_pred_traj.json",
+                            m_work / "studio_exam" / "exam_pred_traj.json",
+                        ):
                             if traj.exists():
                                 traj.unlink()
                     return None
@@ -699,10 +760,12 @@ class P0P1MonsterHardeningTests(unittest.TestCase):
                     local_writes["n"] += 1
                 return real_write(target, data)
 
-            with patch.object(server, "DRIVE_ROOT", drive), \
-                 patch.object(server, "WORK_ROOT", work), \
-                 patch.object(server, "atomic_write_json", side_effect=count_write), \
-                 patch.dict(os.environ, {"MONSTER_DRIVE_PROGRESS_THROTTLE_SEC": "3.0"}):
+            with (
+                patch.object(server, "DRIVE_ROOT", drive),
+                patch.object(server, "WORK_ROOT", work),
+                patch.object(server, "atomic_write_json", side_effect=count_write),
+                patch.dict(os.environ, {"MONSTER_DRIVE_PROGRESS_THROTTLE_SEC": "3.0"}),
+            ):
                 server._reset_progress_throttle_cache()
                 # 20 unchanged/rapid running updates within same stage -> only the 1st hits Drive (95% reduction >= 80%!)
                 for step in range(20):
@@ -742,12 +805,24 @@ class P0P1MonsterHardeningTests(unittest.TestCase):
                     overall_pct=100.0,
                 )
                 self.assertEqual(drive_writes["n"], 6)
-                saved_term = json.loads((drive / "monsters" / "wolf" / "task_progress.json").read_text(encoding="utf-8"))
+                saved_term = json.loads(
+                    (drive / "monsters" / "wolf" / "task_progress.json").read_text(encoding="utf-8")
+                )
                 self.assertEqual(saved_term["status"], "completed")
 
         # 3. Single-instance timestamped GPU sampler caches & marks expired samples unknown
         sampler = self.tp.GpuTelemetrySampler(min_interval_sec=2.0, stale_threshold_sec=10.0)
-        sampler.seed({"gpu": "L4", "name": "L4", "vram_used_mib": 1000.0, "vram_total_mib": 24000.0, "gpu_util_pct": 50.0, "display": "L4"}, sampled_unix=1000.0)
+        sampler.seed(
+            {
+                "gpu": "L4",
+                "name": "L4",
+                "vram_used_mib": 1000.0,
+                "vram_total_mib": 24000.0,
+                "gpu_util_pct": 50.0,
+                "display": "L4",
+            },
+            sampled_unix=1000.0,
+        )
         fresh = sampler.snapshot(allow_subprocess=False, now_unix=1001.0)
         self.assertFalse(fresh["stale"])
         self.assertEqual(fresh["gpu"], "L4")
@@ -849,15 +924,17 @@ class P0P1MonsterHardeningTests(unittest.TestCase):
                 def predict(self, *args, api_name):
                     self.calls.append((api_name, args))
                     if api_name == "/heartbeat":
-                        return json.dumps({
-                            "protocol_version": 1,
-                            "status": "BUSY",
-                            "current_job": "Stage3_Train:wolf",
-                            "active_job_count": 1,
-                            "queued_job_count": 0,
-                            "worker_boot_id": "boot_busy",
-                            "orientation_contract": self.client_mod.PROTOCOL["orientation_contract"],
-                        })
+                        return json.dumps(
+                            {
+                                "protocol_version": 1,
+                                "status": "BUSY",
+                                "current_job": "Stage3_Train:wolf",
+                                "active_job_count": 1,
+                                "queued_job_count": 0,
+                                "worker_boot_id": "boot_busy",
+                                "orientation_contract": self.client_mod.PROTOCOL["orientation_contract"],
+                            }
+                        )
                     return json.dumps({"status": "TERMINATING"})
 
                 client_mod = self.client_mod
@@ -909,9 +986,11 @@ class P0P1MonsterHardeningTests(unittest.TestCase):
                 except BaseException as exc:
                     err_holder.append(exc)
 
-            with patch.object(server, "DRIVE_ROOT", drive), \
-                 patch.object(server, "WORK_ROOT", work), \
-                 patch.object(server, "_run_managed_subprocess", side_effect=blocking_subproc):
+            with (
+                patch.object(server, "DRIVE_ROOT", drive),
+                patch.object(server, "WORK_ROOT", work),
+                patch.object(server, "_run_managed_subprocess", side_effect=blocking_subproc),
+            ):
                 t = threading.Thread(target=run_sync)
                 t.start()
                 self.assertTrue(entered.wait(timeout=2.0))

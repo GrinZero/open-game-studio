@@ -37,7 +37,11 @@ function checkAccessorInBin(
   binByteLength: number,
   expectedTypes?: string[],
 ): { ok: boolean; count: number; reason?: string } {
-  if (typeof accessorIdx !== "number" || !Number.isInteger(accessorIdx) || accessorIdx < 0) {
+  if (
+    typeof accessorIdx !== "number" ||
+    !Number.isInteger(accessorIdx) ||
+    accessorIdx < 0
+  ) {
     return { ok: false, count: 0, reason: "accessor index invalid" };
   }
   const accessors = Array.isArray(gltf.accessors) ? gltf.accessors : [];
@@ -48,20 +52,36 @@ function checkAccessorInBin(
   }
   const count = typeof acc.count === "number" ? acc.count : 0;
   if (!Number.isInteger(count) || count <= 0) {
-    return { ok: false, count: 0, reason: `accessor ${accessorIdx} count <= 0` };
+    return {
+      ok: false,
+      count: 0,
+      reason: `accessor ${accessorIdx} count <= 0`,
+    };
   }
   const type = typeof acc.type === "string" ? acc.type : "";
   if (expectedTypes && !expectedTypes.includes(type)) {
-    return { ok: false, count, reason: `accessor ${accessorIdx} type=${type} unexpected` };
+    return {
+      ok: false,
+      count,
+      reason: `accessor ${accessorIdx} type=${type} unexpected`,
+    };
   }
   const compSize = COMPONENT_BYTE_SIZE[Number(acc.componentType)] || 0;
   const nComp = TYPE_COMPONENTS[type] || 0;
   if (!compSize || !nComp) {
-    return { ok: false, count, reason: `accessor ${accessorIdx} invalid componentType/type` };
+    return {
+      ok: false,
+      count,
+      reason: `accessor ${accessorIdx} invalid componentType/type`,
+    };
   }
   const bvIdx = acc.bufferView;
   if (typeof bvIdx !== "number" || !Number.isInteger(bvIdx) || bvIdx < 0) {
-    return { ok: false, count, reason: `accessor ${accessorIdx} missing bufferView` };
+    return {
+      ok: false,
+      count,
+      reason: `accessor ${accessorIdx} missing bufferView`,
+    };
   }
   const bv = bufferViews[bvIdx] as Record<string, unknown> | undefined;
   if (!bv || typeof bv !== "object") {
@@ -70,13 +90,24 @@ function checkAccessorInBin(
   const bvOffset = typeof bv.byteOffset === "number" ? bv.byteOffset : 0;
   const bvLength = typeof bv.byteLength === "number" ? bv.byteLength : 0;
   const accOffset = typeof acc.byteOffset === "number" ? acc.byteOffset : 0;
-  const stride = typeof bv.byteStride === "number" && bv.byteStride > 0 ? bv.byteStride : compSize * nComp;
+  const stride =
+    typeof bv.byteStride === "number" && bv.byteStride > 0
+      ? bv.byteStride
+      : compSize * nComp;
   const minBytes = accOffset + (count - 1) * stride + compSize * nComp;
   if (bvOffset < 0 || bvLength <= 0 || bvOffset + bvLength > binByteLength) {
-    return { ok: false, count, reason: `bufferView ${bvIdx} exceeds BIN chunk (${binByteLength} bytes)` };
+    return {
+      ok: false,
+      count,
+      reason: `bufferView ${bvIdx} exceeds BIN chunk (${binByteLength} bytes)`,
+    };
   }
   if (minBytes > bvLength) {
-    return { ok: false, count, reason: `accessor ${accessorIdx} exceeds bufferView ${bvIdx}` };
+    return {
+      ok: false,
+      count,
+      reason: `accessor ${accessorIdx} exceeds bufferView ${bvIdx}`,
+    };
   }
   return { ok: true, count };
 }
@@ -166,22 +197,38 @@ export function inspectGlbDeformableBytes(bytes: Buffer): GlbContractResult {
     };
   }
 
-  const nodes = Array.isArray(gltf.nodes) ? (gltf.nodes as Array<Record<string, unknown>>) : [];
-  const meshes = Array.isArray(gltf.meshes) ? (gltf.meshes as Array<Record<string, unknown>>) : [];
-  const skins = Array.isArray(gltf.skins) ? (gltf.skins as Array<Record<string, unknown>>) : [];
-  const animations = Array.isArray(gltf.animations) ? (gltf.animations as Array<Record<string, unknown>>) : [];
+  const nodes = Array.isArray(gltf.nodes)
+    ? (gltf.nodes as Array<Record<string, unknown>>)
+    : [];
+  const meshes = Array.isArray(gltf.meshes)
+    ? (gltf.meshes as Array<Record<string, unknown>>)
+    : [];
+  const skins = Array.isArray(gltf.skins)
+    ? (gltf.skins as Array<Record<string, unknown>>)
+    : [];
+  const animations = Array.isArray(gltf.animations)
+    ? (gltf.animations as Array<Record<string, unknown>>)
+    : [];
 
   let hasDeformableSkin = false;
-  let skinReason = "缺少同时绑定 mesh 与 skin 且含非空 POSITION/JOINTS_0/WEIGHTS_0 访问器的节点";
+  let skinReason =
+    "缺少同时绑定 mesh 与 skin 且含非空 POSITION/JOINTS_0/WEIGHTS_0 访问器的节点";
   for (const node of nodes) {
-    if (typeof node?.mesh !== "number" || typeof node?.skin !== "number") continue;
+    if (typeof node?.mesh !== "number" || typeof node?.skin !== "number")
+      continue;
     const mesh = meshes[node.mesh];
     const skin = skins[node.skin];
     if (!mesh || !skin) continue;
     const joints = Array.isArray(skin.joints) ? skin.joints : [];
     if (
       joints.length === 0 ||
-      !joints.every((j) => typeof j === "number" && Number.isInteger(j) && j >= 0 && j < nodes.length)
+      !joints.every(
+        (j) =>
+          typeof j === "number" &&
+          Number.isInteger(j) &&
+          j >= 0 &&
+          j < nodes.length,
+      )
     ) {
       skinReason = "skin.joints 为空或包含非法节点索引";
       continue;
@@ -196,7 +243,13 @@ export function inspectGlbDeformableBytes(bytes: Buffer): GlbContractResult {
       const pos = checkAccessorInBin(gltf, attrs.POSITION, binLen, ["VEC3"]);
       const j0 = checkAccessorInBin(gltf, attrs.JOINTS_0, binLen, ["VEC4"]);
       const w0 = checkAccessorInBin(gltf, attrs.WEIGHTS_0, binLen, ["VEC4"]);
-      if (pos.ok && j0.ok && w0.ok && pos.count === j0.count && pos.count === w0.count) {
+      if (
+        pos.ok &&
+        j0.ok &&
+        w0.ok &&
+        pos.count === j0.count &&
+        pos.count === w0.count
+      ) {
         validPrim = true;
         break;
       }
@@ -221,7 +274,12 @@ export function inspectGlbDeformableBytes(bytes: Buffer): GlbContractResult {
     let okChannel = false;
     for (const ch of channels) {
       const sIdx = ch?.sampler;
-      if (typeof sIdx !== "number" || !Number.isInteger(sIdx) || sIdx < 0 || sIdx >= samplers.length) {
+      if (
+        typeof sIdx !== "number" ||
+        !Number.isInteger(sIdx) ||
+        sIdx < 0 ||
+        sIdx >= samplers.length
+      ) {
         continue;
       }
       const smp = samplers[sIdx];
@@ -247,7 +305,12 @@ export function inspectGlbDeformableBytes(bytes: Buffer): GlbContractResult {
     meshesCount: meshes.length,
     skinsCount: skins.length,
     animationsCount: animations.length,
-    reason: hasDeformableSkin && hasAnimationData ? undefined : !hasDeformableSkin ? skinReason : animReason,
+    reason:
+      hasDeformableSkin && hasAnimationData
+        ? undefined
+        : !hasDeformableSkin
+          ? skinReason
+          : animReason,
   };
 }
 
@@ -264,7 +327,9 @@ export function selectSingleGlbFileFromRevision(
     return { index: -1, error: `${label} 缺少 .glb 文件` };
   }
   if (glbIndices.length > 1) {
-    const names = glbIndices.map((idx) => files[idx]?.name || `#${idx}`).join(", ");
+    const names = glbIndices
+      .map((idx) => files[idx]?.name || `#${idx}`)
+      .join(", ");
     return {
       index: -1,
       error: `${label} 包含多份 .glb 文件（${names}）；单次审计与正式导出要求恰好 1 份 .glb，禁止夹带未审文件`,

@@ -1,4 +1,9 @@
-import sys, os, json, math
+import json
+import math
+import os
+import struct
+import subprocess
+import sys
 from pathlib import Path
 
 repo = Path(__file__).resolve().parents[3]
@@ -11,13 +16,15 @@ sys.path.append(
         / "site-packages"
     )
 )
-import bpy, numpy as np
-from mathutils import Vector
-from bpy_extras.object_utils import world_to_camera_view
-import studio_bpy_worker as worker
-from studio_camera import Camera
-from reprojection_solver import aligned_rest_rotation, RigModel
-from video2rig_blender import StripRenderer, heat_bind_updated_skeleton, render_v3_review
+import bpy  # noqa: E402
+import numpy as np  # noqa: E402
+import studio_bpy_worker as worker  # noqa: E402
+from bpy_extras.object_utils import world_to_camera_view  # noqa: E402
+from mathutils import Vector  # noqa: E402
+from reprojection_solver import RigModel, aligned_rest_rotation  # noqa: E402
+from studio_camera import Camera, cameras_from_calibration, export_cameras  # noqa: E402
+from video2rig_blender import StripRenderer, heat_bind_updated_skeleton, render_v3_review  # noqa: E402
+from video_timing import VideoTiming  # noqa: E402
 
 if os.environ.get("MONSTER_TEST_LAYOUT") == "stacked":
     os.environ["MONSTER_STUDIO_LAYOUT"] = "stacked"
@@ -46,16 +53,12 @@ prop = armdata.edit_bones.new("Prop_sword")
 prop.head = (0, 0.6, 1.0)
 prop.tail = (0, 0.6, 1.7)
 for bone in armdata.edit_bones:
-    bone.align_roll(
-        Vector(aligned_rest_rotation(np.array(bone.head), np.array(bone.tail))[:, 2])
-    )
+    bone.align_roll(Vector(aligned_rest_rotation(np.array(bone.head), np.array(bone.tail))[:, 2]))
 bpy.ops.object.mode_set(mode="OBJECT")
 for name in ("Root", "Head"):
     mesh.vertex_groups.new(name=name)
 for vertex in mesh.data.vertices:
-    mesh.vertex_groups["Head" if vertex.co.z > 1.2 else "Root"].add(
-        [vertex.index], 1.0, "REPLACE"
-    )
+    mesh.vertex_groups["Head" if vertex.co.z > 1.2 else "Root"].add([vertex.index], 1.0, "REPLACE")
 mod = mesh.modifiers.new("Armature", "ARMATURE")
 mod.object = arm
 bpy.ops.mesh.primitive_cube_add(size=1, location=(0, 0.6, 1.35))
@@ -63,9 +66,7 @@ prop_mesh = bpy.context.object
 prop_mesh.name = "Prop_sword"
 prop_mesh.scale = (0.04, 0.04, 0.7)
 bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
-prop_mesh.vertex_groups.new(name="Prop_sword").add(
-    list(range(len(prop_mesh.data.vertices))), 1.0, "REPLACE"
-)
+prop_mesh.vertex_groups.new(name="Prop_sword").add(list(range(len(prop_mesh.data.vertices))), 1.0, "REPLACE")
 prop_modifier = prop_mesh.modifiers.new("Armature", "ARMATURE")
 prop_modifier.object = arm
 meta = {
@@ -83,13 +84,9 @@ for bone in armdata.bones:
         "rest_tail_world": list(bone.tail_local),
         "rest_length": bone.length,
         "rest_rot_mat_world": np.array(bone.matrix_local.to_3x3()).tolist(),
-        "kind": "root"
-        if bone.name == "Root" or bone.name.startswith("Prop_")
-        else "head",
+        "kind": "root" if bone.name == "Root" or bone.name.startswith("Prop_") else "head",
         "limits_rad": [[-0.4, 0.4]] * 3,
-        "sub_role": "root"
-        if bone.name == "Root" or bone.name.startswith("Prop_")
-        else "head_leaf",
+        "sub_role": "root" if bone.name == "Root" or bone.name.startswith("Prop_") else "head_leaf",
         "group_id": "0",
         "chain_index": 1,
         "side": "C",
@@ -109,9 +106,7 @@ for kind in ("ORTHO", "PERSP"):
     cam = bpy.data.objects.new(cd.name, cd)
     bpy.context.collection.objects.link(cam)
     cam.location = (3, -4, 3)
-    cam.rotation_euler = (
-        (Vector((0, 0, 1)) - cam.location).to_track_quat("-Z", "Y").to_euler()
-    )
+    cam.rotation_euler = (Vector((0, 0, 1)) - cam.location).to_track_quat("-Z", "Y").to_euler()
     bpy.context.scene.render.resolution_x = 672
     bpy.context.scene.render.resolution_y = 768
     bpy.context.scene.render.resolution_percentage = 100
@@ -123,12 +118,9 @@ for kind in ("ORTHO", "PERSP"):
         actual = c.project(np.array(p))
         assert np.max(np.abs(actual - expected)) < 0.01, (kind, actual, expected)
 print("ACTUAL_CAMERA_PROJECTION_OK")
-from studio_camera import export_cameras, cameras_from_calibration
 
 custom = export_cameras(out / "custom_cameras.json", {"custom_scene": cam}, 672, 768)
-consumed = cameras_from_calibration(
-    json.loads((out / "custom_cameras.json").read_text())
-)
+consumed = cameras_from_calibration(json.loads((out / "custom_cameras.json").read_text()))
 np.testing.assert_allclose(
     consumed["custom_scene"].project(np.array([0.1, 0.2, 1.0])),
     c.project(np.array([0.1, 0.2, 1.0])),
@@ -141,8 +133,7 @@ assert all(v.groups for v in mesh.data.vertices)
 prop_group = mesh.vertex_groups.get("Prop_sword")
 if prop_group is not None:
     assert all(
-        all(g.group != prop_group.index or g.weight < 1e-8 for g in vertex.groups)
-        for vertex in mesh.data.vertices
+        all(g.group != prop_group.index or g.weight < 1e-8 for g in vertex.groups) for vertex in mesh.data.vertices
     )
 assert arm.data.bones["Prop_sword"].use_deform
 bpy.ops.wm.save_as_mainfile(filepath=str(out / "rig.blend"))
@@ -165,10 +156,7 @@ worker.generate_stage2_synthetic_dataset(
     num_samples=2,
 )
 labels = json.loads((out / "dataset/keypoints_gt.json").read_text())
-assert (
-    labels["reader_contract"] == "monster-reader-v3"
-    and labels["training_calibration"]["panel_width"] == 896
-)
+assert labels["reader_contract"] == "monster-reader-v3" and labels["training_calibration"]["panel_width"] == 896
 assert labels["calibration"]["panel_width"] == 672
 for sample in labels["samples"]:
     assert (out / "dataset/images" / sample["image"]).is_file()
@@ -192,9 +180,7 @@ if os.environ.get("MONSTER_TEST_LAYOUT") == "stacked":
         assert image.size == (672, 1536), image.size
     from pose_features import dataset_cache_matches
 
-    assert dataset_cache_matches(
-        out / "dataset", out / "rig.blend", out / "studio_rig_meta.json", 2
-    )
+    assert dataset_cache_matches(out / "dataset", out / "rig.blend", out / "studio_rig_meta.json", 2)
     print("ACTUAL_STACKED_LABELS_AND_CACHE_OK")
 print("ACTUAL_STRIP_AND_DENSE_LABELS_OK")
 # Exercise a complete 16-copy strip independently of the 2-sample data fixture.
@@ -204,11 +190,7 @@ for pb in arm.pose.bones:
     pb.location = (0, 0, 0)
 bpy.context.scene.render.resolution_x = 96
 bpy.context.scene.render.resolution_y = 96
-camera = next(
-    o
-    for o in bpy.context.scene.objects
-    if o.type == "CAMERA" and o.name.startswith("Cam_Front")
-)
+camera = next(o for o in bpy.context.scene.objects if o.type == "CAMERA" and o.name.startswith("Cam_Front"))
 strip = StripRenderer({"front": camera}, out, count=16)
 for k in range(16):
     strip.enqueue(out / f"strip16_{k:02d}.jpg")
@@ -234,7 +216,6 @@ sequence[:, prop_slice.start + 3 : prop_slice.stop] = [
     [0.2, -0.1, 0.3],
 ]
 confidence = np.ones((3, 2, len(rig.point_names)))
-from video_timing import VideoTiming
 
 is_stacked = os.environ.get("MONSTER_TEST_LAYOUT") == "stacked"
 timing = VideoTiming(30 if is_stacked else 24, 0.5 if is_stacked else 1)
@@ -255,7 +236,6 @@ traj = {
     "timing": timing.as_dict(),
 }
 (out / "trajectory.json").write_text(json.dumps(traj))
-import subprocess
 
 idle = out / "dataset" / labels["idle_reference"]
 subprocess.run(
@@ -296,34 +276,24 @@ for parameters, time in zip(sequence, baked_times):
     bpy.context.scene.frame_set(math.floor(time), subframe=time % 1)
     bpy.context.view_layer.update()
     _, heads, rotations = rig.fk(parameters)
-    matrix = np.array(
-        readback_arm.matrix_world @ readback_arm.pose.bones["Prop_sword"].matrix
-    )
+    matrix = np.array(readback_arm.matrix_world @ readback_arm.pose.bones["Prop_sword"].matrix)
     np.testing.assert_allclose(matrix[:3, 3], heads["Prop_sword"], atol=2e-5)
     np.testing.assert_allclose(matrix[:3, :3], rotations["Prop_sword"], atol=2e-5)
 print("ACTUAL_PROP_SIX_DOF_FRACTIONAL_READBACK_OK")
 
 # glTF stores seconds independently of the Blender display frame rate.
-import struct
-
 with open(report["glb"], "rb") as stream:
     binary = stream.read()
 chunk_length = struct.unpack_from("<I", binary, 12)[0]
 document = json.loads(binary[20 : 20 + chunk_length])
-inputs = {
-    sampler["input"]
-    for animation in document["animations"]
-    for sampler in animation["samplers"]
-}
+inputs = {sampler["input"] for animation in document["animations"] for sampler in animation["samplers"]}
 maximum = max(document["accessors"][index]["max"][0] for index in inputs)
 assert abs(maximum - timing.seconds(baked_times[-1])) < 1e-7, (
     maximum,
     timing.seconds(baked_times[-1]),
 )
 assert abs(report["preview_fps"] - timing.preview_fps(timing.fps)) < 1e-6
-assert (
-    abs(report["frames"][1]["baked_seconds"] - timing.seconds(baked_times[1])) < 1e-10
-)
+assert abs(report["frames"][1]["baked_seconds"] - timing.seconds(baked_times[1])) < 1e-10
 probe = subprocess.run(
     [
         "ffprobe",

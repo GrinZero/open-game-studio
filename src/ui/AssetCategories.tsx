@@ -120,7 +120,7 @@ export function AssetCategoryEditor({
 }: {
   asset: Asset;
   projectId: string;
-  mutate: (name: string, args: unknown) => Promise<any>;
+  mutate: (name: string, args: unknown) => Promise<unknown>;
   notify: (message: string) => void;
 }) {
   const { locale, t } = useLocale();
@@ -155,9 +155,7 @@ export function AssetCategoryEditor({
               );
           } catch (error) {
             notify(
-              error instanceof Error
-                ? error.message
-                : t("category.saveFailed"),
+              error instanceof Error ? error.message : t("category.saveFailed"),
             );
           } finally {
             setBusy(false);

@@ -1,4 +1,5 @@
 """Shared v2.3 data contract. No torch/bpy imports: usable in both worker runtimes."""
+
 from __future__ import annotations
 
 import hashlib
@@ -7,6 +8,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
 _WORKER_DIR = str(Path(__file__).resolve().parent)
 if _WORKER_DIR not in sys.path:
@@ -204,6 +206,7 @@ def calibrate_view_scale_drift(
     }
     return uv_front.copy(), (uv_right.copy() if uv_right is not None else None), diag
 
+
 FEATURE_ENV = "MONSTER_ENABLE_DEPTH_VISIBILITY"
 RESOLUTION_2K_ENV = "MONSTER_ENABLE_2K"
 THREE_VIEW_ENV = "MONSTER_ENABLE_3VIEW"
@@ -252,9 +255,7 @@ def pipeline_mode() -> str:
         return "video2rig"
     if raw in {"legacy", "v2", "v2.3", "0", "false", "off"}:
         return "legacy"
-    raise ValueError(
-        f"Invalid {PIPELINE_MODE_ENV}: {raw!r} (expected 'video2rig' or 'legacy')"
-    )
+    raise ValueError(f"Invalid {PIPELINE_MODE_ENV}: {raw!r} (expected 'video2rig' or 'legacy')")
 
 
 def video2rig_mode_enabled() -> bool:
@@ -383,9 +384,7 @@ def backbone_mode() -> str:
         "small",
     }:
         return "dinov2-small"
-    raise ValueError(
-        f"Invalid {BACKBONE_ENV}: {raw!r} (expected 'dinov2_vitb14_reg' or 'dinov2-small')"
-    )
+    raise ValueError(f"Invalid {BACKBONE_ENV}: {raw!r} (expected 'dinov2_vitb14_reg' or 'dinov2-small')")
 
 
 def reader_crops_enabled() -> bool:
@@ -448,9 +447,7 @@ def studio_view_order(enable_3view: bool | None = None) -> tuple[str, ...]:
     return THREE_VIEW_ORDER if use_3view else DUAL_VIEW_ORDER
 
 
-def studio_resolution(
-    enable_2k: bool | None = None, enable_3view: bool | None = None
-) -> tuple[int, int, int, int]:
+def studio_resolution(enable_2k: bool | None = None, enable_3view: bool | None = None) -> tuple[int, int, int, int]:
     """Returns (panel_width, panel_height, composite_width, composite_height)."""
     use_2k = resolution_2k_enabled() if enable_2k is None else bool(enable_2k)
     use_3view = three_view_enabled() if enable_3view is None else bool(enable_3view)
@@ -459,9 +456,7 @@ def studio_resolution(
     return STUDIO_2K_RESOLUTION if use_2k else DEFAULT_STUDIO_RESOLUTION
 
 
-def idle_split_filename(
-    comp_w: int | None = None, comp_h: int | None = None, enable_3view: bool | None = None
-) -> str:
+def idle_split_filename(comp_w: int | None = None, comp_h: int | None = None, enable_3view: bool | None = None) -> str:
     use_3view = three_view_enabled() if enable_3view is None else bool(enable_3view)
     if comp_w is None or comp_h is None:
         _, _, comp_w, comp_h = studio_resolution(enable_3view=use_3view)
@@ -492,7 +487,8 @@ def dataset_signature(blend_path, meta_path, num_samples, seed=42):
     meta = json.loads(Path(meta_path).read_text())
     meta.pop("calibration", None)  # Stage 2 adds calibration; it is not a rig change.
     digest = hashlib.sha256()
-    from pose_sampling_v3 import SAMPLING_CONTRACT, POSE_POLICY
+    from pose_sampling_v3 import POSE_POLICY, SAMPLING_CONTRACT
+
     digest.update(f"{SAMPLING_CONTRACT}:{POSE_POLICY}".encode())
     with open(blend_path, "rb") as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
@@ -513,17 +509,31 @@ def dataset_signature(blend_path, meta_path, num_samples, seed=42):
         res_tag += f":kp={keypoint_mode()}"
     if visibility_mode() not in ("hybrid" if pipeline_mode() == "video2rig" else "bvh",):
         res_tag += f":vis={visibility_mode()}"
-    digest.update(json.dumps({key: os.environ.get(key) for key in ("MONSTER_CAMERA_LENS", "MONSTER_STUDIO_LAYOUT", "MONSTER_FOLD_DIGITS")},sort_keys=True).encode())
-    from strip_renderer import strip_settings
+    digest.update(
+        json.dumps(
+            {
+                key: os.environ.get(key)
+                for key in ("MONSTER_CAMERA_LENS", "MONSTER_STUDIO_LAYOUT", "MONSTER_FOLD_DIGITS")
+            },
+            sort_keys=True,
+        ).encode()
+    )
     from blender_runtime import BPY_VERSION
-    digest.update(json.dumps({
-        "render_contract": "monster-eevee-crop-v1",
-        "bpy_version": BPY_VERSION,
-        "engine": os.environ.get("MONSTER_RENDER_ENGINE", "EEVEE").upper(),
-        "eevee_samples": int(os.environ.get("MONSTER_EEVEE_SAMPLES", "8")),
-        "cycles_samples": int(os.environ.get("MONSTER_CYCLES_SAMPLES", "16")),
-        "strip": strip_settings(),
-    }, sort_keys=True).encode())
+    from strip_renderer import strip_settings
+
+    digest.update(
+        json.dumps(
+            {
+                "render_contract": "monster-eevee-crop-v1",
+                "bpy_version": BPY_VERSION,
+                "engine": os.environ.get("MONSTER_RENDER_ENGINE", "EEVEE").upper(),
+                "eevee_samples": int(os.environ.get("MONSTER_EEVEE_SAMPLES", "8")),
+                "cycles_samples": int(os.environ.get("MONSTER_CYCLES_SAMPLES", "16")),
+                "strip": strip_settings(),
+            },
+            sort_keys=True,
+        ).encode()
+    )
     digest.update(f"{FEATURE_VERSION}:{features_enabled()}:{int(num_samples)}:{int(seed)}{res_tag}".encode())
     return digest.hexdigest()
 
@@ -541,17 +551,17 @@ def dataset_cache_matches(synth_dir, blend_path, meta_path, num_samples):
             return False
         if v3 and data.get("context_geometry_contract") != "monster-context-pose-v1":
             return False
-        if v3 and data.get('sampling_contract') != 'monster-calibrated-sampling-v2':
+        if v3 and data.get("sampling_contract") != "monster-calibrated-sampling-v2":
             return False
         if bool(data.get("dense_surface_enabled", False)) != (v3 or dense_surface_enabled()):
             return False
         panel_w, panel_h, comp_w, comp_h = studio_resolution()
         calib = data.get("calibration", {})
-        layout=os.environ.get('MONSTER_STUDIO_LAYOUT','horizontal')
-        if v3 and calib.get('layout','horizontal') != layout:
+        layout = os.environ.get("MONSTER_STUDIO_LAYOUT", "horizontal")
+        if v3 and calib.get("layout", "horizontal") != layout:
             return False
-        if v3 and layout=='stacked':
-            comp_w,comp_h=panel_w,panel_h*2
+        if v3 and layout == "stacked":
+            comp_w, comp_h = panel_w, panel_h * 2
         if calib.get("panel_width") != panel_w or calib.get("panel_height") != panel_h:
             return False
         if calib.get("composite_width") != comp_w or calib.get("composite_height") != comp_h:
@@ -564,20 +574,23 @@ def dataset_cache_matches(synth_dir, blend_path, meta_path, num_samples):
             if not (path / "rig_skinning.npz").is_file():
                 return False
             if not all(
-                sample.get("dense_map") and (path / "dense" / sample["dense_map"]).is_file()
-                for sample in samples
+                sample.get("dense_map") and (path / "dense" / sample["dense_map"]).is_file() for sample in samples
             ):
                 return False
-        return len(samples) == int(num_samples) and all(
-            (path / "images" / sample["image"]).is_file() for sample in samples
-        ) and (path / idle_split_filename(comp_w, comp_h)).is_file()
+        return (
+            len(samples) == int(num_samples)
+            and all((path / "images" / sample["image"]).is_file() for sample in samples)
+            and (path / idle_split_filename(comp_w, comp_h)).is_file()
+        )
     except (OSError, ValueError, KeyError, TypeError):
         return False
 
 
 def validate_enhanced_dataset(data, bone_names):
     if data.get("schema") != DATASET_SCHEMA or not data.get("depth_visibility_enabled"):
-        raise ValueError("Depth/visibility enabled: regenerate Stage 2 (old dataset has no supervised depth/visibility).")
+        raise ValueError(
+            "Depth/visibility enabled: regenerate Stage 2 (old dataset has no supervised depth/visibility)."
+        )
     if data.get("bone_names") != sorted(bone_names):
         raise ValueError("Dataset skeleton/keypoint order differs from studio_rig_meta.json.")
     if not data.get("samples"):
@@ -631,7 +644,7 @@ def video_domain_degrade(image):
         dx, dy = np.random.randint(-3, 4, size=2)
         arr = np.asarray(image)
         padded = np.pad(arr, ((3, 3), (3, 3), (0, 0)), mode="edge")
-        ghost = Image.fromarray(padded[3 + dy:3 + dy + h, 3 + dx:3 + dx + w])
+        ghost = Image.fromarray(padded[3 + dy : 3 + dy + h, 3 + dx : 3 + dx + w])
         image = Image.blend(image, ghost, float(np.random.uniform(0.08, 0.22)))
     if np.random.rand() < 0.5:
         buf = io.BytesIO()
@@ -641,11 +654,24 @@ def video_domain_degrade(image):
     return image
 
 
-def fuse_depth_visibility(uv_front, uv_side, conf_front, conf_side, calib,
-                          depth_front, depth_side, visibility_front, visibility_side,
-                          logvar_front, logvar_side,
-                          uv_right=None, conf_right=None, depth_right=None,
-                          visibility_right=None, logvar_right=None):
+def fuse_depth_visibility(
+    uv_front,
+    uv_side,
+    conf_front,
+    conf_side,
+    calib,
+    depth_front,
+    depth_side,
+    visibility_front,
+    visibility_side,
+    logvar_front,
+    logvar_side,
+    uv_right=None,
+    conf_right=None,
+    depth_right=None,
+    visibility_right=None,
+    logvar_right=None,
+):
     """Fixed dual- or tri-orthographic studio triangulation with visibility/depth fusion.
 
     Front camera looks +Y; left/side camera looks -X; optional right camera looks +X.
@@ -671,7 +697,7 @@ def fuse_depth_visibility(uv_front, uv_side, conf_front, conf_side, calib,
 
     def depth_agreement(predicted, direct, direct_quality):
         residual = (predicted - direct) / max(1e-8, direct_sigma)
-        return 1.0 / (1.0 + np.clip(direct_quality, 0.0, 1.0) * residual ** 2)
+        return 1.0 / (1.0 + np.clip(direct_quality, 0.0, 1.0) * residual**2)
 
     if uv_right is not None and conf_right is not None:
         cr = np.clip(conf_right, 0.001, 1)
@@ -702,9 +728,9 @@ def fuse_depth_visibility(uv_front, uv_side, conf_front, conf_side, calib,
         epi_s = np.maximum(epi_fs, epi_sr)
         epi_r = np.maximum(epi_fr, epi_sr)
 
-        wf = (cf ** 2) * (0.05 + 0.95 * vf) * (epi_f + (1.0 - epi_f) * f_dom)
-        ws_z = (cs ** 2) * (0.05 + 0.95 * vs) * (epi_s + (1.0 - epi_s) * s_dom)
-        wr_z = (cr ** 2) * (0.05 + 0.95 * vr) * (epi_r + (1.0 - epi_r) * r_dom)
+        wf = (cf**2) * (0.05 + 0.95 * vf) * (epi_f + (1.0 - epi_f) * f_dom)
+        ws_z = (cs**2) * (0.05 + 0.95 * vs) * (epi_s + (1.0 - epi_s) * s_dom)
+        wr_z = (cr**2) * (0.05 + 0.95 * vr) * (epi_r + (1.0 - epi_r) * r_dom)
 
         # Opposing lateral Y fusion: when Left and Right views disagree on Y (one side is occluded),
         # exponentially favor the side with higher visibility * confidence and front-epipolar agreement.
@@ -725,26 +751,12 @@ def fuse_depth_visibility(uv_front, uv_side, conf_front, conf_side, calib,
         r_occ_boost = 1.0 + 1.8 * np.maximum(0.0, vr - vf - 0.35)
 
         wdf = (
-            0.35
-            * (cf ** 2)
-            * (0.25 + 0.75 * vf)
-            * f_occ_boost
-            / (1.0 + np.exp(np.clip(logvar_front, -6, 3)) / (0.05 ** 2))
+            0.35 * (cf**2) * (0.25 + 0.75 * vf) * f_occ_boost / (1.0 + np.exp(np.clip(logvar_front, -6, 3)) / (0.05**2))
         )
         wds = (
-            0.35
-            * (cs ** 2)
-            * (0.25 + 0.75 * vs)
-            * s_occ_boost
-            / (1.0 + np.exp(np.clip(logvar_side, -6, 3)) / (0.05 ** 2))
+            0.35 * (cs**2) * (0.25 + 0.75 * vs) * s_occ_boost / (1.0 + np.exp(np.clip(logvar_side, -6, 3)) / (0.05**2))
         )
-        wdr = (
-            0.35
-            * (cr ** 2)
-            * (0.25 + 0.75 * vr)
-            * r_occ_boost
-            / (1.0 + np.exp(np.clip(lvr, -6, 3)) / (0.05 ** 2))
-        )
+        wdr = 0.35 * (cr**2) * (0.25 + 0.75 * vr) * r_occ_boost / (1.0 + np.exp(np.clip(lvr, -6, 3)) / (0.05**2))
 
         y_geometry = (ws_y * y_direct + wr_y * y_direct_r) / np.maximum(1e-12, ws_y + wr_y)
         wdf *= depth_agreement(y_depth, y_geometry, np.maximum(cs * vs * epi_fs, cr * vr * epi_fr))
@@ -777,25 +789,13 @@ def fuse_depth_visibility(uv_front, uv_side, conf_front, conf_side, calib,
     f_ratio = qf / q_sum
     s_ratio = qs / q_sum
 
-    wf = (cf ** 2) * (0.05 + 0.95 * vf) * (epi_ok + (1.0 - epi_ok) * (2.0 * f_ratio) ** 2)
-    ws = (cs ** 2) * (0.05 + 0.95 * vs) * (epi_ok + (1.0 - epi_ok) * (2.0 * s_ratio) ** 2)
+    wf = (cf**2) * (0.05 + 0.95 * vf) * (epi_ok + (1.0 - epi_ok) * (2.0 * f_ratio) ** 2)
+    ws = (cs**2) * (0.05 + 0.95 * vs) * (epi_ok + (1.0 - epi_ok) * (2.0 * s_ratio) ** 2)
     # Depth is capped below a clear direct observation; boost cross-view depth when the orthogonal view is heavily occluded.
     f_occ_boost = 1.0 + 1.8 * np.maximum(0.0, vf - vs - 0.35)
     s_occ_boost = 1.0 + 1.8 * np.maximum(0.0, vs - vf - 0.35)
-    wdf = (
-        0.35
-        * (cf ** 2)
-        * (0.25 + 0.75 * vf)
-        * f_occ_boost
-        / (1.0 + np.exp(np.clip(logvar_front, -6, 3)) / (0.05 ** 2))
-    )
-    wds = (
-        0.35
-        * (cs ** 2)
-        * (0.25 + 0.75 * vs)
-        * s_occ_boost
-        / (1.0 + np.exp(np.clip(logvar_side, -6, 3)) / (0.05 ** 2))
-    )
+    wdf = 0.35 * (cf**2) * (0.25 + 0.75 * vf) * f_occ_boost / (1.0 + np.exp(np.clip(logvar_front, -6, 3)) / (0.05**2))
+    wds = 0.35 * (cs**2) * (0.25 + 0.75 * vs) * s_occ_boost / (1.0 + np.exp(np.clip(logvar_side, -6, 3)) / (0.05**2))
     points = np.stack(
         (
             (wf * x_direct + wds * x_depth) / np.maximum(1e-12, wf + wds),
@@ -1107,7 +1107,7 @@ def match_dense_surface_correspondences(
         # Fall back to non-eroded foreground if thin structures (e.g. tendrils/digits) were completely eroded
         for t in range(T):
             fg_t = eroded_fg[t]
-            if int( np.sum(fg_t) ) < 4:
+            if int(np.sum(fg_t)) < 4:
                 fg_t = mask_arr[t] >= float(mask_thresh)
             if logvar_arr is not None:
                 fg_t = fg_t & (logvar_arr[t] <= float(max_logvar))

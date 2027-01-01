@@ -6,6 +6,7 @@ derived from the canonical SHA-256 digest of the package source tree, so two
 builds sharing the same `package_version` with different source code are 100%
 distinguishable.
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -32,18 +33,20 @@ CANONICAL_SOURCE_DIRS = {
     "licenses": {".txt"},
 }
 
-EXCLUDED_RUNTIME_SEGMENTS = frozenset({
-    ".venv",
-    ".blender-venv",
-    "__pycache__",
-    "var",
-    ".game-studio",
-    "endpoint_registry.json",
-    "runtime-update.json",
-    "scratch",
-    "node_modules",
-    ".DS_Store",
-})
+EXCLUDED_RUNTIME_SEGMENTS = frozenset(
+    {
+        ".venv",
+        ".blender-venv",
+        "__pycache__",
+        "var",
+        ".game-studio",
+        "endpoint_registry.json",
+        "runtime-update.json",
+        "scratch",
+        "node_modules",
+        ".DS_Store",
+    }
+)
 
 
 def _is_excluded_part(part: str) -> bool:
@@ -95,11 +98,7 @@ def compute_source_identity(root: Path = PACKAGE_ROOT) -> dict:
     protocol_bytes = protocol_path.read_bytes()
     protocol = json.loads(protocol_bytes)
     notebook_path = root / "notebooks/colab.ipynb"
-    notebook_digest = (
-        hashlib.sha256(notebook_path.read_bytes()).hexdigest()
-        if notebook_path.is_file()
-        else None
-    )
+    notebook_digest = hashlib.sha256(notebook_path.read_bytes()).hexdigest() if notebook_path.is_file() else None
 
     version = package["version"]
     return {

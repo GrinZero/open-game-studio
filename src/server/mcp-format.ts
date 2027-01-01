@@ -28,21 +28,28 @@ export function shouldUseCompactMcpText(params: {
   return false;
 }
 
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object"
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
 export function formatMcpToolText(
   name: string,
   result: unknown,
   compact: boolean,
 ): string {
   if (!compact) return JSON.stringify(result);
-  if (!result || typeof result !== "object") return JSON.stringify(result);
-  const r = result as Record<string, any>;
+  const r = asRecord(result);
+  if (!r) return JSON.stringify(result);
+  const project = asRecord(r.project);
   switch (name) {
     case "project_open":
       return JSON.stringify({
         tool: name,
         compact: true,
-        projectId: r.project?.id,
-        projectName: r.project?.name,
+        projectId: project?.id,
+        projectName: project?.name,
         sync: r.sync,
         projection: r.projection,
         counts: r.counts ?? {
@@ -54,9 +61,9 @@ export function formatMcpToolText(
           exports: Array.isArray(r.exports) ? r.exports.length : undefined,
         },
         canvasIds: Array.isArray(r.canvasHeaders)
-          ? r.canvasHeaders.map((c: any) => c.id)
+          ? r.canvasHeaders.map((c) => asRecord(c)?.id)
           : Array.isArray(r.canvases)
-            ? r.canvases.map((c: any) => c.id)
+            ? r.canvases.map((c) => asRecord(c)?.id)
             : undefined,
       });
     case "asset_search":
@@ -67,53 +74,62 @@ export function formatMcpToolText(
         cursor: r.cursor,
         returned: Array.isArray(r.assets) ? r.assets.length : 0,
         assetIds: Array.isArray(r.assets)
-          ? r.assets.map((a: any) => ({
-              id: a.id,
-              name: a.name,
-              kind: a.kind,
-              latestRevisionId: a.latestRevisionId,
-              versionCount: a.versionCount,
-            }))
+          ? r.assets.map((item) => {
+              const a = asRecord(item);
+              return {
+                id: a?.id,
+                name: a?.name,
+                kind: a?.kind,
+                latestRevisionId: a?.latestRevisionId,
+                versionCount: a?.versionCount,
+              };
+            })
           : [],
       });
-    case "selection_context":
+    case "selection_context": {
+      const canvas = asRecord(r.canvas);
       return JSON.stringify({
         tool: name,
         compact: true,
-        projectId: r.project?.id,
-        canvasId: r.canvas?.id,
-        graphRevision: r.canvas?.graphRevision,
+        projectId: project?.id,
+        canvasId: canvas?.id,
+        graphRevision: canvas?.graphRevision,
         nodeIds: Array.isArray(r.selection)
-          ? r.selection.map((s: any) => s.nodeId)
+          ? r.selection.map((s) => asRecord(s)?.nodeId)
           : [],
         revisionIds: Array.isArray(r.revisions)
-          ? r.revisions.map((rev: any) => rev.id)
+          ? r.revisions.map((rev) => asRecord(rev)?.id)
           : [],
-        runIds: Array.isArray(r.runs) ? r.runs.map((run: any) => run.id) : [],
+        runIds: Array.isArray(r.runs)
+          ? r.runs.map((run) => asRecord(run)?.id)
+          : [],
       });
+    }
     case "studio_open":
       return JSON.stringify({
         tool: name,
         compact: true,
-        projectId: r.project?.project?.id,
+        projectId: asRecord(project?.project)?.id,
         projectCount: Array.isArray(r.projects) ? r.projects.length : 0,
         navigationId: r.navigationId,
         navigationStatus: r.navigationStatus,
         url: r.url,
         target: r.target,
       });
-    case "asset_inspect":
+    case "asset_inspect": {
+      const asset = asRecord(r.asset);
       return JSON.stringify({
         tool: name,
         compact: true,
-        assetId: r.asset?.id,
-        name: r.asset?.name,
-        latestRevisionId: r.asset?.latestRevisionId,
-        revisionCount: Array.isArray(r.asset?.revisions)
-          ? r.asset.revisions.length
+        assetId: asset?.id,
+        name: asset?.name,
+        latestRevisionId: asset?.latestRevisionId,
+        revisionCount: Array.isArray(asset?.revisions)
+          ? asset.revisions.length
           : 0,
         referenceCount: Array.isArray(r.references) ? r.references.length : 0,
       });
+    }
     case "canvas_open":
       return JSON.stringify({
         tool: name,
@@ -125,18 +141,21 @@ export function formatMcpToolText(
         nodeCount: Array.isArray(r.nodes) ? r.nodes.length : 0,
         edgeCount: Array.isArray(r.edges) ? r.edges.length : 0,
       });
-    case "workflow_get":
+    case "workflow_get": {
+      const run = asRecord(r.run);
+      const nextAction = asRecord(r.nextAction);
       return JSON.stringify({
         tool: name,
         compact: true,
-        runId: r.run?.id,
-        status: r.run?.status,
-        revision: r.run?.revision,
-        nextAction: r.nextAction?.key,
+        runId: run?.id,
+        status: run?.status,
+        revision: run?.revision,
+        nextAction: nextAction?.key,
         claimableDagNodeKeys: Array.isArray(r.claimableDagNodes)
-          ? r.claimableDagNodes.map((n: any) => n.key)
+          ? r.claimableDagNodes.map((n) => asRecord(n)?.key)
           : [],
       });
+    }
     default: {
       const summary: Record<string, unknown> = { tool: name, compact: true };
       for (const key of [

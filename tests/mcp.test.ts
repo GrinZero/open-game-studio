@@ -66,7 +66,10 @@ test("真实 stdio MCP 握手、工具发现与 HTTP 同领域项目状态", asy
       Buffer.from(openTool.icons![0].src.split(",")[1], "base64").toString(),
       readFileSync("assets/icon.svg", "utf8"),
     );
-    assert.deepEqual((openTool._meta?.["openai/ui"] as any).entrypoints, [
+    const openaiUi = openTool._meta?.["openai/ui"] as {
+      entrypoints: Array<{ type: string }>;
+    };
+    assert.deepEqual(openaiUi.entrypoints, [
       { type: "global" },
       { type: "thread" },
     ]);
@@ -76,18 +79,21 @@ test("真实 stdio MCP 握手、工具发现与 HTTP 同领域项目状态", asy
     const view = resource.contents[0];
     assert.equal(view.mimeType, "text/html;profile=mcp-app");
     assert.ok("text" in view && view.text.includes('<div id="root"></div>'));
-    assert.deepEqual((view._meta?.ui as any).csp.resourceDomains, [
-      "blob:",
-      "data:",
-    ]);
+    const viewUi = view._meta?.ui as {
+      csp: { resourceDomains: string[]; connectDomains: string[] };
+    };
+    assert.deepEqual(viewUi.csp.resourceDomains, ["blob:", "data:"]);
     assert.ok(
-      (view._meta?.ui as any).csp.connectDomains.includes(
+      viewUi.csp.connectDomains.includes(
         `http://127.0.0.1:${Number(process.env.PORT || 4310)}`,
       ),
     );
     assert.deepEqual(
-      (list.tools.find((t) => t.name === "studio_ui_request")!._meta?.ui as any)
-        .visibility,
+      (
+        list.tools.find((t) => t.name === "studio_ui_request")!._meta?.ui as {
+          visibility: string[];
+        }
+      ).visibility,
       ["app"],
     );
     const opened = await client.callTool({
@@ -95,7 +101,11 @@ test("真实 stdio MCP 握手、工具发现与 HTTP 同领域项目状态", asy
       arguments: {},
     });
     assert.equal(opened.isError, undefined);
-    assert.deepEqual((opened.structuredContent as any).result.projects, []);
+    assert.deepEqual(
+      (opened.structuredContent as { result: { projects: unknown[] } }).result
+        .projects,
+      [],
+    );
     const result = await client.callTool({
       name: "project_manage",
       arguments: {
@@ -104,20 +114,26 @@ test("真实 stdio MCP 握手、工具发现与 HTTP 同领域项目状态", asy
         root: path.join(dir, "game"),
       },
     });
-    const p = (result.structuredContent as any).result;
+    const p = (
+      result.structuredContent as { result: { id: string; root: string } }
+    ).result;
     assert.ok(p.id);
     const threadId = "01900000-0000-7000-8000-000000000001";
     const state = new DatabaseSync(path.join(dir, "state_5.sqlite"));
     state.exec("CREATE TABLE threads(id TEXT PRIMARY KEY, cwd TEXT NOT NULL)");
     state.prepare("INSERT INTO threads VALUES (?, ?)").run(threadId, p.root);
     state.close();
+    type StudioOpenPayload = {
+      result: { project: { project: { id: string } }; url: string };
+    };
     const nativeOpen = await client.callTool({
       name: "studio_open",
       arguments: {},
       _meta: { threadId },
     });
     assert.equal(
-      (nativeOpen.structuredContent as any).result.project.project.id,
+      (nativeOpen.structuredContent as StudioOpenPayload).result.project.project
+        .id,
       p.id,
     );
     const nativeBridge = await client.callTool({
@@ -126,7 +142,8 @@ test("真实 stdio MCP 握手、工具发现与 HTTP 同领域项目状态", asy
       _meta: { threadId },
     });
     assert.equal(
-      (nativeBridge.structuredContent as any).result.project.project.id,
+      (nativeBridge.structuredContent as StudioOpenPayload).result.project
+        .project.id,
       p.id,
     );
     roots = [{ uri: pathToFileURL(p.root).href }];
@@ -135,11 +152,12 @@ test("真实 stdio MCP 握手、工具发现与 HTTP 同领域项目状态", asy
       arguments: {},
     });
     assert.equal(
-      (automatic.structuredContent as any).result.project.project.id,
+      (automatic.structuredContent as StudioOpenPayload).result.project.project
+        .id,
       p.id,
     );
     assert.ok(
-      (automatic.structuredContent as any).result.url.includes(
+      (automatic.structuredContent as StudioOpenPayload).result.url.includes(
         `projectId=${p.id}`,
       ),
     );
@@ -148,21 +166,27 @@ test("真实 stdio MCP 握手、工具发现与 HTTP 同领域项目状态", asy
       arguments: { path: "/api/tools/studio_open", method: "POST", body: {} },
     });
     assert.equal(
-      (automaticBridge.structuredContent as any).result.project.project.id,
+      (automaticBridge.structuredContent as StudioOpenPayload).result.project
+        .project.id,
       p.id,
     );
     const snapshot = await client.callTool({
       name: "project_open",
       arguments: { projectId: p.id },
     });
-    assert.equal((snapshot.structuredContent as any).result.canvases.length, 1);
+    assert.equal(
+      (snapshot.structuredContent as { result: { canvases: unknown[] } }).result
+        .canvases.length,
+      1,
+    );
     const bridge = async (args: Record<string, unknown>) => {
       const response = await client.callTool({
         name: "studio_ui_request",
         arguments: args,
       });
       assert.ok(!response.isError, JSON.stringify(response));
-      return (response.structuredContent as any).result;
+      return (response.structuredContent as { result: Record<string, unknown> })
+        .result;
     };
     const fileBytes = Buffer.from("角色参考\n".repeat(70000));
     const imported = await bridge({
@@ -187,8 +211,8 @@ test("真实 stdio MCP 握手、工具发现与 HTTP 同领域项目状态", asy
     assert.equal(second.eof, true);
     assert.deepEqual(
       Buffer.concat([
-        Buffer.from(first.base64, "base64"),
-        Buffer.from(second.base64, "base64"),
+        Buffer.from(String(first.base64), "base64"),
+        Buffer.from(String(second.base64), "base64"),
       ]),
       fileBytes,
     );

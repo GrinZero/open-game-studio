@@ -3,11 +3,12 @@
 import copy
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
+
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "worker"))
@@ -26,23 +27,14 @@ def bone(parent, head, tail, **kwargs):
         kind="limb",
         rest_head_world=list(head),
         rest_tail_world=list(tail),
-        rest_rot_mat_world=aligned_rest_rotation(
-            np.array(head), np.array(tail)
-        ).tolist(),
+        rest_rot_mat_world=aligned_rest_rotation(np.array(head), np.array(tail)).tolist(),
         **kwargs,
     )
 
 
 def local_cloud():
     # Independent transverse coordinates with a unique, known principal axis.
-    return np.array(
-        [
-            [x, y, z]
-            for x in np.linspace(-0.12, 0.12, 101)
-            for y in (0.1, 0.5)
-            for z in (-0.04, 0.04)
-        ]
-    )
+    return np.array([[x, y, z] for x in np.linspace(-0.12, 0.12, 101) for y in (0.1, 0.5) for z in (-0.04, 0.04)])
 
 
 def skin_for(meta, names=None):
@@ -50,10 +42,7 @@ def skin_for(meta, names=None):
     points, indices = [], []
     for i, name in enumerate(names):
         b = meta[name]
-        points.extend(
-            np.array(b["rest_head_world"])
-            + local_cloud() @ np.array(b["rest_rot_mat_world"]).T
-        )
+        points.extend(np.array(b["rest_head_world"]) + local_cloud() @ np.array(b["rest_rot_mat_world"]).T)
         indices.extend([i] * len(local_cloud()))
     return dict(
         bone_names=names,
@@ -86,9 +75,7 @@ class SurfacePointTests(unittest.TestCase):
         # Neither missing nor stale cached children lists may invent a leaf.
         meta["Root"]["children"] = []
         meta["Hand.L"]["children"] = []
-        meta["Finger1_1.L"] = bone(
-            "Hand.L", [0, 0.4, 1], [0, 0.6, 1], children=["deleted"]
-        )
+        meta["Finger1_1.L"] = bone("Hand.L", [0, 0.4, 1], [0, 0.6, 1], children=["deleted"])
         skin = skin_for(meta, list(reversed(meta)))
         names = sorted(meta)
         before = copy.deepcopy(meta)
@@ -101,17 +88,11 @@ class SurfacePointTests(unittest.TestCase):
         for name in terminals:
             # Side labels can have either eigenvector sign, but both exact quantiles exist.
             side = np.array([lookup[f"{name}.sidea{j}"]["local"] for j in (1, 2)])
-            np.testing.assert_allclose(
-                np.sort(side[:, 0]), np.quantile(cloud[:, 0], [0.01, 0.99]), atol=1e-12
-            )
-            np.testing.assert_allclose(
-                side[:, 1:], np.tile([0.3, 0], (2, 1)), atol=1e-12
-            )
+            np.testing.assert_allclose(np.sort(side[:, 0]), np.quantile(cloud[:, 0], [0.01, 0.99]), atol=1e-12)
+            np.testing.assert_allclose(side[:, 1:], np.tile([0.3, 0], (2, 1)), atol=1e-12)
             side = np.array([lookup[f"{name}.sideb{j}"]["local"] for j in (1, 2)])
             np.testing.assert_allclose(np.sort(side[:, 2]), [-0.04, 0.04], atol=1e-12)
-            np.testing.assert_allclose(
-                side[:, :2], np.tile([0, 0.3], (2, 1)), atol=1e-12
-            )
+            np.testing.assert_allclose(side[:, :2], np.tile([0, 0.3], (2, 1)), atol=1e-12)
             if name != "Hand.L":
                 np.testing.assert_allclose(
                     lookup[name + ".tip"]["local"],
@@ -140,15 +121,11 @@ class SurfacePointTests(unittest.TestCase):
         local = local_cloud()
         skin = dict(
             bone_names=["Hand.L", "Foot.R"],
-            rest_verts=np.vstack(
-                [local, [[100, 100, 100], [200, 200, 200]], [[0, 0.8, 0]]]
-            ),
+            rest_verts=np.vstack([local, [[100, 100, 100], [200, 200, 200]], [[0, 0.8, 0]]]),
             skin_indices=np.zeros((len(local) + 3, 1), int),
             skin_weights=np.r_[np.ones(len(local)), 0.3, 0.299, 0.30001][:, None],
         )
-        points = {
-            p["name"]: p for p in surface_keypoints(meta, list(reversed(meta)), skin)
-        }
+        points = {p["name"]: p for p in surface_keypoints(meta, list(reversed(meta)), skin)}
         expected = np.quantile(np.r_[local[:, 1], 0.8], 0.98)
         self.assertAlmostEqual(points["Hand.L.tip"]["local"][1], expected)
         self.assertFalse(any(n.startswith("Foot.R.") for n in points))
@@ -180,9 +157,7 @@ class SurfacePointTests(unittest.TestCase):
         rig = RigModel(meta, sorted(meta), skin)
         cameras = list(
             cameras_from_calibration(
-                dict(
-                    center=[0, 0.4, 1], panel_width=448, panel_height=448, ortho_scale=2
-                )
+                dict(center=[0, 0.4, 1], panel_width=448, panel_height=448, ortho_scale=2)
             ).values()
         )
         expected = rig.zero()
@@ -197,13 +172,9 @@ class SurfacePointTests(unittest.TestCase):
         uv = np.array([[c.project(points) for c in cameras]])
         endpoint_confidence = np.ones(uv.shape[:-1])
         endpoint_confidence[:, :, endpoint_count:] = 0
-        endpoint_fit, _ = fit_clip_2d_reprojection(
-            rig, cameras, uv, endpoint_confidence, flat_feet=0
-        )
+        endpoint_fit, _ = fit_clip_2d_reprojection(rig, cameras, uv, endpoint_confidence, flat_feet=0)
         self.assertLess(abs(endpoint_fit[0, hand_channel]), 1e-5)
-        fit, _ = fit_clip_2d_reprojection(
-            rig, cameras, uv, np.ones(uv.shape[:-1]), flat_feet=0
-        )
+        fit, _ = fit_clip_2d_reprojection(rig, cameras, uv, np.ones(uv.shape[:-1]), flat_feet=0)
         np.testing.assert_allclose(fit[0], expected, atol=1e-4)
         actual_uv = np.array([c.project(rig.fk(fit[0])[0]) for c in cameras])
         self.assertLess(np.max(np.linalg.norm(actual_uv - uv[0], axis=-1)), 0.001)
@@ -234,9 +205,7 @@ class NativeSurfacePointTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("SURFACE_POINTS_NATIVE_PASSED", result.stdout)
-            report = json.loads(
-                (Path(temporary) / "native-surface-points.json").read_text()
-            )
+            report = json.loads((Path(temporary) / "native-surface-points.json").read_text())
             self.assertEqual(report["meshes"], 2)
             self.assertLess(report["pixel_error"], 0.001)
             self.assertGreater(report["points"], report["endpoints"])

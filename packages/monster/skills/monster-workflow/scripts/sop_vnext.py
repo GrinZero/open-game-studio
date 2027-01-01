@@ -60,6 +60,7 @@ def _quat_wxyz_to_axis_angle(quats: Any) -> Any:
 def _cmd_skin(args: argparse.Namespace, sub_argv: list[str]) -> int:
     try:
         import bpy  # noqa: F401
+
         in_bpy = True
     except ImportError:
         in_bpy = False
@@ -91,7 +92,8 @@ def _cmd_skin(args: argparse.Namespace, sub_argv: list[str]) -> int:
         bpy.ops.import_scene.gltf(filepath=str(in_path))
 
     all_meshes = [
-        o for o in bpy.context.scene.objects
+        o
+        for o in bpy.context.scene.objects
         if o.type == "MESH"
         and not o.name.startswith("glTF_")
         and not any(c.name == "glTF_not_exported" for c in o.users_collection)
@@ -214,7 +216,9 @@ def _cmd_solve(args: argparse.Namespace) -> int:
     )
 
     rig_sha = compute_file_sha256(args.rig_npz)
-    pads_sha = compute_file_sha256(args.contact_pads) if args.contact_pads and Path(args.contact_pads).is_file() else None
+    pads_sha = (
+        compute_file_sha256(args.contact_pads) if args.contact_pads and Path(args.contact_pads).is_file() else None
+    )
     rig = DifferentiableRig(args.rig_npz, args.contact_pads, device=args.device)
     out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -239,7 +243,9 @@ def _cmd_solve(args: argparse.Namespace) -> int:
         if "bone_names" in raw:
             in_bones = [str(b) for b in raw["bone_names"]]
             if in_bones != rig.bone_names:
-                raise ValueError(f"Input NPZ bone_names do not match rig bone order ({len(in_bones)} vs {len(rig.bone_names)})")
+                raise ValueError(
+                    f"Input NPZ bone_names do not match rig bone order ({len(in_bones)} vs {len(rig.bone_names)})"
+                )
         if args.fps is None and "fps" in raw:
             fps = float(np.asarray(raw["fps"]).ravel()[0])
         obs_root = torch.tensor(raw["root_pos"], dtype=torch.float32)
@@ -250,7 +256,9 @@ def _cmd_solve(args: argparse.Namespace) -> int:
         else:
             raise KeyError(f"Input NPZ missing both 'joint_omega' and 'local_quats': {args.input_npz}")
         if obs_omega.shape[0] != obs_root.shape[0] or obs_omega.shape[1] != rig.n_bones:
-            raise ValueError(f"Shape mismatch: root_pos={tuple(obs_root.shape)}, joint_omega={tuple(obs_omega.shape)}, n_bones={rig.n_bones}")
+            raise ValueError(
+                f"Shape mismatch: root_pos={tuple(obs_root.shape)}, joint_omega={tuple(obs_omega.shape)}, n_bones={rig.n_bones}"
+            )
 
         contacts = None
         if "contacts" in raw:
@@ -365,7 +373,9 @@ def _cmd_retarget(args: argparse.Namespace) -> int:
     from vnext_retargeting import create_generic_canine_gallop_clip, retarget_normalized_clip_to_rig
 
     rig_sha = compute_file_sha256(args.rig_npz)
-    pads_sha = compute_file_sha256(args.contact_pads) if args.contact_pads and Path(args.contact_pads).is_file() else None
+    pads_sha = (
+        compute_file_sha256(args.contact_pads) if args.contact_pads and Path(args.contact_pads).is_file() else None
+    )
     rig = DifferentiableRig(args.rig_npz, args.contact_pads, device=args.device)
     if args.clip_json:
         ext_clip = json.loads(Path(args.clip_json).read_text(encoding="utf-8"))
@@ -427,10 +437,7 @@ def _cmd_video_recon(args: argparse.Namespace) -> int:
         raise ValueError("--camera-json and --video-path must be provided the same number of times")
 
     rig = DifferentiableRig(args.rig_npz, args.contact_pads, device=args.device)
-    view_specs = [
-        {"camera": cam, "video_path": vid}
-        for cam, vid in zip(args.camera_json, args.video_path)
-    ]
+    view_specs = [{"camera": cam, "video_path": vid} for cam, vid in zip(args.camera_json, args.video_path)]
     out_npz = Path(args.out_npz).resolve()
     _, _, report = solve_zero_train_video_to_motion(
         rig,
@@ -450,6 +457,7 @@ def _cmd_video_recon(args: argparse.Namespace) -> int:
 def _cmd_bake_glb(args: argparse.Namespace, sub_argv: list[str]) -> int:
     try:
         import bpy  # noqa: F401
+
         in_bpy = True
     except ImportError:
         in_bpy = False
@@ -491,6 +499,7 @@ def _cmd_audit_glb(args: argparse.Namespace, sub_argv: list[str]) -> int:
 
     try:
         import bpy  # noqa: F401
+
         in_bpy = True
     except ImportError:
         in_bpy = False
@@ -499,9 +508,7 @@ def _cmd_audit_glb(args: argparse.Namespace, sub_argv: list[str]) -> int:
         return _reexec_in_bpy("audit-glb", sub_argv)
 
     solver_metrics = (
-        json.loads(Path(args.solver_metrics_json).read_text(encoding="utf-8"))
-        if args.solver_metrics_json
-        else None
+        json.loads(Path(args.solver_metrics_json).read_text(encoding="utf-8")) if args.solver_metrics_json else None
     )
     # Honor embedded motion contract (`is_loop` / `archetype`) when CLI omits them
     emb = binary.get("embedded_provenance") if isinstance(binary.get("embedded_provenance"), dict) else {}

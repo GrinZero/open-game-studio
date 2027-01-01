@@ -41,10 +41,10 @@ for _p in (str(WORKER_DIR), str(INTEGRATION_DIR), str(SCRIPTS_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import monster_client as mc
-import pipeline_runner as pr
-import sop_colab_guard
-import sop_gate
+import monster_client as mc  # noqa: E402
+import pipeline_runner as pr  # noqa: E402
+import sop_colab_guard  # noqa: E402
+import sop_gate  # noqa: E402
 
 
 def _load_fresh_server(tag: str):
@@ -181,10 +181,12 @@ class TestRound3ReviewRegressions(unittest.TestCase):
             # Part B: Fenced old boot receives api_shutdown -> MUST reject, 0 unassign, new owner registry untouched!
             unassign_calls: list[dict] = []
             fake_mods = _make_fake_colab_runtime(unassign_calls)
-            with patch.object(srv_old, "DRIVE_ROOT", drive), \
-                 patch.object(srv_old, "WORK_ROOT", work_old), \
-                 patch.dict(sys.modules, fake_mods), \
-                 patch.object(srv_old.time, "sleep", lambda _s: None):
+            with (
+                patch.object(srv_old, "DRIVE_ROOT", drive),
+                patch.object(srv_old, "WORK_ROOT", work_old),
+                patch.dict(sys.modules, fake_mods),
+                patch.object(srv_old.time, "sleep", lambda _s: None),
+            ):
                 # Subcase B1: old boot has not noticed takeover yet (exclusive_boot still True in memory)
                 srv_old.GUARD.exclusive_boot = True
                 srv_old.GUARD.accepting_jobs = True
@@ -251,7 +253,9 @@ class TestRound3ReviewRegressions(unittest.TestCase):
 
                 # Prepare gate evidence for each valid SOP release point
                 if gate_name == "stage1_candidates_fetched":
-                    cand_dir = sop_colab_guard.resolve_scratch_dirs(proj, "wolf", create=True)["work_dir"] / "candidates"
+                    cand_dir = (
+                        sop_colab_guard.resolve_scratch_dirs(proj, "wolf", create=True)["work_dir"] / "candidates"
+                    )
                     cand_dir.mkdir(parents=True, exist_ok=True)
                     for idx in range(1, 5):
                         (cand_dir / f"candidate_{idx}.glb").write_bytes(b"glTF" + bytes([idx]) * 16)
@@ -279,14 +283,16 @@ class TestRound3ReviewRegressions(unittest.TestCase):
                 client._last_heartbeat = {}
                 client._missing_endpoints_by_boot = {}
 
-                with patch.object(srv, "DRIVE_ROOT", drive), \
-                     patch.object(srv, "WORK_ROOT", work), \
-                     patch.object(sop_colab_guard, "REPO_ROOT", proj), \
-                     patch.object(sop_colab_guard, "_detect_other_local_monster_processes", return_value=[]), \
-                     patch.object(mc, "REPO_ROOT", proj), \
-                     patch.object(mc.MonsterClient, "from_registry", return_value=client), \
-                     patch.dict(sys.modules, fake_mods), \
-                     patch.object(srv.time, "sleep", lambda _s: None):
+                with (
+                    patch.object(srv, "DRIVE_ROOT", drive),
+                    patch.object(srv, "WORK_ROOT", work),
+                    patch.object(sop_colab_guard, "REPO_ROOT", proj),
+                    patch.object(sop_colab_guard, "_detect_other_local_monster_processes", return_value=[]),
+                    patch.object(mc, "REPO_ROOT", proj),
+                    patch.object(mc.MonsterClient, "from_registry", return_value=client),
+                    patch.dict(sys.modules, fake_mods),
+                    patch.object(srv.time, "sleep", lambda _s: None),
+                ):
                     reg_p = drive / "runtime" / "endpoint_registry.json"
                     srv.register_boot_lease({"url": "https://mock.gradio.live", "token": "tok"}, start_renewer=False)
                     res = sop_colab_guard.execute_safe_shutdown(
@@ -310,10 +316,12 @@ class TestRound3ReviewRegressions(unittest.TestCase):
             (drive / "runtime" / "endpoint_registry.json").unlink(missing_ok=True)
             srv_inv = _load_fresh_server("r3_02_invalid")
             unassign_inv: list[dict] = []
-            with patch.object(srv_inv, "DRIVE_ROOT", drive), \
-                 patch.object(srv_inv, "WORK_ROOT", work), \
-                 patch.dict(sys.modules, _make_fake_colab_runtime(unassign_inv)), \
-                 patch.object(srv_inv.time, "sleep", lambda _s: None):
+            with (
+                patch.object(srv_inv, "DRIVE_ROOT", drive),
+                patch.object(srv_inv, "WORK_ROOT", work),
+                patch.dict(sys.modules, _make_fake_colab_runtime(unassign_inv)),
+                patch.object(srv_inv.time, "sleep", lambda _s: None),
+            ):
                 srv_inv.register_boot_lease({"url": "https://mock.gradio.live", "token": "tok"}, start_renewer=False)
                 bad_pref = json.loads(
                     srv_inv.api_shutdown(
@@ -357,10 +365,12 @@ class TestRound3ReviewRegressions(unittest.TestCase):
             srv_b = _load_fresh_server("r3_02_batch")
             unassign_b: list[dict] = []
             unassign_b_ev = threading.Event()
-            with patch.object(srv_b, "DRIVE_ROOT", drive), \
-                 patch.object(srv_b, "WORK_ROOT", work), \
-                 patch.dict(sys.modules, _make_fake_colab_runtime(unassign_b, done_ev=unassign_b_ev)), \
-                 patch.object(srv_b.time, "sleep", lambda _s: None):
+            with (
+                patch.object(srv_b, "DRIVE_ROOT", drive),
+                patch.object(srv_b, "WORK_ROOT", work),
+                patch.dict(sys.modules, _make_fake_colab_runtime(unassign_b, done_ev=unassign_b_ev)),
+                patch.object(srv_b.time, "sleep", lambda _s: None),
+            ):
                 srv_b.register_boot_lease({"url": "https://mock.gradio.live", "token": "tok"}, start_renewer=False)
 
                 def _fake_runner_walk_only(cmd, *, cancel_ctx=None, env=None, cwd=None):
@@ -368,7 +378,9 @@ class TestRound3ReviewRegressions(unittest.TestCase):
 
                 with patch.object(srv_b, "_run_managed_subprocess", side_effect=_fake_runner_walk_only):
                     # B1: Only `idle` approved in stage_state.json, requesting `walk:loop` -> RETAINED (0 unassign)
-                    srv_b.api_generate_actions_batch("bear", "walk:loop", bake_glb_on_cloud=True, auto_shutdown_after=True)
+                    srv_b.api_generate_actions_batch(
+                        "bear", "walk:loop", bake_glb_on_cloud=True, auto_shutdown_after=True
+                    )
                     self.assertFalse(srv_b.GUARD.last_shutdown_report["allowed"])
                     self.assertEqual(len(unassign_b), 0)
 
@@ -502,9 +514,11 @@ class TestRound3ReviewRegressions(unittest.TestCase):
                     f"pr.submit_minimax_h3_comfy_job(Path({str(idle_png)!r}), 'walk', True, 42, Path(os.environ['MONSTER_WORK_ROOT']) / 'out.mp4')\n"
                 )
 
-                with patch.object(srv, "DRIVE_ROOT", drive), \
-                     patch.object(srv, "WORK_ROOT", work), \
-                     patch.object(srv, "COMFY_URL", comfy_url):
+                with (
+                    patch.object(srv, "DRIVE_ROOT", drive),
+                    patch.object(srv, "WORK_ROOT", work),
+                    patch.object(srv, "COMFY_URL", comfy_url),
+                ):
                     orig_run_sub = srv._run_managed_subprocess
 
                     def _redirect_child(cmd, *, cancel_ctx=None, env=None, cwd=None):
@@ -569,7 +583,9 @@ class TestRound3ReviewRegressions(unittest.TestCase):
     # ------------------------------------------------------------------
     # 4. P1 #5: Legacy Drive upgrade (no pointer) EIO on 2nd & 3rd file
     # ------------------------------------------------------------------
-    def test_r3_04_legacy_no_pointer_upgrade_eio_on_second_and_third_file_rolls_back_all_fixed_and_returns_consistent_paths(self):
+    def test_r3_04_legacy_no_pointer_upgrade_eio_on_second_and_third_file_rolls_back_all_fixed_and_returns_consistent_paths(
+        self,
+    ):
         v1_report = json.dumps({"version": "v1", "exam_passed": True}).encode("utf-8")
         v1_glb = b"glTF_V1_LEGACY_BINARY_CONTENT"
         v1_rt = json.dumps({"version": "v1", "glb_roundtrip_verified": True, "exam_passed": True}).encode("utf-8")
@@ -653,10 +669,12 @@ class TestRound3ReviewRegressions(unittest.TestCase):
                             raise OSError(f"simulated_drive_eio_on_{fail_target_name}")
                         orig_atomic_copy(src, dst)
 
-                    with patch.object(pr, "DRIVE_ROOT", drive), \
-                         patch.object(pr, "WORK_ROOT", work), \
-                         patch.object(pr, "resolve_bpy_python", return_value=sys.executable), \
-                         patch.object(pr, "_atomic_copy_file", side_effect=_flaky_copy):
+                    with (
+                        patch.object(pr, "DRIVE_ROOT", drive),
+                        patch.object(pr, "WORK_ROOT", work),
+                        patch.object(pr, "resolve_bpy_python", return_value=sys.executable),
+                        patch.object(pr, "_atomic_copy_file", side_effect=_flaky_copy),
+                    ):
                         rep = pr.reexam_existing_monster("wolf", rerender_exam=True, run_cmd_fn=_fake_run)
 
                     self.assertTrue(eio_injected["fired"])

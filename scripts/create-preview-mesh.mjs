@@ -33,7 +33,10 @@ const bin = Buffer.concat([
   Buffer.from(normals.buffer),
 ]);
 const model = {
-  asset: { version: "2.0", generator: "Open Game Studio original preview fixture" },
+  asset: {
+    version: "2.0",
+    generator: "Open Game Studio original preview fixture",
+  },
   scene: 0,
   scenes: [{ nodes: [0] }],
   nodes: [{ mesh: 0, name: "Preview tetrahedron" }],

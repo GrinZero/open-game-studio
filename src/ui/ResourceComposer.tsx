@@ -278,10 +278,10 @@ export function Markdown({ text }: { text: string }) {
   const [syncMarkdown] = useState<ComponentType<{ text: string }> | null>(
     () => getLoadedMarkdownContent()?.MarkdownContent ?? null,
   );
-  const LazyMarkdown = useMemo(
-    () => (syncMarkdown ? null : lazy(loadMarkdownContent)),
-    [syncMarkdown, retryCount],
-  );
+  const LazyMarkdown = useMemo(() => {
+    void retryCount;
+    return syncMarkdown ? null : lazy(loadMarkdownContent);
+  }, [syncMarkdown, retryCount]);
   const SyncComponent = syncMarkdown;
   return (
     <div className="studio-markdown">

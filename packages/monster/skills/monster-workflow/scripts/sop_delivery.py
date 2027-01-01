@@ -32,9 +32,9 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import numpy as np  # noqa: E402
+from sop_formal_gate import _v3_bones, verify_trajectory_formal_gate  # noqa: E402
 from sop_gate import (  # noqa: E402
-    MONSTER_ROOT,
-    WORKER_DIR,
     assert_gate,
     load_ledger,
     mark_awaiting_review,
@@ -42,12 +42,10 @@ from sop_gate import (  # noqa: E402
     save_ledger,
     sha256_file,
 )
-import numpy as np  # noqa: E402
 from sop_preflight import (  # noqa: E402
     _worker_command,
     resolve_scratch_dirs,
 )
-from sop_formal_gate import verify_trajectory_formal_gate, _v3_bones  # noqa: E402
 from surface_contact import assert_surface_contact_quality  # noqa: E402
 
 
@@ -75,7 +73,12 @@ def parse_action_specs(actions_input: str | list[str]) -> list[dict[str, Any]]:
 def compute_loop_seam_metrics(frames: list[dict[str, Any]]) -> dict[str, Any]:
     """Measures the 3D position jump and SO(3) rotation geodesic angle between the first and last frames."""
     if len(frames) < 2:
-        return {"loop_seam_max_pos_jump": 0.0, "loop_seam_mean_pos_jump": 0.0, "loop_seam_max_rot_deg": 0.0, "seam_ok": True}
+        return {
+            "loop_seam_max_pos_jump": 0.0,
+            "loop_seam_mean_pos_jump": 0.0,
+            "loop_seam_max_rot_deg": 0.0,
+            "seam_ok": True,
+        }
 
     f_first = frames[0].get("bones", {})
     f_last = frames[-1].get("bones", {})
@@ -150,13 +153,17 @@ def verify_animated_glb_and_loop_seam(
     formal_gate_passed = True
     v3 = _v3_bones(rig_bones or {})
     if v3 and (not traj_json_path or not traj_json_path.is_file()):
-        raise ValueError('V3 delivery requires its actual reconstructed trajectory')
+        raise ValueError("V3 delivery requires its actual reconstructed trajectory")
 
     if traj_json_path and traj_json_path.is_file():
         traj_data = json.loads(traj_json_path.read_text(encoding="utf-8"))
-        v3 = v3 or traj_data.get('reader_contract') == 'monster-reader-v3'
-        if v3 and (traj_data.get('reader_contract') != 'monster-reader-v3' or not traj_data.get('frames') or traj_data.get('gate_passed') is not True):
-            raise ValueError('V3 delivery requires nonempty v3 poses and a passed calibrated reading gate')
+        v3 = v3 or traj_data.get("reader_contract") == "monster-reader-v3"
+        if v3 and (
+            traj_data.get("reader_contract") != "monster-reader-v3"
+            or not traj_data.get("frames")
+            or traj_data.get("gate_passed") is not True
+        ):
+            raise ValueError("V3 delivery requires nonempty v3 poses and a passed calibrated reading gate")
         gate_passed = bool(traj_data.get("gate_passed", True))
         epipolar_px = float(traj_data.get("mean_epipolar_diff_px", 0.0))
         corr_value = traj_data.get("vertical_trajectory_corr", 1.0)
@@ -179,12 +186,16 @@ def verify_animated_glb_and_loop_seam(
             )
             formal_gate_passed = bool(fg_rep.get("passed", True))
 
-    seam_metrics = compute_loop_seam_metrics(frames) if is_loop else {
-        "loop_seam_max_pos_jump": None,
-        "loop_seam_mean_pos_jump": None,
-        "loop_seam_max_rot_deg": None,
-        "seam_ok": True,
-    }
+    seam_metrics = (
+        compute_loop_seam_metrics(frames)
+        if is_loop
+        else {
+            "loop_seam_max_pos_jump": None,
+            "loop_seam_mean_pos_jump": None,
+            "loop_seam_max_rot_deg": None,
+            "seam_ok": True,
+        }
+    )
 
     bpy_verified = False
     bpy_report = None
@@ -200,16 +211,18 @@ def verify_animated_glb_and_loop_seam(
                 "1" if is_loop else "0",
                 "--out_report",
                 str(report_tmp),
-                *(['--joints_json',str(traj_json_path)] if v3 else []),
+                *(["--joints_json", str(traj_json_path)] if v3 else []),
             ]
         )
         if worker_cmd:
             res = subprocess.run(worker_cmd, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if res.returncode == 0 and report_tmp.is_file():
                 bpy_report = json.loads(report_tmp.read_text())
-                bpy_verified = bpy_report.get('valid') is True and (not is_loop or bpy_report.get('seam_passed') is True)
+                bpy_verified = bpy_report.get("valid") is True and (
+                    not is_loop or bpy_report.get("seam_passed") is True
+                )
     if v3 and not bpy_verified:
-        raise RuntimeError('V3 delivery requires successful actual Blender GLB verification')
+        raise RuntimeError("V3 delivery requires successful actual Blender GLB verification")
 
     return {
         "glb_file": str(glb_path.resolve()),
@@ -268,7 +281,7 @@ def build_delivery_review_html(
   <div class="container">
     <h1>MonsterStudio · 生产动作批次核验与逐片交付包 (<code>{html.escape(monster_id)}</code>)</h1>
     <section class="card">
-      <h2>当批纯净产物清单 (共 {len(batch_manifest['actions'])} 条动作 · 不含历史遗留文件)</h2>
+      <h2>当批纯净产物清单 (共 {len(batch_manifest["actions"])} 条动作 · 不含历史遗留文件)</h2>
       <table>
         <thead><tr><th>动作规格</th><th>GLB 文件</th><th>双视图极线同步</th><th>Loop 首尾接缝核验</th><th>技术状态</th></tr></thead>
         <tbody>{"".join(rows)}</tbody>
@@ -296,11 +309,7 @@ def verify_and_pack_delivery_batch(
     and registers `awaiting_final_batch_review` in the SOP ledger.
     """
     proj = Path(project_root or os.environ.get("MONSTER_PROJECT_ROOT") or Path.cwd()).resolve()
-    drv = Path(
-        drive_root
-        or os.environ.get("MONSTER_DRIVE_ROOT")
-        or "/content/drive/MyDrive/MonsterStudio"
-    ).resolve()
+    drv = Path(drive_root or os.environ.get("MONSTER_DRIVE_ROOT") or "/content/drive/MyDrive/MonsterStudio").resolve()
 
     ledger = load_ledger(monster_id, project_root=proj, drive_root=drv)
     assert_gate(ledger, "G3")
@@ -382,14 +391,16 @@ def verify_and_pack_delivery_batch(
             rig_bones=rig_bones if use_formal_rig else None,
             joint_limits_profile=joint_limits_profile if use_formal_rig else None,
         )
-        batch_items.append({
-            "spec": item["spec"],
-            "name": act_name,
-            "is_loop": item["is_loop"],
-            "glb_file": v_res["glb_file"],
-            "glb_sha256": v_res["glb_sha256"],
-            "verification": v_res,
-        })
+        batch_items.append(
+            {
+                "spec": item["spec"],
+                "name": act_name,
+                "is_loop": item["is_loop"],
+                "glb_file": v_res["glb_file"],
+                "glb_sha256": v_res["glb_sha256"],
+                "verification": v_res,
+            }
+        )
 
     batch_manifest = {
         "monster_id": monster_id,

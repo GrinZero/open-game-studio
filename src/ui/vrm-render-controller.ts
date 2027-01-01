@@ -19,7 +19,8 @@ export function createVrmRenderController(
 ) {
   const nowFn = callbacks.now ?? (() => performance.now());
   const scheduleFrame =
-    callbacks.scheduleFrame ?? ((cb: (now: number) => void) => window.requestAnimationFrame(cb));
+    callbacks.scheduleFrame ??
+    ((cb: (now: number) => void) => window.requestAnimationFrame(cb));
   const cancelFrame =
     callbacks.cancelFrame ?? ((id: number) => window.cancelAnimationFrame(id));
   const defaultSettleFrames = callbacks.settleFrameCount ?? 2;

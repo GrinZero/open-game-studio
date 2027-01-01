@@ -7,11 +7,10 @@ without launching a headless Blender subprocess.
 
 from __future__ import annotations
 
-from dataclasses import replace
 import math
-from pathlib import Path
 import shutil
 import subprocess
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -72,11 +71,7 @@ def rasterize_triangles_torch(
             np.full((H, W), np.inf, dtype=np.float32),
         )
 
-    dev = (
-        torch.device(device)
-        if device is not None
-        else torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    )
+    dev = torch.device(device) if device is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
     uv_t = torch.as_tensor(np.asarray(uv, dtype=np.float32), dtype=torch.float32, device=dev)
     z_t = torch.as_tensor(np.asarray(z, dtype=np.float32), dtype=torch.float32, device=dev)
     tris_t = torch.as_tensor(tris_arr, dtype=torch.long, device=dev)
@@ -84,9 +79,7 @@ def rasterize_triangles_torch(
     p = uv_t[tris_t]  # (F, 3, 2)
     z3 = z_t[tris_t]  # (F, 3)
     A, B, C = p[:, 0], p[:, 1], p[:, 2]
-    area = (B[:, 0] - A[:, 0]) * (C[:, 1] - A[:, 1]) - (B[:, 1] - A[:, 1]) * (
-        C[:, 0] - A[:, 0]
-    )
+    area = (B[:, 0] - A[:, 0]) * (C[:, 1] - A[:, 1]) - (B[:, 1] - A[:, 1]) * (C[:, 0] - A[:, 0])
 
     x0 = torch.clamp(torch.floor(p[:, :, 0].amin(dim=1)).long(), min=0)
     x1 = torch.clamp(torch.ceil(p[:, :, 0].amax(dim=1)).long(), max=W - 1)
@@ -126,14 +119,8 @@ def rasterize_triangles_torch(
             cy = py.float() + 0.5
             a, b, c = A[sub], B[sub], C[sub]
             ar = area[sub, None]
-            w0 = (
-                (b[:, 0, None] - cx) * (c[:, 1, None] - cy)
-                - (b[:, 1, None] - cy) * (c[:, 0, None] - cx)
-            ) / ar
-            w1 = (
-                (c[:, 0, None] - cx) * (a[:, 1, None] - cy)
-                - (c[:, 1, None] - cy) * (a[:, 0, None] - cx)
-            ) / ar
+            w0 = ((b[:, 0, None] - cx) * (c[:, 1, None] - cy) - (b[:, 1, None] - cy) * (c[:, 0, None] - cx)) / ar
+            w1 = ((c[:, 0, None] - cx) * (a[:, 1, None] - cy) - (c[:, 1, None] - cy) * (a[:, 0, None] - cx)) / ar
             w2 = 1.0 - w0 - w1
             inside = inb & (w0 >= -1e-6) & (w1 >= -1e-6) & (w2 >= -1e-6)
             r, q = torch.nonzero(inside, as_tuple=True)
@@ -205,12 +192,7 @@ def _sample_uv_texture_bilinear(tex_img: np.ndarray, uv: np.ndarray) -> np.ndarr
     c10 = tex_img[y0, x1].astype(np.float64)
     c01 = tex_img[y1, x0].astype(np.float64)
     c11 = tex_img[y1, x1].astype(np.float64)
-    return (
-        c00 * (1.0 - fx) * (1.0 - fy)
-        + c10 * fx * (1.0 - fy)
-        + c01 * (1.0 - fx) * fy
-        + c11 * fx * fy
-    )[:, :3]
+    return (c00 * (1.0 - fx) * (1.0 - fy) + c10 * fx * (1.0 - fy) + c01 * (1.0 - fx) * fy + c11 * fx * fy)[:, :3]
 
 
 def render_mesh_software(
@@ -339,13 +321,7 @@ def _mask_outline(mask: np.ndarray) -> np.ndarray:
     if m.shape[0] < 3 or m.shape[1] < 3 or not m.any():
         return np.zeros_like(m, dtype=bool)
     interior = np.zeros_like(m, dtype=bool)
-    interior[1:-1, 1:-1] = (
-        m[1:-1, 1:-1]
-        & m[:-2, 1:-1]
-        & m[2:, 1:-1]
-        & m[1:-1, :-2]
-        & m[1:-1, 2:]
-    )
+    interior[1:-1, 1:-1] = m[1:-1, 1:-1] & m[:-2, 1:-1] & m[2:, 1:-1] & m[1:-1, :-2] & m[1:-1, 2:]
     return m & ~interior
 
 
@@ -399,9 +375,7 @@ def render_fast_review_frames(
     V = len(cameras)
     W = int(cell_size[0] if cell_size is not None else cameras[0].width)
     H = int(cell_size[1] if cell_size is not None else cameras[0].height)
-    orbit_cam = orbit_camera_three_quarter(
-        rig, cameras[0], yaw_deg=yaw_deg, tilt_deg=tilt_deg, size=(W, H)
-    )
+    orbit_cam = orbit_camera_three_quarter(rig, cameras[0], yaw_deg=yaw_deg, tilt_deg=tilt_deg, size=(W, H))
 
     if isinstance(params_or_frames, np.ndarray):
         T = len(params_or_frames)
@@ -475,9 +449,7 @@ def render_fast_review_frames(
             iou = float(inter / union) if union > 0 else 1.0
             frame_ious.append(iou)
 
-            overlay = (
-                0.5 * vid_img.astype(np.float32) + 0.5 * fit_img.astype(np.float32)
-            ).astype(np.uint8)
+            overlay = (0.5 * vid_img.astype(np.float32) + 0.5 * fit_img.astype(np.float32)).astype(np.uint8)
             overlay[_mask_outline(fg_vid)] = (220, 60, 60)
             overlay[_mask_outline(fg_fit)] = (40, 210, 90)
 

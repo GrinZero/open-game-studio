@@ -8,13 +8,11 @@ and tails (including curled tails), and assigns canonical v3 anatomical names.
 
 from __future__ import annotations
 
-from copy import deepcopy
-import heapq
 import math
 import os
-from pathlib import Path
 import re
 import sys
+from pathlib import Path
 from typing import Any
 
 import networkx as nx
@@ -74,19 +72,12 @@ def parse_anatomical_name(name: str) -> dict[str, Any] | None:
     if not m:
         return None
     stem, side = m.groups()
-    lateral_stems = sum((tuple(v) for v in LEG_PLANS.values()), ()) + (
-        "UpperLeg", "LowerLeg", "Toe", "Weapon"
-    )
-    lateral = (
-        stem in lateral_stems
-        or stem.startswith(("Finger", "Toe", "Coxa", "Femur", "Tibia", "Tarsus", "Pair"))
-    )
+    lateral_stems = sum((tuple(v) for v in LEG_PLANS.values()), ()) + ("UpperLeg", "LowerLeg", "Toe", "Weapon")
+    lateral = stem in lateral_stems or stem.startswith(("Finger", "Toe", "Coxa", "Femur", "Tibia", "Tarsus", "Pair"))
     if lateral and not side and not stem.startswith(("Pair", "Limb", "Wing")):
         return None
     if (
-        stem.startswith(
-            ("Root", "Hips", "Pelvis", "Spine", "Neck", "Head", "Jaw", "Tail", "Prop_")
-        )
+        stem.startswith(("Root", "Hips", "Pelvis", "Spine", "Neck", "Head", "Jaw", "Tail", "Prop_"))
         and not stem.startswith(("HeadX", "NeckX"))
         and side
     ):
@@ -140,9 +131,7 @@ def anatomical_names(meta: dict[str, Any], height: float) -> dict[str, str]:
             continue
         p = b.get("parent")
         if b.get("kind") not in ("limb", "wing") or (
-            p in meta
-            and meta[p].get("kind") == b.get("kind")
-            and meta[p].get("side") == b.get("side")
+            p in meta and meta[p].get("kind") == b.get("kind") and meta[p].get("side") == b.get("side")
         ):
             continue
         chain = [n]
@@ -204,11 +193,7 @@ def anatomical_names(meta: dict[str, Any], height: float) -> dict[str, str]:
             elif kind == "spine":
                 role = f"Spine{i}"
             elif kind == "head":
-                role = (
-                    "Head"
-                    if not any(meta[c].get("kind") == "head" for c in children[n])
-                    else f"Neck{i}"
-                )
+                role = "Head" if not any(meta[c].get("kind") == "head" for c in children[n]) else f"Neck{i}"
             elif kind == "jaw":
                 role = "Jaw"
             elif kind == "tail":
@@ -220,33 +205,25 @@ def anatomical_names(meta: dict[str, Any], height: float) -> dict[str, str]:
                     ancestors.append(p)
                     p = meta[p].get("parent")
                 foot = any(
-                    any(t in (chain_roles.get(a, a)) for t in ("Paw", "Foot", "Toes", "Tarsus"))
-                    for a in ancestors
+                    any(t in (chain_roles.get(a, a)) for t in ("Paw", "Foot", "Toes", "Tarsus")) for a in ancestors
                 )
                 role = (
-                    ("Toe" if foot else "Finger")
-                    + f"{max(1, int(b.get('group_id', 1)))}_{max(1, int(b.get('chain_index', 1)))}"
-                )
+                    "Toe" if foot else "Finger"
+                ) + f"{max(1, int(b.get('group_id', 1)))}_{max(1, int(b.get('chain_index', 1)))}"
             elif kind == "rigid":
                 role = "Weapon" if "weapon" in n.lower() or b.get("weapon") else f"Rigid{i}"
             elif kind == "flex":
                 role = (
-                    ("Ear" if "ear" in n.lower() else "Flex")
-                    + f"{max(1, int(b.get('group_id', i)))}_{max(1, int(b.get('chain_index', 1)))}"
-                )
+                    "Ear" if "ear" in n.lower() else "Flex"
+                ) + f"{max(1, int(b.get('group_id', i)))}_{max(1, int(b.get('chain_index', 1)))}"
             else:
                 role = chain_roles.get(n, f"Pair{i}_1" if suffix else f"Limb{i}_1")
             candidate = role + (suffix if kind in ("limb", "wing", "digit", "rigid", "flex") else "")
         if candidate in used:
             i = 1
-            while (
-                f"{'Pair' if side != 'C' else 'Limb'}{i}_1" + ("." + side if side != "C" else "")
-                in used
-            ):
+            while f"{'Pair' if side != 'C' else 'Limb'}{i}_1" + ("." + side if side != "C" else "") in used:
                 i += 1
-            candidate = f"{'Pair' if side != 'C' else 'Limb'}{i}_1" + (
-                "." + side if side != "C" else ""
-            )
+            candidate = f"{'Pair' if side != 'C' else 'Limb'}{i}_1" + ("." + side if side != "C" else "")
         used.add(candidate)
         out[n] = candidate
     return out
@@ -265,14 +242,8 @@ def rest_coords(
 ) -> np.ndarray:
     """Invert the blended affine transform per vertex (inverse LBS, not blended inverses)."""
     transforms = np.asarray(posed_matrices) @ np.linalg.inv(rest_matrices)
-    blend = (
-        np.asarray(skin_weights)[..., None, None]
-        * transforms[np.asarray(skin_indices)]
-    ).sum(axis=1)
-    return (
-        np.linalg.inv(blend)
-        @ np.pad(posed_vertices, ((0, 0), (0, 1)), constant_values=1)[..., None]
-    )[..., :3, 0]
+    blend = (np.asarray(skin_weights)[..., None, None] * transforms[np.asarray(skin_indices)]).sum(axis=1)
+    return (np.linalg.inv(blend) @ np.pad(posed_vertices, ((0, 0), (0, 1)), constant_values=1)[..., None])[..., :3, 0]
 
 
 class Shell:
@@ -379,9 +350,9 @@ class Shell:
         valid = (reflected >= 0) & (reflected < self.solid.shape[axis])
         shape = [1] * 3
         shape[axis] = len(valid)
-        mirror = np.take(
-            self.solid, np.clip(reflected, 0, self.solid.shape[axis] - 1), axis=axis
-        ) & valid.reshape(shape)
+        mirror = np.take(self.solid, np.clip(reflected, 0, self.solid.shape[axis] - 1), axis=axis) & valid.reshape(
+            shape
+        )
         intersection = np.count_nonzero(mirror & self.solid)
         count = np.count_nonzero(self.solid)
         return float(intersection / max(1, 2 * count - intersection))
@@ -434,7 +405,9 @@ class Shell:
         )
 
 
-def voxelize(V: np.ndarray, F: np.ndarray | None = None, step: float | None = None, voxel: float | None = None) -> Shell:
+def voxelize(
+    V: np.ndarray, F: np.ndarray | None = None, step: float | None = None, voxel: float | None = None
+) -> Shell:
     """Conservative triangle sampling plus closing/flood fill, returning Shell."""
     V = np.asarray(V, dtype=np.float64)
     height = max(float(np.ptp(V[:, 2])), 1e-4)
@@ -520,7 +493,11 @@ def find_facing(
 
     # If bones are available, toe direction and head orientation are decisive
     if bones is not None:
-        bone_list = [{"name": k, **val} if "name" not in val else val for k, val in bones.items()] if isinstance(bones, dict) else bones
+        bone_list = (
+            [{"name": k, **val} if "name" not in val else val for k, val in bones.items()]
+            if isinstance(bones, dict)
+            else bones
+        )
         floor = float(v[:, 2].min())
         distal_fwd = []
         for b in bone_list:
@@ -533,14 +510,20 @@ def find_facing(
         if distal_fwd and abs(np.mean(distal_fwd)) > 1e-4:
             sign = 1 if np.mean(distal_fwd) > 0 else -1
             fwd_str = ("+" if sign > 0 else "-") + "XY"[forward]
-            return FacingResult({
-                "forward": fwd_str,
-                "yaw_to_minus_y_deg": float((-90 - math.degrees(math.atan2(sign if forward == 1 else 0, sign if forward == 0 else 0)) + 180) % 360 - 180),
-                "mirror_error": float(min(scores)),
-                "symmetry": float(overlap[lateral]),
-                "mirror_overlap_by_axis": {"X": overlap[0], "Y": overlap[1]},
-                "lateral_axis": "XY"[lateral],
-            })
+            return FacingResult(
+                {
+                    "forward": fwd_str,
+                    "yaw_to_minus_y_deg": float(
+                        (-90 - math.degrees(math.atan2(sign if forward == 1 else 0, sign if forward == 0 else 0)) + 180)
+                        % 360
+                        - 180
+                    ),
+                    "mirror_error": float(min(scores)),
+                    "symmetry": float(overlap[lateral]),
+                    "mirror_overlap_by_axis": {"X": overlap[0], "Y": overlap[1]},
+                    "lateral_axis": "XY"[lateral],
+                }
+            )
 
     z = (v[:, 2] - v[:, 2].min()) / H
     top = v[z >= 0.95, forward]
@@ -552,14 +535,19 @@ def find_facing(
     bias = (head + 2.0 * toe) if (len(feet) and len(ankle)) else (head + toe)
     sign = 1 if bias >= 0 else -1
     fwd_str = ("+" if sign > 0 else "-") + "XY"[forward]
-    return FacingResult({
-        "forward": fwd_str,
-        "yaw_to_minus_y_deg": float((-90 - math.degrees(math.atan2(sign if forward == 1 else 0, sign if forward == 0 else 0)) + 180) % 360 - 180),
-        "mirror_error": float(min(scores)),
-        "symmetry": float(overlap[lateral]),
-        "mirror_overlap_by_axis": {"X": overlap[0], "Y": overlap[1]},
-        "lateral_axis": "XY"[lateral],
-    })
+    return FacingResult(
+        {
+            "forward": fwd_str,
+            "yaw_to_minus_y_deg": float(
+                (-90 - math.degrees(math.atan2(sign if forward == 1 else 0, sign if forward == 0 else 0)) + 180) % 360
+                - 180
+            ),
+            "mirror_error": float(min(scores)),
+            "symmetry": float(overlap[lateral]),
+            "mirror_overlap_by_axis": {"X": overlap[0], "Y": overlap[1]},
+            "lateral_axis": "XY"[lateral],
+        }
+    )
 
 
 def _footprints(shell: Shell, *, thin_legs: bool = False) -> list[np.ndarray]:
@@ -601,9 +589,7 @@ def _footprints(shell: Shell, *, thin_legs: bool = False) -> list[np.ndarray]:
 
 def _resample(path: np.ndarray, fractions: np.ndarray) -> np.ndarray:
     d = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(path, axis=0), axis=1))]
-    return np.array(
-        [np.interp(np.asarray(fractions) * d[-1], d, path[:, i]) for i in range(3)]
-    ).T
+    return np.array([np.interp(np.asarray(fractions) * d[-1], d, path[:, i]) for i in range(3)]).T
 
 
 def _interior_paths(shell: Shell, root: np.ndarray, ends: list[np.ndarray]) -> list[np.ndarray]:
@@ -655,9 +641,7 @@ def _leg_joint_fractions(path: np.ndarray, step: float, height: float) -> np.nda
     if length <= step:
         return planned
     samples = max(3, int(np.ceil(length / step)) + 1)
-    points = ndimage.gaussian_filter1d(
-        _resample(path, np.linspace(0, 1, samples)), 1.5, axis=0, mode="nearest"
-    )
+    points = ndimage.gaussian_filter1d(_resample(path, np.linspace(0, 1, samples)), 1.5, axis=0, mode="nearest")
     arc = np.r_[0, np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))]
     fractions = arc / max(arc[-1], 1e-10)
     window = max(2, int(round(0.035 * height / step)))
@@ -680,7 +664,9 @@ def _leg_joint_fractions(path: np.ndarray, step: float, height: float) -> np.nda
     return np.asarray(result)
 
 
-def _paired_leg_paths(left: list[np.ndarray], right: list[np.ndarray], plane: float, height: float) -> list[list[tuple[str, np.ndarray]]]:
+def _paired_leg_paths(
+    left: list[np.ndarray], right: list[np.ndarray], plane: float, height: float
+) -> list[list[tuple[str, np.ndarray]]]:
     gap = 0.15 * height
     costs = np.zeros((len(left) + 1, len(right) + 1))
     costs[:, 0] = np.arange(len(left) + 1) * gap
@@ -783,6 +769,7 @@ def manylegs_build(shell: Shell, root: np.ndarray) -> dict[str, Any]:
 # -----------------------------------------------------------------------------
 # Core Joint-Tree Post-Processing Engine
 # -----------------------------------------------------------------------------
+
 
 class PostprocessResult(tuple):
     """Dual-access result: unpackable as (bones, report) or accessible as dict."""
@@ -972,7 +959,9 @@ def _analyse_tree(
     fwd = AXES.get(facing_key, AXES["-Y"])
     up = np.array([0.0, 0.0, 1.0])
     left = np.cross(up, fwd)
-    lat = lambda p: p @ left - mid
+
+    def lat(p):
+        return p @ left - mid
 
     ends = [n for n in G.nodes if G.degree(n) == 1]
     P = {n: G.nodes[n]["pos"] for n in ends}
@@ -996,11 +985,7 @@ def _analyse_tree(
 
     mean_ends_fwd = np.mean([P[m] @ fwd for m in ends]) if ends else 0.0
     tails = [
-        n
-        for n in rest
-        if n != head
-        and abs(lat(P[n])) < 0.2 * height
-        and P[n] @ fwd < mean_ends_fwd - 0.12 * height
+        n for n in rest if n != head and abs(lat(P[n])) < 0.2 * height and P[n] @ fwd < mean_ends_fwd - 0.12 * height
     ]
     tail = min(tails, key=lambda n: P[n] @ fwd) if tails else None
 
@@ -1058,21 +1043,21 @@ def _analyse_tree(
         length = float(np.sum(np.linalg.norm(np.diff(pts, axis=0), axis=1)))
         limbs.append(dict(end=n, path=path, at=at, side=side, foot=n in feet, length=length))
 
-    def limb_key(l: dict[str, Any]) -> str:
-        acc, prev = 0.0, l["path"][0]
-        for n in l["path"][1:]:
+    def limb_key(limb: dict[str, Any]) -> str:
+        acc, prev = 0.0, limb["path"][0]
+        for n in limb["path"][1:]:
             acc += G.edges[prev, n]["w"] if G.has_edge(prev, n) else 0.0
             prev = n
             if acc >= 0.10 * height:
                 return n
-        return l["path"][-1]
+        return limb["path"][-1]
 
     best_limbs: dict[str, dict[str, Any]] = {}
-    for l in limbs:
-        k = limb_key(l)
-        if k not in best_limbs or l["length"] > best_limbs[k]["length"]:
-            best_limbs[k] = l
-        if l["foot"]:
+    for limb in limbs:
+        k = limb_key(limb)
+        if k not in best_limbs or limb["length"] > best_limbs[k]["length"]:
+            best_limbs[k] = limb
+        if limb["foot"]:
             best_limbs[k]["foot"] = True
     limbs = list(best_limbs.values())
 
@@ -1093,7 +1078,7 @@ def _analyse_tree(
             used |= {i, best_j}
             pairs.append((a, limbs[best_j]))
 
-    singles = [l for k, l in enumerate(limbs) if k not in used]
+    singles = [limb for k, limb in enumerate(limbs) if k not in used]
     leg_pairs = sorted([p for p in pairs if p[0]["foot"]], key=lambda p: p[0]["at"])
     up_pairs = sorted([p for p in pairs if not p[0]["foot"]], key=lambda p: -p[0]["length"])
 
@@ -1186,11 +1171,7 @@ def _label_skeleton(
     ns = nn = 0
     for n in front_nodes:
         idx = spine.index(n)
-        node_to_tail[n] = (
-            G.nodes[spine[idx + 1]]["pos"]
-            if idx + 1 < len(spine)
-            else G.nodes[A["head"]]["pos"]
-        )
+        node_to_tail[n] = G.nodes[spine[idx + 1]]["pos"] if idx + 1 < len(spine) else G.nodes[A["head"]]["pos"]
         if n == head_joint:
             if n not in node_to_name:
                 node_to_name[n] = "Head"
@@ -1264,11 +1245,7 @@ def _label_skeleton(
                         node_to_name[n] = names[min(m, len(names) - 1)] + sfx
                     node_to_role[n] = kind
                     node_to_kind[n] = "limb"
-                    node_to_tail[n] = (
-                        G.nodes[chain_joints[m + 1]]["pos"]
-                        if m + 1 < len(chain_joints)
-                        else tip_pos
-                    )
+                    node_to_tail[n] = G.nodes[chain_joints[m + 1]]["pos"] if m + 1 < len(chain_joints) else tip_pos
             else:
                 # Select exactly len(names) joints: first is names[0], last is names[-1], intermediates pick closest to fracs
                 f_norm = dists[1:-1] / total_len
@@ -1294,9 +1271,7 @@ def _label_skeleton(
                     node_to_role[n] = kind
                     node_to_kind[n] = "limb"
                     node_to_tail[n] = (
-                        G.nodes[chosen_joints[k_idx + 1]]["pos"]
-                        if k_idx + 1 < len(chosen_joints)
-                        else tip_pos
+                        G.nodes[chosen_joints[k_idx + 1]]["pos"] if k_idx + 1 < len(chosen_joints) else tip_pos
                     )
                 # Map unchosen joints to preceding chosen bone
                 for idx, n in enumerate(chain_joints):
@@ -1425,7 +1400,7 @@ def postprocess_skintokens_skeleton(
             h = [float(x) for x in b.get("head", b.get("rest_head_world", [0, 0, 0]))]
             t = [float(x) for x in b.get("tail", b.get("rest_tail_world", [0, 0, 0.05]))]
             parsed = parse_anatomical_name(nm) or {}
-            is_org_root = (nm == "Root" and "Hips" in names_set)
+            is_org_root = nm == "Root" and "Hips" in names_set
             entry = dict(b)
             entry.update(
                 name=nm,
@@ -1480,9 +1455,7 @@ def postprocess_skintokens_skeleton(
     G, root, tip_to_raw = _build_joint_tree(bone_list, height, floor)
 
     # 2. Clean tree
-    G, dropped_outside, pruned_spurs = _clean_joint_tree(
-        G, root, shell, height, floor, fwd, left, mid
-    )
+    G, dropped_outside, pruned_spurs = _clean_joint_tree(G, root, shell, height, floor, fwd, left, mid)
 
     # 3. Analyze tree topology
     A = _analyse_tree(G, height, floor, facing_key, mid=mid)

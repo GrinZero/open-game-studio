@@ -58,9 +58,7 @@ class TimingAcceptanceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 VideoTiming(**kwargs)
         with self.assertRaisesRegex(ValueError, "Conflicting fps"):
-            VideoTiming.from_trajectory(
-                {"fps": 30, "timing": {**VideoTiming().as_dict()}}
-            )
+            VideoTiming.from_trajectory({"fps": 30, "timing": {**VideoTiming().as_dict()}})
         for times in ([0, -1], [0, float("nan")], [2, 1], [0, True]):
             with self.assertRaises(ValueError):
                 VideoTiming().map_source_frames(times)
@@ -71,9 +69,7 @@ class TimingAcceptanceTests(unittest.TestCase):
             set_scene_fps(scene, fps)
             self.assertAlmostEqual(scene.render.fps / scene.render.fps_base, fps)
         self.assertEqual(VideoTiming.from_trajectory({}).fps, 24)
-        self.assertEqual(
-            VideoTiming.from_trajectory({"cadence": {"scene_fps": 30}}).fps, 30
-        )
+        self.assertEqual(VideoTiming.from_trajectory({"cadence": {"scene_fps": 30}}).fps, 30)
 
     def test_prompt_and_graph_keep_stacked_geometry_and_configured_fps(self):
         import pipeline_runner
@@ -94,9 +90,7 @@ class TimingAcceptanceTests(unittest.TestCase):
             self.assertIn("Lower panel: top view", prompt)
             self.assertIn("0.5 times normal speed", prompt)
             self.assertIn("No smoke", prompt)
-            graph = pipeline_runner.build_minimax_h3_comfy_graph(
-                prompt, "reference.png"
-            )
+            graph = pipeline_runner.build_minimax_h3_comfy_graph(prompt, "reference.png")
             self.assertEqual(graph["15"]["inputs"]["frame_rate"], 30)
             self.assertEqual(
                 (graph["7"]["inputs"]["width"], graph["7"]["inputs"]["height"]),

@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { spawn, execFileSync, type ChildProcess } from "node:child_process";
 import {
   existsSync,
@@ -45,8 +45,8 @@ function isProcessAlive(pid: number | undefined): boolean {
   try {
     process.kill(pid, 0);
     return true;
-  } catch (err: any) {
-    return err?.code === "EPERM";
+  } catch (err: unknown) {
+    return (err as NodeJS.ErrnoException | null)?.code === "EPERM";
   }
 }
 export function writeGenerationResultAtomically(
@@ -55,7 +55,10 @@ export function writeGenerationResultAtomically(
 ) {
   const dir = path.dirname(resultPath);
   mkdirSync(dir, { recursive: true });
-  const tmpPath = path.join(dir, `.result.json.tmp.${process.pid}.${randomUUID()}`);
+  const tmpPath = path.join(
+    dir,
+    `.result.json.tmp.${process.pid}.${randomUUID()}`,
+  );
   const bytes = Buffer.from(JSON.stringify(payload), "utf8");
   try {
     const fd = openSync(tmpPath, "w", 0o644);
@@ -186,7 +189,9 @@ export function startGeneration(
       },
     }),
   );
-  const startupGraceMs = Number(process.env.STUDIO_GEN_STARTUP_GRACE_MS || 30_000);
+  const startupGraceMs = Number(
+    process.env.STUDIO_GEN_STARTUP_GRACE_MS || 30_000,
+  );
   const claimed = core.generationUpdate(
     a.projectId,
     a.taskId,
@@ -390,7 +395,9 @@ export function reconcileGenerations(
 
   for (const project of availableProjects) {
     const stampBefore = projectStoreStamp(project.root);
-    const hasInProcessWorker = [...workerProjects.values()].includes(project.id);
+    const hasInProcessWorker = [...workerProjects.values()].includes(
+      project.id,
+    );
     const shouldInspect =
       fullSweep ||
       !state.initialized ||
@@ -427,11 +434,14 @@ export function reconcileGenerations(
           starterAlive;
 
         if (existsSync(result)) {
-          let output: any;
+          let output: { fileRefs?: string[]; summary?: string };
           try {
             const raw = readFileSync(result, "utf8");
             if (!raw.trim()) throw new SyntaxError("empty result file");
-            output = JSON.parse(raw);
+            output = JSON.parse(raw) as {
+              fileRefs?: string[];
+              summary?: string;
+            };
           } catch (parseErr) {
             // If worker is still alive or starting, a partial/in-flight result.json must NOT mark failed!
             if (workerAlive || inStartupGrace) {

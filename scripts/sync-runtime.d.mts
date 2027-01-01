@@ -107,7 +107,9 @@ export function getManagedRuntimeEntries(repo: string): string[];
 export function collectManagedRuntimeManifest(
   repo: string,
 ): ManagedRuntimeManifest;
-export function computeDependencyFingerprint(repo: string): DependencyFingerprint;
+export function computeDependencyFingerprint(
+  repo: string,
+): DependencyFingerprint;
 export function canSkipDependencySync(
   repo: string,
   runtime: string,

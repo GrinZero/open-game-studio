@@ -8,6 +8,7 @@ import json
 import math
 from pathlib import Path
 from typing import Any
+
 import numpy as np
 from PIL import Image
 from studio_camera import cameras_from_calibration
@@ -33,6 +34,8 @@ def temporal_context_offsets(contract):
     if contract == LEGACY_TEMPORAL_CONTEXT_CONTRACT:
         return (-1, -2)
     raise ValueError(f"Unknown Reader temporal context contract: {contract!r}")
+
+
 WINDOW_CONTRACT = "monster-reader-training-p95-window-v1"
 
 
@@ -48,14 +51,22 @@ def training_window(samples, views, width, height):
     if not extents:
         raise ValueError("Reader p95 window needs at least three in-panel training points")
     side = max(1, int(round(min(1.12 * np.percentile(extents, 95), width, height))))
-    return {"contract": WINDOW_CONTRACT, "side_px": side, "panel_width": int(width),
-            "panel_height": int(height), "margin": 1.12, "percentile": 95}
+    return {
+        "contract": WINDOW_CONTRACT,
+        "side_px": side,
+        "panel_width": int(width),
+        "panel_height": int(height),
+        "margin": 1.12,
+        "percentile": 95,
+    }
 
 
 def scaled_window_side(window, width, height):
     if not isinstance(window, dict) or window.get("contract") != WINDOW_CONTRACT:
         raise ValueError("Reader checkpoint lacks the training p95 window; retrain with current Reader labels")
-    values = np.asarray([window.get("side_px", np.nan), window.get("panel_width", np.nan), window.get("panel_height", np.nan)], float)
+    values = np.asarray(
+        [window.get("side_px", np.nan), window.get("panel_width", np.nan), window.get("panel_height", np.nan)], float
+    )
     if not np.isfinite(values).all() or (values <= 0).any() or values[0] > min(values[1:]):
         raise ValueError("Invalid Reader training p95 window dimensions")
     return float(min(values[0] * height / values[2], width, height))
@@ -78,19 +89,13 @@ def temporal_pose_points(rig, joints, rng, contract=TEMPORAL_CONTEXT_CONTRACT):
     for name in rig.order:
         local = Rotation.from_euler("xyz", joints[name]["euler_xyz"]).as_matrix()
         parent = rig.parents[name]
-        rotations[name] = (
-            rotations[parent] @ rig.R[parent].T @ rig.R[name] @ local
-            if parent
-            else rig.R[name] @ local
-        )
+        rotations[name] = rotations[parent] @ rig.R[parent].T @ rig.R[name] @ local if parent else rig.R[name] @ local
     for name, entry in rig.slices.items():
         euler = np.asarray(joints[name]["euler_xyz"], float)
         if isinstance(entry, slice):
             R = rotations[name] @ rig.R[name].T
             params[entry.start : entry.start + 3] = Rotation.from_matrix(R).as_rotvec()
-            params[entry.start + 3 : entry.stop] = (
-                np.asarray(joints[name]["head_3d"]) - rig.h[name]
-            )
+            params[entry.start + 3 : entry.stop] = np.asarray(joints[name]["head_3d"]) - rig.h[name]
             velocity[entry.start + 3 : entry.stop] *= rig.height * 0.2
         else:
             indices, channels = entry
@@ -151,11 +156,7 @@ def creature_crop_box(projected_vertices, margin=1.12):
 def map_points(points, box, size, inverse=False):
     box = np.asarray(box)
     span = box[2:] - box[:2]
-    return (
-        np.asarray(points) * span / size + box[:2]
-        if inverse
-        else (np.asarray(points) - box[:2]) * size / span
-    )
+    return np.asarray(points) * span / size + box[:2] if inverse else (np.asarray(points) - box[:2]) * size / span
 
 
 def decode_heatmap_parabola_numpy(logits):
@@ -228,12 +229,8 @@ def triangle_bone_owners(rig_skinning, num_verts=None):
     tris = np.asarray(rig_skinning.get("triangles", np.zeros((0, 3), dtype=int)), dtype=int)
     if not len(tris):
         return np.zeros(0, dtype=int)
-    b_idx = np.asarray(
-        rig_skinning.get("skin_indices", rig_skinning.get("bone_idx")), dtype=int
-    )
-    b_w = np.asarray(
-        rig_skinning.get("skin_weights", rig_skinning.get("bone_w")), dtype=float
-    )
+    b_idx = np.asarray(rig_skinning.get("skin_indices", rig_skinning.get("bone_idx")), dtype=int)
+    b_w = np.asarray(rig_skinning.get("skin_weights", rig_skinning.get("bone_w")), dtype=float)
     n_v = int(num_verts if num_verts is not None else len(b_idx))
     n_b = max(
         len(rig_skinning.get("bone_names", ())),
@@ -359,12 +356,8 @@ def compute_zbuffer_visibility(
         tri_buf, _, _ = rasterize_triangles_numpy(uv_v, z_v, tris, (W, H))
         owner_buf = np.where(tri_buf >= 0, tri_owner[np.maximum(tri_buf, 0)], -1)
     else:
-        b_idx = np.asarray(
-            rig_skinning.get("skin_indices", rig_skinning.get("bone_idx")), dtype=int
-        )
-        b_w = np.asarray(
-            rig_skinning.get("skin_weights", rig_skinning.get("bone_w")), dtype=float
-        )
+        b_idx = np.asarray(rig_skinning.get("skin_indices", rig_skinning.get("bone_idx")), dtype=int)
+        b_w = np.asarray(rig_skinning.get("skin_weights", rig_skinning.get("bone_w")), dtype=float)
         dom_slot = np.argmax(b_w, axis=1)
         vert_owner = b_idx[np.arange(len(verts)), dom_slot]
         zbuf = np.full((H, W), np.inf, dtype=float)
@@ -385,11 +378,7 @@ def compute_zbuffer_visibility(
         x, y = int(uv_k[k, 0]), int(uv_k[k, 1])
         if not (0 <= x < W and 0 <= y < H):
             continue
-        allowed = {
-            name_to_idx[n]
-            for n in bone_neighbours(bones_meta, str(keypoint_bones[k]))
-            if n in name_to_idx
-        }
+        allowed = {name_to_idx[n] for n in bone_neighbours(bones_meta, str(keypoint_bones[k])) if n in name_to_idx}
         win = owner_buf[
             max(0, y - window) : min(H, y + window + 1),
             max(0, x - window) : min(W, x + window + 1),
@@ -471,9 +460,8 @@ def export_video2rig_npz_labels(
             and root_bone in bones_meta
             and "rest_head_world" in bones_meta[root_bone]
         ):
-            root_offsets[i] = (
-                np.asarray(joints[root_bone]["head_3d"], dtype=np.float32)
-                - np.asarray(bones_meta[root_bone]["rest_head_world"], dtype=np.float32)
+            root_offsets[i] = np.asarray(joints[root_bone]["head_3d"], dtype=np.float32) - np.asarray(
+                bones_meta[root_bone]["rest_head_world"], dtype=np.float32
             )
         rp = rec.get("reader_points", {})
         for v_i, view in enumerate(view_order):
@@ -504,18 +492,12 @@ def export_video2rig_npz_labels(
                     if "rot_mat_world" in j:
                         R_world = np.asarray(j["rot_mat_world"], dtype=float)
                     else:
-                        R_loc = Rotation.from_euler(
-                            "xyz", eulers_all[i, b_i].astype(float)
-                        ).as_matrix()
+                        R_loc = Rotation.from_euler("xyz", eulers_all[i, b_i].astype(float)).as_matrix()
                         R_world = rig.R[b_name] @ R_loc
                     R_delta_world = R_world @ rig.R[b_name].T
-                    p_vec[entry.start : entry.start + 3] = Rotation.from_matrix(
-                        R_delta_world
-                    ).as_rotvec()
+                    p_vec[entry.start : entry.start + 3] = Rotation.from_matrix(R_delta_world).as_rotvec()
                     if "head_3d" in j:
-                        p_vec[entry.start + 3 : entry.stop] = (
-                            np.asarray(j["head_3d"], dtype=float) - rig.h[b_name]
-                        )
+                        p_vec[entry.start + 3 : entry.stop] = np.asarray(j["head_3d"], dtype=float) - rig.h[b_name]
                     elif b_name == root_bone:
                         p_vec[entry.start + 3 : entry.stop] = root_offsets[i].astype(float)
                 else:
@@ -664,11 +646,7 @@ def end_groups(rig):
             reach_bones = chain[-2:]
         bones = _sub_bones(end_bone)
         bone_set = set(bones)
-        ks = [
-            i
-            for i, owner in enumerate(rig.point_bones)
-            if owner in bone_set
-        ]
+        ks = [i for i, owner in enumerate(rig.point_bones) if owner in bone_set]
         # Include the parent joint head/tail of end_bone
         end_head = f"{end_bone}.head"
         if end_head in kp_Idx and kp_Idx[end_head] not in ks:
@@ -676,9 +654,7 @@ def end_groups(rig):
         ks = sorted(set(ks))
         if len(ks) < 2:
             continue
-        reach = float(
-            sum(np.linalg.norm(rig.t[b] - rig.h[b]) for b in reach_bones)
-        )
+        reach = float(sum(np.linalg.norm(rig.t[b] - rig.h[b]) for b in reach_bones))
         groups.append({"name": end_bone, "bones": bones, "ks": ks, "reach": reach})
     return groups
 
@@ -701,10 +677,7 @@ def crop_sides(rig, cameras, window_side=None, groups=None):
     px_per_unit = projected_body_height(cam0, 1.0, center)
     if window_side is not None and float(window_side) > 0:
         px_per_unit = px_per_unit * (448.0 / float(window_side))
-    return [
-        float(np.clip(CROP_K * g["reach"] * px_per_unit, CROP_SIDE_MIN, CROP_SIDE_MAX))
-        for g in groups
-    ]
+    return [float(np.clip(CROP_K * g["reach"] * px_per_unit, CROP_SIDE_MIN, CROP_SIDE_MAX)) for g in groups]
 
 
 def rasterize_dense_fields(posed, skin, camera, grid=224, local_norm="height"):
@@ -714,17 +687,7 @@ def rasterize_dense_fields(posed, skin, camera, grid=224, local_norm="height"):
     total height `H` (`video2rig/reader/prepare.py:242`), rather than individual bone length.
     Pass `local_norm="bone_length"` for legacy per-bone length normalization.
     """
-    from dataclasses import replace
-
     W, H = camera.width, camera.height
-    c = replace(
-        camera,
-        width=grid,
-        height=grid,
-        scale=camera.scale,
-        focal_px=camera.focal_px * grid / W,
-        shift_px=(camera.shift_px[0] * grid / W, camera.shift_px[1] * grid / H),
-    )
     # Non-square native panels preserve their independent x/y pixel scale.
     uv = camera.project(posed) * [grid / W, grid / H]
     depth = camera.depth(posed)
@@ -777,9 +740,7 @@ def rasterize_dense_fields(posed, skin, camera, grid=224, local_norm="height"):
                 mass[:, j] += bary[:, corner] * weights[tri[corner], slot]
         owner = bone_ids[mass.argmax(-1)]
         xyz = bary @ rest[tri]
-        raw_local = np.einsum(
-            "nij,nj->ni", rotations[owner].transpose(0, 2, 1), xyz - heads[owner]
-        )
+        raw_local = np.einsum("nij,nj->ni", rotations[owner].transpose(0, 2, 1), xyz - heads[owner])
         if local_norm == "bone_length":
             coords = raw_local / np.maximum(lengths[owner], 0.05 * height)[:, None]
         else:
@@ -813,17 +774,13 @@ def joints_from_dense_fields(
     hh, ww = owner.shape
     local_fields = np.asarray(local_fields).reshape(len(rig.names), 3, hh, ww)
     yy, xx = np.mgrid[:hh, :ww]
-    pixels = np.stack(
-        [(xx + 0.5) * camera.width / ww, (yy + 0.5) * camera.height / hh], axis=-1
-    )
+    pixels = np.stack([(xx + 0.5) * camera.width / ww, (yy + 0.5) * camera.height / hh], axis=-1)
     depth_arr = np.asarray(depth_field, dtype=float)
     if depth_arr.ndim == 3 and depth_arr.shape[0] > 1:
         depth_2d = depth_arr.mean(axis=0)
     else:
         depth_2d = depth_arr.reshape(hh, ww)
-    X = camera.ray_at_depth(
-        pixels, center_depth + depth_2d * rig.height
-    )
+    X = camera.ray_at_depth(pixels, center_depth + depth_2d * rig.height)
     result = np.full((len(rig.point_names), 3), np.nan)
     confidence = np.zeros(len(result))
     for i, n in enumerate(rig.names):
@@ -847,11 +804,7 @@ def joints_from_dense_fields(
             rms_b = float(np.sqrt(np.sum(((b - bc_tmp) ** 2) * w[:, None])))
             if rms_a > 1e-8:
                 est_scale = rms_b / rms_a
-                scale = (
-                    height_scale
-                    if abs(est_scale - height_scale) <= abs(est_scale - bone_scale)
-                    else bone_scale
-                )
+                scale = height_scale if abs(est_scale - height_scale) <= abs(est_scale - bone_scale) else bone_scale
             else:
                 scale = height_scale
         a = raw_a * scale
@@ -875,9 +828,9 @@ def joints_from_dense_fields(
 # Torch is optional for geometry-only workers and archive validation.
 try:
     import torch
+    import torch.nn.functional as F
     from torch import nn
     from torch.utils.data import Dataset
-    import torch.nn.functional as F
 except ImportError:
     torch = None
 
@@ -899,9 +852,7 @@ if torch is not None:
             dmap = dmap.expand(-1, K, -1, -1)
         g = (uv * 2.0 - 1.0) if normalized else (uv * (2.0 / float(size)) - 1.0)
         g = g.to(dmap.dtype).unsqueeze(2)  # (B, K, 1, 2)
-        s = F.grid_sample(
-            dmap, g, mode="bilinear", padding_mode="border", align_corners=False
-        )  # (B, K, K, 1)
+        s = F.grid_sample(dmap, g, mode="bilinear", padding_mode="border", align_corners=False)  # (B, K, K, 1)
         return s.diagonal(dim1=1, dim2=2).squeeze(1)  # (B, K)
 
     def _v2r_block(ci, co, stride=1):
@@ -938,11 +889,7 @@ if torch is not None:
             super().__init__()
             self.num_keypoints = int(num_keypoints)
             self.k = int(num_keypoints)
-            self.context = (
-                2 * self.num_keypoints
-                if context_channels is None
-                else int(context_channels)
-            )
+            self.context = 2 * self.num_keypoints if context_channels is None else int(context_channels)
             self.has_depth = bool(depth)
             self.dense_bones = int(dense_bones)
             self.backbone_name = str(backbone_name)
@@ -1001,18 +948,10 @@ if torch is not None:
             try:
                 from transformers import AutoModel
 
-                hf_name = (
-                    backbone_name
-                    if "/" in backbone_name
-                    else "facebook/dinov2-small"
-                )
+                hf_name = backbone_name if "/" in backbone_name else "facebook/dinov2-small"
                 return AutoModel.from_pretrained(hf_name)
             except Exception:
-                hub_name = (
-                    "dinov2_vits14_reg"
-                    if "reg" in backbone_name
-                    else "dinov2_vits14"
-                )
+                hub_name = "dinov2_vits14_reg" if "reg" in backbone_name else "dinov2_vits14"
                 return torch.hub.load("facebookresearch/dinov2", hub_name)
 
         def freeze_early(self) -> None:
@@ -1060,25 +999,17 @@ if torch is not None:
                 return tok.transpose(1, 2).reshape(B, -1, gh, gw)
             raise TypeError("Unsupported DINOv2-small backbone interface")
 
-        def forward_features_map(
-            self, x: torch.Tensor, context: torch.Tensor | None = None
-        ) -> torch.Tensor:
+        def forward_features_map(self, x: torch.Tensor, context: torch.Tensor | None = None) -> torch.Tensor:
             B, _, H, W = x.shape
             target_h, target_w = max(1, H // self.STRIDE), max(1, W // self.STRIDE)
             tok = self._extract_tokens(x)
             f = self.proj(tok)
-            f = F.interpolate(
-                f, scale_factor=2, mode="bilinear", align_corners=False
-            )
+            f = F.interpolate(f, scale_factor=2, mode="bilinear", align_corners=False)
             f = self.up1(f)
-            f = F.interpolate(
-                f, size=(target_h, target_w), mode="bilinear", align_corners=False
-            )
+            f = F.interpolate(f, size=(target_h, target_w), mode="bilinear", align_corners=False)
             fine = self.fine(x)
             if fine.shape[-2:] != (target_h, target_w):
-                fine = F.interpolate(
-                    fine, size=(target_h, target_w), mode="bilinear", align_corners=False
-                )
+                fine = F.interpolate(fine, size=(target_h, target_w), mode="bilinear", align_corners=False)
             parts = [f, fine]
             if self.context > 0:
                 if context is None:
@@ -1106,9 +1037,7 @@ if torch is not None:
 
             feat = self.forward_features_map(x, context=context)
             logits = self.head(feat)
-            coords, conf = MonsterDINOv2PoseProbe._decode_logits_dsnt(
-                logits, peak_height_confidence=True
-            )
+            coords, conf = MonsterDINOv2PoseProbe._decode_logits_dsnt(logits, peak_height_confidence=True)
             if not return_aux:
                 return coords, conf, logits
             aux: dict[str, torch.Tensor] = {}
@@ -1129,9 +1058,7 @@ if torch is not None:
             self.num_bones = num_bones
             self.num_points = num_points
             self.context = nn.Sequential(nn.Conv2d(2 * num_points, 32, 1), nn.GELU())
-            self.fuse = nn.Sequential(
-                nn.Conv2d(192 + 32, 128, 3, padding=1), nn.GroupNorm(16, 128), nn.GELU()
-            )
+            self.fuse = nn.Sequential(nn.Conv2d(192 + 32, 128, 3, padding=1), nn.GroupNorm(16, 128), nn.GELU())
             self.keypoints = nn.Conv2d(128, num_points, 1)
             self.phead = nn.Conv2d(128, num_bones + 1, 1)
             self.lhead = nn.Conv2d(128, 3 * num_bones, 1)
@@ -1142,9 +1069,7 @@ if torch is not None:
             B, _, H, W = fused.shape
             if context is None:
                 context = fused.new_zeros((B, 2 * self.num_points, H, W))
-            context = F.interpolate(
-                context, size=(H, W), mode="bilinear", align_corners=False
-            )
+            context = F.interpolate(context, size=(H, W), mode="bilinear", align_corners=False)
             feature = self.fuse(torch.cat([fused, self.context(context)], dim=1))
             kp_logits = self.keypoints(feature)
             dmap = self.dhead(feature)
@@ -1164,9 +1089,7 @@ if torch is not None:
             torch.arange(size, device=coords.device),
             indexing="ij",
         )
-        d = (xx - coords[..., 0, None, None] * (size - 1)) ** 2 + (
-            yy - coords[..., 1, None, None] * (size - 1)
-        ) ** 2
+        d = (xx - coords[..., 0, None, None] * (size - 1)) ** 2 + (yy - coords[..., 1, None, None] * (size - 1)) ** 2
         return torch.exp(-d / (2 * sigma * sigma))
 
     def corrupt_context(
@@ -1196,23 +1119,11 @@ if torch is not None:
         B, K, _ = uv_t.shape
         dev = uv_t.device
         scale = 1.0 if normalized else float(size)
-        jitter = (
-            torch.randn((B, K, 2), device=dev, generator=generator)
-            * (1.5 / float(size))
-            * scale
-        )
-        far = (
-            torch.rand((B, K, 1), device=dev, generator=generator) < 0.05
-        ).float()
-        far_shift = (
-            (torch.rand((B, K, 2), device=dev, generator=generator) - 0.5)
-            * 0.4
-            * scale
-        )
+        jitter = torch.randn((B, K, 2), device=dev, generator=generator) * (1.5 / float(size)) * scale
+        far = (torch.rand((B, K, 1), device=dev, generator=generator) < 0.05).float()
+        far_shift = (torch.rand((B, K, 2), device=dev, generator=generator) - 0.5) * 0.4 * scale
         uv_c = uv_t + jitter + far * far_shift
-        keep = (
-            torch.rand((B, K), device=dev, generator=generator) > 0.16
-        ) & vis_b
+        keep = (torch.rand((B, K), device=dev, generator=generator) > 0.16) & vis_b
         for li, ri in twins:
             li_t = torch.as_tensor(li, dtype=torch.long, device=dev).reshape(-1)
             ri_t = torch.as_tensor(ri, dtype=torch.long, device=dev).reshape(-1)
@@ -1277,11 +1188,7 @@ if torch is not None:
         for lag in range(2):
             source = coords if previous_coords is None else previous_coords[:, lag]
             visibility = valid if previous_valid is None else previous_valid[:, lag]
-            noisy = (
-                source
-                + torch.randn_like(source) * 0.004
-                + torch.randn(B, 1, 2, device=coords.device) * 0.015
-            )
+            noisy = source + torch.randn_like(source) * 0.004 + torch.randn(B, 1, 2, device=coords.device) * 0.015
             h = heatmaps(noisy) * visibility[..., None, None]
             h *= use
             contexts.append(h)
@@ -1322,27 +1229,16 @@ if torch is not None:
                 continue
             u = uv_px[b]
             ok = (
-                vis_b[b]
-                & torch.isfinite(u).all(dim=-1)
-                & (u[:, 0] > 0)
-                & (u[:, 0] < W)
-                & (u[:, 1] > 0)
-                & (u[:, 1] < H)
+                vis_b[b] & torch.isfinite(u).all(dim=-1) & (u[:, 0] > 0) & (u[:, 0] < W) & (u[:, 1] > 0) & (u[:, 1] < H)
             )
             idx = torch.nonzero(ok, as_tuple=False).squeeze(1)
             if idx.numel() < 4:
                 continue
             u_ok = u[idx]
             tall = float((u_ok[:, 1].max() - u_ok[:, 1].min()).clamp(min=0.2 * S))
-            n_seg = int(
-                torch.randint(1, 3, (1,), device=dev, generator=generator).item()
-            )
+            n_seg = int(torch.randint(1, 3, (1,), device=dev, generator=generator).item())
             for _ in range(n_seg):
-                pick = int(
-                    torch.randint(
-                        0, idx.numel(), (1,), device=dev, generator=generator
-                    ).item()
-                )
+                pick = int(torch.randint(0, idx.numel(), (1,), device=dev, generator=generator).item())
                 a = u_ok[pick]
                 d_all = torch.norm(u_ok - a[None], dim=1)
                 d_all[d_all == 0] = 1e9
@@ -1352,28 +1248,16 @@ if torch is not None:
                 b_pt = u_ok[near]
                 ab = b_pt - a
                 ab2 = float((ab @ ab).clamp(min=1.0))
-                t = (((px - a[0]) * ab[0] + (py - a[1]) * ab[1]) / ab2).clamp(
-                    0.0, 1.0
-                )
-                d = torch.hypot(
-                    px - (a[0] + t * ab[0]), py - (a[1] + t * ab[1])
-                )
-                r = (
-                    0.025
-                    + 0.020
-                    * float(torch.rand((), device=dev, generator=generator))
-                ) * S
+                t = (((px - a[0]) * ab[0] + (py - a[1]) * ab[1]) / ab2).clamp(0.0, 1.0)
+                d = torch.hypot(px - (a[0] + t * ab[0]), py - (a[1] + t * ab[1]))
+                r = (0.025 + 0.020 * float(torch.rand((), device=dev, generator=generator))) * S
                 m = ((r - d) / (0.5 * r)).clamp(0.0, 1.0)
                 ang = (
                     float(torch.atan2(ab[1], ab[0]))
                     + 0.5 * math.pi
-                    + (float(torch.rand((), device=dev, generator=generator)) - 0.5)
-                    * 1.2
+                    + (float(torch.rand((), device=dev, generator=generator)) - 0.5) * 1.2
                 )
-                length = (
-                    0.15
-                    + 0.55 * float(torch.rand((), device=dev, generator=generator))
-                ) * tall
+                length = (0.15 + 0.55 * float(torch.rand((), device=dev, generator=generator))) * tall
                 dx = math.cos(ang) * length
                 dy = math.sin(ang) * length
                 img = out[b]
@@ -1389,9 +1273,7 @@ if torch is not None:
                     acc = acc + torch.roll(src, shifts=(sy, sx), dims=(1, 2))
                     w = w + ms
                 smear = acc / w.clamp(min=1.0)[None]
-                alpha_scale = 0.55 + 0.30 * float(
-                    torch.rand((), device=dev, generator=generator)
-                )
+                alpha_scale = 0.55 + 0.30 * float(torch.rand((), device=dev, generator=generator))
                 alpha = (w / n_copies * alpha_scale).clamp(0.0, 0.85)[None]
                 out[b] = img * (1.0 - alpha) + smear * alpha
         return out
@@ -1410,9 +1292,9 @@ if torch is not None:
         for b in range(B):
             if torch.rand((), device=images.device, generator=generator) >= probability:
                 continue
-            distance = (
-                torch.rand((), device=images.device, generator=generator) * 0.55 + 0.15
-            ) * (1.0 if body_height is None else body_height[b])
+            distance = (torch.rand((), device=images.device, generator=generator) * 0.55 + 0.15) * (
+                1.0 if body_height is None else body_height[b]
+            )
             for m in range(masks.shape[1]):
                 mask = masks[b : b + 1, m : m + 1].float()
                 if not bool(mask.any()):
@@ -1424,13 +1306,9 @@ if torch is not None:
                 )
                 normal = normal / normal.norm().clamp_min(1e-6)
                 rgb = images[b : b + 1] * mask
-                for amount in (
-                    torch.linspace(-1, 1, 13, device=images.device) * distance
-                ):
+                for amount in torch.linspace(-1, 1, 13, device=images.device) * distance:
                     dx, dy = 2 * amount * normal
-                    A = torch.stack(
-                        [dx * 0 + 1, dx * 0, dx, dy * 0, dy * 0 + 1, dy]
-                    ).reshape(1, 2, 3)
+                    A = torch.stack([dx * 0 + 1, dx * 0, dx, dy * 0, dy * 0 + 1, dy]).reshape(1, 2, 3)
                     grid = F.affine_grid(A, rgb.shape, align_corners=False)
                     ghost = F.grid_sample(rgb, grid, align_corners=False)
                     gm = F.grid_sample(mask, grid, align_corners=False)
@@ -1454,20 +1332,13 @@ if torch is not None:
         if feet is None or feet.shape[1] == 0:
             return images
         height = images.new_ones(B) if body_height is None else body_height
-        dx = (xx[None, None] - feet[..., 0, None, None]) / (
-            0.12 * height[:, None, None, None]
-        ).clamp_min(1 / W)
-        dy = (yy[None, None] - feet[..., 1, None, None]) / (
-            0.015 * height[:, None, None, None]
-        ).clamp_min(1 / H)
+        dx = (xx[None, None] - feet[..., 0, None, None]) / (0.12 * height[:, None, None, None]).clamp_min(1 / W)
+        dy = (yy[None, None] - feet[..., 1, None, None]) / (0.015 * height[:, None, None, None]).clamp_min(1 / H)
         shadow = torch.exp(-(dx**2) - dy**2)
         if valid is not None:
             shadow *= valid[..., None, None]
         shadow = shadow.amax(1, keepdim=True)
-        use = (
-            torch.rand(B, 1, 1, 1, device=images.device, generator=generator)
-            < probability
-        )
+        use = torch.rand(B, 1, 1, 1, device=images.device, generator=generator) < probability
         mean = images.new_tensor([0.485, 0.456, 0.406])[None, :, None, None]
         std = images.new_tensor([0.229, 0.224, 0.225])[None, :, None, None]
         return ((images * std + mean) * (1 - 0.3 * shadow * use) - mean) / std
@@ -1529,12 +1400,8 @@ if torch is not None:
     ):
         """Dedicated losses for the modular dense surface detector `reader-dense.pt` (video2rig/reader/dense.py)."""
         H, W = part_logits.shape[-2:]
-        part = F.interpolate(
-            gt_part[:, None].float(), size=(H, W), mode="nearest"
-        )[:, 0].long()
-        local = F.interpolate(
-            gt_local.float(), size=(H, W), mode="bilinear", align_corners=False
-        )
+        part = F.interpolate(gt_part[:, None].float(), size=(H, W), mode="nearest")[:, 0].long()
+        local = F.interpolate(gt_local.float(), size=(H, W), mode="bilinear", align_corners=False)
         num_classes = part_logits.shape[1]
         cls_w = part_logits.new_full((num_classes,), 3.0, dtype=torch.float32)
         cls_w[0] = 1.0
@@ -1542,9 +1409,7 @@ if torch is not None:
         B = local.shape[0]
         owner = (part - 1).clamp(min=0)
         predicted = (
-            local_fields.float()
-            .reshape(B, -1, 3, H, W)
-            .gather(1, owner[:, None, None].expand(-1, 1, 3, -1, -1))[:, 0]
+            local_fields.float().reshape(B, -1, 3, H, W).gather(1, owner[:, None, None].expand(-1, 1, 3, -1, -1))[:, 0]
         )
         fg = (part > 0).float()
         denom = (fg.sum() * 3.0).clamp(min=1.0)
@@ -1556,9 +1421,7 @@ if torch is not None:
             "total": total,
         }
         if skin_logits is not None and gt_skin_w is not None:
-            sw_gt = F.interpolate(
-                gt_skin_w.float(), size=(H, W), mode="bilinear", align_corners=False
-            )
+            sw_gt = F.interpolate(gt_skin_w.float(), size=(H, W), mode="bilinear", align_corners=False)
             sw_pred = F.softmax(skin_logits.float(), dim=1)
             skin_loss = ((sw_pred - sw_gt).abs() * fg[:, None]).sum() / denom
             out["skin"] = skin_loss
@@ -1566,28 +1429,20 @@ if torch is not None:
         return out
 
     def reader_losses(logits, aux, gt_uv, labels):
-        visible = (
-            labels["visibility_ratio"] * labels["in_frame"] * labels["label_valid"]
-        )
+        visible = labels["visibility_ratio"] * labels["in_frame"] * labels["label_valid"]
         target = heatmaps(gt_uv, logits.shape[-1]) * visible[..., None, None]
-        loss = (
-            (torch.sigmoid(logits.float()) - target) ** 2 * (1 + 19 * target)
-        ).mean()
+        loss = ((torch.sigmoid(logits.float()) - target) ** 2 * (1 + 19 * target)).mean()
         dmap = aux["relative_depth"].float()
         ok = (labels["in_frame"] * labels["label_valid"]).float()
         sampled_depth = sample_maps(dmap, gt_uv.float(), normalized=True)
         if "point_depth" in labels:
             dt = labels["point_depth"].float()
-            point_depth_loss = ((sampled_depth - dt).abs() * ok).sum() / ok.sum().clamp(
-                min=1.0
-            )
+            point_depth_loss = ((sampled_depth - dt).abs() * ok).sum() / ok.sum().clamp(min=1.0)
         else:
             point_depth_loss = sampled_depth.new_zeros(())
 
         if "part_logits" in aux and "part" in labels and "local" in labels:
-            part = F.interpolate(
-                labels["part"][:, None].float(), size=logits.shape[-2:], mode="nearest"
-            )[:, 0].long()
+            part = F.interpolate(labels["part"][:, None].float(), size=logits.shape[-2:], mode="nearest")[:, 0].long()
             part_loss = F.cross_entropy(aux["part_logits"].float(), part)
             local = F.interpolate(
                 labels["local"].float(),
@@ -1604,9 +1459,7 @@ if torch is not None:
             )
             fg = (part > 0).float()
             denom = fg.sum().clamp(min=1)
-            local_loss = (
-                F.smooth_l1_loss(predicted.float(), local, reduction="none").mean(1) * fg
-            ).sum() / denom
+            local_loss = (F.smooth_l1_loss(predicted.float(), local, reduction="none").mean(1) * fg).sum() / denom
             if "relative_depth" in labels:
                 depth = F.interpolate(
                     labels["relative_depth"].float(),
@@ -1616,16 +1469,9 @@ if torch is not None:
                 )
                 # Supervise all K depth channels on foreground + sampled keypoint depth
                 map_depth_loss = (
-                    F.smooth_l1_loss(
-                        dmap, depth.expand_as(dmap), reduction="none"
-                    ).mean(1)
-                    * fg
+                    F.smooth_l1_loss(dmap, depth.expand_as(dmap), reduction="none").mean(1) * fg
                 ).sum() / denom
-                depth_loss = (
-                    map_depth_loss + point_depth_loss
-                    if "point_depth" in labels
-                    else map_depth_loss
-                )
+                depth_loss = map_depth_loss + point_depth_loss if "point_depth" in labels else map_depth_loss
             else:
                 depth_loss = point_depth_loss
             return {
@@ -1652,9 +1498,7 @@ if torch is not None:
             from rig_pose import START_POSE_CONTRACT
 
             if self.data.get("start_pose_contract") != START_POSE_CONTRACT:
-                raise ValueError(
-                    "V3 labels do not preserve the starting pose; regenerate the dataset before training"
-                )
+                raise ValueError("V3 labels do not preserve the starting pose; regenerate the dataset before training")
             self.samples = self.data["samples"]
             self.bone_names = bone_names
             self.augment = augment
@@ -1664,22 +1508,19 @@ if torch is not None:
             self.view_order = tuple(self.render_calib["view_order"])
             self.num_views = len(self.view_order)
             self.keypoint_names = self.data["keypoint_names"]
-            self.window = training_window(self.samples, self.view_order,
-                self.render_calib["panel_width"], self.render_calib["panel_height"])
+            self.window = training_window(
+                self.samples, self.view_order, self.render_calib["panel_width"], self.render_calib["panel_height"]
+            )
             self.dense_surface = True
             with np.load(self.root / "rig_skinning.npz") as archive:
                 self.rig_skinning = {k: archive[k] for k in archive.files}
             self.rig_skinning["bone_names"] = bone_names
             if self.data.get("context_geometry_contract") != CONTEXT_GEOMETRY_CONTRACT:
-                raise ValueError(
-                    "V3 labels lack geometric temporal poses; regenerate the dataset"
-                )
+                raise ValueError("V3 labels lack geometric temporal poses; regenerate the dataset")
             from pose_sampling_v3 import SAMPLING_CONTRACT
 
             if self.data.get("sampling_contract") != SAMPLING_CONTRACT:
-                raise ValueError(
-                    "V3 labels predate calibrated anatomical sampling; regenerate the dataset"
-                )
+                raise ValueError("V3 labels predate calibrated anatomical sampling; regenerate the dataset")
             from reprojection_solver import RigModel
 
             self.rig = RigModel(
@@ -1733,9 +1574,7 @@ if torch is not None:
             inside_panel = np.isfinite(uv).all(-1) & (uv >= 0).all(-1) & (uv <= [W, H]).all(-1)
             box = fixed_window(uv, inside_panel, W, H, self.window["side_px"])
             camera = self.cameras[view]
-            world_center = np.mean(
-                [p["head_3d"] for p in item["joints"].values()], axis=0
-            )
+            world_center = np.mean([p["head_3d"] for p in item["joints"].values()], axis=0)
             body_pixels = projected_body_height(camera, self.rig.height, world_center)
             # The same network sees hand/paw closeups: 0.30 H -> 224 pixels.
             size = 448
@@ -1744,10 +1583,7 @@ if torch is not None:
                     k
                     for k, n in enumerate(self.keypoint_names)
                     if n.endswith(".head")
-                    and any(
-                        n.startswith(s)
-                        for s in ("Hand", "Foot", "FrontPaw", "HindPaw", "WingHand")
-                    )
+                    and any(n.startswith(s) for s in ("Hand", "Foot", "FrontPaw", "HindPaw", "WingHand"))
                     and visibility[k] > 0.3
                 ]
                 if candidates:
@@ -1766,50 +1602,38 @@ if torch is not None:
                     self.rig, item["joints"], np.random, self.temporal_context_contract
                 )
                 previous = map_points(camera.project(previous_world), box, 1)
-                previous_valid = ((previous >= 0) & (previous <= 1)).all(
-                    -1
-                ) * visibility[None]
+                previous_valid = ((previous >= 0) & (previous <= 1)).all(-1) * visibility[None]
             else:
                 previous = np.zeros((2, len(coords), 2))
                 previous_valid = np.zeros((2, len(coords)))
             if "points_3d" in item["reader_points"][view]:
                 pts_3d = np.asarray(item["reader_points"][view]["points_3d"], dtype=float)
             else:
-                pts_3d = camera.ray_at_depth(
-                    uv, np.full(len(uv), float(camera.depth(world_center)))
-                )
+                pts_3d = camera.ray_at_depth(uv, np.full(len(uv), float(camera.depth(world_center))))
                 for b_i, b_name in enumerate(self.bone_names):
                     j_info = item["joints"].get(b_name, {})
                     if "head_3d" in j_info and 2 * b_i < len(pts_3d):
                         pts_3d[2 * b_i] = np.asarray(j_info["head_3d"], dtype=float)
                     if "tail_3d" in j_info and 2 * b_i + 1 < len(pts_3d):
                         pts_3d[2 * b_i + 1] = np.asarray(j_info["tail_3d"], dtype=float)
-            point_depth = sight_depth_targets(
-                pts_3d, camera, self.rig.height, self.non_prop_mask
-            )
+            point_depth = sight_depth_targets(pts_3d, camera, self.rig.height, self.non_prop_mask)
             for i1, i2 in getattr(self.rig, "end_pairs", ()):
-                if (
-                    0 <= i1 < len(coords)
-                    and 0 <= i2 < len(coords)
-                    and coords[i1, 0] > coords[i2, 0]
-                ):
+                if 0 <= i1 < len(coords) and 0 <= i2 < len(coords) and coords[i1, 0] > coords[i2, 0]:
                     coords[[i1, i2]] = coords[[i2, i1]]
                     visibility[[i1, i2]] = visibility[[i2, i1]]
                     previous[:, [i1, i2]] = previous[:, [i2, i1]]
                     previous_valid[:, [i1, i2]] = previous_valid[:, [i2, i1]]
                     point_depth[[i1, i2]] = point_depth[[i2, i1]]
             feet = coords[self.foot_slots]
-            foot_valid = visibility[self.foot_slots] * ((feet >= 0) & (feet <= 1)).all(
-                -1
-            )
+            foot_valid = visibility[self.foot_slots] * ((feet >= 0) & (feet <= 1)).all(-1)
             for j, k in enumerate(self.foot_slots):
                 endpoint = item["joints"][self.bone_names[k // 2]]["tail_3d"]
                 if endpoint[2] - self.rig.floor > 0.05 * self.rig.height:
                     foot_valid[j] = 0
             inp = torch.from_numpy(image.copy()).permute(2, 0, 1).float() / 255
-            inp = (
-                inp - torch.tensor([0.485, 0.456, 0.406])[:, None, None]
-            ) / torch.tensor([0.229, 0.224, 0.225])[:, None, None]
+            inp = (inp - torch.tensor([0.485, 0.456, 0.406])[:, None, None]) / torch.tensor([0.229, 0.224, 0.225])[
+                :, None, None
+            ]
             inside = ((coords >= 0) & (coords <= 1)).all(-1).astype(np.float32)
             with np.load(self.root / "dense" / item["dense_map"]) as fields:
                 part = torch.from_numpy(fields[view + "_part"].astype(np.int64))
@@ -1817,15 +1641,11 @@ if torch is not None:
                 depth = torch.from_numpy(fields[view + "_depth"].astype(np.float32))
             # Dense fields were rasterized in panel coordinates; one inverse grid moves every target.
             gh, gw = part.shape
-            yy, xx = torch.meshgrid(
-                torch.linspace(0, 1, 128), torch.linspace(0, 1, 128), indexing="ij"
-            )
+            yy, xx = torch.meshgrid(torch.linspace(0, 1, 128), torch.linspace(0, 1, 128), indexing="ij")
             x = (box[0] + xx * (box[2] - box[0])) / W * 2 - 1
             y = (box[1] + yy * (box[3] - box[1])) / H * 2 - 1
             grid = torch.stack([x, y], -1)[None].float()
-            part = F.grid_sample(
-                part[None, None].float(), grid, mode="nearest", align_corners=False
-            )[0, 0].long()
+            part = F.grid_sample(part[None, None].float(), grid, mode="nearest", align_corners=False)[0, 0].long()
             local = F.grid_sample(local[None], grid, align_corners=False)[0]
             depth = F.grid_sample(depth[None], grid, align_corners=False)[0]
             labels = {
@@ -1839,25 +1659,17 @@ if torch is not None:
                 "point_depth": torch.tensor(point_depth, dtype=torch.float32),
                 "previous_coords": torch.tensor(previous, dtype=torch.float32),
                 "previous_valid": torch.tensor(previous_valid, dtype=torch.float32),
-                "body_height": torch.tensor(
-                    body_pixels / (box[3] - box[1]), dtype=torch.float32
-                ),
+                "body_height": torch.tensor(body_pixels / (box[3] - box[1]), dtype=torch.float32),
                 "feet": torch.tensor(feet, dtype=torch.float32),
                 "foot_valid": torch.tensor(foot_valid, dtype=torch.float32),
             }
             return inp, torch.tensor(coords, dtype=torch.float32), labels
 
     def _tensor_rgb(image, device):
-        a = (
-            torch.from_numpy(np.asarray(image).copy())
-            .permute(2, 0, 1)
-            .float()
-            .to(device)
-            / 255
-        )
-        return (a - a.new_tensor([0.485, 0.456, 0.406])[:, None, None]) / a.new_tensor(
-            [0.229, 0.224, 0.225]
-        )[:, None, None]
+        a = torch.from_numpy(np.asarray(image).copy()).permute(2, 0, 1).float().to(device) / 255
+        return (a - a.new_tensor([0.485, 0.456, 0.406])[:, None, None]) / a.new_tensor([0.229, 0.224, 0.225])[
+            :, None, None
+        ]
 
     def read_crops(
         crop_model,
@@ -1930,18 +1742,12 @@ if torch is not None:
                             torch.linspace(0, 1, ww, device=device),
                             indexing="ij",
                         )
-                        gx = (
-                            (box[0] + xx * (box[2] - box[0]) - nb_box[0])
-                            / max(float(nb_box[2] - nb_box[0]), 1e-6)
-                            * 2.0
-                            - 1.0
-                        )
-                        gy = (
-                            (box[1] + yy * (box[3] - box[1]) - nb_box[1])
-                            / max(float(nb_box[3] - nb_box[1]), 1e-6)
-                            * 2.0
-                            - 1.0
-                        )
+                        gx = (box[0] + xx * (box[2] - box[0]) - nb_box[0]) / max(
+                            float(nb_box[2] - nb_box[0]), 1e-6
+                        ) * 2.0 - 1.0
+                        gy = (box[1] + yy * (box[3] - box[1]) - nb_box[1]) / max(
+                            float(nb_box[3] - nb_box[1]), 1e-6
+                        ) * 2.0 - 1.0
                         ctx_list.append(
                             F.grid_sample(
                                 pass1_hm[nb],
@@ -2030,11 +1836,9 @@ if torch is not None:
             else:
                 boxes = np.array([moving_window(p, c, W, H) for p, c in zip(coarse, confidence)])
             if T >= 3:
-                from scipy.ndimage import median_filter, gaussian_filter1d
+                from scipy.ndimage import gaussian_filter1d, median_filter
 
-                boxes = gaussian_filter1d(
-                    median_filter(boxes, size=(3, 1)), 1.0, axis=0
-                )
+                boxes = gaussian_filter1d(median_filter(boxes, size=(3, 1)), 1.0, axis=0)
             coordinates = []
             final_conf = []
             point_depths = []
@@ -2053,18 +1857,14 @@ if torch is not None:
                 acc = None
                 aux_base = None
                 for shiftx, shifty, scale in transforms:
-                    center = (base[:2] + base[2:]) / 2 + np.array([shiftx, shifty]) * (
-                        base[2:] - base[:2]
-                    ) / 448
+                    center = (base[:2] + base[2:]) / 2 + np.array([shiftx, shifty]) * (base[2:] - base[:2]) / 448
                     extent = (base[2:] - base[:2]) * scale
                     box = np.r_[center - extent / 2, center + extent / 2]
                     context = []
                     for offset in context_offsets:
                         neighbour = t + offset
                         if temporal_context_contract == LEGACY_TEMPORAL_CONTEXT_CONTRACT and neighbour < 0:
-                            context.append(
-                                first_heatmaps[0].new_zeros(first_heatmaps[0].shape)
-                            )
+                            context.append(first_heatmaps[0].new_zeros(first_heatmaps[0].shape))
                             continue
                         # Offline neighbours at the boundary use the current edge frame,
                         # matching upstream read.py, rather than dropping half the context.
@@ -2078,14 +1878,8 @@ if torch is not None:
                         )
                         gx = (box[0] + xx * (box[2] - box[0])) / W * 2 - 1
                         gy = (box[1] + yy * (box[3] - box[1])) / H * 2 - 1
-                        context.append(
-                            F.grid_sample(
-                                hm, torch.stack([gx, gy], -1)[None], align_corners=False
-                            )
-                        )
-                    coords, conf, logits, aux = predict(
-                        crop_rgb(image, box), torch.cat(context, dim=1)
-                    )
+                        context.append(F.grid_sample(hm, torch.stack([gx, gy], -1)[None], align_corners=False))
+                    coords, conf, logits, aux = predict(crop_rgb(image, box), torch.cat(context, dim=1))
                     hm = torch.sigmoid(logits.float())
                     hh, ww = hm.shape[-2:]
                     yy, xx = torch.meshgrid(
@@ -2093,15 +1887,9 @@ if torch is not None:
                         torch.linspace(0, 1, ww, device=device),
                         indexing="ij",
                     )
-                    gx = (base[0] + xx * (base[2] - base[0]) - box[0]) / (
-                        box[2] - box[0]
-                    ) * 2 - 1
-                    gy = (base[1] + yy * (base[3] - base[1]) - box[1]) / (
-                        box[3] - box[1]
-                    ) * 2 - 1
-                    aligned = F.grid_sample(
-                        hm, torch.stack([gx, gy], -1)[None], align_corners=False
-                    )
+                    gx = (base[0] + xx * (base[2] - base[0]) - box[0]) / (box[2] - box[0]) * 2 - 1
+                    gy = (base[1] + yy * (base[3] - base[1]) - box[1]) / (box[3] - box[1]) * 2 - 1
+                    aligned = F.grid_sample(hm, torch.stack([gx, gy], -1)[None], align_corners=False)
                     acc = aligned if acc is None else acc + aligned
                     if shiftx == 0 and shifty == 0 and scale == 1:
                         aux_base = aux
@@ -2120,11 +1908,15 @@ if torch is not None:
                     if isinstance(dense_aux, dict):
                         aux_base = {**(aux_base or {}), **dense_aux}
                 if isinstance(aux_base, dict) and "relative_depth" in aux_base:
-                    d_sampled = sample_maps(
-                        aux_base["relative_depth"].float(),
-                        coords.float(),
-                        normalized=True,
-                    )[0].cpu().numpy()
+                    d_sampled = (
+                        sample_maps(
+                            aux_base["relative_depth"].float(),
+                            coords.float(),
+                            normalized=True,
+                        )[0]
+                        .cpu()
+                        .numpy()
+                    )
                     point_depths.append(d_sampled)
                 else:
                     point_depths.append(np.zeros(K, dtype=np.float32))
@@ -2140,10 +1932,7 @@ if torch is not None:
 
                     extent = float(base[2] - base[0])
                     factor = 448 / extent
-                    principal = (
-                        np.array([camera.width / 2, camera.height / 2])
-                        + camera.shift_px
-                    )
+                    principal = np.array([camera.width / 2, camera.height / 2]) + camera.shift_px
                     crop_camera = replace(
                         camera,
                         width=448,
@@ -2160,29 +1949,19 @@ if torch is not None:
                         rig,
                         float(center_depths[t])
                         if center_depths is not None
-                        else float(
-                            camera.depth(
-                                np.mean(np.array(list(rig.h.values())), axis=0)
-                            )
-                        ),
+                        else float(camera.depth(np.mean(np.array(list(rig.h.values())), axis=0))),
                     )
                     good = np.isfinite(dense).all(-1) & (dc > 0.7)
                     if good.any():
                         dense_uv = camera.project(dense[good])
-                        agreement = np.linalg.norm(
-                            dense_uv - uv[good], axis=-1
-                        ) < 0.12 * min(W, H)
+                        agreement = np.linalg.norm(dense_uv - uv[good], axis=-1) < 0.12 * min(W, H)
                         indices = np.flatnonzero(good)[agreement]
-                        uv[indices] = 0.5 * uv[indices] + 0.5 * camera.project(
-                            dense[indices]
-                        )
+                        uv[indices] = 0.5 * uv[indices] + 0.5 * camera.project(dense[indices])
                         cf[indices] = np.maximum(cf[indices], dc[indices])
                 if crop_model is None:
                     # Same weights refine dense fingers/toes from local 224-pixel crops when no dedicated reader-crops.pt is provided.
                     for bone in rig.names if rig else []:
-                        if not bone.startswith(
-                            ("Hand", "Foot", "FrontPaw", "HindPaw", "WingHand")
-                        ):
+                        if not bone.startswith(("Hand", "Foot", "FrontPaw", "HindPaw", "WingHand")):
                             continue
                         anchor = 2 * rig.index[bone]
                         if cf[anchor] < 0.4:
@@ -2199,17 +1978,12 @@ if torch is not None:
                         changed = True
                         while changed:
                             before = len(descendants)
-                            descendants.update(
-                                n for n in rig.names if rig.parents[n] in descendants
-                            )
+                            descendants.update(n for n in rig.names if rig.parents[n] in descendants)
                             changed = len(descendants) > before
                         for k, owner in enumerate(rig.point_bones):
                             if (
                                 owner in descendants
-                                and (
-                                    owner.startswith(("Finger", "Toe"))
-                                    or ".side" in rig.point_names[k]
-                                )
+                                and (owner.startswith(("Finger", "Toe")) or ".side" in rig.point_names[k])
                                 and rc[k] > 0.5
                             ):
                                 uv[k] = ru[k]
@@ -2220,9 +1994,7 @@ if torch is not None:
             conf_arr = np.asarray(final_conf)
             crop_diag = None
             if crop_model is not None and rig is not None and camera is not None:
-                win_side = (
-                    scaled_window_side(window, W, H) if window is not None else None
-                )
+                win_side = scaled_window_side(window, W, H) if window is not None else None
                 coords_arr, conf_arr, crop_diag = read_crops(
                     crop_model,
                     panels,

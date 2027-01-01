@@ -3,12 +3,19 @@
 import copy
 import math
 import random
-from pathlib import Path
 import sys
 import unittest
+from pathlib import Path
+
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "worker"))
+from bone_taxonomy import (
+    apply_joint_limits_profile,
+    effective_sampling_limits_for_bone,
+    probe_rig_joint_limits,
+)
+from pose_features import compute_mesh_edge_stretch_metric, lbs_deform_vertices_numpy
 from reprojection_solver import (
     RigModel,
     aligned_rest_rotation,
@@ -17,12 +24,6 @@ from reprojection_solver import (
     find_hinges,
     sample_v3_pose,
 )
-from bone_taxonomy import (
-    apply_joint_limits_profile,
-    probe_rig_joint_limits,
-    effective_sampling_limits_for_bone,
-)
-from pose_features import lbs_deform_vertices_numpy, compute_mesh_edge_stretch_metric
 
 
 def leg(bend_deg=30, roll_deg=0, yaw=0, pose_deg=0):
@@ -72,9 +73,7 @@ def joint_angle(rig, p, name="Shin.L"):
     X = rig.fk(p)[0]
     i, j = 2 * rig.index[name], 2 * rig.index[rig.parents[name]]
     a, b = X[i + 1] - X[i], X[j + 1] - X[j]
-    return math.acos(
-        float(np.clip(a @ b / np.linalg.norm(a) / np.linalg.norm(b), -1, 1))
-    )
+    return math.acos(float(np.clip(a @ b / np.linalg.norm(a) / np.linalg.norm(b), -1, 1)))
 
 
 class HingeGeometryTests(unittest.TestCase):
@@ -89,24 +88,17 @@ class HingeGeometryTests(unittest.TestCase):
                         hinge = report["Shin.L"]
                         self.assertEqual(hinge["axis"], 0 if roll == 0 else 2)
                         self.assertEqual(hinge["axis_source"], "rest_bend_plane")
-                        self.assertAlmostEqual(
-                            abs(hinge["straight"]), math.radians(30), places=10
-                        )
-                        self.assertAlmostEqual(
-                            hinge["rest_bend"], math.radians(30), places=10
-                        )
+                        self.assertAlmostEqual(abs(hinge["straight"]), math.radians(30), places=10)
+                        self.assertAlmostEqual(hinge["rest_bend"], math.radians(30), places=10)
                         p = before.start_params()
                         index = before.slices["Shin.L"][0][hinge["axis"]]
                         q = p.copy()
                         q[index] += 0.15 * hinge["hinge_sign"]
-                        self.assertGreater(
-                            joint_angle(before, q), joint_angle(before, p)
-                        )
+                        self.assertGreater(joint_angle(before, q), joint_angle(before, p))
                         q[index] = hinge["straight"]
                         self.assertLess(joint_angle(before, q), 2e-8)
                         self.assertAlmostEqual(
-                            hinge["anatomical_limits"][1]
-                            - hinge["anatomical_limits"][0],
+                            hinge["anatomical_limits"][1] - hinge["anatomical_limits"][0],
                             2.75,
                         )
 
@@ -158,24 +150,18 @@ class HingeGeometryTests(unittest.TestCase):
             report = find_hinges(meta)[f"LowerArm.{side}"]
             p = rig.zero()
             q = p.copy()
-            q[rig.slices[f"LowerArm.{side}"][0][report["axis"]]] += (
-                0.1 * report["hinge_sign"]
-            )
+            q[rig.slices[f"LowerArm.{side}"][0][report["axis"]]] += 0.1 * report["hinge_sign"]
             tip = 2 * rig.index[f"LowerArm.{side}"] + 1
             self.assertLess((rig.fk(q)[0][tip] - rig.fk(p)[0][tip])[1], -0.03)
             self.assertEqual(report["direction_source"], "elbow_front")
 
     def test_explicit_limits_are_intersected_and_empty_intersections_fail(self):
         meta, facing = leg(30)
-        meta["Shin.L"].update(
-            limits_source="agent_custom", limits_rad=[[-0.3, 0.4], [-1, 1], [-1, 1]]
-        )
+        meta["Shin.L"].update(limits_source="agent_custom", limits_rad=[[-0.3, 0.4], [-1, 1], [-1, 1]])
         result = find_hinges(meta, facing)["Shin.L"]
         np.testing.assert_allclose(result["limits"], [-0.3, 0.4])
         meta, facing = leg(30)
-        meta["Shin.L"].update(
-            limits_source="agent_custom", limits_rad=[[-2, -1], [-1, 1], [-1, 1]]
-        )
+        meta["Shin.L"].update(limits_source="agent_custom", limits_rad=[[-2, -1], [-1, 1], [-1, 1]])
         with self.assertRaisesRegex(ValueError, "do not intersect"):
             find_hinges(meta, facing)
 
@@ -184,9 +170,7 @@ class HingeGeometryTests(unittest.TestCase):
         before = RigModel(meta).fk(RigModel(meta).start_params())[0]
         roles = axis_roles(meta, facing)
         self.assertEqual(roles["Shin.L"], {"rx": "side", "ry": "twist", "rz": "bend"})
-        np.testing.assert_array_equal(
-            before, RigModel(meta).fk(RigModel(meta).start_params())[0]
-        )
+        np.testing.assert_array_equal(before, RigModel(meta).fk(RigModel(meta).start_params())[0])
         with self.assertRaises(ValueError):
             axis_roles(meta, up=(0, 0, 0))
 
@@ -211,9 +195,7 @@ class SafeHingeProbeTests(unittest.TestCase):
             ),
         }
         for name, bone in meta.items():
-            R = aligned_rest_rotation(
-                np.array(bone["rest_head_world"]), np.array(bone["rest_tail_world"])
-            )
+            R = aligned_rest_rotation(np.array(bone["rest_head_world"]), np.array(bone["rest_tail_world"]))
             if roll and name != "Root":
                 R = R @ exp_so3([0, math.pi / 2, 0])
             bone["rest_rot_mat_world"] = R.tolist()
@@ -257,24 +239,14 @@ class SafeHingeProbeTests(unittest.TestCase):
             meta, skin = self.mesh_fixture(rolled)
             axis = meta["LowerArm.L"]["hinge"]["axis"]
             self.assertEqual(axis, 2 if rolled else 0)
-            self.assertFalse(
-                self.deformed_metric(meta, skin, axis, math.radians(15))["passed"]
-            )
-            profile = probe_rig_joint_limits(
-                meta, rig_skinning=skin, max_bad_edge_ratio=0
-            )
+            self.assertFalse(self.deformed_metric(meta, skin, axis, math.radians(15))["passed"])
+            profile = probe_rig_joint_limits(meta, rig_skinning=skin, max_bad_edge_ratio=0)
             bone = profile["bones"]["LowerArm.L"]
             maximum = bone["probe_safe_limits_deg"][axis][1]
             self.assertGreater(maximum, 0)
             self.assertLess(maximum, 5)
-            self.assertTrue(
-                self.deformed_metric(meta, skin, axis, math.radians(maximum))["passed"]
-            )
-            self.assertFalse(
-                self.deformed_metric(meta, skin, axis, math.radians(maximum + 0.2))[
-                    "passed"
-                ]
-            )
+            self.assertTrue(self.deformed_metric(meta, skin, axis, math.radians(maximum))["passed"])
+            self.assertFalse(self.deformed_metric(meta, skin, axis, math.radians(maximum + 0.2))["passed"])
             limits = bone["limits_rad"][axis]
             anatomical = meta["LowerArm.L"]["hinge"]["limits"]
             self.assertGreaterEqual(limits[0], anatomical[0])
@@ -283,9 +255,7 @@ class SafeHingeProbeTests(unittest.TestCase):
             final = merged["LowerArm.L"]["limits_rad"][axis]
             self.assertGreaterEqual(final[0], anatomical[0])
             self.assertLessEqual(final[1], math.radians(maximum))
-            self.assertEqual(
-                merged["LowerArm.L"]["axis_roles"], meta["LowerArm.L"]["axis_roles"]
-            )
+            self.assertEqual(merged["LowerArm.L"]["axis_roles"], meta["LowerArm.L"]["axis_roles"])
             self.assertEqual(merged["LowerArm.L"]["hinge"]["axis"], axis)
 
     def test_profile_generation_does_not_mutate_input_geometry(self):
@@ -304,15 +274,11 @@ class SafeHingeProbeTests(unittest.TestCase):
         before = RigModel(meta)
         profile = probe_rig_joint_limits(meta, rig_skinning=skin)
         bone = profile["bones"]["LowerArm.L"]
-        self.assertAlmostEqual(
-            bone["frozen_start_channels_rad"]["ry"], angle, places=12
-        )
+        self.assertAlmostEqual(bone["frozen_start_channels_rad"]["ry"], angle, places=12)
         self.assertTrue(bone["allow_leaf_twist"])
         merged = apply_joint_limits_profile(meta, profile)
         after = RigModel(merged)
-        self.assertNotIn(
-            1, after.slices["LowerArm.L"][1]
-        )  # zero new optimization freedom
+        self.assertNotIn(1, after.slices["LowerArm.L"][1])  # zero new optimization freedom
         np.testing.assert_allclose(
             before.fk(before.start_params())[0],
             after.fk(after.start_params())[0],

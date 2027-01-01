@@ -14,7 +14,6 @@ from typing import Any, Callable
 
 import numpy as np
 
-
 AUDIT_SCHEMA_VERSION = "monster-vnext-10gate-audit-v3"
 DEFAULT_VERTEX_TRANSFORM_CHUNK_SIZE = 16384
 _FLOAT32_UNIT_ROUND = float(np.finfo(np.float32).eps) * 0.5
@@ -145,9 +144,10 @@ def evaluate_contact_pad_coverage(
     NEVER trusts a stale precomputed `contact_pad_coverage.complete` flag that contradicts
     `per_pad_stance_frames`, and NEVER grants pass on unknown archetype without an explicit contract.
     """
-    arch = (
-        archetype
-        or (str(solver_metrics.get("archetype")) if isinstance(solver_metrics, dict) and solver_metrics.get("archetype") else None)
+    arch = archetype or (
+        str(solver_metrics.get("archetype"))
+        if isinstance(solver_metrics, dict) and solver_metrics.get("archetype")
+        else None
     )
     req = list(required_contact_quadrants(arch))
     if not isinstance(solver_metrics, dict):
@@ -385,7 +385,11 @@ def inspect_glb_binary_channels(
         for prim in meshes[mi].get("primitives", []):
             attrs = prim.get("attributes", {})
             if all(k in attrs for k in ("POSITION", "JOINTS_0", "WEIGHTS_0")):
-                pos_acc = accessors[attrs["POSITION"]] if isinstance(attrs["POSITION"], int) and attrs["POSITION"] < len(accessors) else None
+                pos_acc = (
+                    accessors[attrs["POSITION"]]
+                    if isinstance(attrs["POSITION"], int) and attrs["POSITION"] < len(accessors)
+                    else None
+                )
                 if pos_acc and int(pos_acc.get("count", 0)) > 0:
                     has_deformable_skin_contract = True
                     break
@@ -455,7 +459,8 @@ def bake_clean_vnext_glb(
 
     bpy.ops.wm.open_mainfile(filepath=str(rig_blend_path))
     meshes = [
-        o for o in bpy.context.scene.objects
+        o
+        for o in bpy.context.scene.objects
         if o.type == "MESH"
         and not o.name.startswith("glTF_")
         and not any(c.name == "glTF_not_exported" for c in o.users_collection)
@@ -509,9 +514,7 @@ def bake_clean_vnext_glb(
                 continue
             q = local_quats[t, bi]
             pb.rotation_mode = "QUATERNION"
-            pb.rotation_quaternion = Quaternion(
-                (float(q[0]), float(q[1]), float(q[2]), float(q[3]))
-            ).normalized()
+            pb.rotation_quaternion = Quaternion((float(q[0]), float(q[1]), float(q[2]), float(q[3]))).normalized()
             pb.keyframe_insert(data_path="rotation_quaternion", frame=t)
             if bn == root_bone_name:
                 pb.location = root_rest_world_R_inv @ Vector(
@@ -986,13 +989,15 @@ def evaluate_mesh_sequence_core(
                 expected_v = info.get("rest_vert_count")
                 topo_lost = (expected_v is not None) and (len(pv) != int(expected_v))
                 if topo_lost:
-                    topology_mismatches.append({
-                        "kind": "body",
-                        "mesh": info["name"],
-                        "frame": int(f),
-                        "expected_vertices": int(expected_v),
-                        "evaluated_vertices": int(len(pv)),
-                    })
+                    topology_mismatches.append(
+                        {
+                            "kind": "body",
+                            "mesh": info["name"],
+                            "frame": int(f),
+                            "expected_vertices": int(expected_v),
+                            "evaluated_vertices": int(len(pv)),
+                        }
+                    )
 
                 if need_frame_snapshot:
                     if is_loop and ref_fn is not None and len(em.vertices) > 0:
@@ -1096,7 +1101,11 @@ def evaluate_mesh_sequence_core(
                             if len(eids) == 0:
                                 continue
                             edges_e = edges_e[eids]
-                            rlen_e = np.asarray(ref_rlen_fn(eids), dtype=np.float64) if callable(ref_rlen_fn) else rlen_e[eids]
+                            rlen_e = (
+                                np.asarray(ref_rlen_fn(eids), dtype=np.float64)
+                                if callable(ref_rlen_fn)
+                                else rlen_e[eids]
+                            )
                         elif callable(ref_rlen_fn):
                             rlen_e = np.asarray(ref_rlen_fn(np.arange(len(edges_e), dtype=np.int64)), dtype=np.float64)
                         if len(edges_e):
@@ -1152,19 +1161,25 @@ def evaluate_mesh_sequence_core(
                 expected_pv = pa.get("rest_vert_count")
                 prop_topo_lost = (expected_pv is not None) and (len(pv) != int(expected_pv))
                 if prop_topo_lost:
-                    topology_mismatches.append({
-                        "kind": "prop",
-                        "mesh": pa["name"],
-                        "frame": int(f),
-                        "expected_vertices": int(expected_pv),
-                        "evaluated_vertices": int(len(pv)),
-                    })
+                    topology_mismatches.append(
+                        {
+                            "kind": "prop",
+                            "mesh": pa["name"],
+                            "frame": int(f),
+                            "expected_vertices": int(expected_pv),
+                            "evaluated_vertices": int(len(pv)),
+                        }
+                    )
                 if len(pv):
                     min_all_z_all = min(min_all_z_all, float(pv[:, 2].min()))
                 bn = pa["anchor_bone"]
                 if (not prop_topo_lost) and bn and bn in bmats and len(pv) and not pa["is_flexible"]:
                     bm_val = bmats[bn]
-                    bm_inv = bm_val.inverted() if hasattr(bm_val, "inverted") else np.linalg.inv(np.asarray(bm_val, dtype=np.float64))
+                    bm_inv = (
+                        bm_val.inverted()
+                        if hasattr(bm_val, "inverted")
+                        else np.linalg.inv(np.asarray(bm_val, dtype=np.float64))
+                    )
                     s_idx = pa["sample_idx"]
                     if len(s_idx) and int(s_idx[-1]) >= len(pv):
                         s_idx = s_idx[s_idx < len(pv)]
@@ -1308,17 +1323,19 @@ def _compute_mesh_set_metrics(
             valid_edges = np.zeros((0, 2), dtype=np.int64)
             valid_rest_len = np.zeros(0, dtype=np.float64)
 
-        body_rest_info.append({
-            "obj": m,
-            "name": m.name,
-            "rest_verts": rv,
-            "rest_vert_count": int(len(rv)),
-            "edges": edges,
-            "rest_len": rlen,
-            "valid_e": ve,
-            "valid_edges": valid_edges,
-            "valid_rest_len": valid_rest_len,
-        })
+        body_rest_info.append(
+            {
+                "obj": m,
+                "name": m.name,
+                "rest_verts": rv,
+                "rest_vert_count": int(len(rv)),
+                "edges": edges,
+                "rest_len": rlen,
+                "valid_e": ve,
+                "valid_edges": valid_edges,
+                "valid_rest_len": valid_rest_len,
+            }
+        )
 
     if rest_min_z_body > 1e8:
         rest_min_z_body = 0.0
@@ -1349,15 +1366,17 @@ def _compute_mesh_set_metrics(
         nv = len(pm.data.vertices)
         stride_s = max(1, nv // 64)
         sample_idx = np.arange(0, nv, stride_s, dtype=np.int64)
-        prop_anchors.append({
-            "obj": pm,
-            "name": pm.name,
-            "anchor_bone": anchor_bone,
-            "is_flexible": is_flex,
-            "sample_idx": sample_idx,
-            "rest_vert_count": int(nv),
-            "rest_local_pts": None,
-        })
+        prop_anchors.append(
+            {
+                "obj": pm,
+                "name": pm.name,
+                "anchor_bone": anchor_bone,
+                "is_flexible": is_flex,
+                "sample_idx": sample_idx,
+                "rest_vert_count": int(nv),
+                "rest_local_pts": None,
+            }
+        )
 
     scene = bpy.context.scene
     root_candidates = [b.name for b in arm.data.bones if b.parent is None]
@@ -1371,9 +1390,7 @@ def _compute_mesh_set_metrics(
 
         return _ref_verts
 
-    def _ref_prop_local_fn_factory(
-        em: Any, matrix_world: Any, bm_inv: Any, sample_idx: np.ndarray
-    ) -> np.ndarray:
+    def _ref_prop_local_fn_factory(em: Any, matrix_world: Any, bm_inv: Any, sample_idx: np.ndarray) -> np.ndarray:
         verts = em.vertices
         pts_sub = [matrix_world @ verts[int(vi)].co for vi in sample_idx]
         return np.array([list(bm_inv @ Vector(pt)) for pt in pts_sub], dtype=np.float64)
@@ -1386,24 +1403,28 @@ def _compute_mesh_set_metrics(
         body_handles: list[dict[str, Any]] = []
         for info in body_rest_info:
             ev = info["obj"].evaluated_get(deps)
-            body_handles.append({
-                "acquire_mesh": ev.to_mesh,
-                "release_mesh": ev.to_mesh_clear,
-                "matrix_world": ev.matrix_world,
-                "ref_vertex_fn_factory": _ref_vertex_fn_factory,
-            })
+            body_handles.append(
+                {
+                    "acquire_mesh": ev.to_mesh,
+                    "release_mesh": ev.to_mesh_clear,
+                    "matrix_world": ev.matrix_world,
+                    "ref_vertex_fn_factory": _ref_vertex_fn_factory,
+                }
+            )
 
         bmats = {pb.name: (arm.matrix_world @ pb.matrix).copy() for pb in arm.pose.bones}
 
         prop_handles: list[dict[str, Any]] = []
         for pa in prop_anchors:
             ev = pa["obj"].evaluated_get(deps)
-            prop_handles.append({
-                "acquire_mesh": ev.to_mesh,
-                "release_mesh": ev.to_mesh_clear,
-                "matrix_world": ev.matrix_world,
-                "ref_local_fn_factory": _ref_prop_local_fn_factory,
-            })
+            prop_handles.append(
+                {
+                    "acquire_mesh": ev.to_mesh,
+                    "release_mesh": ev.to_mesh_clear,
+                    "matrix_world": ev.matrix_world,
+                    "ref_local_fn_factory": _ref_prop_local_fn_factory,
+                }
+            )
 
         return body_handles, prop_handles, bmats
 
@@ -1455,17 +1476,16 @@ def _compute_mesh_set_metrics(
             p1 = bm_end[bn].to_translation() - root_delta
             max_pos = max(max_pos, float((p1 - p0).length) * 1000.0)
 
-        loop_topo_ok = (
-            len(body_verts_f0_by_mesh) == len(body_verts_fend_by_mesh) == len(body_rest_info)
-            and all(
-                n0 == n1 == info["name"]
-                and len(v0) == len(v1) == int(info["rest_vert_count"])
-                for (n0, v0), (n1, v1), info in zip(body_verts_f0_by_mesh, body_verts_fend_by_mesh, body_rest_info)
-            )
+        loop_topo_ok = len(body_verts_f0_by_mesh) == len(body_verts_fend_by_mesh) == len(body_rest_info) and all(
+            n0 == n1 == info["name"] and len(v0) == len(v1) == int(info["rest_vert_count"])
+            for (n0, v0), (n1, v1), info in zip(body_verts_f0_by_mesh, body_verts_fend_by_mesh, body_rest_info)
         )
         if loop_topo_ok:
             mesh_diff = (
-                float(np.linalg.norm((body_verts_fend - np.array(root_delta)[None, :]) - body_verts_f0, axis=1).max() * 1000.0)
+                float(
+                    np.linalg.norm((body_verts_fend - np.array(root_delta)[None, :]) - body_verts_f0, axis=1).max()
+                    * 1000.0
+                )
                 if (body_verts_f0 is not None and body_verts_fend is not None and len(body_verts_f0))
                 else 0.0
             )
@@ -1498,9 +1518,14 @@ def _compute_mesh_set_metrics(
                 interior_rot_step_max_deg = round(float(max(interior)), 3)
                 interior_rot_step_p95_deg = round(float(np.percentile(interior, 95)), 3)
 
-            root_pos_ind = np.array([list(bone_mats_hist[t][root_key].to_translation()) for t in range(ind_count)], dtype=np.float64)
+            root_pos_ind = np.array(
+                [list(bone_mats_hist[t][root_key].to_translation()) for t in range(ind_count)], dtype=np.float64
+            )
             if has_appended_closure_frame:
-                stride = np.array(bone_mats_hist[-1][root_key].to_translation() - bone_mats_hist[0][root_key].to_translation(), dtype=np.float64)
+                stride = np.array(
+                    bone_mats_hist[-1][root_key].to_translation() - bone_mats_hist[0][root_key].to_translation(),
+                    dtype=np.float64,
+                )
             else:
                 stride = np.zeros(3, dtype=np.float64)
             r_next = np.roll(root_pos_ind, -1, axis=0)
@@ -1574,7 +1599,8 @@ def verify_reimported_glb(
     bpy.ops.wm.read_factory_settings(use_empty=True)
     bpy.ops.import_scene.gltf(filepath=str(p))
     meshes = [
-        o for o in bpy.context.scene.objects
+        o
+        for o in bpy.context.scene.objects
         if o.type == "MESH"
         and not o.name.startswith("glTF_")
         and not any(c.name == "glTF_not_exported" for c in o.users_collection)
@@ -1636,7 +1662,8 @@ def evaluate_10_production_gates(
     sm = unwrap_solver_metrics(solver_rec)
     arch = archetype or (str(sm.get("archetype")) if isinstance(sm, dict) and sm.get("archetype") else None)
     solver_present = isinstance(sm, dict) and any(
-        k in sm for k in ("max_self_collision_mm", "max_anat_limit_viol_deg", "mean_stance_hover_mm", "p95_foot_slip_mms")
+        k in sm
+        for k in ("max_self_collision_mm", "max_anat_limit_viol_deg", "mean_stance_hover_mm", "p95_foot_slip_mms")
     )
 
     # Provenance cross-check: block reusing another asset's or motion's solver JSON!
@@ -1657,11 +1684,29 @@ def evaluate_10_production_gates(
             prov_errors.append("missing_glb_provenance")
         else:
             for pk in required_prov_keys:
-                sv = sm_prov.get(pk) if pk != "frames" else (sm_prov.get("frames") if sm_prov.get("frames") is not None else sm_prov.get("frame_count"))
-                gv = glb_prov.get(pk) if pk != "frames" else (glb_prov.get("frames") if glb_prov.get("frames") is not None else glb_prov.get("frame_count"))
+                sv = (
+                    sm_prov.get(pk)
+                    if pk != "frames"
+                    else (sm_prov.get("frames") if sm_prov.get("frames") is not None else sm_prov.get("frame_count"))
+                )
+                gv = (
+                    glb_prov.get(pk)
+                    if pk != "frames"
+                    else (glb_prov.get("frames") if glb_prov.get("frames") is not None else glb_prov.get("frame_count"))
+                )
                 if pk == "frames":
-                    sv_ok = isinstance(sv, (int, float)) and not isinstance(sv, bool) and int(sv) > 0 and float(sv) == int(sv)
-                    gv_ok = isinstance(gv, (int, float)) and not isinstance(gv, bool) and int(gv) > 0 and float(gv) == int(gv)
+                    sv_ok = (
+                        isinstance(sv, (int, float))
+                        and not isinstance(sv, bool)
+                        and int(sv) > 0
+                        and float(sv) == int(sv)
+                    )
+                    gv_ok = (
+                        isinstance(gv, (int, float))
+                        and not isinstance(gv, bool)
+                        and int(gv) > 0
+                        and float(gv) == int(gv)
+                    )
                     if not sv_ok:
                         prov_errors.append("missing_solver_frames")
                     elif not gv_ok:
@@ -1716,10 +1761,12 @@ def evaluate_10_production_gates(
     body_empty_issues = [m for m in body_topo_issues if int(m.get("evaluated_vertices", -1)) == 0]
 
     def _fmt_topo(issues: list[dict[str, Any]]) -> str:
-        tags = sorted({
-            f"{m.get('mesh', '?')}@f{m.get('frame', '?')}({m.get('expected_vertices', '?')}->{m.get('evaluated_vertices', '?')})"
-            for m in issues
-        })
+        tags = sorted(
+            {
+                f"{m.get('mesh', '?')}@f{m.get('frame', '?')}({m.get('expected_vertices', '?')}->{m.get('evaluated_vertices', '?')})"
+                for m in issues
+            }
+        )
         return ",".join(tags[:4])
 
     # G04
@@ -1808,13 +1855,17 @@ def evaluate_10_production_gates(
     if prov_errors:
         g08 = _gate_entry("fail", f"provenance mismatch: {','.join(prov_errors)}", "matching solver provenance")
     elif not solver_present or col_raw is None or not col_pairs_valid:
-        g08 = _gate_entry("unknown", "missing solver evidence or invalid/zero col_pairs_count", "<= 5.0 mm (col_pairs_count int > 0)")
+        g08 = _gate_entry(
+            "unknown", "missing solver evidence or invalid/zero col_pairs_count", "<= 5.0 mm (col_pairs_count int > 0)"
+        )
     else:
         ok = _is_finite_nonneg(col_raw) and float(col_raw) <= 5.0
         g08 = _gate_entry("pass" if ok else "fail", f"{round(float(col_raw), 3)} mm", "<= 5.0 mm")
 
     # G09: Swing-Twist anatomical limits
-    anat_raw = sm.get("max_anat_limit_viol_deg_raw", sm.get("max_anat_limit_viol_deg")) if isinstance(sm, dict) else None
+    anat_raw = (
+        sm.get("max_anat_limit_viol_deg_raw", sm.get("max_anat_limit_viol_deg")) if isinstance(sm, dict) else None
+    )
     if prov_errors:
         g09 = _gate_entry("fail", f"provenance mismatch: {','.join(prov_errors)}", "matching solver provenance")
     elif not solver_present or anat_raw is None:
@@ -1828,7 +1879,9 @@ def evaluate_10_production_gates(
     if prov_errors:
         g10 = _gate_entry("fail", f"provenance mismatch: {','.join(prov_errors)}", "matching solver provenance")
     elif not solver_present or sm.get("mean_stance_hover_mm") is None or slip_raw is None:
-        g10 = _gate_entry("unknown", "missing solver evidence", f"hover<=2.5mm, slip_p95<={max_foot_slip_p95_mms}mm/s, full pads")
+        g10 = _gate_entry(
+            "unknown", "missing solver evidence", f"hover<=2.5mm, slip_p95<={max_foot_slip_p95_mms}mm/s, full pads"
+        )
     else:
         hover = float(sm["mean_stance_hover_mm"])
         slip_p95 = float(slip_raw)
@@ -1889,7 +1942,9 @@ def evaluate_10_production_gates(
         "provenance_errors": prov_errors,
         "solver_evidence_present": bool(solver_present and not prov_errors),
         "stance_sample_count": int(coverage["stance_sample_count"]),
-        "p95_foot_slip_mms": round(float(slip_raw), 2) if (slip_raw is not None and math.isfinite(float(slip_raw))) else None,
+        "p95_foot_slip_mms": round(float(slip_raw), 2)
+        if (slip_raw is not None and math.isfinite(float(slip_raw)))
+        else None,
         "contact_pad_coverage": coverage,
         "all_passed": passed_count == len(gates),
         "score": f"{passed_count}/{len(gates)}",

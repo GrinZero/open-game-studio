@@ -153,8 +153,8 @@ function walkManagedEntry(entry, currentPath, baseDir, out) {
   const st = lstatSync(currentPath);
   if (st.isSymbolicLink()) return;
   if (st.isDirectory()) {
-    const children = readdirSync(currentPath, { withFileTypes: true }).sort((a, b) =>
-      codepointSort(a.name, b.name),
+    const children = readdirSync(currentPath, { withFileTypes: true }).sort(
+      (a, b) => codepointSort(a.name, b.name),
     );
     for (const child of children) {
       walkManagedEntry(entry, path.join(currentPath, child.name), baseDir, out);
@@ -240,7 +240,11 @@ export function canSkipDependencySync(repo, runtime) {
       ".package-lock.json",
     );
     if (!existsSync(runtimeInstalledLock)) {
-      return { skip: false, reason: "missing_runtime_installed_manifest", expected };
+      return {
+        skip: false,
+        reason: "missing_runtime_installed_manifest",
+        expected,
+      };
     }
     const actualRuntimeInstalled = sha256File(runtimeInstalledLock);
     if (actualRuntimeInstalled !== expected.installedManifestSha256) {
@@ -418,7 +422,11 @@ export function syncRuntime(options = {}) {
   // Phase 1: Complete Read-Only Pre-flight BEFORE ANY disk write or backup
   // =========================================================================
   assertSafePathWithin(runtime, base, "runtime 根目录");
-  assertSafePathWithin(primaryPlugin, path.dirname(primaryPlugin), "主插件目录");
+  assertSafePathWithin(
+    primaryPlugin,
+    path.dirname(primaryPlugin),
+    "主插件目录",
+  );
 
   const configPath = path.join(primaryPlugin, ".mcp.json");
   if (!existsSync(configPath)) {
@@ -542,7 +550,9 @@ export function syncRuntime(options = {}) {
   const unchangedRuntimeFiles = [];
   const toRemove = [];
 
-  for (const rel of Object.keys(nextRuntimeManifest.files).sort(codepointSort)) {
+  for (const rel of Object.keys(nextRuntimeManifest.files).sort(
+    codepointSort,
+  )) {
     const targetFile = path.join(runtime, rel);
     assertSafePathWithin(targetFile, runtime, `runtime 目标文件 ${rel}`);
     const nextHash = nextRuntimeManifest.files[rel];
@@ -553,10 +563,13 @@ export function syncRuntime(options = {}) {
     toWrite.push(rel);
   }
 
-  if (prevRuntimeManifest?.files && typeof prevRuntimeManifest.files === "object") {
-    for (const [rel, prevHash] of Object.entries(prevRuntimeManifest.files).sort(
-      (a, b) => codepointSort(a[0], b[0]),
-    )) {
+  if (
+    prevRuntimeManifest?.files &&
+    typeof prevRuntimeManifest.files === "object"
+  ) {
+    for (const [rel, prevHash] of Object.entries(
+      prevRuntimeManifest.files,
+    ).sort((a, b) => codepointSort(a[0], b[0]))) {
       if (rel.startsWith("skills/")) continue;
       if (rel in nextRuntimeManifest.files) continue;
       if (isProtectedRuntimeRelativePath(rel)) continue;
@@ -687,11 +700,7 @@ export function syncRuntime(options = {}) {
     mkdirSync(stagedNodeModulesDir, { recursive: true });
     const sync = spawnSync(
       "/usr/bin/rsync",
-      [
-        "-a",
-        path.join(repo, "node_modules/"),
-        `${stagedNodeModulesDir}/`,
-      ],
+      ["-a", path.join(repo, "node_modules/"), `${stagedNodeModulesDir}/`],
       { stdio: options.quiet ? "pipe" : "inherit" },
     );
     if (sync.status !== 0) {
@@ -714,8 +723,15 @@ export function syncRuntime(options = {}) {
 
   const tracker = {
     beforeMutateFile(targetPath, allowedBase) {
-      const absTarget = assertSafePathWithin(targetPath, allowedBase, "事务目标文件");
-      const relFromRuntime = path.relative(runtime, absTarget).split(path.sep).join("/");
+      const absTarget = assertSafePathWithin(
+        targetPath,
+        allowedBase,
+        "事务目标文件",
+      );
+      const relFromRuntime = path
+        .relative(runtime, absTarget)
+        .split(path.sep)
+        .join("/");
       if (
         !relFromRuntime.startsWith("..") &&
         relFromRuntime !== RUNTIME_UPDATE_FILE &&
@@ -987,7 +1003,9 @@ export function syncRuntime(options = {}) {
           }
           if (op.existedBefore) {
             if (!existsSync(op.prevBackupDir)) {
-              throw new Error(`Missing previous node_modules backup: ${op.prevBackupDir}`);
+              throw new Error(
+                `Missing previous node_modules backup: ${op.prevBackupDir}`,
+              );
             }
             renameSync(op.prevBackupDir, op.runtimeNodeModules);
             if (!existsSync(op.runtimeNodeModules)) {
@@ -1001,7 +1019,11 @@ export function syncRuntime(options = {}) {
           // Only remove directories explicitly created by this transaction AND now empty!
           if (existsSync(op.dirPath)) {
             const st = lstatSync(op.dirPath);
-            if (!st.isSymbolicLink() && st.isDirectory() && readdirSync(op.dirPath).length === 0) {
+            if (
+              !st.isSymbolicLink() &&
+              st.isDirectory() &&
+              readdirSync(op.dirPath).length === 0
+            ) {
               rmdirSync(op.dirPath);
               rollbackSummary.removedCreatedDirs.push(op.dirPath);
             }
@@ -1023,7 +1045,9 @@ export function syncRuntime(options = {}) {
       rmSync(stagedNodeModulesDir, { recursive: true, force: true });
     }
 
-    txLog.status = rollbackSummary.succeeded ? "rolled_back" : "rollback_failed";
+    txLog.status = rollbackSummary.succeeded
+      ? "rolled_back"
+      : "rollback_failed";
     txLog.rollback = rollbackSummary;
     txLog.completedAt = new Date().toISOString();
     persistTx();

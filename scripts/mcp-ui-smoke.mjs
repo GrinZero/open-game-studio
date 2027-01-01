@@ -393,8 +393,9 @@ try {
     // A host may keep the original srcdoc cached even after the runtime updates.
     // Read a newer bundle and navigate the iframe itself; repeated refreshes must
     // reinitialize the MCP bridge and keep the project registry available.
-    const originalMarker =
-      resource.contents[0].text.match(/v\d+\.\d+\.\d+-\d{14}/)[0];
+    const originalMarker = resource.contents[0].text.match(
+      /v\d+\.\d+\.\d+-\d{14}/,
+    )[0];
     const newerMarker = originalMarker.replace(/-\d{14}$/, "-20990101010101");
     const versionButton = () =>
       ui.getByRole("button", { name: /重新加载工作台/ });

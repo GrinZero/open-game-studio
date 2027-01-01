@@ -50,7 +50,11 @@ function readJsonSafe(file) {
   }
 }
 
-function preserveProtectedRuntimePaths(fromRuntime, toRuntime, currentRel = "") {
+function preserveProtectedRuntimePaths(
+  fromRuntime,
+  toRuntime,
+  currentRel = "",
+) {
   const dir = currentRel ? path.join(fromRuntime, currentRel) : fromRuntime;
   if (!existsSync(dir)) return;
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -80,11 +84,15 @@ function preserveProtectedRuntimePaths(fromRuntime, toRuntime, currentRel = "") 
  */
 export function stageAndInstallRuntime(options = {}) {
   const repo = path.resolve(
-    options.repo || path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."),
+    options.repo ||
+      path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."),
   );
   const base = path.resolve(
     options.base ||
-      path.join(os.homedir(), ".local/share/codex-integrations/game-studio-local"),
+      path.join(
+        os.homedir(),
+        ".local/share/codex-integrations/game-studio-local",
+      ),
   );
   const runtime = path.resolve(options.runtime || path.join(base, "runtime"));
   const plugin = path.resolve(
@@ -143,7 +151,9 @@ export function stageAndInstallRuntime(options = {}) {
       "package-lock.json",
       "plugin.json",
       "mcp.json",
-      ...readdirSync(repo).filter((file) => /^README(?:\.[\w-]+)?\.md$/.test(file)),
+      ...readdirSync(repo).filter((file) =>
+        /^README(?:\.[\w-]+)?\.md$/.test(file),
+      ),
       "CONTRIBUTING.md",
       "LICENSE",
       "docs",
@@ -251,7 +261,10 @@ export function stageAndInstallRuntime(options = {}) {
           })),
       ],
     };
-    writeJson(path.join(runtime, "install-skills-report.json"), installSkillsReport);
+    writeJson(
+      path.join(runtime, "install-skills-report.json"),
+      installSkillsReport,
+    );
 
     // Only clean up previousRuntime after all verification & reporting succeeded
     if (existsSync(previousRuntime)) {
@@ -310,21 +323,18 @@ async function runCliInstaller() {
   run("npm", ["run", "build"]);
 
   const domain = `gui/${process.getuid()}`;
-  const {
-    controlledSkillsManifest,
-    pluginSkillsReport,
-    installSkillsReport,
-  } = stageAndInstallRuntime({
-    repo,
-    base,
-    runtime,
-    plugin,
-    beforeSwap: () => {
-      spawnSync("launchctl", ["bootout", `${domain}/${label}`], {
-        stdio: "ignore",
-      });
-    },
-  });
+  const { controlledSkillsManifest, pluginSkillsReport, installSkillsReport } =
+    stageAndInstallRuntime({
+      repo,
+      base,
+      runtime,
+      plugin,
+      beforeSwap: () => {
+        spawnSync("launchctl", ["bootout", `${domain}/${label}`], {
+          stdio: "ignore",
+        });
+      },
+    });
 
   console.log(
     `Skills synced (${controlledSkillsManifest.skillCount}): ${pluginSkillsReport
@@ -395,7 +405,11 @@ async function runCliInstaller() {
   run("codex", ["plugin", "marketplace", "add", base, "--json"]);
   run("codex", ["plugin", "add", "game-studio@game-studio-local", "--json"]);
   mkdirSync(studioHome, { recursive: true });
-  const agent = path.join(os.homedir(), "Library/LaunchAgents", `${label}.plist`);
+  const agent = path.join(
+    os.homedir(),
+    "Library/LaunchAgents",
+    `${label}.plist`,
+  );
   mkdirSync(path.dirname(agent), { recursive: true });
   writeFileSync(
     agent,

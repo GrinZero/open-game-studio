@@ -1,24 +1,9 @@
 """Production orchestration for the v3 Reader. Legacy checkpoints keep their existing path."""
 
-from dataclasses import replace
-import os
 from pathlib import Path
+
 import numpy as np
 from PIL import Image
-from studio_camera import cameras_from_calibration, triangulate
-from reprojection_solver import RigModel, fit_clip_2d_reprojection
-from reading_pipeline import (
-    preprocess_readings,
-    clean_motion,
-    despike_reading_backed,
-    recover_root_translation_from_steps,
-    simulate_damped_spring_chains,
-    at_limit,
-    learn_frame0_shadow_table,
-    strip_shadow,
-    align_frame0_camera_chamfer,
-    detect_video_cadence_optical_flow,
-)
 from pose_features import (
     clean_motion_enabled,
     no_cut_tracks_enabled,
@@ -29,7 +14,20 @@ from pose_features import (
     surface_contact_enabled,
     twoway_jump_enabled,
 )
-from software_rasterizer import render_fast_review_frames, render_mesh_software
+from reading_pipeline import (
+    align_frame0_camera_chamfer,
+    at_limit,
+    clean_motion,
+    despike_reading_backed,
+    detect_video_cadence_optical_flow,
+    learn_frame0_shadow_table,
+    preprocess_readings,
+    recover_root_translation_from_steps,
+    simulate_damped_spring_chains,
+    strip_shadow,
+)
+from reprojection_solver import RigModel, fit_clip_2d_reprojection
+from studio_camera import cameras_from_calibration, triangulate
 
 
 def geometric_consistency(cameras, uv, confidence, height):
@@ -46,17 +44,11 @@ def geometric_consistency(cameras, uv, confidence, height):
                 & np.isfinite(uv[t, 1, :, 1])
             )
             if both.any():
-                v_pairs.append(
-                    np.column_stack([uv[t, 0, both, 1], uv[t, 1, both, 1]])
-                )
+                v_pairs.append(np.column_stack([uv[t, 0, both, 1], uv[t, 1, both, 1]]))
         for v, c in enumerate(cameras):
             valid = good & (confidence[t, v] > 0.3)
             if valid.any():
-                errors.extend(
-                    np.linalg.norm(
-                        c.project(X[valid]) - uv[t, v, valid], axis=-1
-                    ).tolist()
-                )
+                errors.extend(np.linalg.norm(c.project(X[valid]) - uv[t, v, valid], axis=-1).tolist())
     mean = float(np.mean(errors)) if errors else None
     v_corr = 0.0
     if v_pairs:
@@ -144,16 +136,12 @@ def infer_v3_frames(
     from rig_pose import START_POSE_CONTRACT
 
     if checkpoint.get("start_pose_contract") != START_POSE_CONTRACT:
-        raise ValueError(
-            "This v3 checkpoint predates the saved starting-pose contract; regenerate labels and retrain"
-        )
+        raise ValueError("This v3 checkpoint predates the saved starting-pose contract; regenerate labels and retrain")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     calib = checkpoint["calibration"]
     names = checkpoint["bone_names"]
     meta = checkpoint["bones_meta"]
-    rig = RigModel(
-        meta, names, checkpoint.get("rig_skinning"), checkpoint["extra_points"]
-    )
+    rig = RigModel(meta, names, checkpoint.get("rig_skinning"), checkpoint["extra_points"])
     cameras_by_name = cameras_from_calibration(calib)
     order = calib["view_order"]
     cameras = [cameras_by_name[v] for v in order]
@@ -169,25 +157,16 @@ def infer_v3_frames(
         with Image.open(path) as raw:
             image = np.asarray(raw.convert("RGB"))
         if (image.shape[1], image.shape[0]) != expected:
-            raise ValueError(
-                f"Frame {Path(path).name} does not match calibrated {expected}"
-            )
+            raise ValueError(f"Frame {Path(path).name} does not match calibrated {expected}")
         images.append(image)
         for i in range(len(order)):
-            panels[i].append(
-                image[i * H : (i + 1) * H, :]
-                if stacked
-                else image[:, i * W : (i + 1) * W]
-            )
+            panels[i].append(image[i * H : (i + 1) * H, :] if stacked else image[:, i * W : (i + 1) * W])
     cadence = detect_video_cadence_optical_flow(images, fps=timing.fps)
-    physical_times = (
-        np.asarray(timing.map_source_frames(cadence["frame_times"])) / timing.fps
-    )
+    physical_times = np.asarray(timing.map_source_frames(cadence["frame_times"])) / timing.fps
     calibration = []
     skin = checkpoint.get("rig_skinning")
     if skin is not None:
         import cv2
-
         from rig_pose import start_pose_vertices
 
         start = start_pose_vertices(skin, meta)
@@ -209,17 +188,11 @@ def infer_v3_frames(
             )
             bg = np.median(border, axis=0)
             target = np.linalg.norm(first.astype(float) - bg, axis=-1) > 25
-            render = (
-                reference[v]
-                if reference is not None
-                else np.where(mask[:, :, None], first, bg)
-            ).astype(np.uint8)
+            render = (reference[v] if reference is not None else np.where(mask[:, :, None], first, bg)).astype(np.uint8)
             table = learn_frame0_shadow_table(render, first, mask)
             clean = strip_shadow(first, table)
             target &= np.linalg.norm(clean.astype(float) - bg, axis=-1) > 25
-            cameras[v], diag = align_frame0_camera_chamfer(
-                c, start, target, triangles=triangles, maxiter=20
-            )
+            cameras[v], diag = align_frame0_camera_chamfer(c, start, target, triangles=triangles, maxiter=20)
             panels[v] = [strip_shadow(im, table) for im in panels[v]]
             calibration.append(diag)
     base_backbone = resolve_checkpoint_backbone_name(checkpoint)
@@ -268,10 +241,7 @@ def infer_v3_frames(
     predictions = []
     weights = []
     reader_diagnostics = []
-    first_passes = [
-        infer_reader_sequence(model, panels[v], v, device, coarse_only=True)
-        for v in range(len(order))
-    ]
+    first_passes = [infer_reader_sequence(model, panels[v], v, device, coarse_only=True) for v in range(len(order))]
     centers = None
     if skin is not None:
         centers = multiview_dense_centers(
@@ -324,12 +294,8 @@ def infer_v3_frames(
     use_no_cut = no_cut_tracks_enabled()
     use_twoway = twoway_jump_enabled()
     use_drift = panel_drift_enabled()
-    gate_uv, gate_conf, _ = fix_all_twins_viterbi(
-        rig, cameras, uv, conf, no_cut_tracks=use_no_cut
-    )
-    gate_uv, gate_conf = jump_pass_constant_velocity(
-        rig, gate_uv, gate_conf, twoway=use_twoway
-    )
+    gate_uv, gate_conf, _ = fix_all_twins_viterbi(rig, cameras, uv, conf, no_cut_tracks=use_no_cut)
+    gate_uv, gate_conf = jump_pass_constant_velocity(rig, gate_uv, gate_conf, twoway=use_twoway)
     if use_drift:
         gate_uv, _ = panel_drift(rig, cameras, gate_uv, gate_conf)
     # Synchronization uses real readings before any low-confidence bridge interpolation.
@@ -377,12 +343,8 @@ def infer_v3_frames(
         steps = clean_report["root_from_steps"]
     else:
         params = despike_reading_backed(rig, params, cameras, uv, conf)
-        params, steps = recover_root_translation_from_steps(
-            rig, params, fps, frame_times=physical_times
-        )
-        params = simulate_damped_spring_chains(
-            rig, params, fps, frame_times=physical_times
-        )
+        params, steps = recover_root_translation_from_steps(rig, params, fps, frame_times=physical_times)
+        params = simulate_damped_spring_chains(rig, params, fps, frame_times=physical_times)
         clean_report = {
             "steps_applied": [
                 "despike_reading_backed",
@@ -411,7 +373,11 @@ def infer_v3_frames(
                         break
         if not isinstance(surface_cfg, dict) and isinstance(checkpoint.get("joint_limits_profile"), dict):
             surface_cfg = checkpoint["joint_limits_profile"].get("surface_contact")
-        if (not isinstance(surface_cfg, dict) or not surface_cfg.get("support_sets")) and skin is not None and body_root is not None:
+        if (
+            (not isinstance(surface_cfg, dict) or not surface_cfg.get("support_sets"))
+            and skin is not None
+            and body_root is not None
+        ):
             rest_v = np.asarray(skin["rest_verts"], dtype=float)
             s_idx = np.asarray(skin["skin_indices"], dtype=int)
             s_w = np.asarray(skin["skin_weights"], dtype=float)
@@ -440,7 +406,12 @@ def infer_v3_frames(
                     "floor_z": float(rig.floor),
                     "support_sets": support_sets,
                 }
-        if isinstance(surface_cfg, dict) and surface_cfg.get("enabled", True) and surface_cfg.get("support_sets") and body_root is not None:
+        if (
+            isinstance(surface_cfg, dict)
+            and surface_cfg.get("enabled", True)
+            and surface_cfg.get("support_sets")
+            and body_root is not None
+        ):
             from surface_contact import apply_surface_floor_constraints
 
             eff_limits = {
@@ -459,9 +430,7 @@ def infer_v3_frames(
                 {
                     **surface_cfg,
                     "fitted_bones": [
-                        name
-                        for name, entry in rig.slices.items()
-                        if isinstance(entry, slice) or len(entry[0])
+                        name for name, entry in rig.slices.items() if isinstance(entry, slice) or len(entry[0])
                     ],
                 },
             )
@@ -489,12 +458,8 @@ def infer_v3_frames(
             for v, (view, camera) in enumerate(zip(order, cameras)):
                 alias = "side" if view == "left" else view
                 for endpoint, offset in (("head", 0), ("tail", 1)):
-                    bone[f"uv_{alias}_{endpoint}"] = camera.project(
-                        np.asarray(bone[endpoint + "_3d"])
-                    ).tolist()
-                    bone[f"reader_uv_{alias}_{endpoint}"] = uv[
-                        t, v, 2 * i + offset
-                    ].tolist()
+                    bone[f"uv_{alias}_{endpoint}"] = camera.project(np.asarray(bone[endpoint + "_3d"])).tolist()
+                    bone[f"reader_uv_{alias}_{endpoint}"] = uv[t, v, 2 * i + offset].tolist()
     time_scale = timing.time_scale
     # Preserve coded holds and repeated images. Only explicit identical timestamps
     # supplied by a timing source share an instant; keep their latest reading.

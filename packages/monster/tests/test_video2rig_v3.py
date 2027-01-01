@@ -2,38 +2,34 @@
 
 import json
 import os
-from pathlib import Path
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
+
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(ROOT / "worker"))
-from studio_camera import Camera, cameras_from_calibration, triangulate
-from reprojection_solver import (
-    RigModel,
-    aligned_rest_rotation,
-    fit_clip_2d_reprojection,
-    exp_so3,
-    surface_keypoints,
-    unwrap_rotvecs,
-    find_hinges,
-    fit_bones,
-)
-from reading_pipeline import (
-    fix_twins_viterbi,
+from bone_taxonomy import classify_rig_bones, parse_anatomical_name, validate_canonical_rig_bone_names  # noqa: E402
+from reading_pipeline import (  # noqa: E402
     bridge_unsure_stretches,
-    despike_reading_backed,
-    simulate_damped_spring_chains,
+    detect_video_cadence_optical_flow,
+    fix_twins_viterbi,
     learn_frame0_shadow_table,
     strip_shadow,
-    detect_video_cadence_optical_flow,
 )
-from skeleton_postprocess import voxelize, rest_coords, postprocess_skintokens_skeleton, anatomical_names
-from bone_taxonomy import classify_rig_bones, parse_anatomical_name, validate_canonical_rig_bone_names
+from reprojection_solver import (  # noqa: E402
+    RigModel,
+    aligned_rest_rotation,
+    exp_so3,
+    fit_clip_2d_reprojection,
+    unwrap_rotvecs,
+)
+from skeleton_postprocess import anatomical_names, postprocess_skintokens_skeleton, rest_coords, voxelize  # noqa: E402
+from studio_camera import Camera, cameras_from_calibration, triangulate  # noqa: E402
 
 
 def fixture():
@@ -72,9 +68,7 @@ def fixture():
         ).tolist()
     rig = RigModel(
         meta,
-        extra_points=[
-            {"name": "Arm.L.sidea1", "bone": "Arm.L", "local": [0.1, 0.4, 0.08]}
-        ],
+        extra_points=[{"name": "Arm.L.sidea1", "bone": "Arm.L", "local": [0.1, 0.4, 0.08]}],
     )
     cams = list(
         cameras_from_calibration(
@@ -105,14 +99,7 @@ class CameraAndFKTests(unittest.TestCase):
             X = np.array([[0.2, 0.3, 0.4], [-0.2, 0.1, 0.5]])
             uv, J = c.project(X, True)
             numeric = np.stack(
-                [
-                    (
-                        c.project(X + np.eye(3)[j] * 1e-6)
-                        - c.project(X - np.eye(3)[j] * 1e-6)
-                    )
-                    / 2e-6
-                    for j in range(3)
-                ],
+                [(c.project(X + np.eye(3)[j] * 1e-6) - c.project(X - np.eye(3)[j] * 1e-6)) / 2e-6 for j in range(3)],
                 -1,
             )
             np.testing.assert_allclose(J, numeric, atol=1e-7)
@@ -124,11 +111,7 @@ class CameraAndFKTests(unittest.TestCase):
         X, J, _, _ = rig.fk(p, True)
         numeric = np.stack(
             [
-                (
-                    rig.fk(p + np.eye(rig.size)[j] * 1e-6)[0]
-                    - rig.fk(p - np.eye(rig.size)[j] * 1e-6)[0]
-                )
-                / 2e-6
+                (rig.fk(p + np.eye(rig.size)[j] * 1e-6)[0] - rig.fk(p - np.eye(rig.size)[j] * 1e-6)[0]) / 2e-6
                 for j in range(rig.size)
             ],
             -1,
@@ -143,9 +126,7 @@ class CameraAndFKTests(unittest.TestCase):
 
     def test_perspective_triangulation_and_one_panel_previous_depth(self):
         rig, cams = fixture()
-        cams = [
-            Camera(c.R, c.t, c.width, c.height, "persp", c.scale, 500) for c in cams
-        ]
+        cams = [Camera(c.R, c.t, c.width, c.height, "persp", c.scale, 500) for c in cams]
         X = rig.fk(rig.zero())[0]
         uv = np.array([c.project(X) for c in cams])
         w = np.ones(uv.shape[:-1])
@@ -168,10 +149,7 @@ class CameraAndFKTests(unittest.TestCase):
         b, _ = fit_clip_2d_reprojection(rig, cams, uv, weights, max_nfev=100)
         np.testing.assert_array_equal(a, b)
         error = np.mean(
-            [
-                np.linalg.norm(c.project(rig.fk(a[0])[0]) - uv[0, v], axis=-1).mean()
-                for v, c in enumerate(cams)
-            ]
+            [np.linalg.norm(c.project(rig.fk(a[0])[0]) - uv[0, v], axis=-1).mean() for v, c in enumerate(cams)]
         )
         self.assertLess(error, 0.05)
         self.assertEqual(diag["blas_threads"], 1)
@@ -189,11 +167,10 @@ class GeometryContractTests(unittest.TestCase):
         from video2rig_blender import _surface_component_sizes
 
         # Two triangles share geometric positions, but keep separate UV vertices.
-        vertices = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0],
-                             [1, 0, 0], [1, 1, 0], [0, 1, 0],
-                             [3, 0, 0], [4, 0, 0], [3, 1, 0]], float)
-        edges = np.array([[0, 1], [1, 2], [2, 0], [3, 4], [4, 5], [5, 3],
-                          [6, 7], [7, 8], [8, 6]])
+        vertices = np.array(
+            [[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [3, 0, 0], [4, 0, 0], [3, 1, 0]], float
+        )
+        edges = np.array([[0, 1], [1, 2], [2, 0], [3, 4], [4, 5], [5, 3], [6, 7], [7, 8], [8, 6]])
         before = vertices.copy()
         sizes = _surface_component_sizes(vertices, edges, 1e-6)
         np.testing.assert_array_equal(sizes, [6] * 6 + [3] * 3)
@@ -206,15 +183,14 @@ class GeometryContractTests(unittest.TestCase):
         grid = np.zeros((65, 65, 65), bool)
         grid[25:40, 25:40, 40:55] = True
         for x, y in ((12, 12), (12, 52), (52, 12), (52, 52)):
-            grid[x - 3:x - 1, y - 1:y + 1, 1:6] = True
-            grid[x + 1:x + 3, y - 1:y + 1, 1:6] = True
-            grid[x - 3:x + 3, y - 1:y + 1, 4:8] = True
-            grid[x - 1:x + 1, y - 1:y + 1, 6:35] = True
+            grid[x - 3 : x - 1, y - 1 : y + 1, 1:6] = True
+            grid[x + 1 : x + 3, y - 1 : y + 1, 1:6] = True
+            grid[x - 3 : x + 3, y - 1 : y + 1, 4:8] = True
+            grid[x - 1 : x + 1, y - 1 : y + 1, 6:35] = True
         shell = Shell(grid, grid, np.zeros(3), 1.0, ndimage.distance_transform_edt(grid))
         self.assertEqual(len(_footprints(shell, thin_legs=True)), 4)
 
     def test_midline_limb_names_remain_valid_without_inventing_a_side(self):
-        from skeleton_postprocess import anatomical_names
 
         meta = {
             "root": {"kind": "root", "side": "C", "parent": None},
@@ -231,9 +207,7 @@ class GeometryContractTests(unittest.TestCase):
     def test_v3_names_include_digits_and_legacy_is_readable(self):
         rig, _ = fixture()
         names = classify_rig_bones(rig.meta)
-        self.assertTrue(
-            all(parse_anatomical_name(b["canonical_name"]) for b in names.values())
-        )
+        self.assertTrue(all(parse_anatomical_name(b["canonical_name"]) for b in names.values()))
         self.assertTrue(validate_canonical_rig_bone_names(["ROOT_C_00_00"])["valid"])
         for n in (
             "Finger1_1.L",
@@ -262,9 +236,7 @@ class GeometryContractTests(unittest.TestCase):
                     np.array([32 + sign * 25, y, 3]),
                 ]
                 for a, b in zip(path, path[1:]):
-                    points = np.rint(
-                        a + np.linspace(0, 1, 100)[:, None] * (b - a)
-                    ).astype(int)
+                    points = np.rint(a + np.linspace(0, 1, 100)[:, None] * (b - a)).astype(int)
                     grid[tuple(points.T)] = True
         xx, yy, zz = np.mgrid[-3:4, -3:4, -3:4]
         ball = xx * xx + yy * yy + zz * zz <= 9
@@ -295,9 +267,7 @@ class GeometryContractTests(unittest.TestCase):
         weights = np.array([[0.6, 0.4]])
         blend = (posed[ids] * weights[..., None, None]).sum(1)
         actual = (blend @ np.c_[v, np.ones(1)][..., None])[:, :3, 0]
-        np.testing.assert_allclose(
-            rest_coords(actual, ids, weights, rest, posed), v, atol=1e-12
-        )
+        np.testing.assert_allclose(rest_coords(actual, ids, weights, rest, posed), v, atol=1e-12)
 
     def test_shell_keeps_thin_surface_and_fills_closed_interior(self):
         v = np.array([[x, y, z] for x in (0, 1) for y in (0, 1) for z in (0, 1)], float)
@@ -356,15 +326,15 @@ class TemporalTests(unittest.TestCase):
         uv = np.array([[c.project(X) for c in cams]] * 12)
         conf = np.ones(uv.shape[:-1])
         nameidx = {n: i for i, n in enumerate(rig.point_names)}
-        l = [nameidx["Arm.L.head"], nameidx["Arm.L.tail"]]
-        r = [nameidx["Arm.R.head"], nameidx["Arm.R.tail"]]
+        left_ids = [nameidx["Arm.L.head"], nameidx["Arm.L.tail"]]
+        right_ids = [nameidx["Arm.R.head"], nameidx["Arm.R.tail"]]
         expected = uv.copy()
-        ids = l + r
-        flip = r + l
+        ids = left_ids + right_ids
+        flip = right_ids + left_ids
         uv[:, 1, ids] = uv[:, 1, flip]
         repaired, _, diag = fix_twins_viterbi(rig, cams, uv, conf)
         self.assertTrue(diag)
-        np.testing.assert_allclose(repaired[:, :, l + r], expected[:, :, l + r])
+        np.testing.assert_allclose(repaired[:, :, left_ids + right_ids], expected[:, :, left_ids + right_ids])
 
     def test_bridge_respects_short_and_long_gaps(self):
         uv = np.arange(40.0)[:, None, None, None] * np.ones((40, 2, 1, 2))
@@ -437,9 +407,7 @@ class ReaderLearningTests(unittest.TestCase):
             coords = torch.zeros(10000, 1, 2)
             valid = torch.ones(10000, 1)
             # Isolate the actual per-example gate from heatmap rasterization.
-            with patch(
-                "reader_v3.heatmaps", side_effect=lambda x: x.new_ones(len(x), 1, 1, 1)
-            ):
+            with patch("reader_v3.heatmaps", side_effect=lambda x: x.new_ones(len(x), 1, 1, 1)):
                 context = temporal_training_context(coords, valid)
             first, second = context[:, 0, 0, 0], context[:, 1, 0, 0]
             self.assertTrue(torch.equal(first, second))
@@ -462,9 +430,7 @@ class ReaderLearningTests(unittest.TestCase):
         fields[i] = local.transpose(2, 0, 1)
         logits = np.full((len(rig.names) + 1, H, W), -20.0)
         logits[i + 1] = 20
-        points, conf = joints_from_dense_fields(
-            logits, fields, np.zeros((1, H, W)), c, rig, c.depth(rig.h["Arm.L"])
-        )
+        points, conf = joints_from_dense_fields(logits, fields, np.zeros((1, H, W)), c, rig, c.depth(rig.h["Arm.L"]))
         for k, owner in enumerate(rig.point_bones):
             if owner == "Arm.L":
                 np.testing.assert_allclose(
@@ -476,15 +442,13 @@ class ReaderLearningTests(unittest.TestCase):
     def test_moving_windows_tta_inverse_and_temporal_context(self):
         import torch
         import torch.nn.functional as F
-        from reader_v3 import infer_reader_sequence
         from dinov2_pose_trainer import MonsterDINOv2PoseProbe
+        from reader_v3 import infer_reader_sequence
 
         class Oracle:
             num_keypoints = 3
             contexts = []
-            _decode_logits_dsnt = staticmethod(
-                MonsterDINOv2PoseProbe._decode_logits_dsnt
-            )
+            _decode_logits_dsnt = staticmethod(MonsterDINOv2PoseProbe._decode_logits_dsnt)
 
             def __call__(self, x, ids, return_aux=True, context=None):
                 if context is not None:
@@ -493,9 +457,7 @@ class ReaderLearningTests(unittest.TestCase):
                     x * x.new_tensor([0.229, 0.224, 0.225])[None, :, None, None]
                     + x.new_tensor([0.485, 0.456, 0.406])[None, :, None, None]
                 )
-                hm = F.interpolate(
-                    rgb, size=(64, 64), mode="bilinear", align_corners=False
-                )
+                hm = F.interpolate(rgb, size=(64, 64), mode="bilinear", align_corners=False)
                 logits = torch.logit((hm * 0.98 + 0.005).clamp(0.005, 0.995))
                 uv, conf = self._decode_logits_dsnt(logits)
                 return uv, conf, logits, {}
@@ -504,9 +466,7 @@ class ReaderLearningTests(unittest.TestCase):
         expected = []
         for t in range(2):
             image = np.zeros((448, 448, 3), np.uint8)
-            points = np.array(
-                [[100 + t * 4, 100], [200 + t * 4, 200], [300 + t * 4, 130]]
-            )
+            points = np.array([[100 + t * 4, 100], [200 + t * 4, 200], [300 + t * 4, 130]])
             for k, (x, y) in enumerate(points):
                 image[y - 4 : y + 5, x - 4 : x + 5, k] = 255
             frames.append(image)
@@ -524,7 +484,10 @@ class ReaderLearningTests(unittest.TestCase):
         legacy = Oracle()
         legacy.contexts = []
         _, _, legacy_report = infer_reader_sequence(
-            legacy, frames, 0, "cpu",
+            legacy,
+            frames,
+            0,
+            "cpu",
             temporal_context_contract=LEGACY_TEMPORAL_CONTEXT_CONTRACT,
         )
         self.assertEqual(legacy_report["context_offsets"], [-1, -2])
@@ -532,9 +495,9 @@ class ReaderLearningTests(unittest.TestCase):
 
     def test_model_v3_checkpoint_reload_includes_context_head(self):
         import torch
-        from torch import nn
         from dinov2_pose_trainer import MonsterDINOv2PoseProbe
         from pose_finetuning import load_probe_weights
+        from torch import nn
 
         class Backbone(nn.Module):
             embed_dim = 16
@@ -626,19 +589,15 @@ class BlenderV3IntegrationTests(unittest.TestCase):
                     stderr=subprocess.STDOUT,
                 )
             self.assertEqual(result.returncode, 0, log.read_text()[-10000:])
-            report = json.loads(
-                (Path(temporary) / "review/glb_readback.json").read_text()
-            )
+            report = json.loads((Path(temporary) / "review/glb_readback.json").read_text())
             self.assertTrue(report["actual_glb_readback"])
-            self.assertEqual(
-                report["frames"][1]["baked_frame"], 0.75 if layout == "stacked" else 1.5
-            )
+            self.assertEqual(report["frames"][1]["baked_frame"], 0.75 if layout == "stacked" else 1.5)
             self.assertEqual(len(list(Path(temporary).glob("strip16_*.jpg"))), 16)
             # Consume the actual rendered v3 labels in the production training/checkpoint path.
-            import torch
             import dinov2_pose_trainer as trainer
-            from test_pose_finetuning import TinyBackbone
+            import torch
             from pose_finetuning import load_probe_weights
+            from test_pose_finetuning import TinyBackbone
             from test_v3_reader_boundaries import check_native_training_samples
 
             expected_window = check_native_training_samples(self, Path(temporary) / "dataset")
@@ -649,9 +608,7 @@ class BlenderV3IntegrationTests(unittest.TestCase):
             def factory(**kwargs):
                 model = original(**kwargs, custom_backbone=TinyBackbone())
                 if not initial:
-                    initial["context"] = (
-                        model.reader_heads.context[0].weight.detach().clone()
-                    )
+                    initial["context"] = model.reader_heads.context[0].weight.detach().clone()
                     initial["rgb"] = model.rgb_detail_branch[0].weight.detach().clone()
                 return model
 
@@ -680,18 +637,14 @@ class BlenderV3IntegrationTests(unittest.TestCase):
                 ckpt["temporal_context_contract"],
                 "monster-reader-bidirectional-context-v2",
             )
-            self.assertEqual(ckpt['reader_window'], expected_window)
+            self.assertEqual(ckpt["reader_window"], expected_window)
             self.assertFalse(
                 torch.equal(
                     initial["context"],
                     ckpt["reader_heads_state_dict"]["context.0.weight"],
                 )
             )
-            self.assertFalse(
-                torch.equal(
-                    initial["rgb"], ckpt["rgb_detail_branch_state_dict"]["0.weight"]
-                )
-            )
+            self.assertFalse(torch.equal(initial["rgb"], ckpt["rgb_detail_branch_state_dict"]["0.weight"]))
             self.assertIn("frame0_reference", ckpt)
             clone = factory(
                 num_keypoints=ckpt["num_keypoints"],
@@ -705,9 +658,7 @@ class BlenderV3IntegrationTests(unittest.TestCase):
             if layout == "stacked":
                 from video2rig_pipeline import infer_v3_frames
 
-                labels = json.loads(
-                    (Path(temporary) / "dataset/keypoints_gt.json").read_text()
-                )
+                labels = json.loads((Path(temporary) / "dataset/keypoints_gt.json").read_text())
                 result = infer_v3_frames(
                     ckpt,
                     [str(Path(temporary) / "dataset" / labels["idle_reference"])],
@@ -720,7 +671,8 @@ class BlenderV3IntegrationTests(unittest.TestCase):
                 import shutil
 
                 sys.path.insert(0, str(ROOT / "skills/monster-workflow/scripts"))
-                import sop_g3_exam, sop_preflight
+                import sop_g3_exam
+                import sop_preflight
 
                 base = Path(temporary)
                 work = base / "sop-work"
@@ -763,9 +715,7 @@ class BlenderV3IntegrationTests(unittest.TestCase):
                     patch.object(
                         sop_g3_exam,
                         "_encode_sync_comparison_video",
-                        side_effect=AssertionError(
-                            "Actual timed video must not be re-encoded"
-                        ),
+                        side_effect=AssertionError("Actual timed video must not be re-encoded"),
                     ),
                     patch.object(sop_g3_exam, "mark_awaiting_review"),
                     patch.object(sop_g3_exam, "save_ledger"),

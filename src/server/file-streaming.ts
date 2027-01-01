@@ -115,14 +115,20 @@ export function streamHashFile(
     noFollow?: boolean;
   },
 ): StreamHashResult {
-  const flags = options.noFollow ? openFlagsReadNoFollow() : fsConstants.O_RDONLY;
+  const flags = options.noFollow
+    ? openFlagsReadNoFollow()
+    : fsConstants.O_RDONLY;
   let fd: number;
   try {
     fd = openSync(filePath, flags);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
     if (code === "ELOOP") {
-      options.failFn("资源文件路径发生符号链接替换", 409, "TRANSFER_SOURCE_CHANGED");
+      options.failFn(
+        "资源文件路径发生符号链接替换",
+        409,
+        "TRANSFER_SOURCE_CHANGED",
+      );
     }
     throw err;
   }
@@ -134,7 +140,9 @@ export function streamHashFile(
     const beforeId = captureFileIdentityFromStat(before);
     const sizeBytes = Number(before.size);
     const hash = createHash("sha256");
-    const buf = Buffer.allocUnsafe(Math.min(STREAM_CHUNK_SIZE, Math.max(1, sizeBytes)));
+    const buf = Buffer.allocUnsafe(
+      Math.min(STREAM_CHUNK_SIZE, Math.max(1, sizeBytes)),
+    );
     let totalRead = 0;
     while (true) {
       const n = readSync(fd, buf, 0, buf.length, null);
@@ -173,7 +181,9 @@ export function streamHashAndOptionalText(
     noFollow?: boolean;
   },
 ): StreamHashTextResult {
-  const flags = options.noFollow ? openFlagsReadNoFollow() : fsConstants.O_RDONLY;
+  const flags = options.noFollow
+    ? openFlagsReadNoFollow()
+    : fsConstants.O_RDONLY;
   const fd = openSync(filePath, flags);
   try {
     const before = fstatSync(fd, { bigint: true });
@@ -183,7 +193,9 @@ export function streamHashAndOptionalText(
     const beforeId = captureFileIdentityFromStat(before);
     const sizeBytes = Number(before.size);
     const hash = createHash("sha256");
-    const buf = Buffer.allocUnsafe(Math.min(STREAM_CHUNK_SIZE, Math.max(1, sizeBytes)));
+    const buf = Buffer.allocUnsafe(
+      Math.min(STREAM_CHUNK_SIZE, Math.max(1, sizeBytes)),
+    );
     const maxChars = options.maxTextChars ?? 30000;
     const decoder = options.captureText ? new TextDecoder("utf-8") : undefined;
     let text = "";
@@ -253,11 +265,7 @@ const SOURCE_TEXT_EXTS = new Set([
   ".yml",
 ]);
 
-function readExactFromFd(
-  fd: number,
-  length: number,
-  position: number,
-): Buffer {
+function readExactFromFd(fd: number, length: number, position: number): Buffer {
   const buf = Buffer.allocUnsafe(length);
   let filled = 0;
   while (filled < length) {
@@ -273,7 +281,11 @@ function withFullParseGuard<T>(
   fn: () => T,
 ): T {
   if (activeFullParseCount >= MAX_FULL_PARSE_CONCURRENCY) {
-    failFn("当前完整解析并发已达上限，请稍后重试", 429, "PARSE_CONCURRENCY_LIMIT");
+    failFn(
+      "当前完整解析并发已达上限，请稍后重试",
+      429,
+      "PARSE_CONCURRENCY_LIMIT",
+    );
   }
   activeFullParseCount++;
   try {
@@ -347,7 +359,11 @@ function identifyHeaderByExt(
       role: "preview",
     };
   }
-  if (ext === ".mp4" && header.length >= 8 && header.toString("ascii", 4, 8) === "ftyp")
+  if (
+    ext === ".mp4" &&
+    header.length >= 8 &&
+    header.toString("ascii", 4, 8) === "ftyp"
+  )
     return { kind: "video", mime: "video/mp4", role: "source" };
   if (
     ext === ".wav" &&
@@ -369,9 +385,17 @@ function identifyHeaderByExt(
     header.subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3]))
   )
     return { kind: "video", mime: "video/webm", role: "source" };
-  if (ext === ".ogg" && header.length >= 4 && header.toString("ascii", 0, 4) === "OggS")
+  if (
+    ext === ".ogg" &&
+    header.length >= 4 &&
+    header.toString("ascii", 0, 4) === "OggS"
+  )
     return { kind: "audio", mime: "audio/ogg", role: "source" };
-  if (ext === ".m4a" && header.length >= 8 && header.toString("ascii", 4, 8) === "ftyp")
+  if (
+    ext === ".m4a" &&
+    header.length >= 8 &&
+    header.toString("ascii", 4, 8) === "ftyp"
+  )
     return { kind: "audio", mime: "audio/mp4", role: "source" };
   return undefined;
 }
@@ -419,7 +443,10 @@ export function identifyFilePath(
                 jsonBytes.toString("utf8").replace(/\0+$/, ""),
               );
               if (doc.asset?.version !== "2.0") failFn("GLB 资产版本无效");
-              for (const item of [...(doc.buffers ?? []), ...(doc.images ?? [])]) {
+              for (const item of [
+                ...(doc.buffers ?? []),
+                ...(doc.images ?? []),
+              ]) {
                 if (item.uri && !item.uri.startsWith("data:")) {
                   failFn("首版仅支持自包含 GLB，不接受外部文件引用");
                 }
@@ -443,7 +470,9 @@ export function identifyFilePath(
     if ([".md", ".txt", ".json"].includes(ext) || SOURCE_TEXT_EXTS.has(ext)) {
       const isDoc = [".md", ".txt", ".json"].includes(ext);
       const decoder = new TextDecoder("utf-8", { fatal: true });
-      const buf = Buffer.allocUnsafe(Math.min(64 * 1024, Math.max(1, sizeBytes)));
+      const buf = Buffer.allocUnsafe(
+        Math.min(64 * 1024, Math.max(1, sizeBytes)),
+      );
       let pos = 0;
       while (pos < sizeBytes) {
         const toRead = Math.min(buf.length, sizeBytes - pos);
@@ -571,7 +600,9 @@ export class ProjectFileDedupIndex {
     candidate: ScannedCandidate,
     failFn: (message: string, status?: number, code?: string) => never,
     telemetry?: StreamingIoTelemetry,
-  ): { sha256: string; fromWarmCache: boolean; identity: FileIdentity } | undefined {
+  ):
+    | { sha256: string; fromWarmCache: boolean; identity: FileIdentity }
+    | undefined {
     const cached = this.warmHashes.get(candidate.resolved);
     if (cached && sameFileIdentity(cached.identity, candidate.identity)) {
       telemetry?.onDedupHashRead?.(candidate.resolved, true);
@@ -672,7 +703,10 @@ export class ProjectFileDedupIndex {
         ) {
           continue;
         }
-        if (insideStudio && (entry.name === "work" || entry.name === "exports")) {
+        if (
+          insideStudio &&
+          (entry.name === "work" || entry.name === "exports")
+        ) {
           continue;
         }
         const full = path.join(dir, entry.name);
@@ -736,9 +770,7 @@ export class ProjectFileDedupIndex {
         const sameName = cand.nameLower === targetName;
         const eligibleExact = !cand.insideStudio && sameName;
         const eligibleProject =
-          !cand.insideStudio &&
-          !projectMatch &&
-          cand.extLower === targetExt;
+          !cand.insideStudio && !projectMatch && cand.extLower === targetExt;
         const eligibleStudio = cand.insideStudio && sameName && !studioMatch;
         if (!eligibleExact && !eligibleProject && !eligibleStudio) continue;
 

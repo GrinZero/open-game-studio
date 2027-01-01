@@ -7,7 +7,11 @@ export const EXPECTED_PACKAGE_SKILLS: Readonly<Record<string, string>>;
 
 export function loadBuiltInLegacySkillBaselines(): Record<
   string,
-  Array<{ commit: string; contentDigest: string; files: Record<string, string> }>
+  Array<{
+    commit: string;
+    contentDigest: string;
+    files: Record<string, string>;
+  }>
 >;
 
 export function collectSkillFiles(

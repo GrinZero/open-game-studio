@@ -121,7 +121,9 @@ export function reconcileEnrichedNodes(
 
     let data: Record<string, unknown>;
     const prevData = prev?.data as Record<string, unknown> | undefined;
-    const prevSourceMeta = prevData ? sourceMetaByData.get(prevData) : undefined;
+    const prevSourceMeta = prevData
+      ? sourceMetaByData.get(prevData)
+      : undefined;
     const canReuseData = Boolean(
       prevData &&
         sameNodeDataFields(prevData, n.data) &&

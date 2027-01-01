@@ -36,7 +36,6 @@ import {
 import type {
   Asset,
   AssetRevision,
-  Canvas,
   ReviewDecision,
   WorkflowRun,
 } from "../shared/types.js";
@@ -110,9 +109,9 @@ function makeValidBlendBytes(tag = "CharacterAssembly"): Buffer {
 }
 
 function loadRunFromDb(db: DatabaseSync, runId: string): WorkflowRun {
-  const row = db
-    .prepare("SELECT data FROM runs WHERE id=?")
-    .get(runId) as { data: string } | undefined;
+  const row = db.prepare("SELECT data FROM runs WHERE id=?").get(runId) as
+    | { data: string }
+    | undefined;
   if (!row) throw new StudioError(404, "角色工作流运行不存在");
   const run = JSON.parse(row.data) as WorkflowRun;
   overlayRunHeartbeats(db, [run]);
@@ -264,8 +263,8 @@ function isPidAlive(pid: number | undefined): boolean {
   try {
     process.kill(pid, 0);
     return true;
-  } catch (err: any) {
-    return err?.code === "EPERM";
+  } catch (err: unknown) {
+    return (err as NodeJS.ErrnoException | null)?.code === "EPERM";
   }
 }
 
@@ -477,10 +476,16 @@ function asFiniteNumber(v: unknown): number | undefined {
   return typeof v === "number" && Number.isFinite(v) ? v : undefined;
 }
 
-function asStrictBoolean(v: unknown, field: string, errors: string[]): boolean | undefined {
+function asStrictBoolean(
+  v: unknown,
+  field: string,
+  errors: string[],
+): boolean | undefined {
   if (v === undefined || v === null) return undefined;
   if (typeof v !== "boolean") {
-    errors.push(`字段 ${field} 必须是布尔值，收到 ${typeof v}(${JSON.stringify(v)})`);
+    errors.push(
+      `字段 ${field} 必须是布尔值，收到 ${typeof v}(${JSON.stringify(v)})`,
+    );
     return undefined;
   }
   return v;
@@ -555,7 +560,9 @@ function assertMonsterGate1Passable(
           isObjectRecord(parsed.gate1_deformation_audit) &&
           parsed.gate1_deformation_audit.passed !== true
         ) {
-          errors.push("Gate 1 形变压力审计未通过（gate1_deformation_audit.passed !== true）");
+          errors.push(
+            "Gate 1 形变压力审计未通过（gate1_deformation_audit.passed !== true）",
+          );
         }
       }
     } catch (e) {
@@ -565,7 +572,10 @@ function assertMonsterGate1Passable(
     }
   }
   if (errors.length > 0) {
-    throw new StudioError(400, `Monster vNext Gate 1 硬阻断：${errors.join("；")}`);
+    throw new StudioError(
+      400,
+      `Monster vNext Gate 1 硬阻断：${errors.join("；")}`,
+    );
   }
 }
 
@@ -620,7 +630,10 @@ function assertMonsterGate2Passable(
     }),
   ];
   if (errors.length > 0) {
-    throw new StudioError(400, `Monster vNext Gate 2 硬阻断：${errors.join("；")}`);
+    throw new StudioError(
+      400,
+      `Monster vNext Gate 2 硬阻断：${errors.join("；")}`,
+    );
   }
 }
 
@@ -766,7 +779,8 @@ export function inspectLocalMonsterRuntime(options?: {
     source: "package",
   });
   const chosenSop =
-    sopEntries.find((entry) => existsSync(entry.path)) || sopEntries[sopEntries.length - 1];
+    sopEntries.find((entry) => existsSync(entry.path)) ||
+    sopEntries[sopEntries.length - 1];
 
   const pyEntries: Array<{ path: string; source: string }> = [];
   if (env.MONSTER_PYTHON) {
@@ -796,7 +810,8 @@ export function inspectLocalMonsterRuntime(options?: {
     ["MONSTER_BLENDER_PYTHON", env.MONSTER_BLENDER_PYTHON],
     ["BLENDER_PYTHON", env.BLENDER_PYTHON],
   ];
-  const bpEntries: Array<{ path: string; source: string; explicit?: boolean }> = [];
+  const bpEntries: Array<{ path: string; source: string; explicit?: boolean }> =
+    [];
   for (const [varName, value] of explicitBpVars) {
     if (value !== undefined && value !== "") {
       const probe = verifyBlenderPythonExecutable(value, probeTimeoutMs);
@@ -853,7 +868,10 @@ export function inspectLocalMonsterRuntime(options?: {
   const localBase =
     options?.localRuntimeBaseDir ??
     env.STUDIO_LOCAL_RUNTIME_DIR ??
-    path.join(os.homedir(), ".local/share/codex-integrations/game-studio-local");
+    path.join(
+      os.homedir(),
+      ".local/share/codex-integrations/game-studio-local",
+    );
   if (existsSync(localBase)) {
     try {
       for (const name of readdirSync(localBase).sort().reverse()) {
@@ -947,16 +965,19 @@ function parseGate10SummaryStrict(
     : Array.isArray(payload?.items)
       ? payload!.items
       : undefined;
-  const rawGatesMap =
-    isObjectRecord(rawGatesContainer?.gates)
-      ? (rawGatesContainer!.gates as Record<string, unknown>)
-      : isObjectRecord(rawSummary?.gates) &&
-          Object.keys(rawSummary!.gates).some((k) => Boolean(normalizeMonsterGateId(k)))
-        ? (rawSummary!.gates as Record<string, unknown>)
-        : isObjectRecord(payload?.gates) &&
-            Object.keys(payload!.gates).some((k) => Boolean(normalizeMonsterGateId(k)))
-          ? (payload!.gates as Record<string, unknown>)
-          : undefined;
+  const rawGatesMap = isObjectRecord(rawGatesContainer?.gates)
+    ? (rawGatesContainer!.gates as Record<string, unknown>)
+    : isObjectRecord(rawSummary?.gates) &&
+        Object.keys(rawSummary!.gates).some((k) =>
+          Boolean(normalizeMonsterGateId(k)),
+        )
+      ? (rawSummary!.gates as Record<string, unknown>)
+      : isObjectRecord(payload?.gates) &&
+          Object.keys(payload!.gates).some((k) =>
+            Boolean(normalizeMonsterGateId(k)),
+          )
+        ? (payload!.gates as Record<string, unknown>)
+        : undefined;
 
   if (rawItemsArr && rawGatesMap) {
     errors.push("审计报告同时包含 items 数组与 gates 映射，禁止混用");
@@ -981,7 +1002,9 @@ function parseGate10SummaryStrict(
         continue;
       }
       const statusNorm =
-        typeof raw.status === "string" ? raw.status.trim().toLowerCase() : undefined;
+        typeof raw.status === "string"
+          ? raw.status.trim().toLowerCase()
+          : undefined;
       if (
         statusNorm !== undefined &&
         statusNorm !== "pass" &&
@@ -992,19 +1015,27 @@ function parseGate10SummaryStrict(
       }
       const passedBool = asStrictBoolean(raw.passed, `${id}.passed`, errors);
       const passBool = asStrictBoolean(raw.pass, `${id}.pass`, errors);
-      if (passedBool !== undefined && passBool !== undefined && passedBool !== passBool) {
+      if (
+        passedBool !== undefined &&
+        passBool !== undefined &&
+        passedBool !== passBool
+      ) {
         errors.push(`门禁项 ${id} 的 passed 与 pass 字段冲突`);
       }
       const resolvedBool = passedBool ?? passBool;
       if (
         statusNorm !== undefined &&
         resolvedBool !== undefined &&
-        ((statusNorm === "pass") !== resolvedBool)
+        (statusNorm === "pass") !== resolvedBool
       ) {
-        errors.push(`门禁项 ${id} 的 status=${statusNorm} 与 passed=${String(resolvedBool)} 冲突`);
+        errors.push(
+          `门禁项 ${id} 的 status=${statusNorm} 与 passed=${String(resolvedBool)} 冲突`,
+        );
       }
       const status: "pass" | "fail" | "unknown" =
-        statusNorm === "pass" || statusNorm === "fail" || statusNorm === "unknown"
+        statusNorm === "pass" ||
+        statusNorm === "fail" ||
+        statusNorm === "unknown"
           ? statusNorm
           : resolvedBool === true
             ? "pass"
@@ -1020,7 +1051,8 @@ function parseGate10SummaryStrict(
           typeof raw.value === "string" || typeof raw.value === "number"
             ? raw.value
             : undefined,
-        threshold: typeof raw.threshold === "string" ? raw.threshold : undefined,
+        threshold:
+          typeof raw.threshold === "string" ? raw.threshold : undefined,
         detail: typeof raw.detail === "string" ? raw.detail : undefined,
       });
     }
@@ -1037,7 +1069,9 @@ function parseGate10SummaryStrict(
         continue;
       }
       const statusNorm =
-        typeof g.status === "string" ? g.status.trim().toLowerCase() : undefined;
+        typeof g.status === "string"
+          ? g.status.trim().toLowerCase()
+          : undefined;
       if (
         statusNorm !== undefined &&
         statusNorm !== "pass" &&
@@ -1048,19 +1082,27 @@ function parseGate10SummaryStrict(
       }
       const passBool = asStrictBoolean(g.pass, `${id}.pass`, errors);
       const passedBool = asStrictBoolean(g.passed, `${id}.passed`, errors);
-      if (passedBool !== undefined && passBool !== undefined && passedBool !== passBool) {
+      if (
+        passedBool !== undefined &&
+        passBool !== undefined &&
+        passedBool !== passBool
+      ) {
         errors.push(`门禁项 ${id} 的 passed 与 pass 字段冲突`);
       }
       const resolvedBool = passBool ?? passedBool;
       if (
         statusNorm !== undefined &&
         resolvedBool !== undefined &&
-        ((statusNorm === "pass") !== resolvedBool)
+        (statusNorm === "pass") !== resolvedBool
       ) {
-        errors.push(`门禁项 ${id} 的 status=${statusNorm} 与 pass=${String(resolvedBool)} 冲突`);
+        errors.push(
+          `门禁项 ${id} 的 status=${statusNorm} 与 pass=${String(resolvedBool)} 冲突`,
+        );
       }
       const status: "pass" | "fail" | "unknown" =
-        statusNorm === "pass" || statusNorm === "fail" || statusNorm === "unknown"
+        statusNorm === "pass" ||
+        statusNorm === "fail" ||
+        statusNorm === "unknown"
           ? statusNorm
           : resolvedBool === true
             ? "pass"
@@ -1167,23 +1209,43 @@ function parseGate10SummaryStrict(
     "solverEvidencePresent",
     errors,
   );
-  const hasDeformableSkin = asStrictBoolean(rawHasSkin, "hasDeformableSkin", errors);
+  const hasDeformableSkin = asStrictBoolean(
+    rawHasSkin,
+    "hasDeformableSkin",
+    errors,
+  );
   const passedClaimed = asFiniteNumber(rawPassed);
   const totalClaimed = asFiniteNumber(rawTotal);
   const p95FootSlipMms = asFiniteNumber(rawP95);
   const stanceSampleCount = asFiniteNumber(rawStanceCount);
   const childTranslationTracks =
     asFiniteNumber(
-      readAliasedValue(orderedSources, ["childTranslationTracks"], "childTranslationTracks", errors),
+      readAliasedValue(
+        orderedSources,
+        ["childTranslationTracks"],
+        "childTranslationTracks",
+        errors,
+      ),
     ) ?? asFiniteNumber(rawBinaryChannels?.non_root_translation_channels);
   const childScaleTracks =
     asFiniteNumber(
-      readAliasedValue(orderedSources, ["childScaleTracks"], "childScaleTracks", errors),
+      readAliasedValue(
+        orderedSources,
+        ["childScaleTracks"],
+        "childScaleTracks",
+        errors,
+      ),
     ) ?? asFiniteNumber(rawBinaryChannels?.scale_channels);
   const interpenetrationPairs = asFiniteNumber(
-    readAliasedValue(orderedSources, ["interpenetrationPairs"], "interpenetrationPairs", errors),
+    readAliasedValue(
+      orderedSources,
+      ["interpenetrationPairs"],
+      "interpenetrationPairs",
+      errors,
+    ),
   );
-  const glbSha256 = typeof rawGlbSha === "string" ? rawGlbSha.trim() : undefined;
+  const glbSha256 =
+    typeof rawGlbSha === "string" ? rawGlbSha.trim() : undefined;
 
   let contactPadCoverage: MonsterContactPadCoverage | undefined;
   if (rawCov !== undefined) {
@@ -1203,7 +1265,9 @@ function parseGate10SummaryStrict(
         rawCov.stance_sample_count !== undefined &&
         rawCov.stanceSampleCount !== rawCov.stance_sample_count
       ) {
-        errors.push("contactPadCoverage 的 stanceSampleCount 与 stance_sample_count 冲突");
+        errors.push(
+          "contactPadCoverage 的 stanceSampleCount 与 stance_sample_count 冲突",
+        );
       }
       if (
         covSamples !== undefined &&
@@ -1215,10 +1279,17 @@ function parseGate10SummaryStrict(
         );
       }
       contactPadCoverage = {
-        archetype: typeof rawCov.archetype === "string" ? rawCov.archetype : null,
-        required: Array.isArray(rawCov.required) ? rawCov.required.map(String) : [],
-        present: Array.isArray(rawCov.present) ? rawCov.present.map(String) : [],
-        missing: Array.isArray(rawCov.missing) ? rawCov.missing.map(String) : [],
+        archetype:
+          typeof rawCov.archetype === "string" ? rawCov.archetype : null,
+        required: Array.isArray(rawCov.required)
+          ? rawCov.required.map(String)
+          : [],
+        present: Array.isArray(rawCov.present)
+          ? rawCov.present.map(String)
+          : [],
+        missing: Array.isArray(rawCov.missing)
+          ? rawCov.missing.map(String)
+          : [],
         stanceSampleCount: covSamples ?? stanceSampleCount ?? 0,
         complete: covComplete === true,
       };
@@ -1239,7 +1310,9 @@ function parseGate10SummaryStrict(
     return { summary: undefined, errors };
   }
 
-  const itemsPassedCount = items ? items.filter((i) => i.passed && i.status === "pass").length : 0;
+  const itemsPassedCount = items
+    ? items.filter((i) => i.passed && i.status === "pass").length
+    : 0;
   const itemsTotalCount = items ? items.length : 0;
   if (
     passedClaimed !== undefined &&
@@ -1250,8 +1323,10 @@ function parseGate10SummaryStrict(
       `报告总分与逐项重算不一致（passed=${passedClaimed} vs items=${itemsPassedCount}）`,
     );
   }
-  const resolvedTotal = items !== undefined ? itemsTotalCount : (totalClaimed ?? 0);
-  const resolvedPassed = items !== undefined ? itemsPassedCount : (passedClaimed ?? 0);
+  const resolvedTotal =
+    items !== undefined ? itemsTotalCount : (totalClaimed ?? 0);
+  const resolvedPassed =
+    items !== undefined ? itemsPassedCount : (passedClaimed ?? 0);
   const recomputedAllPassed =
     errors.length === 0 &&
     items !== undefined &&
@@ -1272,7 +1347,8 @@ function parseGate10SummaryStrict(
       allPassed: recomputedAllPassed,
       glbSha256,
       solverEvidencePresent,
-      stanceSampleCount: contactPadCoverage?.stanceSampleCount ?? stanceSampleCount,
+      stanceSampleCount:
+        contactPadCoverage?.stanceSampleCount ?? stanceSampleCount,
       p95FootSlipMms,
       hasDeformableSkin,
       contactPadCoverage,
@@ -1325,7 +1401,10 @@ export function createStandaloneCharacterRun(
         .flatMap((asset) => asset.revisions)
         .find((r) => r.id === a.sourceModelRevisionId);
       if (!modelRev) {
-        throw new StudioError(400, "请选择项目中可用的静态怪物模型 (.glb) 版本");
+        throw new StudioError(
+          400,
+          "请选择项目中可用的静态怪物模型 (.glb) 版本",
+        );
       }
     }
 
@@ -1624,7 +1703,10 @@ export function claimDagNode(core: StudioCore, input: unknown): WorkflowRun {
         `角色运行状态为 ${run.status}，非活跃运行禁止认领节点 ${a.nodeKey}`,
       );
     }
-    if (a.expectedRevision !== undefined && run.revision !== a.expectedRevision) {
+    if (
+      a.expectedRevision !== undefined &&
+      run.revision !== a.expectedRevision
+    ) {
       throw new StudioError(
         409,
         `版本冲突：当前版本 ${run.revision}，请求版本 ${a.expectedRevision}`,
@@ -1670,7 +1752,9 @@ export function claimDagNode(core: StudioCore, input: unknown): WorkflowRun {
     }
 
     const claimedAt = now();
-    const expiresAt = new Date(Date.now() + a.leaseSeconds * 1000).toISOString();
+    const expiresAt = new Date(
+      Date.now() + a.leaseSeconds * 1000,
+    ).toISOString();
     const nextGeneration =
       (node.leaseGeneration ?? node.lease?.leaseGeneration ?? 0) + 1;
     const attemptId = uid("att");
@@ -1749,7 +1833,9 @@ export function reportDagNodeProgress(
       agentName: node.lease?.agentName || a.agentId || "External Agent",
       attemptId: a.attemptId ?? node.lease?.attemptId,
       leaseGeneration:
-        a.leaseGeneration ?? node.lease?.leaseGeneration ?? node.leaseGeneration,
+        a.leaseGeneration ??
+        node.lease?.leaseGeneration ??
+        node.leaseGeneration,
       claimedAt: node.lease?.claimedAt || ts,
       expiresAt: new Date(
         Date.now() + a.extendLeaseSeconds * 1000,
@@ -1803,7 +1889,10 @@ export function failDagNode(core: StudioCore, input: unknown): WorkflowRun {
         `角色运行状态为 ${run.status}，非活跃运行拒绝写入失败状态`,
       );
     }
-    if (a.expectedRevision !== undefined && run.revision !== a.expectedRevision) {
+    if (
+      a.expectedRevision !== undefined &&
+      run.revision !== a.expectedRevision
+    ) {
       throw new StudioError(
         409,
         `版本冲突：当前版本 ${run.revision}，请求版本 ${a.expectedRevision}`,
@@ -2012,7 +2101,8 @@ export function submitDagNodeOutput(
         }
         reconcileCharacterDag(run);
         const targetNode = run.dag?.find((n) => n.key === a.nodeKey);
-        if (!targetNode) throw new StudioError(404, `DAG 节点不存在：${a.nodeKey}`);
+        if (!targetNode)
+          throw new StudioError(404, `DAG 节点不存在：${a.nodeKey}`);
         if (targetNode.mode === "review") {
           throw new StudioError(
             400,
@@ -2041,9 +2131,13 @@ export function submitDagNodeOutput(
         const unmetDeps = getUnmetDagDependencies(targetNode, byKeyPre).map(
           (d) => d.key,
         );
-        if (a.expectedRevision !== undefined && run.revision !== a.expectedRevision) {
+        if (
+          a.expectedRevision !== undefined &&
+          run.revision !== a.expectedRevision
+        ) {
           const inputsUnchanged =
-            claimedStamp !== undefined && targetNode.inputStamp === claimedStamp;
+            claimedStamp !== undefined &&
+            targetNode.inputStamp === claimedStamp;
           const canMergeParallelSibling = Boolean(
             run.status === "active" &&
               a.attemptId &&
@@ -2061,336 +2155,581 @@ export function submitDagNodeOutput(
             );
           }
         }
-      const templateIdForSubmit = resolveWorkflowTemplateId(run);
-      if (templateIdForSubmit === "monster_vnext" && unmetDeps.length > 0) {
-        throw new StudioError(
-          409,
-          `Monster vNext 节点 ${a.nodeKey} 前置依赖未满足：${unmetDeps.join(", ")}`,
-        );
-      }
-
-      const submittedRevs = [...a.revisionIds];
-      const state = run.dagState!;
-      const revById = new Map<string, AssetRevision>();
-      const revRows = db
-        .prepare("SELECT data FROM revisions")
-        .all() as Array<{ data: string }>;
-      for (const row of revRows) {
-        const r = JSON.parse(row.data) as AssetRevision;
-        revById.set(r.id, r);
-      }
-
-      // Phase 2 (inside the SINGLE short atomic SQLite transaction):
-      // Register all staged batch revisions together with the DAG node update.
-      if (preparedBatch) {
-        const batchRevs = core.commitBatchImportInTransaction(
-          db,
-          project,
-          preparedBatch,
-        );
-        for (const rev of batchRevs) {
-          submittedRevs.push(rev.id);
-          revById.set(rev.id, rev);
-        }
-      }
-
-      if (templateIdForSubmit === "monster_vnext") {
-        const missingRevs = submittedRevs.filter((id) => !revById.has(id));
-        if (missingRevs.length > 0) {
+        const templateIdForSubmit = resolveWorkflowTemplateId(run);
+        if (templateIdForSubmit === "monster_vnext" && unmetDeps.length > 0) {
           throw new StudioError(
-            400,
-            `提交的 revision 不存在于当前项目：${missingRevs.join(", ")}`,
+            409,
+            `Monster vNext 节点 ${a.nodeKey} 前置依赖未满足：${unmetDeps.join(", ")}`,
           );
         }
-        if (
-          submittedRevs.length === 0 &&
-          !(a.nodeKey === "monster_intake" && state.monster?.sourceModelRevisionId)
-        ) {
-          throw new StudioError(
-            400,
-            `Monster vNext 产出节点 ${a.nodeKey} 必须提交至少一个真实产物 revision（禁止空提交回填输入）`,
+
+        const submittedRevs = [...a.revisionIds];
+        const state = run.dagState!;
+        const revById = new Map<string, AssetRevision>();
+        const revRows = db
+          .prepare("SELECT data FROM revisions")
+          .all() as Array<{ data: string }>;
+        for (const row of revRows) {
+          const r = JSON.parse(row.data) as AssetRevision;
+          revById.set(r.id, r);
+        }
+
+        // Phase 2 (inside the SINGLE short atomic SQLite transaction):
+        // Register all staged batch revisions together with the DAG node update.
+        if (preparedBatch) {
+          const batchRevs = core.commitBatchImportInTransaction(
+            db,
+            project,
+            preparedBatch,
           );
-        }
-      }
-
-  // Update domain state based on nodeKey
-  if (a.nodeKey === "source_illustration" && submittedRevs[0]) {
-    const rev = revById.get(submittedRevs[0]);
-    state.views.original.revisionId = submittedRevs[0];
-    state.views.original.fileIndex = 0;
-    state.views.original.relativePath = rev?.files[0]?.relativePath;
-    state.views.original.updatedAt = now();
-  } else if (a.nodeKey === "head_multiview") {
-    const slots: MultiviewSlotKey[] = [
-      "head_front",
-      "head_left",
-      "head_right",
-      "head_back",
-    ];
-    slots.forEach((slotKey, i) => {
-      const rid =
-        submittedRevs[i] || submittedRevs[0] || state.views.original.revisionId;
-      if (rid) {
-        const rev = revById.get(rid);
-        state.views[slotKey].revisionId = rid;
-        state.views[slotKey].fileIndex = 0;
-        state.views[slotKey].relativePath = rev?.files[0]?.relativePath;
-        state.views[slotKey].updatedAt = now();
-      }
-    });
-  } else if (a.nodeKey === "body_multiview") {
-    const slots: MultiviewSlotKey[] = [
-      "body_front",
-      "body_left",
-      "body_right",
-      "body_back",
-    ];
-    slots.forEach((slotKey, i) => {
-      const rid =
-        submittedRevs[i] || submittedRevs[0] || state.views.original.revisionId;
-      if (rid) {
-        const rev = revById.get(rid);
-        state.views[slotKey].revisionId = rid;
-        state.views[slotKey].fileIndex = 0;
-        state.views[slotKey].relativePath = rev?.files[0]?.relativePath;
-        state.views[slotKey].updatedAt = now();
-      }
-    });
-  } else if (a.nodeKey === "balance_three_views") {
-    const slots: MultiviewSlotKey[] = [
-      "balance_front",
-      "balance_left",
-      "balance_back",
-    ];
-    slots.forEach((slotKey, i) => {
-      const rid =
-        submittedRevs[i] || submittedRevs[0] || state.views.original.revisionId;
-      if (rid) {
-        const rev = revById.get(rid);
-        state.views[slotKey].revisionId = rid;
-        state.views[slotKey].fileIndex = 0;
-        state.views[slotKey].relativePath = rev?.files[0]?.relativePath;
-        state.views[slotKey].updatedAt = now();
-      }
-    });
-  } else if (a.nodeKey === "head_candidates") {
-    state.headCandidates.forEach((cand, i) => {
-      const rid = submittedRevs[i] || submittedRevs[0];
-      const rev = rid ? revById.get(rid) : undefined;
-      cand.status = "ready";
-      if (rid) {
-        cand.revisionId = rid;
-        cand.fileIndex = 0;
-        cand.relativePath = rev?.files[0]?.relativePath;
-      }
-      cand.vertices = cand.vertices || 18400 + i * 1250;
-      cand.faces = cand.faces || 36200 + i * 2400;
-      cand.componentsCount = cand.componentsCount || 24 + i * 3;
-      cand.topologyGrade = i === 0 ? "A+ (发束分离清晰)" : "A (标准四边面)";
-      cand.summary = `头部高模候选 #${i + 1}（五官与刘海层次完整）`;
-      cand.updatedAt = now();
-    });
-    if (!state.selectedHeadCandidateId) {
-      state.selectedHeadCandidateId = state.headCandidates[0].id;
-    }
-  } else if (a.nodeKey === "body_candidates") {
-    state.bodyCandidates.forEach((cand, i) => {
-      const rid = submittedRevs[i] || submittedRevs[0];
-      const rev = rid ? revById.get(rid) : undefined;
-      cand.status = "ready";
-      if (rid) {
-        cand.revisionId = rid;
-        cand.fileIndex = 0;
-        cand.relativePath = rev?.files[0]?.relativePath;
-      }
-      cand.vertices = cand.vertices || 26800 + i * 1600;
-      cand.faces = cand.faces || 52400 + i * 3100;
-      cand.componentsCount = cand.componentsCount || 18 + i * 2;
-      cand.topologyGrade = i === 0 ? "A+ (A-Pose 对称优)" : "A (褶皱干净)";
-      cand.summary = `身体高模候选 #${i + 1}（A-Pose 颈部以下完整）`;
-      cand.updatedAt = now();
-    });
-    if (!state.selectedBodyCandidateId) {
-      state.selectedBodyCandidateId = state.bodyCandidates[0].id;
-    }
-  } else if (a.nodeKey === "mesh_segmentation") {
-    if (state.segmentation.components.length === 0) {
-      state.segmentation = buildDefaultSegmentation();
-    }
-    state.segmentation.status = "ready";
-  } else if (a.nodeKey === "part_classification") {
-    if (state.segmentation.components.length === 0) {
-      state.segmentation = buildDefaultSegmentation();
-    }
-    for (const gid of TEXTURE_GROUP_IDS) {
-      state.textureGroups[gid].componentNames = state.segmentation.components
-        .filter((c) => c.textureGroup === gid)
-        .map((c) => c.name);
-    }
-  } else if (a.nodeKey === "uv_guide_prep") {
-    for (const gid of TEXTURE_GROUP_IDS) {
-      state.textureGroups[gid].status = "uv_ready";
-      if (submittedRevs[0]) {
-        state.textureGroups[gid].uvGuideRevisionId = submittedRevs[0];
-      }
-    }
-  } else if (a.nodeKey.startsWith("retexture_")) {
-    const gid = a.nodeKey.replace("retexture_", "") as TextureGroupId;
-    if (state.textureGroups[gid]) {
-      state.textureGroups[gid].status = "retextured";
-      if (submittedRevs[0]) {
-        state.textureGroups[gid].textureImageRevisionId = submittedRevs[0];
-      }
-      if (submittedRevs[1]) {
-        state.textureGroups[gid].texturedModelRevisionId = submittedRevs[1];
-      }
-    }
-  } else if (a.nodeKey === "mtoon_assembly") {
-    for (const gid of TEXTURE_GROUP_IDS) {
-      state.textureGroups[gid].mtoonConverted = true;
-    }
-    if (submittedRevs[0]) {
-      state.vrmDelivery.previewGlbRevisionId = submittedRevs[0];
-    }
-  } else if (a.nodeKey === "humanoid_rig") {
-    state.rigging.humanoidBoneCount = 55;
-  } else if (a.nodeKey === "weight_transfer") {
-    state.rigging.weightTransfer.status = "completed";
-  } else if (a.nodeKey === "spring_verify") {
-    state.rigging.springVerification.physicsOnOffVerified = true;
-    state.rigging.springVerification.chains = state.springGroups.map(
-      (g, idx) => ({
-        groupId: g.id,
-        name: g.name,
-        boneCount: g.category === "hair" ? 6 : 4,
-        peakDisplacementMeters: Number((0.068 + idx * 0.014).toFixed(3)),
-        settledFrame: 72 + idx * 4,
-        colliderHits: 0,
-        passed: true,
-      }),
-    );
-  } else if (a.nodeKey === "vrm_export") {
-    if (submittedRevs[0]) {
-      state.vrmDelivery.vrmRevisionId = submittedRevs[0];
-    }
-    if (submittedRevs[1]) {
-      state.vrmDelivery.blendRevisionId = submittedRevs[1];
-    }
-  } else if (a.nodeKey.startsWith("monster_")) {
-    const monster = (state.monster ||= createInitialMonsterState());
-    const payloadMetrics = extractScalarMetrics(a.payload?.metrics);
-    const mergedMetrics: Record<string, string | number | boolean> = {
-      ...extractScalarMetrics(a.payload),
-      ...payloadMetrics,
-      ...(a.metrics || {}),
-    };
-
-    if (a.nodeKey === "monster_intake") {
-      const prevArchetype = monster.archetype;
-      const prevTopology = JSON.stringify(monster.topologySpec || {});
-      if (submittedRevs[0]) {
-        const rev = revById.get(submittedRevs[0]);
-        monster.sourceModelRevisionId = submittedRevs[0];
-        monster.sourceModelRelativePath = rev?.files[0]?.relativePath;
-        monster.activePreviewRevisionId = submittedRevs[0];
-      }
-      if (monsterArchetypeSchema.safeParse(a.payload?.archetype).success) {
-        monster.archetype = a.payload!.archetype as MonsterArchetype;
-      }
-      if (
-        a.payload?.topologySpec &&
-        typeof a.payload.topologySpec === "object" &&
-        !Array.isArray(a.payload.topologySpec)
-      ) {
-        monster.topologySpec = {
-          ...(monster.topologySpec || {}),
-          ...(a.payload.topologySpec as NonNullable<
-            typeof monster.topologySpec
-          >),
-        };
-      }
-      const intakeConfigChanged =
-        monster.archetype !== prevArchetype ||
-        JSON.stringify(monster.topologySpec || {}) !== prevTopology;
-      if (intakeConfigChanged) {
-        monster.gate10Summary = undefined;
-        monster.bakedGlbRevisionId = undefined;
-        for (const n of run.dag || []) {
-          if (n.key === "monster_intake") continue;
-          n.stale =
-            n.outputRevisionIds.length > 0 ||
-            n.status === "succeeded" ||
-            n.status === "awaiting_review";
-          n.status = "pending";
-          delete n.completedInputStamp;
-          delete n.lease;
-        }
-        run.status = "active";
-      }
-      mergedMetrics.archetype = monster.archetype;
-      mergedMetrics.hasSourceModel = Boolean(monster.sourceModelRevisionId);
-    } else if (a.nodeKey === "monster_rig_skinning") {
-      const revName = (rid: string) =>
-        (revById.get(rid)?.files[0]?.name || "").toLowerCase();
-      const glbPreviewRev = submittedRevs.find((rid) => revName(rid).endsWith(".glb"));
-      const blendRev = submittedRevs.find((rid) => revName(rid).endsWith(".blend"));
-      const npzRev = submittedRevs.find((rid) => revName(rid).endsWith(".npz"));
-      const jsonRev = submittedRevs.find((rid) =>
-        revName(rid).endsWith(".json") && revName(rid).includes("gate1"),
-      ) || submittedRevs.find((rid) => revName(rid).endsWith(".json"));
-      const primaryRigRev = blendRev || glbPreviewRev || submittedRevs[0];
-      if (primaryRigRev) {
-        const rev = revById.get(primaryRigRev);
-        monster.rigRevisionId = primaryRigRev;
-        monster.rigRelativePath = rev?.files[0]?.relativePath;
-        monster.activePreviewRevisionId = glbPreviewRev || primaryRigRev;
-      }
-      if (npzRev || submittedRevs[1]) {
-        monster.hullRevisionId = npzRev || submittedRevs[1];
-      }
-      if (jsonRev || submittedRevs[2]) {
-        monster.stressAuditRevisionId = jsonRev || submittedRevs[2];
-      }
-      if (Array.isArray(a.payload?.removedParasiticBones)) {
-        monster.removedParasiticBones = a.payload.removedParasiticBones.map(
-          String,
-        );
-        if (mergedMetrics.removedParasiticBonesCount === undefined) {
-          mergedMetrics.removedParasiticBonesCount =
-            monster.removedParasiticBones.length;
-        }
-      }
-      // Strictly inspect accompanying gate1_rig_report.json when submitted
-      const effectiveGate1JsonRev = jsonRev;
-      if (effectiveGate1JsonRev) {
-        try {
-          const jRev = revById.get(effectiveGate1JsonRev);
-          const jRel = jRev?.files[0]?.relativePath;
-          if (!jRel) throw new Error("missing gate1 report file");
-          const jPath = resolveProjectFileSafe(project.root, jRel);
-          const jParsed = JSON.parse(readFileSync(jPath, "utf8"));
-          if (isObjectRecord(jParsed) && typeof jParsed.passed === "boolean") {
-            mergedMetrics.gate1Passed =
-              jParsed.passed &&
-              (!isObjectRecord(jParsed.gate1_deformation_audit) ||
-                jParsed.gate1_deformation_audit.passed === true);
-          } else {
-            mergedMetrics.gate1Passed = false;
+          for (const rev of batchRevs) {
+            submittedRevs.push(rev.id);
+            revById.set(rev.id, rev);
           }
-        } catch {
-          mergedMetrics.gate1Passed = false;
         }
-      } else if (mergedMetrics.gate1Passed === undefined) {
-        mergedMetrics.gate1Passed = false;
-      }
-      if (mergedMetrics.gate1Passed === false) {
-        // Keep diagnostic artifacts registered for inspection, but fail the node so Gate 1 cannot accept!
-        targetNode.outputRevisionIds = [...new Set(submittedRevs)];
-        targetNode.metrics = { ...(targetNode.metrics || {}), ...mergedMetrics };
-        targetNode.status = "failed";
+
+        if (templateIdForSubmit === "monster_vnext") {
+          const missingRevs = submittedRevs.filter((id) => !revById.has(id));
+          if (missingRevs.length > 0) {
+            throw new StudioError(
+              400,
+              `提交的 revision 不存在于当前项目：${missingRevs.join(", ")}`,
+            );
+          }
+          if (
+            submittedRevs.length === 0 &&
+            !(
+              a.nodeKey === "monster_intake" &&
+              state.monster?.sourceModelRevisionId
+            )
+          ) {
+            throw new StudioError(
+              400,
+              `Monster vNext 产出节点 ${a.nodeKey} 必须提交至少一个真实产物 revision（禁止空提交回填输入）`,
+            );
+          }
+        }
+
+        // Update domain state based on nodeKey
+        if (a.nodeKey === "source_illustration" && submittedRevs[0]) {
+          const rev = revById.get(submittedRevs[0]);
+          state.views.original.revisionId = submittedRevs[0];
+          state.views.original.fileIndex = 0;
+          state.views.original.relativePath = rev?.files[0]?.relativePath;
+          state.views.original.updatedAt = now();
+        } else if (a.nodeKey === "head_multiview") {
+          const slots: MultiviewSlotKey[] = [
+            "head_front",
+            "head_left",
+            "head_right",
+            "head_back",
+          ];
+          slots.forEach((slotKey, i) => {
+            const rid =
+              submittedRevs[i] ||
+              submittedRevs[0] ||
+              state.views.original.revisionId;
+            if (rid) {
+              const rev = revById.get(rid);
+              state.views[slotKey].revisionId = rid;
+              state.views[slotKey].fileIndex = 0;
+              state.views[slotKey].relativePath = rev?.files[0]?.relativePath;
+              state.views[slotKey].updatedAt = now();
+            }
+          });
+        } else if (a.nodeKey === "body_multiview") {
+          const slots: MultiviewSlotKey[] = [
+            "body_front",
+            "body_left",
+            "body_right",
+            "body_back",
+          ];
+          slots.forEach((slotKey, i) => {
+            const rid =
+              submittedRevs[i] ||
+              submittedRevs[0] ||
+              state.views.original.revisionId;
+            if (rid) {
+              const rev = revById.get(rid);
+              state.views[slotKey].revisionId = rid;
+              state.views[slotKey].fileIndex = 0;
+              state.views[slotKey].relativePath = rev?.files[0]?.relativePath;
+              state.views[slotKey].updatedAt = now();
+            }
+          });
+        } else if (a.nodeKey === "balance_three_views") {
+          const slots: MultiviewSlotKey[] = [
+            "balance_front",
+            "balance_left",
+            "balance_back",
+          ];
+          slots.forEach((slotKey, i) => {
+            const rid =
+              submittedRevs[i] ||
+              submittedRevs[0] ||
+              state.views.original.revisionId;
+            if (rid) {
+              const rev = revById.get(rid);
+              state.views[slotKey].revisionId = rid;
+              state.views[slotKey].fileIndex = 0;
+              state.views[slotKey].relativePath = rev?.files[0]?.relativePath;
+              state.views[slotKey].updatedAt = now();
+            }
+          });
+        } else if (a.nodeKey === "head_candidates") {
+          state.headCandidates.forEach((cand, i) => {
+            const rid = submittedRevs[i] || submittedRevs[0];
+            const rev = rid ? revById.get(rid) : undefined;
+            cand.status = "ready";
+            if (rid) {
+              cand.revisionId = rid;
+              cand.fileIndex = 0;
+              cand.relativePath = rev?.files[0]?.relativePath;
+            }
+            cand.vertices = cand.vertices || 18400 + i * 1250;
+            cand.faces = cand.faces || 36200 + i * 2400;
+            cand.componentsCount = cand.componentsCount || 24 + i * 3;
+            cand.topologyGrade =
+              i === 0 ? "A+ (发束分离清晰)" : "A (标准四边面)";
+            cand.summary = `头部高模候选 #${i + 1}（五官与刘海层次完整）`;
+            cand.updatedAt = now();
+          });
+          if (!state.selectedHeadCandidateId) {
+            state.selectedHeadCandidateId = state.headCandidates[0].id;
+          }
+        } else if (a.nodeKey === "body_candidates") {
+          state.bodyCandidates.forEach((cand, i) => {
+            const rid = submittedRevs[i] || submittedRevs[0];
+            const rev = rid ? revById.get(rid) : undefined;
+            cand.status = "ready";
+            if (rid) {
+              cand.revisionId = rid;
+              cand.fileIndex = 0;
+              cand.relativePath = rev?.files[0]?.relativePath;
+            }
+            cand.vertices = cand.vertices || 26800 + i * 1600;
+            cand.faces = cand.faces || 52400 + i * 3100;
+            cand.componentsCount = cand.componentsCount || 18 + i * 2;
+            cand.topologyGrade =
+              i === 0 ? "A+ (A-Pose 对称优)" : "A (褶皱干净)";
+            cand.summary = `身体高模候选 #${i + 1}（A-Pose 颈部以下完整）`;
+            cand.updatedAt = now();
+          });
+          if (!state.selectedBodyCandidateId) {
+            state.selectedBodyCandidateId = state.bodyCandidates[0].id;
+          }
+        } else if (a.nodeKey === "mesh_segmentation") {
+          if (state.segmentation.components.length === 0) {
+            state.segmentation = buildDefaultSegmentation();
+          }
+          state.segmentation.status = "ready";
+        } else if (a.nodeKey === "part_classification") {
+          if (state.segmentation.components.length === 0) {
+            state.segmentation = buildDefaultSegmentation();
+          }
+          for (const gid of TEXTURE_GROUP_IDS) {
+            state.textureGroups[gid].componentNames =
+              state.segmentation.components
+                .filter((c) => c.textureGroup === gid)
+                .map((c) => c.name);
+          }
+        } else if (a.nodeKey === "uv_guide_prep") {
+          for (const gid of TEXTURE_GROUP_IDS) {
+            state.textureGroups[gid].status = "uv_ready";
+            if (submittedRevs[0]) {
+              state.textureGroups[gid].uvGuideRevisionId = submittedRevs[0];
+            }
+          }
+        } else if (a.nodeKey.startsWith("retexture_")) {
+          const gid = a.nodeKey.replace("retexture_", "") as TextureGroupId;
+          if (state.textureGroups[gid]) {
+            state.textureGroups[gid].status = "retextured";
+            if (submittedRevs[0]) {
+              state.textureGroups[gid].textureImageRevisionId =
+                submittedRevs[0];
+            }
+            if (submittedRevs[1]) {
+              state.textureGroups[gid].texturedModelRevisionId =
+                submittedRevs[1];
+            }
+          }
+        } else if (a.nodeKey === "mtoon_assembly") {
+          for (const gid of TEXTURE_GROUP_IDS) {
+            state.textureGroups[gid].mtoonConverted = true;
+          }
+          if (submittedRevs[0]) {
+            state.vrmDelivery.previewGlbRevisionId = submittedRevs[0];
+          }
+        } else if (a.nodeKey === "humanoid_rig") {
+          state.rigging.humanoidBoneCount = 55;
+        } else if (a.nodeKey === "weight_transfer") {
+          state.rigging.weightTransfer.status = "completed";
+        } else if (a.nodeKey === "spring_verify") {
+          state.rigging.springVerification.physicsOnOffVerified = true;
+          state.rigging.springVerification.chains = state.springGroups.map(
+            (g, idx) => ({
+              groupId: g.id,
+              name: g.name,
+              boneCount: g.category === "hair" ? 6 : 4,
+              peakDisplacementMeters: Number((0.068 + idx * 0.014).toFixed(3)),
+              settledFrame: 72 + idx * 4,
+              colliderHits: 0,
+              passed: true,
+            }),
+          );
+        } else if (a.nodeKey === "vrm_export") {
+          if (submittedRevs[0]) {
+            state.vrmDelivery.vrmRevisionId = submittedRevs[0];
+          }
+          if (submittedRevs[1]) {
+            state.vrmDelivery.blendRevisionId = submittedRevs[1];
+          }
+        } else if (a.nodeKey.startsWith("monster_")) {
+          const monster = (state.monster ||= createInitialMonsterState());
+          const payloadMetrics = extractScalarMetrics(a.payload?.metrics);
+          const mergedMetrics: Record<string, string | number | boolean> = {
+            ...extractScalarMetrics(a.payload),
+            ...payloadMetrics,
+            ...(a.metrics || {}),
+          };
+
+          if (a.nodeKey === "monster_intake") {
+            const prevArchetype = monster.archetype;
+            const prevTopology = JSON.stringify(monster.topologySpec || {});
+            if (submittedRevs[0]) {
+              const rev = revById.get(submittedRevs[0]);
+              monster.sourceModelRevisionId = submittedRevs[0];
+              monster.sourceModelRelativePath = rev?.files[0]?.relativePath;
+              monster.activePreviewRevisionId = submittedRevs[0];
+            }
+            if (
+              monsterArchetypeSchema.safeParse(a.payload?.archetype).success
+            ) {
+              monster.archetype = a.payload!.archetype as MonsterArchetype;
+            }
+            if (
+              a.payload?.topologySpec &&
+              typeof a.payload.topologySpec === "object" &&
+              !Array.isArray(a.payload.topologySpec)
+            ) {
+              monster.topologySpec = {
+                ...(monster.topologySpec || {}),
+                ...(a.payload.topologySpec as NonNullable<
+                  typeof monster.topologySpec
+                >),
+              };
+            }
+            const intakeConfigChanged =
+              monster.archetype !== prevArchetype ||
+              JSON.stringify(monster.topologySpec || {}) !== prevTopology;
+            if (intakeConfigChanged) {
+              monster.gate10Summary = undefined;
+              monster.bakedGlbRevisionId = undefined;
+              for (const n of run.dag || []) {
+                if (n.key === "monster_intake") continue;
+                n.stale =
+                  n.outputRevisionIds.length > 0 ||
+                  n.status === "succeeded" ||
+                  n.status === "awaiting_review";
+                n.status = "pending";
+                delete n.completedInputStamp;
+                delete n.lease;
+              }
+              run.status = "active";
+            }
+            mergedMetrics.archetype = monster.archetype;
+            mergedMetrics.hasSourceModel = Boolean(
+              monster.sourceModelRevisionId,
+            );
+          } else if (a.nodeKey === "monster_rig_skinning") {
+            const revName = (rid: string) =>
+              (revById.get(rid)?.files[0]?.name || "").toLowerCase();
+            const glbPreviewRev = submittedRevs.find((rid) =>
+              revName(rid).endsWith(".glb"),
+            );
+            const blendRev = submittedRevs.find((rid) =>
+              revName(rid).endsWith(".blend"),
+            );
+            const npzRev = submittedRevs.find((rid) =>
+              revName(rid).endsWith(".npz"),
+            );
+            const jsonRev =
+              submittedRevs.find(
+                (rid) =>
+                  revName(rid).endsWith(".json") &&
+                  revName(rid).includes("gate1"),
+              ) || submittedRevs.find((rid) => revName(rid).endsWith(".json"));
+            const primaryRigRev = blendRev || glbPreviewRev || submittedRevs[0];
+            if (primaryRigRev) {
+              const rev = revById.get(primaryRigRev);
+              monster.rigRevisionId = primaryRigRev;
+              monster.rigRelativePath = rev?.files[0]?.relativePath;
+              monster.activePreviewRevisionId = glbPreviewRev || primaryRigRev;
+            }
+            if (npzRev || submittedRevs[1]) {
+              monster.hullRevisionId = npzRev || submittedRevs[1];
+            }
+            if (jsonRev || submittedRevs[2]) {
+              monster.stressAuditRevisionId = jsonRev || submittedRevs[2];
+            }
+            if (Array.isArray(a.payload?.removedParasiticBones)) {
+              monster.removedParasiticBones =
+                a.payload.removedParasiticBones.map(String);
+              if (mergedMetrics.removedParasiticBonesCount === undefined) {
+                mergedMetrics.removedParasiticBonesCount =
+                  monster.removedParasiticBones.length;
+              }
+            }
+            // Strictly inspect accompanying gate1_rig_report.json when submitted
+            const effectiveGate1JsonRev = jsonRev;
+            if (effectiveGate1JsonRev) {
+              try {
+                const jRev = revById.get(effectiveGate1JsonRev);
+                const jRel = jRev?.files[0]?.relativePath;
+                if (!jRel) throw new Error("missing gate1 report file");
+                const jPath = resolveProjectFileSafe(project.root, jRel);
+                const jParsed = JSON.parse(readFileSync(jPath, "utf8"));
+                if (
+                  isObjectRecord(jParsed) &&
+                  typeof jParsed.passed === "boolean"
+                ) {
+                  mergedMetrics.gate1Passed =
+                    jParsed.passed &&
+                    (!isObjectRecord(jParsed.gate1_deformation_audit) ||
+                      jParsed.gate1_deformation_audit.passed === true);
+                } else {
+                  mergedMetrics.gate1Passed = false;
+                }
+              } catch {
+                mergedMetrics.gate1Passed = false;
+              }
+            } else if (mergedMetrics.gate1Passed === undefined) {
+              mergedMetrics.gate1Passed = false;
+            }
+            if (mergedMetrics.gate1Passed === false) {
+              // Keep diagnostic artifacts registered for inspection, but fail the node so Gate 1 cannot accept!
+              targetNode.outputRevisionIds = [...new Set(submittedRevs)];
+              targetNode.metrics = {
+                ...(targetNode.metrics || {}),
+                ...mergedMetrics,
+              };
+              targetNode.status = "failed";
+              targetNode.stale = false;
+              targetNode.note =
+                a.note ||
+                "Gate 1 自动审计未通过（gate1Passed=false），诊断产物已保留，禁止进入动作阶段";
+              if (a.attemptId) targetNode.lastAttemptId = a.attemptId;
+              delete targetNode.lease;
+              clearNodeHeartbeat(db, run.id, targetNode.key);
+              targetNode.updatedAt = now();
+              reconcileCharacterDag(run);
+              run.revision = prevRevision + 1;
+              return updateRunRowWithCas(db, run, prevRevision);
+            }
+          } else if (a.nodeKey === "monster_track_retarget") {
+            if (submittedRevs.length) {
+              monster.retargetRevisionIds = [
+                ...new Set([...submittedRevs, ...monster.retargetRevisionIds]),
+              ];
+              monster.motionRevisionIds = [
+                ...new Set([...submittedRevs, ...monster.motionRevisionIds]),
+              ];
+              monster.activePreviewRevisionId = submittedRevs[0];
+            }
+          } else if (a.nodeKey === "monster_track_video_recon") {
+            if (submittedRevs.length) {
+              monster.videoReconRevisionIds = [
+                ...new Set([
+                  ...submittedRevs,
+                  ...monster.videoReconRevisionIds,
+                ]),
+              ];
+              monster.motionRevisionIds = [
+                ...new Set([...submittedRevs, ...monster.motionRevisionIds]),
+              ];
+              monster.activePreviewRevisionId = submittedRevs[0];
+            }
+          } else if (a.nodeKey === "monster_spatiotemporal_solve") {
+            const glbRev = submittedRevs.find((rid) =>
+              (revById.get(rid)?.files[0]?.name || "")
+                .toLowerCase()
+                .endsWith(".glb"),
+            );
+            const primarySolved = glbRev || submittedRevs[0];
+            if (primarySolved) {
+              monster.solvedMotionRevisionId = primarySolved;
+              monster.motionRevisionIds = [
+                ...new Set([primarySolved, ...monster.motionRevisionIds]),
+              ];
+              monster.activePreviewRevisionId = primarySolved;
+            }
+          } else if (a.nodeKey === "monster_10gate_audit") {
+            const glbRev = submittedRevs.find((rid) =>
+              revById
+                .get(rid)
+                ?.files.some((f) => f.name.toLowerCase().endsWith(".glb")),
+            );
+            const auditJsonRev = submittedRevs.find((rid) =>
+              revById
+                .get(rid)
+                ?.files.some((f) => f.name.toLowerCase().endsWith(".json")),
+            );
+            const bakedRevId = glbRev || submittedRevs[0];
+            if (bakedRevId) {
+              monster.bakedGlbRevisionId = bakedRevId;
+              monster.motionRevisionIds = [
+                ...new Set([bakedRevId, ...monster.motionRevisionIds]),
+              ];
+              monster.activePreviewRevisionId = bakedRevId;
+            }
+            // ALWAYS clear previous gate10 summary & stale metrics before parsing new evidence!
+            monster.gate10Summary = undefined;
+            if (targetNode.metrics) {
+              for (const k of [
+                "gate10Passed",
+                "gate10Total",
+                "allPassed",
+                "maxStretchRatio",
+                "minGroundClearanceMm",
+                "loopClosureErrorMm",
+                "childTranslationTracks",
+                "childScaleTracks",
+                "interpenetrationPairs",
+                "p95FootSlipMms",
+                "gate10ParseError",
+              ]) {
+                delete targetNode.metrics[k];
+              }
+            }
+
+            // If an audit JSON file revision was submitted, parse it as authoritative evidence
+            let fileAuditPayload: Record<string, unknown> | undefined;
+            if (auditJsonRev) {
+              const revObj = revById.get(auditJsonRev);
+              const jIdx = revObj?.files.findIndex((f) =>
+                f.name.toLowerCase().endsWith(".json"),
+              );
+              if (jIdx !== undefined && jIdx >= 0 && revObj) {
+                try {
+                  const fPath = resolveProjectFileSafe(
+                    project.root,
+                    revObj.files[jIdx].relativePath,
+                  );
+                  const parsedFile = JSON.parse(readFileSync(fPath, "utf8"));
+                  if (isObjectRecord(parsedFile)) {
+                    fileAuditPayload = parsedFile;
+                  }
+                } catch {
+                  fileAuditPayload = undefined;
+                }
+              }
+            }
+
+            const inlineParsed = parseGate10SummaryStrict(
+              a.payload,
+              mergedMetrics,
+            );
+            const fileParsed = fileAuditPayload
+              ? parseGate10SummaryStrict(fileAuditPayload)
+              : undefined;
+            if (inlineParsed.summary && fileParsed?.summary) {
+              if (
+                inlineParsed.summary.glbSha256 &&
+                fileParsed.summary.glbSha256 &&
+                inlineParsed.summary.glbSha256.toLowerCase() !==
+                  fileParsed.summary.glbSha256.toLowerCase()
+              ) {
+                throw new StudioError(
+                  400,
+                  "提交的 inline gate10Summary 与附带 audit.json 的 GLB SHA-256 冲突",
+                );
+              }
+            }
+            const chosen = fileParsed?.summary ? fileParsed : inlineParsed;
+            if (chosen.errors.length > 0) {
+              mergedMetrics.gate10ParseError = chosen.errors.join("; ");
+            }
+            if (chosen.summary) {
+              monster.gate10Summary = chosen.summary;
+              mergedMetrics.gate10Passed = chosen.summary.passed;
+              mergedMetrics.gate10Total = chosen.summary.total;
+              mergedMetrics.allPassed = chosen.summary.allPassed;
+              if (chosen.summary.maxStretchRatio !== undefined) {
+                mergedMetrics.maxStretchRatio = chosen.summary.maxStretchRatio;
+              }
+              if (chosen.summary.minGroundClearanceMm !== undefined) {
+                mergedMetrics.minGroundClearanceMm =
+                  chosen.summary.minGroundClearanceMm;
+              }
+              if (chosen.summary.loopClosureErrorMm !== undefined) {
+                mergedMetrics.loopClosureErrorMm =
+                  chosen.summary.loopClosureErrorMm;
+              }
+              if (chosen.summary.childTranslationTracks !== undefined) {
+                mergedMetrics.childTranslationTracks =
+                  chosen.summary.childTranslationTracks;
+              }
+              if (chosen.summary.childScaleTracks !== undefined) {
+                mergedMetrics.childScaleTracks =
+                  chosen.summary.childScaleTracks;
+              }
+              if (chosen.summary.interpenetrationPairs !== undefined) {
+                mergedMetrics.interpenetrationPairs =
+                  chosen.summary.interpenetrationPairs;
+              }
+              if (chosen.summary.p95FootSlipMms !== undefined) {
+                mergedMetrics.p95FootSlipMms = chosen.summary.p95FootSlipMms;
+              }
+            }
+            // Re-auditing ALWAYS invalidates any previous Gate 2 approval so old approvals never apply to a new GLB!
+            const deliveryGate = run.dag?.find(
+              (n) => n.key === "monster_delivery_gate",
+            );
+            if (deliveryGate) {
+              deliveryGate.status = "awaiting_review";
+              deliveryGate.stale = false;
+              deliveryGate.outputRevisionIds = [];
+              delete deliveryGate.completedInputStamp;
+              deliveryGate.inputRevisionIds = bakedRevId ? [bakedRevId] : [];
+              deliveryGate.note =
+                "已更新烘焙 GLB 与审计证据，请重新执行 Gate 2 审核";
+              deliveryGate.updatedAt = now();
+            }
+            run.status = "active";
+          }
+
+          if (Object.keys(mergedMetrics).length > 0) {
+            targetNode.metrics = {
+              ...(targetNode.metrics || {}),
+              ...mergedMetrics,
+            };
+          }
+        } else {
+          const extraMetrics = {
+            ...extractScalarMetrics(a.payload?.metrics),
+            ...(a.metrics || {}),
+          };
+          if (Object.keys(extraMetrics).length > 0) {
+            targetNode.metrics = {
+              ...(targetNode.metrics || {}),
+              ...extraMetrics,
+            };
+          }
+        }
+
+        if (submittedRevs.length > 0) {
+          targetNode.outputRevisionIds = [...new Set(submittedRevs)];
+        } else if (
+          templateIdForSubmit !== "monster_vnext" &&
+          targetNode.outputRevisionIds.length === 0 &&
+          targetNode.inputRevisionIds.length > 0
+        ) {
+          targetNode.outputRevisionIds = [...targetNode.inputRevisionIds];
+        }
+        targetNode.status = "succeeded";
         targetNode.stale = false;
-        targetNode.note =
-          a.note || "Gate 1 自动审计未通过（gate1Passed=false），诊断产物已保留，禁止进入动作阶段";
+        targetNode.completedInputStamp = targetNode.inputStamp || "done";
+        if (a.note) targetNode.note = a.note;
         if (a.attemptId) targetNode.lastAttemptId = a.attemptId;
         delete targetNode.lease;
         clearNodeHeartbeat(db, run.id, targetNode.key);
@@ -2398,201 +2737,6 @@ export function submitDagNodeOutput(
         reconcileCharacterDag(run);
         run.revision = prevRevision + 1;
         return updateRunRowWithCas(db, run, prevRevision);
-      }
-    } else if (a.nodeKey === "monster_track_retarget") {
-      if (submittedRevs.length) {
-        monster.retargetRevisionIds = [
-          ...new Set([...submittedRevs, ...monster.retargetRevisionIds]),
-        ];
-        monster.motionRevisionIds = [
-          ...new Set([...submittedRevs, ...monster.motionRevisionIds]),
-        ];
-        monster.activePreviewRevisionId = submittedRevs[0];
-      }
-    } else if (a.nodeKey === "monster_track_video_recon") {
-      if (submittedRevs.length) {
-        monster.videoReconRevisionIds = [
-          ...new Set([...submittedRevs, ...monster.videoReconRevisionIds]),
-        ];
-        monster.motionRevisionIds = [
-          ...new Set([...submittedRevs, ...monster.motionRevisionIds]),
-        ];
-        monster.activePreviewRevisionId = submittedRevs[0];
-      }
-    } else if (a.nodeKey === "monster_spatiotemporal_solve") {
-      const glbRev = submittedRevs.find((rid) =>
-        (revById.get(rid)?.files[0]?.name || "").toLowerCase().endsWith(".glb"),
-      );
-      const primarySolved = glbRev || submittedRevs[0];
-      if (primarySolved) {
-        monster.solvedMotionRevisionId = primarySolved;
-        monster.motionRevisionIds = [
-          ...new Set([primarySolved, ...monster.motionRevisionIds]),
-        ];
-        monster.activePreviewRevisionId = primarySolved;
-      }
-    } else if (a.nodeKey === "monster_10gate_audit") {
-      const glbRev = submittedRevs.find((rid) =>
-        revById.get(rid)?.files.some((f) => f.name.toLowerCase().endsWith(".glb")),
-      );
-      const auditJsonRev = submittedRevs.find((rid) =>
-        revById.get(rid)?.files.some((f) => f.name.toLowerCase().endsWith(".json")),
-      );
-      const bakedRevId = glbRev || submittedRevs[0];
-      if (bakedRevId) {
-        monster.bakedGlbRevisionId = bakedRevId;
-        monster.motionRevisionIds = [
-          ...new Set([bakedRevId, ...monster.motionRevisionIds]),
-        ];
-        monster.activePreviewRevisionId = bakedRevId;
-      }
-      // ALWAYS clear previous gate10 summary & stale metrics before parsing new evidence!
-      monster.gate10Summary = undefined;
-      if (targetNode.metrics) {
-        for (const k of [
-          "gate10Passed",
-          "gate10Total",
-          "allPassed",
-          "maxStretchRatio",
-          "minGroundClearanceMm",
-          "loopClosureErrorMm",
-          "childTranslationTracks",
-          "childScaleTracks",
-          "interpenetrationPairs",
-          "p95FootSlipMms",
-          "gate10ParseError",
-        ]) {
-          delete targetNode.metrics[k];
-        }
-      }
-
-      // If an audit JSON file revision was submitted, parse it as authoritative evidence
-      let fileAuditPayload: Record<string, unknown> | undefined;
-      if (auditJsonRev) {
-        const revObj = revById.get(auditJsonRev);
-        const jIdx = revObj?.files.findIndex((f) =>
-          f.name.toLowerCase().endsWith(".json"),
-        );
-        if (jIdx !== undefined && jIdx >= 0 && revObj) {
-          try {
-            const fPath = resolveProjectFileSafe(
-              project.root,
-              revObj.files[jIdx].relativePath,
-            );
-            const parsedFile = JSON.parse(readFileSync(fPath, "utf8"));
-            if (isObjectRecord(parsedFile)) {
-              fileAuditPayload = parsedFile;
-            }
-          } catch {
-            fileAuditPayload = undefined;
-          }
-        }
-      }
-
-      const inlineParsed = parseGate10SummaryStrict(a.payload, mergedMetrics);
-      const fileParsed = fileAuditPayload
-        ? parseGate10SummaryStrict(fileAuditPayload)
-        : undefined;
-      if (inlineParsed.summary && fileParsed?.summary) {
-        if (
-          inlineParsed.summary.glbSha256 &&
-          fileParsed.summary.glbSha256 &&
-          inlineParsed.summary.glbSha256.toLowerCase() !==
-            fileParsed.summary.glbSha256.toLowerCase()
-        ) {
-          throw new StudioError(
-            400,
-            "提交的 inline gate10Summary 与附带 audit.json 的 GLB SHA-256 冲突",
-          );
-        }
-      }
-      const chosen = fileParsed?.summary ? fileParsed : inlineParsed;
-      if (chosen.errors.length > 0) {
-        mergedMetrics.gate10ParseError = chosen.errors.join("; ");
-      }
-      if (chosen.summary) {
-        monster.gate10Summary = chosen.summary;
-        mergedMetrics.gate10Passed = chosen.summary.passed;
-        mergedMetrics.gate10Total = chosen.summary.total;
-        mergedMetrics.allPassed = chosen.summary.allPassed;
-        if (chosen.summary.maxStretchRatio !== undefined) {
-          mergedMetrics.maxStretchRatio = chosen.summary.maxStretchRatio;
-        }
-        if (chosen.summary.minGroundClearanceMm !== undefined) {
-          mergedMetrics.minGroundClearanceMm =
-            chosen.summary.minGroundClearanceMm;
-        }
-        if (chosen.summary.loopClosureErrorMm !== undefined) {
-          mergedMetrics.loopClosureErrorMm = chosen.summary.loopClosureErrorMm;
-        }
-        if (chosen.summary.childTranslationTracks !== undefined) {
-          mergedMetrics.childTranslationTracks =
-            chosen.summary.childTranslationTracks;
-        }
-        if (chosen.summary.childScaleTracks !== undefined) {
-          mergedMetrics.childScaleTracks = chosen.summary.childScaleTracks;
-        }
-        if (chosen.summary.interpenetrationPairs !== undefined) {
-          mergedMetrics.interpenetrationPairs =
-            chosen.summary.interpenetrationPairs;
-        }
-        if (chosen.summary.p95FootSlipMms !== undefined) {
-          mergedMetrics.p95FootSlipMms = chosen.summary.p95FootSlipMms;
-        }
-      }
-      // Re-auditing ALWAYS invalidates any previous Gate 2 approval so old approvals never apply to a new GLB!
-      const deliveryGate = run.dag?.find((n) => n.key === "monster_delivery_gate");
-      if (deliveryGate) {
-        deliveryGate.status = "awaiting_review";
-        deliveryGate.stale = false;
-        deliveryGate.outputRevisionIds = [];
-        delete deliveryGate.completedInputStamp;
-        deliveryGate.inputRevisionIds = bakedRevId ? [bakedRevId] : [];
-        deliveryGate.note = "已更新烘焙 GLB 与审计证据，请重新执行 Gate 2 审核";
-        deliveryGate.updatedAt = now();
-      }
-      run.status = "active";
-    }
-
-    if (Object.keys(mergedMetrics).length > 0) {
-      targetNode.metrics = {
-        ...(targetNode.metrics || {}),
-        ...mergedMetrics,
-      };
-    }
-  } else {
-    const extraMetrics = {
-      ...extractScalarMetrics(a.payload?.metrics),
-      ...(a.metrics || {}),
-    };
-    if (Object.keys(extraMetrics).length > 0) {
-      targetNode.metrics = {
-        ...(targetNode.metrics || {}),
-        ...extraMetrics,
-      };
-    }
-  }
-
-  if (submittedRevs.length > 0) {
-    targetNode.outputRevisionIds = [...new Set(submittedRevs)];
-  } else if (
-    templateIdForSubmit !== "monster_vnext" &&
-    targetNode.outputRevisionIds.length === 0 &&
-    targetNode.inputRevisionIds.length > 0
-  ) {
-    targetNode.outputRevisionIds = [...targetNode.inputRevisionIds];
-  }
-  targetNode.status = "succeeded";
-  targetNode.stale = false;
-  targetNode.completedInputStamp = targetNode.inputStamp || "done";
-  if (a.note) targetNode.note = a.note;
-  if (a.attemptId) targetNode.lastAttemptId = a.attemptId;
-  delete targetNode.lease;
-  clearNodeHeartbeat(db, run.id, targetNode.key);
-  targetNode.updatedAt = now();
-  reconcileCharacterDag(run);
-  run.revision = prevRevision + 1;
-  return updateRunRowWithCas(db, run, prevRevision);
       },
       {
         onCommitted: () => {
@@ -3092,9 +3236,7 @@ export function editCharacterViewSlot(
     relPath = rev?.files[0]?.relativePath;
   }
 
-  let sourceAssetInfo:
-    | { asset: Asset; revision: AssetRevision }
-    | undefined;
+  let sourceAssetInfo: { asset: Asset; revision: AssetRevision } | undefined;
   if (slotKey === "original" && revId) {
     const snap = core.snapshot(a.projectId);
     const sourceAsset = snap.assets.find((asset) =>
@@ -3610,7 +3752,6 @@ export async function runLocalChildProcess(options: {
     let settled = false;
     let stderr = "";
     let timedOutFlag = false;
-    let childPid: number | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let killGraceTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -3636,7 +3777,7 @@ export async function runLocalChildProcess(options: {
       dagWorkers.delete(options.workerKey);
       resolve({
         exitCode: code,
-        pid: childPid,
+        pid: child?.pid,
         stderrTail: stderr.slice(-2000),
         timedOut: timedOutFlag,
         stopConfirmed,
@@ -3644,7 +3785,7 @@ export async function runLocalChildProcess(options: {
       });
     };
 
-    let child: ChildProcess;
+    let child: ChildProcess | undefined;
     try {
       child = spawnFn(options.command, options.args, {
         env: options.env ?? { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
@@ -3656,7 +3797,7 @@ export async function runLocalChildProcess(options: {
       return;
     }
 
-    childPid = child.pid;
+    const childPid = child.pid;
     dagWorkers.set(options.workerKey, child);
     timer = setTimeout(() => {
       timer = undefined;
@@ -3665,8 +3806,8 @@ export async function runLocalChildProcess(options: {
       try {
         const sent = child.kill("SIGKILL");
         if (sent === false) killErrored = true;
-      } catch (killErr: any) {
-        if (killErr?.code !== "ESRCH") {
+      } catch (killErr: unknown) {
+        if ((killErr as NodeJS.ErrnoException | null)?.code !== "ESRCH") {
           killErrored = true;
         }
       }
@@ -3713,7 +3854,10 @@ async function runLocalMonsterSkinAsync(
   const state0 = run0.dagState!;
   const monster0 = state0.monster!;
   if (!monster0.sourceModelRevisionId) {
-    throw new StudioError(400, "缺少源模型 revision，无法执行本地骨架净化与测地蒙皮");
+    throw new StudioError(
+      400,
+      "缺少源模型 revision，无法执行本地骨架净化与测地蒙皮",
+    );
   }
   const runtime = resolveLocalMonsterRuntime();
   if (!existsSync(runtime.sopScript) || !runtime.blenderPython) {
@@ -3722,7 +3866,11 @@ async function runLocalMonsterSkinAsync(
       "未检测到本地 Monster vNext 执行环境（sop_vnext.py 与 blender-python）。节点保持等待真实 revision，禁止生成占位假绿灯。",
     );
   }
-  const srcFile = core.assetFile(projectId, monster0.sourceModelRevisionId, 0).file;
+  const srcFile = core.assetFile(
+    projectId,
+    monster0.sourceModelRevisionId,
+    0,
+  ).file;
   const forwardRaw = monster0.topologySpec?.forwardAxis;
   const forwardAxis =
     forwardRaw === "+Y" || forwardRaw === "-Y" ? forwardRaw : "auto";
@@ -3798,7 +3946,9 @@ async function runLocalMonsterSkinAsync(
   if (spawnErr || timedOut || (exitCode !== 0 && exitCode !== 2)) {
     const errMsg =
       spawnErr ||
-      (timedOut ? `本地执行超时（>${timeoutMs}ms）` : `sop_vnext.py skin 异常退出（code=${exitCode}）：${stderrTail}`);
+      (timedOut
+        ? `本地执行超时（>${timeoutMs}ms）`
+        : `sop_vnext.py skin 异常退出（code=${exitCode}）：${stderrTail}`);
     failDagNode(core, {
       projectId,
       runId,
@@ -3820,7 +3970,10 @@ async function runLocalMonsterSkinAsync(
     }
     const parsed = JSON.parse(readFileSync(outReportPath, "utf8"));
     if (!isObjectRecord(parsed)) throw new Error("Gate 1 报告不是 JSON 对象");
-    if (typeof parsed.schema !== "string" || !parsed.schema.startsWith("monster-vnext-gate1-report-")) {
+    if (
+      typeof parsed.schema !== "string" ||
+      !parsed.schema.startsWith("monster-vnext-gate1-report-")
+    ) {
       throw new Error(`Gate 1 报告 schema 非法：${String(parsed.schema)}`);
     }
     if (typeof parsed.passed !== "boolean") {
@@ -3848,7 +4001,11 @@ async function runLocalMonsterSkinAsync(
     }
     const resolved = realpathSync(candidate);
     const rel = path.relative(realWorkDir, resolved);
-    if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    if (
+      rel === ".." ||
+      rel.startsWith(`..${path.sep}`) ||
+      path.isAbsolute(rel)
+    ) {
       throw new Error(`输出文件越出工作目录：${label}=${candidate}`);
     }
     return resolved;
@@ -3946,7 +4103,9 @@ async function runLocalMonsterSkinAsync(
 
   const purify = isObjectRecord(report.purify) ? report.purify : {};
   const skinning = isObjectRecord(report.skinning) ? report.skinning : {};
-  const gate1 = isObjectRecord(report.gate1_deformation_audit) ? report.gate1_deformation_audit : {};
+  const gate1 = isObjectRecord(report.gate1_deformation_audit)
+    ? report.gate1_deformation_audit
+    : {};
   const removedList = Array.isArray(purify.removed_parasitic_bones)
     ? purify.removed_parasitic_bones.map(String)
     : [];
@@ -3982,7 +4141,10 @@ async function runLocalMonsterSkinAsync(
   );
 }
 
-export function advanceCharacterDagNodeSync(core: StudioCore, input: unknown): WorkflowRun {
+export function advanceCharacterDagNodeSync(
+  core: StudioCore,
+  input: unknown,
+): WorkflowRun {
   const a = z
     .object({
       projectId: z.string().min(1).max(100),
@@ -4008,7 +4170,10 @@ export function advanceCharacterDagNodeSync(core: StudioCore, input: unknown): W
 
   const templateId = resolveWorkflowTemplateId(run);
   if (templateId === "monster_vnext") {
-    throw new StudioError(409, "Monster vNext 本地节点必须通过异步 advanceDagNode 执行");
+    throw new StudioError(
+      409,
+      "Monster vNext 本地节点必须通过异步 advanceDagNode 执行",
+    );
   }
   if (!run.dagState?.views.original.revisionId) {
     throw new StudioError(400, "请先选择或上传角色原画");
@@ -4029,7 +4194,10 @@ export function advanceCharacterDagNodeSync(core: StudioCore, input: unknown): W
   return advanceCharacterLocalNodeSync(core, a.projectId, run, node, state);
 }
 
-export async function advanceDagNode(core: StudioCore, input: unknown): Promise<WorkflowRun> {
+export async function advanceDagNode(
+  core: StudioCore,
+  input: unknown,
+): Promise<WorkflowRun> {
   const a = z
     .object({
       projectId: z.string().min(1).max(100),
@@ -4097,7 +4265,12 @@ export async function advanceDagNode(core: StudioCore, input: unknown): Promise<
     }
 
     if (a.nodeKey === "monster_rig_skinning") {
-      return await runLocalMonsterSkinAsync(core, a.projectId, a.runId, a.nodeKey);
+      return await runLocalMonsterSkinAsync(
+        core,
+        a.projectId,
+        a.runId,
+        a.nodeKey,
+      );
     }
 
     throw new StudioError(
@@ -4375,7 +4548,11 @@ export function autoAdvanceCharacterDagSync(
 export async function autoAdvanceToNextGate(
   core: StudioCore,
   input: unknown,
-): Promise<{ run: WorkflowRun; advancedNodes: string[]; stoppedAtGate?: string }> {
+): Promise<{
+  run: WorkflowRun;
+  advancedNodes: string[];
+  stoppedAtGate?: string;
+}> {
   const a = z
     .object({
       projectId: z.string().min(1).max(100),
@@ -4556,7 +4733,9 @@ function dispatchDagNodeToCodex(
         if (code === 0 && existsSync(resultPath)) {
           const parsed = JSON.parse(readFileSync(resultPath, "utf8"));
           const fileRefs: string[] = Array.isArray(parsed.fileRefs)
-            ? parsed.fileRefs.filter((f: unknown): f is string => typeof f === "string")
+            ? parsed.fileRefs.filter(
+                (f: unknown): f is string => typeof f === "string",
+              )
             : [];
           let extraPayload: Record<string, unknown> | undefined;
           if (node.key === "monster_10gate_audit") {
@@ -4568,7 +4747,10 @@ function dispatchDagNodeToCodex(
               if (!existsSync(jPath)) continue;
               try {
                 const rawJson = JSON.parse(readFileSync(jPath, "utf8"));
-                if (isObjectRecord(rawJson) && parseGate10SummaryStrict(rawJson).summary) {
+                if (
+                  isObjectRecord(rawJson) &&
+                  parseGate10SummaryStrict(rawJson).summary
+                ) {
                   extraPayload = { gate10Summary: rawJson };
                   break;
                 }
@@ -4591,9 +4773,7 @@ function dispatchDagNodeToCodex(
             `Codex 执行未完成（code=${code}），Monster vNext 禁止自动伪造本地占位结果`,
           );
         } else {
-          safeFailLease(
-            `Codex 执行未完成（code=${code}），原租约已结束`,
-          );
+          safeFailLease(`Codex 执行未完成（code=${code}），原租约已结束`);
         }
       } catch (e) {
         if (e instanceof StudioError && e.status === 409) {
@@ -4655,7 +4835,88 @@ export function importCharakitArchive(
   );
   mkdirSync(extractDir, { recursive: true });
 
-  let rawProjectJson: Record<string, any> = {};
+  interface CharakitAssetEntry {
+    role?: string;
+    path?: string;
+  }
+  interface CharakitImageVersion {
+    id?: string;
+    slot?: string;
+    path?: string;
+    width?: number;
+    height?: number;
+  }
+  interface CharakitSlotMeta {
+    adopted?: string;
+  }
+  interface CharakitCandidate {
+    id?: string;
+    name?: string;
+    path?: string;
+  }
+  interface CharakitComponent {
+    id?: string;
+    role?: string;
+    source?: string;
+    vertices?: number;
+    faces?: number;
+    min?: number[];
+    max?: number[];
+  }
+  interface CharakitTextureGroup {
+    id?: string;
+    components?: unknown[];
+    returned?: { path?: string };
+    guides?: { front?: { path?: string } };
+    references?: { front?: { path?: string } };
+  }
+  interface CharakitSpringGroup {
+    id?: string;
+    name?: string;
+    kind?: string;
+    components?: unknown[];
+  }
+  interface CharakitPlacementPart {
+    position?: number[];
+    scale?: number;
+  }
+  interface CharakitProjectJson {
+    id?: string;
+    name?: string;
+    sourceImage?: string;
+    assets?: CharakitAssetEntry[];
+    imageLibrary?: {
+      versions?: CharakitImageVersion[];
+      slots?: Record<string, CharakitSlotMeta>;
+    };
+    placements?: {
+      head?: CharakitPlacementPart;
+      hair?: CharakitPlacementPart;
+      body?: CharakitPlacementPart;
+    };
+    journey?: {
+      confirmed?: Record<string, unknown>;
+    };
+    production?: {
+      candidates?: {
+        head?: CharakitCandidate[];
+        body?: CharakitCandidate[];
+      };
+      selected?: {
+        head?: string;
+        body?: string;
+      };
+      components?: CharakitComponent[];
+      textureGroups?: CharakitTextureGroup[];
+      springGroups?: CharakitSpringGroup[];
+      placements?: unknown;
+      assembly?: { path?: string; glb?: string };
+      finalVrm?: { path?: string };
+      rigging?: { path?: string; vrm?: string; glb?: string };
+    };
+    [key: string]: unknown;
+  }
+  let rawProjectJson: CharakitProjectJson = {};
   let extractedFileCount = 0;
   try {
     execFileSync(
@@ -4729,7 +4990,7 @@ with zipfile.ZipFile(zp, 'r') as z:
   const sourceImgRel =
     typeof rawProjectJson.sourceImage === "string"
       ? rawProjectJson.sourceImage
-      : rawProjectJson.assets?.find((x: any) => x.role === "reference")?.path;
+      : rawProjectJson.assets?.find((x) => x.role === "reference")?.path;
   const origImported = importExtractedFile(sourceImgRel, "原画立绘");
   if (origImported) {
     state.views.original.revisionId = origImported.revId;
@@ -4749,7 +5010,9 @@ with zipfile.ZipFile(zp, 'r') as z:
   }
 
   // 2. 8-way part views from imageLibrary
-  const versions: any[] = Array.isArray(rawProjectJson.imageLibrary?.versions)
+  const versions: CharakitImageVersion[] = Array.isArray(
+    rawProjectJson.imageLibrary?.versions,
+  )
     ? rawProjectJson.imageLibrary.versions
     : [];
   const slotsMap: Record<string, MultiviewSlotKey> = {
@@ -4767,7 +5030,7 @@ with zipfile.ZipFile(zp, 'r') as z:
   };
   const headViewRevs: string[] = [];
   const bodyViewRevs: string[] = [];
-  for (const [rawSlotKey, slotMeta] of Object.entries<any>(
+  for (const [rawSlotKey, slotMeta] of Object.entries<CharakitSlotMeta>(
     rawProjectJson.imageLibrary?.slots || {},
   )) {
     const targetSlot = slotsMap[rawSlotKey];
@@ -4819,10 +5082,10 @@ with zipfile.ZipFile(zp, 'r') as z:
 
   // 3. Head & Body 3D candidates
   const prod = rawProjectJson.production || {};
-  const rawHeadCands: any[] = Array.isArray(prod.candidates?.head)
+  const rawHeadCands: CharakitCandidate[] = Array.isArray(prod.candidates?.head)
     ? prod.candidates.head
     : [];
-  const rawBodyCands: any[] = Array.isArray(prod.candidates?.body)
+  const rawBodyCands: CharakitCandidate[] = Array.isArray(prod.candidates?.body)
     ? prod.candidates.body
     : [];
   const headCandRevs: string[] = [];
@@ -4874,7 +5137,7 @@ with zipfile.ZipFile(zp, 'r') as z:
     prod.selected?.body || state.bodyCandidates[0]?.id || "body-1";
 
   // 4. Mesh segmentation & 5 Texture Groups
-  const rawComponents: any[] = Array.isArray(prod.components)
+  const rawComponents: CharakitComponent[] = Array.isArray(prod.components)
     ? prod.components
     : [];
   const roleToGroup = (role: string, idStr: string): TextureGroupId => {
@@ -4940,7 +5203,7 @@ with zipfile.ZipFile(zp, 'r') as z:
   }
 
   // Map raw texture groups into the 5 canonical groups
-  const rawTgs: any[] = Array.isArray(prod.textureGroups)
+  const rawTgs: CharakitTextureGroup[] = Array.isArray(prod.textureGroups)
     ? prod.textureGroups
     : [];
   const mapRawTgId = (id: string): TextureGroupId => {
@@ -4991,7 +5254,7 @@ with zipfile.ZipFile(zp, 'r') as z:
   // Spring groups
   if (Array.isArray(prod.springGroups) && prod.springGroups.length > 0) {
     state.springGroups = prod.springGroups.map(
-      (sg: any, idx: number): CharacterSpringGroup => ({
+      (sg: CharakitSpringGroup, idx: number): CharacterSpringGroup => ({
         id: String(sg.id || `spring_${idx + 1}`),
         name: String(sg.name || sg.id || `摇摆组 #${idx + 1}`),
         category:
@@ -5152,7 +5415,10 @@ export function skipDagNode(core: StudioCore, input: unknown): WorkflowRun {
         `角色运行状态为 ${run.status}，非活跃运行禁止跳过节点`,
       );
     }
-    if (a.expectedRevision !== undefined && run.revision !== a.expectedRevision) {
+    if (
+      a.expectedRevision !== undefined &&
+      run.revision !== a.expectedRevision
+    ) {
       throw new StudioError(
         409,
         `版本冲突：当前版本 ${run.revision}，请求版本 ${a.expectedRevision}`,

@@ -3,10 +3,10 @@
 import copy
 import json
 import os
-from pathlib import Path
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "worker"))
@@ -18,9 +18,9 @@ from pose_finetuning import (
 )
 
 try:
+    import dinov2_pose_trainer as trainer
     import torch
     from torch import nn
-    import dinov2_pose_trainer as trainer
 except ImportError:
     torch = None
 
@@ -51,9 +51,7 @@ class TrainingConfigurationTests(unittest.TestCase):
             if cell["cell_type"] != "code":
                 continue
             for node in ast.parse("".join(cell["source"])).body:
-                if isinstance(node, ast.Assign) and isinstance(
-                    node.value, ast.Constant
-                ):
+                if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant):
                     for target in node.targets:
                         if isinstance(target, ast.Name):
                             constants[target.id] = node.value.value
@@ -104,9 +102,7 @@ if torch is not None:
         def __init__(self):
             super().__init__()
             self.patch_embed = nn.Conv2d(3, 16, 14, stride=14)
-            self.blocks = nn.ModuleList(
-                [nn.Sequential(nn.Linear(16, 16), nn.GELU()) for _ in range(4)]
-            )
+            self.blocks = nn.ModuleList([nn.Sequential(nn.Linear(16, 16), nn.GELU()) for _ in range(4)])
             self.norm = nn.LayerNorm(16)
 
         def get_intermediate_layers(self, x, n, norm=True):
@@ -144,19 +140,12 @@ if torch is not None:
 class FineTuningGradientTests(unittest.TestCase):
     def test_twelve_block_structure_freezes_embeddings_and_first_four_blocks(self):
         backbone = TinyBackbone()
-        backbone.blocks = nn.ModuleList(
-            [nn.Sequential(nn.Linear(16, 16), nn.GELU()) for _ in range(12)]
-        )
+        backbone.blocks = nn.ModuleList([nn.Sequential(nn.Linear(16, 16), nn.GELU()) for _ in range(12)])
         parameters = configure_backbone(backbone, TrainingConfig())
         backbone.train()
         output = backbone.get_intermediate_layers(torch.randn(1, 3, 28, 28), [11])[-1]
         (output.square().mean() + output[..., 0].mean()).backward()
-        self.assertTrue(
-            all(
-                p.grad is None and not p.requires_grad
-                for p in backbone.patch_embed.parameters()
-            )
-        )
+        self.assertTrue(all(p.grad is None and not p.requires_grad for p in backbone.patch_embed.parameters()))
         for i, block in enumerate(backbone.blocks):
             for p in block.parameters():
                 self.assertEqual(p.requires_grad, i >= 4)
@@ -190,26 +179,13 @@ class FineTuningGradientTests(unittest.TestCase):
                 if dense:
                     loss += aux["dense_rest_xyz"].mean()
                 loss.backward()
-                self.assertTrue(
-                    all(p.grad is None for p in model.backbone.blocks[0].parameters())
-                )
-                self.assertTrue(
-                    all(p.grad is None for p in model.backbone.patch_embed.parameters())
-                )
-                self.assertTrue(
-                    any(
-                        p.grad is not None and bool(p.grad.abs().sum() > 0)
-                        for p in params
-                    )
-                )
+                self.assertTrue(all(p.grad is None for p in model.backbone.blocks[0].parameters()))
+                self.assertTrue(all(p.grad is None for p in model.backbone.patch_embed.parameters()))
+                self.assertTrue(any(p.grad is not None and bool(p.grad.abs().sum() > 0) for p in params))
                 optimizer.step()
                 after = model.backbone.state_dict()
-                self.assertTrue(
-                    torch.equal(before["blocks.0.0.weight"], after["blocks.0.0.weight"])
-                )
-                self.assertFalse(
-                    torch.equal(before["blocks.3.0.weight"], after["blocks.3.0.weight"])
-                )
+                self.assertTrue(torch.equal(before["blocks.0.0.weight"], after["blocks.0.0.weight"]))
+                self.assertFalse(torch.equal(before["blocks.3.0.weight"], after["blocks.3.0.weight"]))
                 checkpoint = {
                     "backbone_finetuned": True,
                     "backbone_state_dict": after,
@@ -223,9 +199,7 @@ class FineTuningGradientTests(unittest.TestCase):
                         "rgb_kp_refine",
                         "dense_head",
                     ):
-                        checkpoint[name + "_state_dict"] = getattr(
-                            model, name
-                        ).state_dict()
+                        checkpoint[name + "_state_dict"] = getattr(model, name).state_dict()
                 restored = trainer.MonsterDINOv2PoseProbe(
                     2,
                     custom_backbone=TinyBackbone(),
@@ -234,26 +208,20 @@ class FineTuningGradientTests(unittest.TestCase):
                 )
                 load_probe_weights(restored, checkpoint)
                 for name, value in model.state_dict().items():
-                    torch.testing.assert_close(
-                        value, restored.state_dict()[name], rtol=0, atol=0
-                    )
+                    torch.testing.assert_close(value, restored.state_dict()[name], rtol=0, atol=0)
                 model.eval()
                 restored.eval()
                 with torch.inference_mode():
                     # CPU float32 kernels can round differently for the adapted
                     # and frozen backbones; checkpoint tensors must match exactly.
-                    torch.testing.assert_close(
-                        model(image)[0], restored(image)[0], rtol=1e-5, atol=1e-6
-                    )
+                    torch.testing.assert_close(model(image)[0], restored(image)[0], rtol=1e-5, atol=1e-6)
                 del checkpoint["backbone_state_dict"]
                 with self.assertRaisesRegex(ValueError, "missing backbone"):
                     load_probe_weights(restored, checkpoint)
 
     def test_frozen_mode_keeps_backbone_and_loads_legacy_head(self):
         model = trainer.MonsterDINOv2PoseProbe(2, custom_backbone=TinyBackbone())
-        self.assertEqual(
-            configure_backbone(model.backbone, TrainingConfig(mode="frozen")), []
-        )
+        self.assertEqual(configure_backbone(model.backbone, TrainingConfig(mode="frozen")), [])
         model(torch.rand(2, 3, 28, 28))[2].sum().backward()
         self.assertTrue(all(p.grad is None for p in model.backbone.parameters()))
         load_probe_weights(model, {"head_state_dict": model.head.state_dict()})

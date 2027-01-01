@@ -5,6 +5,7 @@ and CLI monitors (Q2 / Q5 / Q10), canonical path deduplication, durable atomic
 writes, structured missing/corrupt/unreadable diagnostics, schema validation,
 and a single-instance background-refreshing timestamped GPU telemetry sampler.
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -22,14 +23,16 @@ PROGRESS_SCHEMA_VERSION = 2
 PROTOCOL_VERSION = 1
 JOB_TASK_VERSION = "monster-job-v2"
 
-TRANSIENT_PAYLOAD_KEYS = frozenset({
-    "idempotency_key",
-    "request_id",
-    "client_intent_id",
-    "trace_id",
-    "submitted_at",
-    "client_timestamp",
-})
+TRANSIENT_PAYLOAD_KEYS = frozenset(
+    {
+        "idempotency_key",
+        "request_id",
+        "client_intent_id",
+        "trace_id",
+        "submitted_at",
+        "client_timestamp",
+    }
+)
 SENSITIVE_KEY_MARKERS = (
     "token",
     "password",
@@ -46,17 +49,21 @@ TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
 ACTIVE_STATUSES = frozenset({"queued", "running", "cancelling"})
 VALID_JOB_STATUSES = frozenset(TERMINAL_STATUSES | ACTIVE_STATUSES | {"conflict_quarantined"})
 TRAINING_STAGES = frozenset({"training", "stage3_dinov2_done"})
-REVIEW_PENDING_STAGES = frozenset({
-    "stage1_completed",
-    "awaiting_exam_review",
-    "awaiting_reexam_review",
-    "reexam_verification_incomplete",
-})
-REVIEW_JOB_TYPES = frozenset({
-    "rig_candidates",
-    "train_monster_probe",
-    "reexam_only",
-})
+REVIEW_PENDING_STAGES = frozenset(
+    {
+        "stage1_completed",
+        "awaiting_exam_review",
+        "awaiting_reexam_review",
+        "reexam_verification_incomplete",
+    }
+)
+REVIEW_JOB_TYPES = frozenset(
+    {
+        "rig_candidates",
+        "train_monster_probe",
+        "reexam_only",
+    }
+)
 
 STAGE_ORDER_MAP: dict[str, tuple[str, ...]] = {
     "rig_candidates": ("rigging", "rigging_audit", "stage1_completed"),
@@ -493,7 +500,9 @@ def select_authoritative_job_record(
             boots = {str(c.get("worker_boot_id") or "").strip() for c in terminals if c.get("worker_boot_id")}
             if len(boots) > 1:
                 f_codes = {str(c.get("failure_code") or "") for c in terminals}
-                if len(f_codes) > 1 or any(bool(c.get("interrupted")) for c in terminals) != all(bool(c.get("interrupted")) for c in terminals):
+                if len(f_codes) > 1 or any(bool(c.get("interrupted")) for c in terminals) != all(
+                    bool(c.get("interrupted")) for c in terminals
+                ):
                     warnings.append(
                         f"检测到作业 {norm_jid or terminals[0].get('job_id')} 在同一次尝试存在跨 boot 冲突终态，已隔离待查。"
                     )
@@ -650,8 +659,8 @@ class GpuTelemetrySampler:
 
             if torch.cuda.is_available():
                 name = str(torch.cuda.get_device_name(0))
-                used = round(float(torch.cuda.memory_allocated(0)) / (1024 ** 2), 1)
-                total = round(float(torch.cuda.get_device_properties(0).total_memory) / (1024 ** 2), 1)
+                used = round(float(torch.cuda.memory_allocated(0)) / (1024**2), 1)
+                total = round(float(torch.cuda.get_device_properties(0).total_memory) / (1024**2), 1)
                 ok = True
         except Exception:
             pass
@@ -749,7 +758,9 @@ class GpuTelemetrySampler:
                         self._inflight = False
             if cached is not None:
                 age = round(max(0.0, now - cached_ts), 2)
-                return self._decorate(cached, sampled_unix=cached_ts, age_sec=age, is_stale=age > self.stale_threshold_sec)
+                return self._decorate(
+                    cached, sampled_unix=cached_ts, age_sec=age, is_stale=age > self.stale_threshold_sec
+                )
 
         # First-ever sample or allow_subprocess=False: return lightweight non-blocking sample & schedule background refresh.
         light = self._probe_live(allow_subprocess=False)
@@ -1048,7 +1059,10 @@ def resolve_progress_snapshot(
                 "drive_path": str(drive_base / "monsters" / requested_mid) if requested_mid else str(drive_base),
                 "recent_jobs": list(recent_jobs or []),
                 "legacy_source": legacy_source,
-                "warnings": [*warns, f"未找到 job_id={requested_jid}；若远端为旧版 Worker，重启后内存作业记录不会持久化。"],
+                "warnings": [
+                    *warns,
+                    f"未找到 job_id={requested_jid}；若远端为旧版 Worker，重启后内存作业记录不会持久化。",
+                ],
                 "diagnostics": diags,
             }
 
@@ -1128,7 +1142,9 @@ def resolve_progress_snapshot(
                 predicate=lambda d: str(d.get("job_id") or "").strip() == requested_jid,
                 live_boot_id=live_boot_id,
             )
-            if scoped_prog and _safe_float(scoped_prog.get("updated_unix"), 0.0) >= _safe_float(task_data.get("updated_unix"), 0.0):
+            if scoped_prog and _safe_float(scoped_prog.get("updated_unix"), 0.0) >= _safe_float(
+                task_data.get("updated_unix"), 0.0
+            ):
                 merged_prog = dict(scoped_prog)
                 prog_stage = str(merged_prog.get("stage") or "").strip()
                 prog_status = str(merged_prog.get("status") or "").strip()
@@ -1147,8 +1163,17 @@ def resolve_progress_snapshot(
                 )
     elif requested_mid:
         combined_mid = [
-            *(c for c in scoped_progress_candidates if isinstance(c, dict) and (not c.get("monster_id") or str(c.get("monster_id")).strip() == requested_mid)),
-            *(c for c in global_progress_candidates if isinstance(c, dict) and str(c.get("monster_id") or "").strip() == requested_mid),
+            *(
+                c
+                for c in scoped_progress_candidates
+                if isinstance(c, dict)
+                and (not c.get("monster_id") or str(c.get("monster_id")).strip() == requested_mid)
+            ),
+            *(
+                c
+                for c in global_progress_candidates
+                if isinstance(c, dict) and str(c.get("monster_id") or "").strip() == requested_mid
+            ),
         ]
         task_data = _select_newest_progress(combined_mid, live_boot_id=live_boot_id)
         inferred_jid = str(task_data.get("job_id") or "").strip()
@@ -1192,9 +1217,13 @@ def resolve_progress_snapshot(
         td_stage = str(task_data.get("stage") or "").strip()
         td_status = str(task_data.get("status") or "").strip()
         td_jtype = str(task_data.get("job_type") or "").strip()
-        if td_stage == "stage3_dinov2_done" and td_status == "completed" and (
-            td_jtype == "train_monster_probe"
-            or (authoritative_job is not None and authoritative_job.get("status") in ACTIVE_STATUSES)
+        if (
+            td_stage == "stage3_dinov2_done"
+            and td_status == "completed"
+            and (
+                td_jtype == "train_monster_probe"
+                or (authoritative_job is not None and authoritative_job.get("status") in ACTIVE_STATUSES)
+            )
         ):
             task_data = {**task_data, "status": "running"}
             diags.append("blocked_trainer_premature_job_completed")
@@ -1226,34 +1255,46 @@ def resolve_progress_snapshot(
         legacy_source = True
         warns.append("检测到旧版训练进度文件（缺少 job_id/schema_version），已按兼容模式安全校验。")
 
-    if task_data and _safe_int(task_data.get("schema_version"), 1) < PROGRESS_SCHEMA_VERSION and task_data.get("stage") != "idle":
+    if (
+        task_data
+        and _safe_int(task_data.get("schema_version"), 1) < PROGRESS_SCHEMA_VERSION
+        and task_data.get("stage") != "idle"
+    ):
         legacy_source = True
-        warns.append("检测到旧版任务进度格式（缺少 schema_version v2/job_id），建议在空闲时重跑 Cell 1 + Cell 4 升级 Worker。")
+        warns.append(
+            "检测到旧版任务进度格式（缺少 schema_version v2/job_id），建议在空闲时重跑 Cell 1 + Cell 4 升级 Worker。"
+        )
 
     if task_data:
         stage = str(task_data.get("stage") or "idle")
         job_type = str(task_data.get("job_type") or "")
-        status = str(task_data.get("status") or (
-            "running"
-            if stage in (
-                "training",
-                "synthesizing",
-                "exam_rendering",
-                "exam_inference",
-                "reexam_rendering",
-                "reexam_inference",
-                "reexam_baking",
-                "reexam_verifying",
-                "rigging",
-                "rigging_audit",
-                "animating",
-                "animating_packaging",
+        status = str(
+            task_data.get("status")
+            or (
+                "running"
+                if stage
+                in (
+                    "training",
+                    "synthesizing",
+                    "exam_rendering",
+                    "exam_inference",
+                    "reexam_rendering",
+                    "reexam_inference",
+                    "reexam_baking",
+                    "reexam_verifying",
+                    "rigging",
+                    "rigging_audit",
+                    "animating",
+                    "animating_packaging",
+                )
+                else "idle"
             )
-            else "idle"
-        ))
+        )
         stage_display = str(task_data.get("stage_display") or stage_display_for(stage))
         detail = str(task_data.get("detail") or "")
-        stage_pct = _safe_float(task_data.get("stage_pct") if task_data.get("stage_pct") is not None else task_data.get("overall_pct"), 0.0)
+        stage_pct = _safe_float(
+            task_data.get("stage_pct") if task_data.get("stage_pct") is not None else task_data.get("overall_pct"), 0.0
+        )
         eta_str = str(task_data.get("eta_str") or "")
         epoch = _safe_int(task_data.get("epoch"), 0)
         epochs = _safe_int(task_data.get("epochs"), 0)
@@ -1272,7 +1313,11 @@ def resolve_progress_snapshot(
             losses = dict(train_data.get("losses") or train_data.get("batch_loss") or losses)
             history = list(train_data.get("history") or history)
             tr_updated = _safe_float(train_data.get("updated_unix"), 0.0)
-            tr_pct = train_data.get("stage_pct") if train_data.get("stage_pct") is not None else train_data.get("overall_pct")
+            tr_pct = (
+                train_data.get("stage_pct")
+                if train_data.get("stage_pct") is not None
+                else train_data.get("overall_pct")
+            )
             if tr_updated >= updated_unix or _safe_float(tr_pct, 0.0) > stage_pct:
                 if tr_pct is not None:
                     stage_pct = _safe_float(tr_pct, stage_pct)
@@ -1289,7 +1334,10 @@ def resolve_progress_snapshot(
         status = "running"
         stage_display = str(train_data.get("stage_display") or stage_display_for(stage))
         detail = str(train_data.get("detail") or "")
-        stage_pct = _safe_float(train_data.get("stage_pct") if train_data.get("stage_pct") is not None else train_data.get("overall_pct"), 0.0)
+        stage_pct = _safe_float(
+            train_data.get("stage_pct") if train_data.get("stage_pct") is not None else train_data.get("overall_pct"),
+            0.0,
+        )
         eta_str = str(train_data.get("eta_str") or "")
         epoch = _safe_int(train_data.get("epoch"), 0)
         epochs = _safe_int(train_data.get("epochs"), 15)
@@ -1321,7 +1369,9 @@ def resolve_progress_snapshot(
         updated_at = refreshed_at
 
     if stage == "training" and not stage_pct and epochs > 0 and epoch > 0:
-        stage_pct = min(100.0, 100.0 * (max(0, epoch - 1) + completed_batches / max(1, batches_per_epoch or 1)) / epochs)
+        stage_pct = min(
+            100.0, 100.0 * (max(0, epoch - 1) + completed_batches / max(1, batches_per_epoch or 1)) / epochs
+        )
     if status == "completed" and stage_pct <= 0.0:
         stage_pct = 100.0
 
@@ -1330,7 +1380,9 @@ def resolve_progress_snapshot(
             elapsed = _safe_float(train_data.get("epoch_elapsed_s") if train_data else 0.0, 0.0)
             if elapsed > 0:
                 avg = elapsed / completed_batches
-                rem = (max(1, batches_per_epoch) - completed_batches) + max(0, epochs - epoch) * max(1, batches_per_epoch)
+                rem = (max(1, batches_per_epoch) - completed_batches) + max(0, epochs - epoch) * max(
+                    1, batches_per_epoch
+                )
                 eta_str = format_eta(rem * avg)
             else:
                 eta_str = "计算中"
@@ -1357,13 +1409,16 @@ def resolve_progress_snapshot(
         if worker_busy_hint is not None
         else bool(task_data.get("worker_busy", status in ACTIVE_STATUSES))
     )
-    worker_state = (
-        worker_state_hint
-        or ("OFFLINE" if worker_online is False else str(task_data.get("worker_state") or ("BUSY" if worker_busy else "READY")))
+    worker_state = worker_state_hint or (
+        "OFFLINE"
+        if worker_online is False
+        else str(task_data.get("worker_state") or ("BUSY" if worker_busy else "READY"))
     )
 
     stage_index, stage_total = stage_position_for(job_type, stage)
-    review_status = _derive_review_status(job_type, stage, status, task_data.get("review_status") if task_data else None)
+    review_status = _derive_review_status(
+        job_type, stage, status, task_data.get("review_status") if task_data else None
+    )
 
     record_age_sec = round(max(0.0, now - updated_unix), 2) if (task_data or (use_train and train_data)) else None
     is_stale = bool(status in ACTIVE_STATUSES and record_age_sec is not None and record_age_sec > stale_threshold_sec)
@@ -1393,7 +1448,9 @@ def resolve_progress_snapshot(
 
     rounded_pct = round(stage_pct, 1)
     return {
-        "schema_version": _safe_int(task_data.get("schema_version"), 1 if legacy_source else PROGRESS_SCHEMA_VERSION) if task_data else PROGRESS_SCHEMA_VERSION,
+        "schema_version": _safe_int(task_data.get("schema_version"), 1 if legacy_source else PROGRESS_SCHEMA_VERSION)
+        if task_data
+        else PROGRESS_SCHEMA_VERSION,
         "monster_id": active_id or "",
         "job_id": str(task_data.get("job_id") or requested_jid or ""),
         "job_type": job_type,
@@ -1429,8 +1486,12 @@ def resolve_progress_snapshot(
         "started_at": task_data.get("started_at"),
         "finished_at": task_data.get("finished_at"),
         "queue_position": task_data.get("queue_position"),
-        "queue_depth": task_data.get("queue_depth") if task_data.get("queue_depth") is not None else winfo.get("queue_depth"),
-        "max_queue_size": task_data.get("max_queue_size") if task_data.get("max_queue_size") is not None else winfo.get("max_queue_size"),
+        "queue_depth": task_data.get("queue_depth")
+        if task_data.get("queue_depth") is not None
+        else winfo.get("queue_depth"),
+        "max_queue_size": task_data.get("max_queue_size")
+        if task_data.get("max_queue_size") is not None
+        else winfo.get("max_queue_size"),
         "queue_state": dict(winfo["queue_state"]) if isinstance(winfo.get("queue_state"), dict) else None,
         "input_fingerprint": task_data.get("input_fingerprint"),
         "payload_digest": task_data.get("payload_digest"),
@@ -1474,13 +1535,15 @@ JOB_TYPE_EXECUTION_DEFAULTS: dict[str, dict[str, Any]] = {
     "noop": {},
 }
 
-FILE_INPUT_PAYLOAD_KEYS = frozenset({
-    "input_glb_file",
-    "custom_blend_file",
-    "rig_meta_file",
-    "checkpoint_file",
-    "video_file",
-})
+FILE_INPUT_PAYLOAD_KEYS = frozenset(
+    {
+        "input_glb_file",
+        "custom_blend_file",
+        "rig_meta_file",
+        "checkpoint_file",
+        "video_file",
+    }
+)
 
 
 def iter_valid_jsonl_records(path: Path) -> tuple[list[dict[str, Any]], bool, bool]:
@@ -1690,9 +1753,7 @@ def compute_job_fingerprint(
     payload_digest = "sha256:" + hashlib.sha256(canonical_payload_json.encode("utf-8")).hexdigest()
 
     explicit_fp = str(
-        explicit_input_fingerprint
-        or (payload.get("input_fingerprint") if isinstance(payload, dict) else "")
-        or ""
+        explicit_input_fingerprint or (payload.get("input_fingerprint") if isinstance(payload, dict) else "") or ""
     ).strip()
     fp_envelope = json.dumps(
         {

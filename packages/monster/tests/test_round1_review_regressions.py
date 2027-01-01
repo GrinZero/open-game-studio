@@ -24,7 +24,6 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = PACKAGE_ROOT.parents[1]
 for rel in ("worker", "integration", "scripts", "skills/monster-workflow/scripts"):
@@ -112,16 +111,18 @@ class Round1BlindReviewRegressionTests(unittest.TestCase):
                 ),
                 (["--output", str(dl_dir), "shutdown", "--dry-run", "--force"], 0),
             ]
-            with patch.object(self.client_mod, "MonsterClient", ForbiddenClient), \
-                 patch.dict(
-                     os.environ,
-                     {
-                         "MONSTER_WORKSPACE_ROOT": str(ws_root),
-                         "MONSTER_DRIVE_ROOT": str(root / "drive"),
-                         "MONSTER_WORK_ROOT": str(root / "work"),
-                         "TMPDIR": str(scratch_base),
-                     },
-                 ):
+            with (
+                patch.object(self.client_mod, "MonsterClient", ForbiddenClient),
+                patch.dict(
+                    os.environ,
+                    {
+                        "MONSTER_WORKSPACE_ROOT": str(ws_root),
+                        "MONSTER_DRIVE_ROOT": str(root / "drive"),
+                        "MONSTER_WORK_ROOT": str(root / "work"),
+                        "TMPDIR": str(scratch_base),
+                    },
+                ),
+            ):
                 for argv, expected_exit in combos:
                     buf = io.StringIO()
                     if expected_exit != 0:
@@ -206,9 +207,11 @@ class Round1BlindReviewRegressionTests(unittest.TestCase):
                         }
                 return real_read_detailed(path)
 
-            with patch.object(server, "DRIVE_ROOT", drive), \
-                 patch.object(server, "WORK_ROOT", work), \
-                 patch.object(server, "read_json_detailed", side_effect=flaky_read):
+            with (
+                patch.object(server, "DRIVE_ROOT", drive),
+                patch.object(server, "WORK_ROOT", work),
+                patch.object(server, "read_json_detailed", side_effect=flaky_read),
+            ):
                 summary = server.reconcile_persisted_state_on_startup()
                 self.assertIn(jid, summary["unverified_read_jobs"])
                 self.assertEqual(summary["interrupted_jobs"], [])
@@ -256,8 +259,7 @@ class Round1BlindReviewRegressionTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            with patch.object(old_server, "DRIVE_ROOT", drive), \
-                 patch.object(old_server, "WORK_ROOT", work):
+            with patch.object(old_server, "DRIVE_ROOT", drive), patch.object(old_server, "WORK_ROOT", work):
                 old_server.GUARD.stopped = False
                 old_server.api_heartbeat()
                 reg_after_hb = json.loads(reg_path.read_text(encoding="utf-8"))
@@ -283,8 +285,7 @@ class Round1BlindReviewRegressionTests(unittest.TestCase):
             local_job.write_text(json.dumps(running_rec), encoding="utf-8")
             drive_job.write_text(json.dumps(running_rec), encoding="utf-8")
 
-            with patch.object(new_server, "DRIVE_ROOT", drive), \
-                 patch.object(new_server, "WORK_ROOT", work):
+            with patch.object(new_server, "DRIVE_ROOT", drive), patch.object(new_server, "WORK_ROOT", work):
                 # New boot reconciles -> sees old boot's renewed lease -> read-only lockdown!
                 rec_res = new_server.reconcile_persisted_state_on_startup()
                 self.assertFalse(rec_res["exclusive_boot"])
@@ -336,9 +337,11 @@ class Round1BlindReviewRegressionTests(unittest.TestCase):
                 exec_called["n"] += 1
                 return {"exam_passed": True}
 
-            with patch.object(server, "DRIVE_ROOT", drive), \
-                 patch.object(server, "WORK_ROOT", work), \
-                 patch("pipeline_runner.reexam_existing_monster", side_effect=spy_reexam):
+            with (
+                patch.object(server, "DRIVE_ROOT", drive),
+                patch.object(server, "WORK_ROOT", work),
+                patch("pipeline_runner.reexam_existing_monster", side_effect=spy_reexam),
+            ):
                 # 1. accepting_jobs=False -> sync api_reexam_only MUST reject before execution!
                 server.GUARD.accepting_jobs = False
                 with self.assertRaises(RuntimeError) as ctx1:
@@ -383,12 +386,16 @@ class Round1BlindReviewRegressionTests(unittest.TestCase):
             orig_req_sd = server.GUARD.request_safe_shutdown
 
             def tracked_shutdown(*args, **kwargs):
-                kwargs.setdefault("external_unassign_fn", lambda: unassign_calls.__setitem__("n", unassign_calls["n"] + 1))
+                kwargs.setdefault(
+                    "external_unassign_fn", lambda: unassign_calls.__setitem__("n", unassign_calls["n"] + 1)
+                )
                 return orig_req_sd(*args, **kwargs)
 
-            with patch.object(server, "DRIVE_ROOT", drive), \
-                 patch.object(server, "WORK_ROOT", work), \
-                 patch.object(server.GUARD, "request_safe_shutdown", side_effect=tracked_shutdown):
+            with (
+                patch.object(server, "DRIVE_ROOT", drive),
+                patch.object(server, "WORK_ROOT", work),
+                patch.object(server.GUARD, "request_safe_shutdown", side_effect=tracked_shutdown),
+            ):
                 # 1. Failed generate_actions_batch with auto_shutdown_after=True -> 0 unassign!
                 with patch.object(server, "_run_managed_subprocess", side_effect=RuntimeError("boom")):
                     with self.assertRaises(RuntimeError):
@@ -474,7 +481,9 @@ class Round1BlindReviewRegressionTests(unittest.TestCase):
         cases = [
             (
                 "roundtrip_verified_but_quality_failed",
-                json.dumps({"glb_roundtrip_verified": True, "exam_passed": False, "baked_glb": "stage4_reexam_fixed.glb"}),
+                json.dumps(
+                    {"glb_roundtrip_verified": True, "exam_passed": False, "baked_glb": "stage4_reexam_fixed.glb"}
+                ),
                 "completed",
                 True,
                 False,
@@ -620,10 +629,12 @@ class Round1BlindReviewRegressionTests(unittest.TestCase):
                             cancel_ctx.check_cancelled()
                         time.sleep(0.02)
 
-                with patch.object(server, "DRIVE_ROOT", drive), \
-                     patch.object(server, "WORK_ROOT", work), \
-                     patch.object(server, "COMFY_URL", comfy_url), \
-                     patch.object(server, "_run_managed_subprocess", side_effect=fake_animate_subproc):
+                with (
+                    patch.object(server, "DRIVE_ROOT", drive),
+                    patch.object(server, "WORK_ROOT", work),
+                    patch.object(server, "COMFY_URL", comfy_url),
+                    patch.object(server, "_run_managed_subprocess", side_effect=fake_animate_subproc),
+                ):
                     sub = json.loads(
                         server.api_submit_job(
                             "generate_actions_batch",
@@ -665,9 +676,11 @@ class Round1BlindReviewRegressionTests(unittest.TestCase):
 
                 in_glb = root / "src_input_mesh.glb"
                 in_glb.write_bytes(b"glb")
-                with patch.object(server, "DRIVE_ROOT", drive), \
-                     patch.object(server, "WORK_ROOT", work), \
-                     patch("pipeline_runner.run_stage1_skintokens_candidates", side_effect=spy_skintokens):
+                with (
+                    patch.object(server, "DRIVE_ROOT", drive),
+                    patch.object(server, "WORK_ROOT", work),
+                    patch("pipeline_runner.run_stage1_skintokens_candidates", side_effect=spy_skintokens),
+                ):
                     with self.assertRaises(server.JobCancelledError):
                         server.api_rig_candidates("wolf_rig", str(in_glb), run_auto_audit=False)
                 self.assertIsNotNone(seen_run_cmd["fn"])
@@ -684,8 +697,7 @@ class Round1BlindReviewRegressionTests(unittest.TestCase):
             root = Path(tmp)
             drive = root / "drive"
             work = root / "work"
-            with patch.object(server, "DRIVE_ROOT", drive), \
-                 patch.object(server, "WORK_ROOT", work):
+            with patch.object(server, "DRIVE_ROOT", drive), patch.object(server, "WORK_ROOT", work):
                 # Job 1 holds GUARD.lock and owns global current_task_progress.json.
                 server.GUARD.lock.acquire()
                 try:
@@ -720,8 +732,12 @@ class Round1BlindReviewRegressionTests(unittest.TestCase):
                     self.assertLess(elapsed_ms, 500.0)
 
                     # Global progress MUST still belong to Job 1!
-                    global_work = json.loads((work / "runtime" / "current_task_progress.json").read_text(encoding="utf-8"))
-                    global_drive = json.loads((drive / "runtime" / "current_task_progress.json").read_text(encoding="utf-8"))
+                    global_work = json.loads(
+                        (work / "runtime" / "current_task_progress.json").read_text(encoding="utf-8")
+                    )
+                    global_drive = json.loads(
+                        (drive / "runtime" / "current_task_progress.json").read_text(encoding="utf-8")
+                    )
                     self.assertEqual(global_work["job_id"], "mjob_holder_1")
                     self.assertEqual(global_work["status"], "running")
                     self.assertEqual(global_drive["job_id"], "mjob_holder_1")
@@ -826,7 +842,9 @@ class Round1BlindReviewRegressionTests(unittest.TestCase):
                 raise RuntimeError(api_name)
 
             client._client = types.SimpleNamespace(predict=fake_predict_no_endpoint)
-            with patch.dict(os.environ, {"MONSTER_DRIVE_ROOT": str(drive), "MONSTER_WORK_ROOT": str(Path(tmp) / "work")}):
+            with patch.dict(
+                os.environ, {"MONSTER_DRIVE_ROOT": str(drive), "MONSTER_WORK_ROOT": str(Path(tmp) / "work")}
+            ):
                 fb = client.get_progress("wolf_01", drive_root=drive, work_root=Path(tmp) / "work")
             self.assertEqual(fb["status"], "completed")
             self.assertEqual(fb["job_id"], "mjob_leg")
@@ -892,9 +910,11 @@ class Round1BlindReviewRegressionTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            with patch.object(server, "DRIVE_ROOT", drive), \
-                 patch.object(server, "WORK_ROOT", work), \
-                 patch.dict(os.environ, {"MONSTER_DRIVE_ROOT": str(drive), "MONSTER_WORK_ROOT": str(work)}):
+            with (
+                patch.object(server, "DRIVE_ROOT", drive),
+                patch.object(server, "WORK_ROOT", work),
+                patch.dict(os.environ, {"MONSTER_DRIVE_ROOT": str(drive), "MONSTER_WORK_ROOT": str(work)}),
+            ):
                 s_snap = server._read_best_progress_snapshot("", "")
                 n_snap = self.runtime.get_progress_data()
 
@@ -1041,9 +1061,11 @@ class Round1BlindReviewRegressionTests(unittest.TestCase):
                 time.sleep(0.4)
                 return orig_scan(*args, **kwargs)
 
-            with patch.object(server, "DRIVE_ROOT", drive), \
-                 patch.object(server, "WORK_ROOT", work), \
-                 patch.object(server, "_scan_disk_for_idempotency", side_effect=slow_scan):
+            with (
+                patch.object(server, "DRIVE_ROOT", drive),
+                patch.object(server, "WORK_ROOT", work),
+                patch.object(server, "_scan_disk_for_idempotency", side_effect=slow_scan),
+            ):
                 sig_t: dict[str, float] = {}
                 server.ASYNC_JOBS["mjob_running_now"] = {
                     "job_id": "mjob_running_now",
@@ -1148,12 +1170,14 @@ class Round1BlindReviewRegressionTests(unittest.TestCase):
                     out_json = Path(cmd[cmd.index("--out_json") + 1])
                     out_json.write_text(json.dumps({"exam_passed": True}), encoding="utf-8")
 
-            with patch.object(server, "DRIVE_ROOT", drive), \
-                 patch.object(server, "WORK_ROOT", work), \
-                 patch.object(server, "dataset_cache_matches", return_value=True), \
-                 patch.object(server, "atomic_write_json", side_effect=capture_drive_writes), \
-                 patch.object(server, "_run_managed_subprocess", side_effect=fake_train_subproc), \
-                 patch.dict(os.environ, {"MONSTER_TRAIN_PUBLISH_INTERVAL_SEC": "0.06"}):
+            with (
+                patch.object(server, "DRIVE_ROOT", drive),
+                patch.object(server, "WORK_ROOT", work),
+                patch.object(server, "dataset_cache_matches", return_value=True),
+                patch.object(server, "atomic_write_json", side_effect=capture_drive_writes),
+                patch.object(server, "_run_managed_subprocess", side_effect=fake_train_subproc),
+                patch.dict(os.environ, {"MONSTER_TRAIN_PUBLISH_INTERVAL_SEC": "0.06"}),
+            ):
                 rep = json.loads(server.api_train_monster_probe("wolf_tr", epochs=3))
                 self.assertTrue(rep["exam_passed"])
                 self.assertGreaterEqual(len(observed_drive_epochs), 2)
@@ -1245,12 +1269,14 @@ class Round1BlindReviewRegressionTests(unittest.TestCase):
             explicit_sp.mkdir(parents=True, exist_ok=True)
             reg_sp.mkdir(parents=True, exist_ok=True)
             fake_sys_path = [str(root / "stdlib")]
-            with patch.object(sys, "path", fake_sys_path), \
-                 patch.object(
-                     self.env_mod,
-                     "resolve_venv_site_packages",
-                     return_value=[explicit_sp, reg_sp],
-                 ):
+            with (
+                patch.object(sys, "path", fake_sys_path),
+                patch.object(
+                    self.env_mod,
+                    "resolve_venv_site_packages",
+                    return_value=[explicit_sp, reg_sp],
+                ),
+            ):
                 self.env_mod.ensure_resolved_site_packages(env={"MONSTER_PACKAGE_ROOT": str(explicit_pkg)})
                 self.assertEqual(fake_sys_path[0], str(explicit_sp))
                 self.assertIn(str(reg_sp), fake_sys_path)
@@ -1307,7 +1333,9 @@ class Round1BlindReviewRegressionTests(unittest.TestCase):
                 rep1 = pr.reexam_existing_monster("wolf_atomic", rerender_exam=True, run_cmd_fn=attempt1_cmd)
                 self.assertTrue(rep1["verification_complete"])
                 self.assertEqual((m_drive / "stage4_reexam_fixed.glb").read_bytes(), b"GLB_V1_GOOD")
-                self.assertEqual((m_work / "studio_exam" / "exam_frames" / "exam_0000.jpg").read_bytes(), b"PNG_GOOD_V1")
+                self.assertEqual(
+                    (m_work / "studio_exam" / "exam_frames" / "exam_0000.jpg").read_bytes(), b"PNG_GOOD_V1"
+                )
 
                 # Attempt 2: render_exam crashes mid-render -> previous verified frames & exam_gt.json MUST stay intact!
                 def interrupted_render(cmd):
@@ -1321,7 +1349,9 @@ class Round1BlindReviewRegressionTests(unittest.TestCase):
 
                 with self.assertRaises(RuntimeError):
                     pr.reexam_existing_monster("wolf_atomic", rerender_exam=True, run_cmd_fn=interrupted_render)
-                self.assertEqual((m_work / "studio_exam" / "exam_frames" / "exam_0000.jpg").read_bytes(), b"PNG_GOOD_V1")
+                self.assertEqual(
+                    (m_work / "studio_exam" / "exam_frames" / "exam_0000.jpg").read_bytes(), b"PNG_GOOD_V1"
+                )
 
                 # Attempt 3: bake_ik produces new GLB, but verify_exam_glb produces invalid empty report ->
                 # Drive fixed entry points MUST keep V1's consistent verified bundle!
@@ -1343,7 +1373,9 @@ class Round1BlindReviewRegressionTests(unittest.TestCase):
                 self.assertFalse(rep3["verification_complete"])
                 self.assertFalse(rep3["published_to_drive"])
                 self.assertEqual((m_drive / "stage4_reexam_fixed.glb").read_bytes(), b"GLB_V1_GOOD")
-                self.assertEqual(json.loads((m_drive / "exam_report.json").read_text(encoding="utf-8"))["tag"], "v1_good")
+                self.assertEqual(
+                    json.loads((m_drive / "exam_report.json").read_text(encoding="utf-8"))["tag"], "v1_good"
+                )
                 self.assertTrue(Path(rep3["attempt_manifest_path"]).is_file())
 
     # ------------------------------------------------------------------
@@ -1352,9 +1384,13 @@ class Round1BlindReviewRegressionTests(unittest.TestCase):
     def test_obs_01_02_strict_external_verifier_and_runtime_doc_alignment(self):
         # Obs #1a: interpret_external_verifier_result rejects {"verified_terminated": False}
         self.assertFalse(self.tp.interpret_external_verifier_result({"verified_terminated": False}))
-        self.assertFalse(self.tp.interpret_external_verifier_result({"verified_terminated": True, "termination_state": "unverified"}))
+        self.assertFalse(
+            self.tp.interpret_external_verifier_result({"verified_terminated": True, "termination_state": "unverified"})
+        )
         self.assertTrue(self.tp.interpret_external_verifier_result(True))
-        self.assertTrue(self.tp.interpret_external_verifier_result({"verified_terminated": True, "termination_state": "verified"}))
+        self.assertTrue(
+            self.tp.interpret_external_verifier_result({"verified_terminated": True, "termination_state": "verified"})
+        )
 
         server = self._fresh_server("obs_01")
         with tempfile.TemporaryDirectory() as tmp:
@@ -1375,7 +1411,9 @@ class Round1BlindReviewRegressionTests(unittest.TestCase):
             (proj / "var" / "monster").mkdir(parents=True, exist_ok=True)
             reg_f = drive / "runtime" / "endpoint_registry.json"
             reg_f.parent.mkdir(parents=True, exist_ok=True)
-            reg_f.write_text(json.dumps({"worker_boot_id": "b1", "url": "https://x.example", "token": "t"}), encoding="utf-8")
+            reg_f.write_text(
+                json.dumps({"worker_boot_id": "b1", "url": "https://x.example", "token": "t"}), encoding="utf-8"
+            )
             m_drive = drive / "monsters" / "wolf_01"
             m_drive.mkdir(parents=True, exist_ok=True)
             (m_drive / "candidates_contact_sheet.jpg").write_bytes(b"jpg")
@@ -1392,9 +1430,11 @@ class Round1BlindReviewRegressionTests(unittest.TestCase):
                 def shutdown(self, *args, **kwargs):
                     return {"allowed": True, "termination_state": "terminating", "verified_terminated": False}
 
-            with patch.dict(os.environ, {"MONSTER_WORKSPACE_ROOT": str(ws)}), \
-                 patch.object(self.client_mod, "MonsterClient", FakeClient), \
-                 patch("monster_client.MonsterClient", FakeClient):
+            with (
+                patch.dict(os.environ, {"MONSTER_WORKSPACE_ROOT": str(ws)}),
+                patch.object(self.client_mod, "MonsterClient", FakeClient),
+                patch("monster_client.MonsterClient", FakeClient),
+            ):
                 decision = self.guard_mod.execute_safe_shutdown(
                     monster_id="wolf_01",
                     reason="after_stage1_rig",
@@ -1409,7 +1449,9 @@ class Round1BlindReviewRegressionTests(unittest.TestCase):
             self.assertTrue(decision["lease_retained"])
 
         # Obs #2: runtime.md aligned with read-only doctor & explicit --prepare-client-env
-        rt_doc = (PACKAGE_ROOT / "skills" / "monster-workflow" / "references" / "runtime.md").read_text(encoding="utf-8")
+        rt_doc = (PACKAGE_ROOT / "skills" / "monster-workflow" / "references" / "runtime.md").read_text(
+            encoding="utf-8"
+        )
         self.assertNotIn("首次调用自动准备", rt_doc)
         self.assertIn("--prepare-client-env", rt_doc)
 

@@ -1,7 +1,8 @@
 """Content cadence must preserve holds and small articulated motions."""
-from pathlib import Path
+
 import sys
 import unittest
+from pathlib import Path
 
 import numpy as np
 

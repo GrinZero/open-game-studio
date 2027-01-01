@@ -32,18 +32,6 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from sop_gate import (  # noqa: E402
-    MONSTER_ROOT,
-    WORKER_DIR,
-    assert_gate,
-    resolve_g1_candidate_files,
-    derive_invalidations,
-    load_ledger,
-    mark_awaiting_review,
-    now_taipei_iso,
-    save_ledger,
-    sha256_file,
-)
 import numpy as np  # noqa: E402
 from bone_taxonomy import (  # noqa: E402
     classify_rig_bones,
@@ -54,8 +42,17 @@ from pose_features import (  # noqa: E402
     studio_view_order,
 )
 from sop_g1_pack import _encode_sync_comparison_video  # noqa: E402
+from sop_gate import (  # noqa: E402
+    assert_gate,
+    derive_invalidations,
+    load_ledger,
+    mark_awaiting_review,
+    now_taipei_iso,
+    resolve_g1_candidate_files,
+    save_ledger,
+    sha256_file,
+)
 from sop_preflight import (  # noqa: E402
-    _worker_command,
     resolve_scratch_dirs,
 )
 
@@ -74,11 +71,7 @@ def sync_u2_to_drive(
 ) -> dict[str, Any]:
     """Performs U2 persistent incremental sync to Google Drive after G1+G2 approval (SOP §2.2 / §5.1)."""
     proj = Path(project_root or os.environ.get("MONSTER_PROJECT_ROOT") or Path.cwd()).resolve()
-    drv = Path(
-        drive_root
-        or os.environ.get("MONSTER_DRIVE_ROOT")
-        or "/content/drive/MyDrive/MonsterStudio"
-    ).resolve()
+    drv = Path(drive_root or os.environ.get("MONSTER_DRIVE_ROOT") or "/content/drive/MyDrive/MonsterStudio").resolve()
 
     ledger = load_ledger(monster_id, project_root=proj, drive_root=drv)
     g1_info = assert_gate(ledger, "G1")
@@ -168,9 +161,9 @@ def evaluate_g3_exam_by_gt_boundary(
     vertical_corr: float | None = 0.94,
 ) -> dict[str, Any]:
     """Evaluates G3 exam predictions strictly according to the 3 SOP §5.2 ground-truth boundaries:
-      - `3d_gt`: Has 3D bone ground truth (`gt_3d_frames`). Outputs `all_bones`, `primary_bones`, and `by_kind`.
-      - `2d_only`: Has 2D keypoint labels (`gt_2d_frames`) without 3D GT. Outputs 2D reprojection error & sync; 3D metrics = null.
-      - `unlabeled_video`: Raw video without annotations. Outputs epipolar sync & self-consistency; 3D & 2D GT metrics = null.
+    - `3d_gt`: Has 3D bone ground truth (`gt_3d_frames`). Outputs `all_bones`, `primary_bones`, and `by_kind`.
+    - `2d_only`: Has 2D keypoint labels (`gt_2d_frames`) without 3D GT. Outputs 2D reprojection error & sync; 3D metrics = null.
+    - `unlabeled_video`: Raw video without annotations. Outputs epipolar sync & self-consistency; 3D & 2D GT metrics = null.
     """
     panel_h = int(calibration.get("panel_height", 768))
     max_epipolar_px = epipolar_sync_threshold_px(panel_h)
@@ -200,11 +193,13 @@ def evaluate_g3_exam_by_gt_boundary(
                 length_rel_errors.append(rel_err)
                 f_len_errs.append(rel_err)
 
-        frame_anomaly_scores.append({
-            "frame": float(f_item.get("frame", f_idx)),
-            "mean_confidence": round(f_conf, 4),
-            "bone_length_rel_err": round(float(np.mean(f_len_errs)) if f_len_errs else 0.0, 5),
-        })
+        frame_anomaly_scores.append(
+            {
+                "frame": float(f_item.get("frame", f_idx)),
+                "mean_confidence": round(f_conf, 4),
+                "bone_length_rel_err": round(float(np.mean(f_len_errs)) if f_len_errs else 0.0, 5),
+            }
+        )
 
     worst_frames = sorted(
         frame_anomaly_scores,
@@ -335,7 +330,7 @@ def build_g3_review_html(
         strat_html = f"""
         <section class="card">
           <h2>分层 3D 运动学真值指标 (<code>all_bones</code> / <code>primary_bones</code> / <code>by_kind</code>)</h2>
-          <p class="meta">Primary Bones (除 digit 外主骨骼): 方向误差 <strong>{pri_b['direction_mean_deg']:.3f}°</strong> · 非叶骨 SO(3) <strong>{pri_b['nonleaf_rot_mean_deg']:.3f}°</strong> | All Bones ({all_b['count']} 骨): 方向误差 <strong>{all_b['direction_mean_deg']:.3f}°</strong></p>
+          <p class="meta">Primary Bones (除 digit 外主骨骼): 方向误差 <strong>{pri_b["direction_mean_deg"]:.3f}°</strong> · 非叶骨 SO(3) <strong>{pri_b["nonleaf_rot_mean_deg"]:.3f}°</strong> | All Bones ({all_b["count"]} 骨): 方向误差 <strong>{all_b["direction_mean_deg"]:.3f}°</strong></p>
           <table>
             <thead><tr><th>Kind 分类</th><th>骨骼数</th><th>方向误差 Mean</th><th>非叶骨 SO(3)</th><th>全骨 SO(3)</th><th>端点 MPJPE</th></tr></thead>
             <tbody>{kind_rows}</tbody>
@@ -344,8 +339,8 @@ def build_g3_review_html(
         """
     elif gt_mode == "2d_only":
         rep2d = report.get("reprojection_2d_gt_metrics") or {}
-        error_2d=rep2d.get('uv_reprojection_mae_px')
-        error_display='未测量（缺少可比较的投影点）' if error_2d is None else f'{error_2d:.2f} px'
+        error_2d = rep2d.get("uv_reprojection_mae_px")
+        error_display = "未测量（缺少可比较的投影点）" if error_2d is None else f"{error_2d:.2f} px"
         strat_html = f"""
         <section class="card">
           <h2>2D 标注考试指标 (<code>ground_truth_mode = 2d_only</code>)</h2>
@@ -386,21 +381,21 @@ def build_g3_review_html(
 <body>
   <div class="container">
     <h1>MonsterStudio · G3 已有视频摄影棚考试审计包 (<code>{html.escape(monster_id)}</code>)</h1>
-    <p class="meta">真值边界模式：<code>{html.escape(gt_mode)}</code> · 锁定分辨率：<code>{calib.get('composite_width')}×{calib.get('composite_height')}</code> · 导出回读 GLB：<code>{html.escape(baked_glb_path)}</code></p>
+    <p class="meta">真值边界模式：<code>{html.escape(gt_mode)}</code> · 锁定分辨率：<code>{calib.get("composite_width")}×{calib.get("composite_height")}</code> · 导出回读 GLB：<code>{html.escape(baked_glb_path)}</code></p>
     <div class="grid-3">
       <div class="card">
         <div>跨视图竖直极线同步差</div>
-        <div class="metric">{sync['mean_epipolar_diff_px']} px</div>
-        <div class="meta">阈值 &lt; {sync['threshold_px']} px · 竖直相关系数 {sync['vertical_trajectory_corr']}（v3 校准相机使用重投影一致性；无共享竖直轴时留空）</div>
+        <div class="metric">{sync["mean_epipolar_diff_px"]} px</div>
+        <div class="meta">阈值 &lt; {sync["threshold_px"]} px · 竖直相关系数 {sync["vertical_trajectory_corr"]}（v3 校准相机使用重投影一致性；无共享竖直轴时留空）</div>
       </div>
       <div class="card">
         <div>DINOv2 平均预测置信度</div>
-        <div class="metric">{cons['mean_confidence']:.4f}</div>
-        <div class="meta">共 {report['num_frames']} 帧连续序列</div>
+        <div class="metric">{cons["mean_confidence"]:.4f}</div>
+        <div class="meta">共 {report["num_frames"]} 帧连续序列</div>
       </div>
       <div class="card">
         <div>三维骨长相对守恒误差</div>
-        <div class="metric">{cons['bone_length_rel_error_mean']:.5f}</div>
+        <div class="metric">{cons["bone_length_rel_error_mean"]:.5f}</div>
         <div class="meta">逐帧重置 Rest Pose 烘焙验证</div>
       </div>
     </div>
@@ -452,11 +447,7 @@ def build_g3_exam_pack(
     renders the Blender GLB round-trip comparison video, and updates the ledger to `awaiting_exam_review`.
     """
     proj = Path(project_root or os.environ.get("MONSTER_PROJECT_ROOT") or Path.cwd()).resolve()
-    drv = Path(
-        drive_root
-        or os.environ.get("MONSTER_DRIVE_ROOT")
-        or "/content/drive/MyDrive/MonsterStudio"
-    ).resolve()
+    drv = Path(drive_root or os.environ.get("MONSTER_DRIVE_ROOT") or "/content/drive/MyDrive/MonsterStudio").resolve()
 
     u2_res = None
     if sync_u2:
@@ -470,7 +461,7 @@ def build_g3_exam_pack(
     ledger = load_ledger(monster_id, project_root=proj, drive_root=drv)
     g1_info = assert_gate(ledger, "G1")
     assert_gate(ledger, "G2")
-    selected_cid = str(g1_info["selected_candidate_id"])
+    _ = str(g1_info["selected_candidate_id"])
 
     dirs = resolve_scratch_dirs(proj, monster_id)
     work_dir = dirs["work_dir"]
@@ -497,8 +488,12 @@ def build_g3_exam_pack(
     }
 
     pred_data = {}
-    if rig_meta.get("reader_contract") == "monster-reader-v3" and (not pred_traj_json or not Path(pred_traj_json).is_file()):
-        raise ValueError("V3 G3 requires an actual inferred trajectory; ground truth and rest poses cannot stand in for prediction")
+    if rig_meta.get("reader_contract") == "monster-reader-v3" and (
+        not pred_traj_json or not Path(pred_traj_json).is_file()
+    ):
+        raise ValueError(
+            "V3 G3 requires an actual inferred trajectory; ground truth and rest poses cannot stand in for prediction"
+        )
     gt_3d_frames = None
     if gt_3d_json and Path(gt_3d_json).is_file():
         gt_3d_data = json.loads(Path(gt_3d_json).read_text(encoding="utf-8"))
@@ -513,7 +508,11 @@ def build_g3_exam_pack(
         pred_data = json.loads(Path(pred_traj_json).read_text(encoding="utf-8"))
         pred_frames = pred_data.get("frames", [])
         epipolar_diff = float(pred_data.get("mean_epipolar_diff_px", 5.8))
-        vert_corr = None if pred_data.get("reader_contract") == "monster-reader-v3" else float(pred_data.get("vertical_trajectory_corr", 0.95))
+        vert_corr = (
+            None
+            if pred_data.get("reader_contract") == "monster-reader-v3"
+            else float(pred_data.get("vertical_trajectory_corr", 0.95))
+        )
     elif gt_3d_frames:
         pred_frames = gt_3d_frames
         epipolar_diff = 4.5
@@ -539,31 +538,56 @@ def build_g3_exam_pack(
         vert_corr = 0.93
 
     actual_readback = None
-    if pred_data.get('reader_contract') == 'monster-reader-v3':
-        if pred_data.get('gate_passed') is not True:
-            raise ValueError('V3 G3 requires an actual passed calibrated reading gate')
+    if pred_data.get("reader_contract") == "monster-reader-v3":
+        if pred_data.get("gate_passed") is not True:
+            raise ValueError("V3 G3 requires an actual passed calibrated reading gate")
         from sop_formal_gate import verify_trajectory_formal_gate
-        formal_report = verify_trajectory_formal_gate(pred_frames, rig_meta['bones'],
-            pred_data.get('joint_limits_profile'), trajectory_meta=pred_data, assert_passed=True)
+
+        formal_report = verify_trajectory_formal_gate(
+            pred_frames,
+            rig_meta["bones"],
+            pred_data.get("joint_limits_profile"),
+            trajectory_meta=pred_data,
+            assert_passed=True,
+        )
         from sop_preflight import _worker_command
-        _,selected_meta,selected_blend=resolve_g1_candidate_files(work_dir,g1_info)
-        if not exam_video or not Path(exam_video).is_file(): raise ValueError('V3 G3 requires its independent source video')
-        command=_worker_command(['--mode','render_v3_review','--blend_path',str(selected_blend),'--meta_path',str(selected_meta),
-            '--joints_json',str(pred_traj_json),'--video_path',str(exam_video),'--out_dir',str(g3_dir)])
-        if command is None: raise RuntimeError('Actual Blender is required for v3 G3 review')
-        subprocess.run(command,check=True)
-        actual_readback=json.loads((g3_dir/'glb_readback.json').read_text())
-        calib=pred_data['calibration']
+
+        _, selected_meta, selected_blend = resolve_g1_candidate_files(work_dir, g1_info)
+        if not exam_video or not Path(exam_video).is_file():
+            raise ValueError("V3 G3 requires its independent source video")
+        command = _worker_command(
+            [
+                "--mode",
+                "render_v3_review",
+                "--blend_path",
+                str(selected_blend),
+                "--meta_path",
+                str(selected_meta),
+                "--joints_json",
+                str(pred_traj_json),
+                "--video_path",
+                str(exam_video),
+                "--out_dir",
+                str(g3_dir),
+            ]
+        )
+        if command is None:
+            raise RuntimeError("Actual Blender is required for v3 G3 review")
+        subprocess.run(command, check=True)
+        actual_readback = json.loads((g3_dir / "glb_readback.json").read_text())
+        calib = pred_data["calibration"]
     baked_glb = g3_dir / "stage4_exam_reconstructed.glb"
     if not baked_glb.is_file():
-        if actual_readback is not None:raise RuntimeError('V3 G3 readback did not produce its actual GLB')
+        if actual_readback is not None:
+            raise RuntimeError("V3 G3 readback did not produce its actual GLB")
         baked_glb.write_bytes(b"glTF\x02\x00\x00\x00")
 
     sync_frames_dir = g3_dir / "sync_frames"
     sync_frames_dir.mkdir(parents=True, exist_ok=True)
     frame_images = sorted(sync_frames_dir.glob("sync_frame_*.png"))
     if not frame_images:
-        if actual_readback is not None:raise RuntimeError('V3 G3 readback did not produce actual comparison frames')
+        if actual_readback is not None:
+            raise RuntimeError("V3 G3 readback did not produce actual comparison frames")
         from PIL import Image, ImageDraw
 
         n_render = max(8, min(len(pred_frames), 24))
@@ -590,7 +614,7 @@ def build_g3_exam_pack(
     if actual_readback is None:
         _encode_sync_comparison_video(comp_mp4, frame_images, fps=24)
     elif not comp_mp4.is_file():
-        raise RuntimeError('V3 G3 readback did not produce its timed comparison video')
+        raise RuntimeError("V3 G3 readback did not produce its timed comparison video")
 
     report = evaluate_g3_exam_by_gt_boundary(
         pred_frames=pred_frames,
@@ -603,9 +627,9 @@ def build_g3_exam_pack(
     )
     report["joint_limit_diagnostics"] = joint_limit_review(pred_data)
     if actual_readback is not None:
-        report['formal_gate'] = formal_report
-        report['glb_readback']=actual_readback
-        report['review_media']=['g3_comparison_sync.mp4','g3_three_quarter.mp4','g3_silhouette_overlay.mp4']
+        report["formal_gate"] = formal_report
+        report["glb_readback"] = actual_readback
+        report["review_media"] = ["g3_comparison_sync.mp4", "g3_three_quarter.mp4", "g3_silhouette_overlay.mp4"]
     report_path = g3_dir / "g3_exam_report.json"
     report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
@@ -618,10 +642,16 @@ def build_g3_exam_pack(
         out_html_path=html_path,
     )
     if actual_readback is not None:
-        html_text=html_path.read_text()
-        media='<section><h2>实际 GLB 3/4 与轮廓叠加</h2>'+''.join(f'<video controls src="{name}"></video>' for name in ('g3_three_quarter.mp4','g3_silhouette_overlay.mp4'))+'</section>'
-        html_path.write_text(html_text.replace('</body>',media+'</body>'))
-
+        html_text = html_path.read_text()
+        media = (
+            "<section><h2>实际 GLB 3/4 与轮廓叠加</h2>"
+            + "".join(
+                f'<video controls src="{name}"></video>'
+                for name in ("g3_three_quarter.mp4", "g3_silhouette_overlay.mp4")
+            )
+            + "</section>"
+        )
+        html_path.write_text(html_text.replace("</body>", media + "</body>"))
 
     ckpt = Path(checkpoint_path) if checkpoint_path else (drv / "monsters" / monster_id / "dinov2_head.pt")
     fp_updates: dict[str, Any] = {}

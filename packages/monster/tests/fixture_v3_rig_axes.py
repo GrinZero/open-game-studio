@@ -1,9 +1,9 @@
 """Native sanitizer hierarchy and four-heading canonical rig-frame checks."""
 
-from pathlib import Path
 import json
 import math
 import sys
+from pathlib import Path
 
 repo = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(repo / "packages/monster/worker"))
@@ -15,13 +15,13 @@ sys.path.append(
         / "site-packages"
     )
 )
-import bpy
-import numpy as np
-from scipy.spatial import cKDTree
-from mathutils import Matrix
-from reprojection_solver import aligned_rest_rotation, RigModel
-from video2rig_blender import prepare_candidate, _evaluated_vertices_world
-import studio_bpy_worker as worker
+import bpy  # noqa: E402
+import numpy as np  # noqa: E402
+import studio_bpy_worker as worker  # noqa: E402
+from mathutils import Matrix  # noqa: E402
+from reprojection_solver import RigModel, aligned_rest_rotation  # noqa: E402
+from scipy.spatial import cKDTree  # noqa: E402
+from video2rig_blender import _evaluated_vertices_world, prepare_candidate  # noqa: E402
 
 out = Path(sys.argv[sys.argv.index("--") + 1])
 out.mkdir(parents=True, exist_ok=True)
@@ -42,9 +42,7 @@ def check_rig(directory, center, scale):
     mesh = next(o for o in bpy.context.scene.objects if o.type == "MESH")
     arm = bpy.data.objects.new("Rig", bpy.data.armatures.new("Rig"))
     bpy.context.collection.objects.link(arm)
-    arm.matrix_world = Matrix.Translation((0.21, -0.17, 0.08)) @ Matrix.Rotation(
-        0.43, 4, "Z"
-    )
+    arm.matrix_world = Matrix.Translation((0.21, -0.17, 0.08)) @ Matrix.Rotation(0.43, 4, "Z")
     bpy.context.view_layer.update()
     inverse = arm.matrix_world.inverted()
     points = {
@@ -120,42 +118,26 @@ def check_rig(directory, center, scale):
     assert set(prepared) == set(points), sorted(prepared)
     frame_error = orthogonality_error = 0.0
     for name, b in prepared.items():
-        actual = np.array(
-            (arm.matrix_world @ arm.data.bones[name].matrix_local).to_3x3()
-        )
-        expected = aligned_rest_rotation(
-            np.array(b["rest_head_world"]), np.array(b["rest_tail_world"])
-        )
+        actual = np.array((arm.matrix_world @ arm.data.bones[name].matrix_local).to_3x3())
+        expected = aligned_rest_rotation(np.array(b["rest_head_world"]), np.array(b["rest_tail_world"]))
         frame_error = max(frame_error, float(abs(actual - expected).max()))
-        orthogonality_error = max(
-            orthogonality_error, float(abs(actual.T @ actual - np.eye(3)).max())
-        )
+        orthogonality_error = max(orthogonality_error, float(abs(actual.T @ actual - np.eye(3)).max()))
         # Bone matrices and align_roll use Blender float32 internally.
         np.testing.assert_allclose(actual, expected, atol=1e-5, err_msg=name)
         np.testing.assert_allclose(b["rest_rot_mat_world"], actual, atol=1e-5)
-        np.testing.assert_allclose(
-            actual.T @ actual, np.eye(3), atol=1e-5, err_msg=name
-        )
+        np.testing.assert_allclose(actual.T @ actual, np.eye(3), atol=1e-5, err_msg=name)
         assert np.linalg.det(actual) > 0.99999
     for name in ("Arm.L", "Arm.R"):
-        np.testing.assert_allclose(
-            np.array(prepared[name]["rest_rot_mat_world"])[:, 0], [0, 0, 1], atol=1e-5
-        )
-    meta = worker._classify_and_canonicalize_candidate_rig(
-        [mesh], arm, prepared_bones=prepared
-    )
+        np.testing.assert_allclose(np.array(prepared[name]["rest_rot_mat_world"])[:, 0], [0, 0, 1], atol=1e-5)
+    meta = worker._classify_and_canonicalize_candidate_rig([mesh], arm, prepared_bones=prepared)
     skin = worker.extract_complete_rig_skinning([mesh], arm, sorted(meta["bones"]))
     rig = RigModel(meta["bones"], skin=skin)
     _, heads, rotations = rig.fk(rig.start_params())
     for name in rig.names:
         actual = np.array(arm.matrix_world @ arm.pose.bones[name].matrix)
         np.testing.assert_allclose(heads[name], actual[:3, 3], atol=3e-5, err_msg=name)
-        np.testing.assert_allclose(
-            rotations[name], actual[:3, :3], atol=3e-5, err_msg=name
-        )
-    error = float(
-        np.linalg.norm(_evaluated_vertices_world(mesh) - before, axis=1).max()
-    )
+        np.testing.assert_allclose(rotations[name], actual[:3, :3], atol=3e-5, err_msg=name)
+    error = float(np.linalg.norm(_evaluated_vertices_world(mesh) - before, axis=1).max())
     assert error < 3e-5, error
     bpy.ops.wm.save_as_mainfile(filepath=str(directory / "axes.blend"))
     return dict(
@@ -182,9 +164,7 @@ for yaw in (0, 90, 180, 270):
             cube("Toe", (sign * 0.16, -0.15, 0.05), (0.2, 0.45, 0.1)),
             cube("Arm", (sign * 0.5, 0, 1.25), (0.6, 0.14, 0.14)),
         ]
-    base = np.concatenate(
-        [np.array([v.co for v in obj.data.vertices]) for obj in meshes]
-    )
+    base = np.concatenate([np.array([v.co for v in obj.data.vertices]) for obj in meshes])
     center = (base.min(0) + base.max(0)) / 2
     center[2] = base[:, 2].min()
     scale = 1.25
@@ -202,16 +182,9 @@ for yaw in (0, 90, 180, 270):
     bpy.context.view_layer.update()
     source = directory / "hierarchy.glb"
     bpy.ops.export_scene.gltf(filepath=str(source), export_format="GLB")
-    report = worker.sanitize_input_mesh_for_skintokens(
-        str(source), str(directory / "canonical.glb")
-    )
+    report = worker.sanitize_input_mesh_for_skintokens(str(source), str(directory / "canonical.glb"))
     canonical_meshes = [o for o in bpy.context.scene.objects if o.type == "MESH"]
-    actual = np.concatenate(
-        [
-            np.array([o.matrix_world @ v.co for v in o.data.vertices])
-            for o in canonical_meshes
-        ]
-    )
+    actual = np.concatenate([np.array([o.matrix_world @ v.co for v in o.data.vertices]) for o in canonical_meshes])
     error = max(
         cKDTree(actual).query(expected)[0].max(),
         cKDTree(expected).query(actual)[0].max(),

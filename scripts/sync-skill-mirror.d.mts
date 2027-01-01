@@ -34,7 +34,9 @@ export interface MirrorSkillOptions {
   force?: boolean;
   allowLegacyAdoption?: boolean;
   requireExplicitMarker?: boolean;
-  knownBaselines?: Array<Record<string, string> | { files: Record<string, string> }>;
+  knownBaselines?: Array<
+    Record<string, string> | { files: Record<string, string> }
+  >;
   onConflict?: "throw" | "preserve";
 }
 

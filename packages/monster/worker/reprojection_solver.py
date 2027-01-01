@@ -5,11 +5,12 @@ XYZ local Euler channels, preserving the exact rest offsets, including disconnec
 """
 
 import math
+
 import numpy as np
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
-from threadpoolctl import threadpool_limits
 from studio_camera import triangulate
+from threadpoolctl import threadpool_limits
 
 
 def skew(v):
@@ -56,11 +57,7 @@ def unwrap_rotvecs(values):
     out = np.asarray(values, float).copy()
     for i in range(1, len(out)):
         t = np.linalg.norm(out[i])
-        axis = (
-            out[i] / t
-            if t > 1e-10
-            else (out[i - 1] / max(np.linalg.norm(out[i - 1]), 1e-10))
-        )
+        axis = out[i] / t if t > 1e-10 else (out[i - 1] / max(np.linalg.norm(out[i - 1]), 1e-10))
         choices = [out[i] + 2 * np.pi * k * axis for k in range(-3, 4)]
         out[i] = min(choices, key=lambda v: np.linalg.norm(v - out[i - 1]))
     return out
@@ -92,16 +89,9 @@ def aligned_rest_rotation(head, tail, left=(1, 0, 0)):
 
 def _fit_structure(meta, skin=None):
     """Keep weighted ancestors, pruning only empty organization above the pelvis."""
-    parents = {
-        n: b.get("parent") if b.get("parent") in meta else None
-        for n, b in meta.items()
-    }
+    parents = {n: b.get("parent") if b.get("parent") in meta else None for n, b in meta.items()}
     if skin is None:
-        active = {
-            n
-            for n, b in meta.items()
-            if b.get("kind") != "rigid" and not b.get("fixed_local")
-        }
+        active = {n for n, b in meta.items() if b.get("kind") != "rigid" and not b.get("fixed_local")}
         return active, {n for n in active if parents[n] is None}
     mass = np.zeros(len(skin["bone_names"]))
     indices = np.asarray(skin["skin_indices"])
@@ -123,11 +113,7 @@ def _fit_structure(meta, skin=None):
         while n in meta and n not in active:
             active.add(n)
             n = meta[n].get("parent")
-    active = {
-        n
-        for n in active
-        if not meta[n].get("fixed_local") and meta[n].get("kind") != "rigid"
-    }
+    active = {n for n in active if not meta[n].get("fixed_local") and meta[n].get("kind") != "rigid"}
     roots = {n for n in active if parents[n] is None}
 
     def ancestors(name):
@@ -146,9 +132,7 @@ def _fit_structure(meta, skin=None):
             continue
         # Even a tiny positive influence outside this subtree prevents pruning:
         # the common root still couples those weighted branches physically.
-        weighted = [
-            n for n, m in direct_mass.items() if m > 0 and root in ancestors(n)
-        ]
+        weighted = [n for n, m in direct_mass.items() if m > 0 and root in ancestors(n)]
         if any(hips not in ancestors(n) for n in weighted):
             continue
         active.difference_update(chain[1:])
@@ -202,9 +186,7 @@ def surface_keypoints(
             continue
         b = meta[n]
         h = np.asarray(b["rest_head_world"])
-        R = np.asarray(
-            b.get("rest_rot_mat_world", aligned_rest_rotation(h, b["rest_tail_world"]))
-        )
+        R = np.asarray(b.get("rest_rot_mat_world", aligned_rest_rotation(h, b["rest_tail_world"])))
         local = (pts - h) @ R
         if n not in parents:
             q = np.array([0.0, np.quantile(local[:, 1], 0.98), 0.0])
@@ -225,9 +207,7 @@ def surface_keypoints(
             mid = np.median(local, axis=0)
             xy = local[:, [0, 2]] - mid[[0, 2]]
             _, axes = np.linalg.eigh(xy.T @ xy / max(1, len(xy)))
-            ordered_axes = [
-                _orient_transverse_axis(axis, n, R) for axis in axes.T[::-1]
-            ]
+            ordered_axes = [_orient_transverse_axis(axis, n, R) for axis in axes.T[::-1]]
             for idx_ax, (label, axis) in enumerate(zip(("sidea", "sideb"), ordered_axes)):
                 other_axis = ordered_axes[1 - idx_ax]
                 projected = xy @ axis
@@ -235,14 +215,12 @@ def surface_keypoints(
                 for j, q in enumerate((0.01, 0.99), 1):
                     target = float(np.quantile(projected, q))
                     if snap_to_vertices:
-                        pick = int(np.argmin((projected - target) ** 2 + 0.25 * (other_proj ** 2)))
+                        pick = int(np.argmin((projected - target) ** 2 + 0.25 * (other_proj**2)))
                         point = local[pick].copy()
                     else:
                         point = mid.copy()
                         point[[0, 2]] += axis * target
-                    extra.append(
-                        {"name": f"{n}.{label}{j}", "bone": n, "local": point.tolist()}
-                    )
+                    extra.append({"name": f"{n}.{label}{j}", "bone": n, "local": point.tolist()})
         if n.startswith("Prop_"):
             lo, hi = np.quantile(local[:, 1], [0.01, 0.99])
             centered = local - local.mean(0)
@@ -254,9 +232,7 @@ def surface_keypoints(
                 else (("end1", lo), ("end2", hi), ("mid", (lo + hi) / 2))
             )
             for label, q in prop_labels:
-                extra.append(
-                    {"name": n + "." + label, "bone": n, "local": [0.0, float(q), 0.0]}
-                )
+                extra.append({"name": n + "." + label, "bone": n, "local": [0.0, float(q), 0.0]})
     return extra
 
 
@@ -266,51 +242,33 @@ class RigModel:
         self.skin = skin
         self.names = list(names or sorted(meta))
         self.index = {n: i for i, n in enumerate(self.names)}
-        self.parents = {
-            n: b.get("parent") if b.get("parent") in meta else None
-            for n, b in meta.items()
-        }
+        self.parents = {n: b.get("parent") if b.get("parent") in meta else None for n, b in meta.items()}
         self.order = []
         pending = set(self.names)
         while pending:
-            ready = sorted(
-                n
-                for n in pending
-                if self.parents[n] is None or self.parents[n] in self.order
-            )
+            ready = sorted(n for n in pending if self.parents[n] is None or self.parents[n] in self.order)
             if not ready:
                 raise ValueError("Cyclic or incomplete bone hierarchy")
             self.order.extend(ready)
             pending.difference_update(ready)
         self.h = {n: np.asarray(meta[n]["rest_head_world"], float) for n in self.names}
         self.t = {n: np.asarray(meta[n]["rest_tail_world"], float) for n in self.names}
-        from rig_pose import rigid_rotation, rigid_pose_basis
+        from rig_pose import rigid_pose_basis, rigid_rotation
 
         self.R = {
             n: rigid_rotation(
-                meta[n].get(
-                    "rest_rot_mat_world", aligned_rest_rotation(self.h[n], self.t[n])
-                ),
+                meta[n].get("rest_rot_mat_world", aligned_rest_rotation(self.h[n], self.t[n])),
                 n,
             )
             for n in self.names
         }
-        self.height = max(
-            np.ptp(np.array(list(self.h.values()) + list(self.t.values()))[:, 2]), 1e-4
-        )
+        self.height = max(np.ptp(np.array(list(self.h.values()) + list(self.t.values()))[:, 2]), 1e-4)
         if skin is not None:
-            self.height = float(
-                skin.get("height", np.ptp(np.asarray(skin["rest_verts"])[:, 2]))
-            )
+            self.height = float(skin.get("height", np.ptp(np.asarray(skin["rest_verts"])[:, 2])))
             if not np.isfinite(self.height) or self.height <= 0:
-                raise ValueError(
-                    "Rig skinning requires a positive finite reference height"
-                )
+                raise ValueError("Rig skinning requires a positive finite reference height")
         active, self.motion_roots = _fit_structure(meta, skin)
-        self.basis = {
-            n: rigid_pose_basis(meta[n].get("pose_basis", np.eye(4)), n)
-            for n in self.names
-        }
+        self.basis = {n: rigid_pose_basis(meta[n].get("pose_basis", np.eye(4)), n) for n in self.names}
         self.slices = {}
         lower = []
         upper = []
@@ -320,9 +278,7 @@ class RigModel:
                 lower.extend([-np.inf] * 6)
                 upper.extend([np.inf] * 6)
             elif n in active:
-                lim = np.asarray(
-                    meta[n].get("limits_rad", [[-np.pi, np.pi]] * 3), float
-                )
+                lim = np.asarray(meta[n].get("limits_rad", [[-np.pi, np.pi]] * 3), float)
                 # Fixed channels have no optimization degree of freedom.
                 channels = np.flatnonzero(lim[:, 1] - lim[:, 0] > 1e-8)
                 self.slices[n] = (
@@ -339,16 +295,12 @@ class RigModel:
             if extra_points is not None
             else surface_keypoints(meta, self.names, skin, snap_to_vertices=True)
         )
-        self.point_names = [
-            n + "." + end for n in self.names for end in ("head", "tail")
-        ] + [p["name"] for p in self.extra]
-        self.point_bones = [n for n in self.names for _ in range(2)] + [
-            p["bone"] for p in self.extra
+        self.point_names = [n + "." + end for n in self.names for end in ("head", "tail")] + [
+            p["name"] for p in self.extra
         ]
+        self.point_bones = [n for n in self.names for _ in range(2)] + [p["bone"] for p in self.extra]
         self.local_points = [
-            np.zeros(3) if end == 0 else self.R[n].T @ (self.t[n] - self.h[n])
-            for n in self.names
-            for end in (0, 1)
+            np.zeros(3) if end == 0 else self.R[n].T @ (self.t[n] - self.h[n]) for n in self.names for end in (0, 1)
         ] + [np.asarray(p["local"]) for p in self.extra]
         point_lookup = {name: k for k, name in enumerate(self.point_names)}
         self.end_pairs = [
@@ -379,10 +331,7 @@ class RigModel:
                 L = np.dot(d, d)
                 bone_len = float(np.sqrt(max(L, 1e-10)))
                 if meta[n].get("kind") in ("root", "spine", "head") and not n.startswith("Prop_"):
-                    nearest = (
-                        self.h[n]
-                        + np.clip((pts - self.h[n]) @ d / max(L, 1e-10), 0, 1)[:, None] * d
-                    )
+                    nearest = self.h[n] + np.clip((pts - self.h[n]) @ d / max(L, 1e-10), 0, 1)[:, None] * d
                     radius = np.median(np.linalg.norm(pts - nearest, axis=1))
                     self.capsules.append((n, float(radius)))
                 elif n.startswith(("Hand", "FrontPaw", "LowerArm", "Forearm")) and len(pts) >= 4:
@@ -472,8 +421,7 @@ class RigModel:
 
         matrices = start_pose_matrices(
             {
-                n: {**b, "rest_rot_mat_world": self.R[n].tolist(),
-                    "pose_basis": self.basis[n].tolist()}
+                n: {**b, "rest_rot_mat_world": self.R[n].tolist(), "pose_basis": self.basis[n].tolist()}
                 for n, b in self.meta.items()
             }
         )
@@ -482,12 +430,8 @@ class RigModel:
             entry = self.slices.get(name)
             if isinstance(entry, slice):
                 rotation = matrices[name][:3, :3] @ self.R[name].T
-                params[entry.start : entry.start + 3] = Rotation.from_matrix(
-                    rotation
-                ).as_rotvec()
-                params[entry.start + 3 : entry.stop] = (
-                    matrices[name][:3, 3] - self.h[name]
-                )
+                params[entry.start : entry.start + 3] = Rotation.from_matrix(rotation).as_rotvec()
+                params[entry.start + 3 : entry.stop] = matrices[name][:3, 3] - self.h[name]
             elif entry is not None:
                 basis = self.basis[name]
                 # Blender stores pose matrices as float32; parent-rest rebasing
@@ -506,9 +450,7 @@ class RigModel:
         if camera.type == "ortho":
             return self.height * camera.height / camera.scale
         X = self.fk(self.start_params())[0]
-        body = [
-            i for i, name in enumerate(self.point_bones) if not name.startswith("Prop_")
-        ]
+        body = [i for i, name in enumerate(self.point_bones) if not name.startswith("Prop_")]
         center = X[body].mean(0) if body else X.mean(0)
         return self.height * camera.focal_px / max(float(camera.depth(center)), 1e-7)
 
@@ -542,14 +484,8 @@ class RigModel:
                 offset = self.R[parent].T @ (self.h[n] - self.h[parent])
                 a = np.zeros(3)
                 entry = self.slices.get(n)
-                lim = np.asarray(
-                    self.meta[n].get("limits_rad", [[0.0, 0.0]] * 3), dtype=float
-                )
-                a = (
-                    np.clip(a, lim[:, 0], lim[:, 1])
-                    if not self.meta[n].get("fixed_local")
-                    else a
-                )
+                lim = np.asarray(self.meta[n].get("limits_rad", [[0.0, 0.0]] * 3), dtype=float)
+                a = np.clip(a, lim[:, 0], lim[:, 1]) if not self.meta[n].get("fixed_local") else a
                 if entry is not None:
                     ix, ch = entry
                     a[ch] = p[ix]
@@ -570,20 +506,12 @@ class RigModel:
             rots[n] = R
             dh[n] = JH
             dr[n] = JR
-        pts = np.array(
-            [
-                heads[n] + rots[n] @ local
-                for n, local in zip(self.point_bones, self.local_points)
-            ]
-        )
+        pts = np.array([heads[n] + rots[n] @ local for n, local in zip(self.point_bones, self.local_points)])
         self._last_fk_state = (heads, rots, dh, dr)
         if not jac:
             return pts, heads, rots
         J = np.array(
-            [
-                dh[n] + np.einsum("ijk,j->ik", dr[n], local)
-                for n, local in zip(self.point_bones, self.local_points)
-            ]
+            [dh[n] + np.einsum("ijk,j->ik", dr[n], local) for n, local in zip(self.point_bones, self.local_points)]
         )
         return pts, J, heads, rots
 
@@ -596,11 +524,7 @@ class RigModel:
             w = params[entry.start : entry.start + 3]
             return exp_so3(w) @ right_jacobian_so3(w)
         limits = np.asarray(self.meta[name].get("limits_rad", [[0, 0]] * 3))
-        angles = (
-            np.zeros(3)
-            if self.meta[name].get("fixed_local")
-            else np.clip(np.zeros(3), limits[:, 0], limits[:, 1])
-        )
+        angles = np.zeros(3) if self.meta[name].get("fixed_local") else np.clip(np.zeros(3), limits[:, 0], limits[:, 1])
         if entry is not None:
             angles[entry[1]] = params[entry[0]]
         delta, derivatives = _euler(angles)
@@ -658,22 +582,15 @@ class RigModel:
             if entry is None:
                 continue
             if isinstance(entry, slice):
-                anchors = [
-                    2 * self.index[a]
-                    for a in self.order
-                    if a == n or self.parents[a] == n
-                ]
+                anchors = [2 * self.index[a] for a in self.order if a == n or self.parents[a] == n]
                 anchors += [2 * i + 1]
                 if n.startswith("Prop_"):
-                    anchors = [
-                        k for k, owner in enumerate(self.point_bones) if owner == n
-                    ]
+                    anchors = [k for k, owner in enumerate(self.point_bones) if owner == n]
                 valid = [a for a in anchors if np.isfinite(pts[a]).all()]
                 if len(valid) >= 2:
                     source = np.array(
                         [
-                            self.h[self.point_bones[a]]
-                            + self.R[self.point_bones[a]] @ self.local_points[a]
+                            self.h[self.point_bones[a]] + self.R[self.point_bones[a]] @ self.local_points[a]
                             for a in valid
                         ]
                     )
@@ -688,35 +605,25 @@ class RigModel:
                         # Keep the previous twist rather than accepting an arbitrary SVD spin.
                         R = exp_so3(p[entry.start : entry.start + 3])
                         a, b = np.unravel_index(
-                            np.linalg.norm(
-                                source[:, None] - source[None], axis=-1
-                            ).argmax(),
+                            np.linalg.norm(source[:, None] - source[None], axis=-1).argmax(),
                             (len(source), len(source)),
                         )
-                        R = (
-                            rotation_between(
-                                R @ (source[b] - source[a]), target[b] - target[a]
-                            )
-                            @ R
-                        )
-                    p[entry.start : entry.start + 3] = Rotation.from_matrix(
-                        R
-                    ).as_rotvec()
-                    p[entry.start + 3 : entry.stop] = (
-                        target.mean(0) - R @ (source.mean(0) - self.h[n]) - self.h[n]
-                    )
+                        R = rotation_between(R @ (source[b] - source[a]), target[b] - target[a]) @ R
+                    p[entry.start : entry.start + 3] = Rotation.from_matrix(R).as_rotvec()
+                    p[entry.start + 3 : entry.stop] = target.mean(0) - R @ (source.mean(0) - self.h[n]) - self.h[n]
                 elif np.isfinite(pts[2 * i]).all():
                     p[entry.start + 3 : entry.stop] = pts[2 * i] - self.h[n]
             elif np.isfinite(pts[2 * i : 2 * i + 2]).all():
                 # Off-axis surface readings and child attachment offsets observe
                 # parent twist. A tip direction alone cannot initialize it.
                 anchors = [k for k, owner in enumerate(self.point_bones) if owner == n]
-                anchors += [2 * self.index[c] for c in self.order
-                            if self.parents[c] == n and c not in self.motion_roots]
+                anchors += [
+                    2 * self.index[c] for c in self.order if self.parents[c] == n and c not in self.motion_roots
+                ]
                 valid = [k for k in anchors if np.isfinite(pts[k]).all()]
-                source = np.array([self.h[self.point_bones[k]]
-                                   + self.R[self.point_bones[k]] @ self.local_points[k]
-                                   for k in valid])
+                source = np.array(
+                    [self.h[self.point_bones[k]] + self.R[self.point_bones[k]] @ self.local_points[k] for k in valid]
+                )
                 target = pts[valid]
                 A, B = source - source.mean(0), target - target.mean(0)
                 U, singular, V = np.linalg.svd(A.T @ B)
@@ -732,14 +639,14 @@ class RigModel:
                 ix, ch = entry
                 limits = np.asarray(self.meta[n].get("limits_rad", [[-np.pi, np.pi]] * 3), dtype=float)
                 options = []
-                for candidate in (angles, np.array([angles[0] + np.pi,
-                                                    np.pi - angles[1], angles[2] + np.pi])):
+                for candidate in (angles, np.array([angles[0] + np.pi, np.pi - angles[1], angles[2] + np.pi])):
                     current = limits[:, 0].copy()
                     for slot, channel in zip(ix, ch):
                         choices = candidate[channel] + 2 * np.pi * np.arange(-2, 3)
-                        current[channel] = min(choices, key=lambda v: (
-                            max(self.lower[slot] - v, v - self.upper[slot], 0),
-                            abs(v - p[slot])))
+                        current[channel] = min(
+                            choices,
+                            key=lambda v: (max(self.lower[slot] - v, v - self.upper[slot], 0), abs(v - p[slot])),
+                        )
                     trial = p.copy()
                     trial[ix] = np.clip(current[ch], self.lower[ix], self.upper[ix])
                     current[ch] = trial[ix]
@@ -766,15 +673,24 @@ class RigModel:
         def objective(q):
             if evaluated[0] is None or not np.array_equal(q, evaluated[0]):
                 X, J, _, _ = self.fk(q, jac=True)
-                evaluated[:] = [q.copy(), ((X[valid] - target[valid]).ravel() / self.height,
-                                          J[valid].reshape(-1, self.size) / self.height)]
+                evaluated[:] = [
+                    q.copy(),
+                    ((X[valid] - target[valid]).ravel() / self.height, J[valid].reshape(-1, self.size) / self.height),
+                ]
             return tuple(value.copy() for value in evaluated[1])
 
         result = least_squares(
-            lambda q: objective(q)[0], np.clip(previous, self.lower, self.upper),
-            jac=lambda q: objective(q)[1], bounds=(self.lower, self.upper),
-            tr_solver="lsmr", tr_options={"atol": 1e-10, "btol": 1e-10},
-            x_scale="jac", max_nfev=80, ftol=1e-10, xtol=1e-10, gtol=1e-10,
+            lambda q: objective(q)[0],
+            np.clip(previous, self.lower, self.upper),
+            jac=lambda q: objective(q)[1],
+            bounds=(self.lower, self.upper),
+            tr_solver="lsmr",
+            tr_options={"atol": 1e-10, "btol": 1e-10},
+            x_scale="jac",
+            max_nfev=80,
+            ftol=1e-10,
+            xtol=1e-10,
+            gtol=1e-10,
         )
         return result.x
 
@@ -797,11 +713,7 @@ class RigModel:
                 owner, local_vec = item
                 local_v = np.asarray(local_vec, dtype=float)
                 bi = self.index[owner]
-                if (
-                    heads is not None
-                    and owner in heads
-                    and np.allclose(points[2 * bi], heads[owner], atol=1e-9)
-                ):
+                if heads is not None and owner in heads and np.allclose(points[2 * bi], heads[owner], atol=1e-9):
                     samples.append(heads[owner] + rots[owner] @ local_v)
                     derivatives.append(dh[owner] + np.einsum("ijk,j->ik", dr[owner], local_v))
                 else:
@@ -850,27 +762,15 @@ class RigModel:
                         axis = ab / max(np.linalg.norm(ab), 1e-10)
                         escape -= np.outer(axis, axis @ escape)
                     U, singular, _ = np.linalg.svd(escape, full_matrices=False)
-                    normal = (
-                        U[:, 0]
-                        if len(singular) and singular[0] > 1e-10
-                        else self.R[name][:, 0]
-                    )
+                    normal = U[:, 0] if len(singular) and singular[0] > 1e-10 else self.R[name][:, 0]
                     nonzero = np.flatnonzero(abs(normal) > 1e-10)
                     if len(nonzero) and normal[nonzero[0]] < 0:
                         normal = -normal
                 residual.append(max(0, radius - distance) * 3000 / self.height)
-                rows.append(
-                    -normal @ relative_J * 3000 / self.height
-                    if distance < radius
-                    else np.zeros(self.size)
-                )
+                rows.append(-normal @ relative_J * 3000 / self.height if distance < radius else np.zeros(self.size))
         for point, derivative in zip(samples, derivatives):
             residual.append(max(0, self.floor - point[2]) * 3000 / self.height)
-            rows.append(
-                -derivative[2] * 3000 / self.height
-                if point[2] < self.floor
-                else np.zeros(self.size)
-            )
+            rows.append(-derivative[2] * 3000 / self.height if point[2] < self.floor else np.zeros(self.size))
         return np.asarray(residual), np.asarray(rows).reshape(-1, self.size)
 
     def frames(self, sequence, confidence):
@@ -897,28 +797,18 @@ def _geometry_pose(meta):
 
     rig = RigModel(meta)
     matrices = start_pose_matrices(
-        {
-            name: {**bone, "rest_rot_mat_world": rig.R[name].tolist()}
-            for name, bone in meta.items()
-        }
+        {name: {**bone, "rest_rot_mat_world": rig.R[name].tolist()} for name, bone in meta.items()}
     )
     p0 = rig.zero()
     rotations = {name: matrix[:3, :3] for name, matrix in matrices.items()}
     for name, entry in rig.slices.items():
         if isinstance(entry, slice):
-            p0[entry.start : entry.start + 3] = Rotation.from_matrix(
-                rotations[name] @ rig.R[name].T
-            ).as_rotvec()
+            p0[entry.start : entry.start + 3] = Rotation.from_matrix(rotations[name] @ rig.R[name].T).as_rotvec()
         else:
-            angles = Rotation.from_matrix(
-                np.asarray(meta[name].get("pose_basis", np.eye(4)))[:3, :3]
-            ).as_euler("xyz")
+            angles = Rotation.from_matrix(np.asarray(meta[name].get("pose_basis", np.eye(4)))[:3, :3]).as_euler("xyz")
             p0[entry[0]] = angles[entry[1]]
     points = np.array(
-        [
-            matrices[name][:3, 3] + rotations[name] @ local
-            for name, local in zip(rig.point_bones, rig.local_points)
-        ]
+        [matrices[name][:3, 3] + rotations[name] @ local for name, local in zip(rig.point_bones, rig.local_points)]
     )
     return rig, p0, points, rotations
 
@@ -928,13 +818,8 @@ def axis_roles(meta, facing=(0, -1, 0), up=(0, 0, 1)):
     rig, p0, X, rotations = _geometry_pose(meta)
     up, facing = np.asarray(up, float), np.asarray(facing, float)
     lateral = np.cross(up, facing)
-    if (
-        not np.isfinite([*up, *facing]).all()
-        or min(np.linalg.norm(up), np.linalg.norm(lateral)) < 1e-10
-    ):
-        raise ValueError(
-            "Hinge up and facing directions must be finite and independent"
-        )
+    if not np.isfinite([*up, *facing]).all() or min(np.linalg.norm(up), np.linalg.norm(lateral)) < 1e-10:
+        raise ValueError("Hinge up and facing directions must be finite and independent")
     up = up / np.linalg.norm(up)
     lateral /= np.linalg.norm(lateral)
     roles = {}
@@ -968,8 +853,7 @@ def find_hinges(meta, facing=(0, -1, 0), up=(0, 0, 1)):
     for name, bone in meta.items():
         role = bone.get("canonical_name", name)
         if bone.get("fixed_local") or not (
-            role.startswith(("Shin", "Forearm", "LowerArm", "Tibia"))
-            or bone.get("sub_role") == "forearm_hinge"
+            role.startswith(("Shin", "Forearm", "LowerArm", "Tibia")) or bone.get("sub_role") == "forearm_hinge"
         ):
             continue
         parent = rig.parents[name]
@@ -978,17 +862,13 @@ def find_hinges(meta, facing=(0, -1, 0), up=(0, 0, 1)):
         rest_parent = rig.t[parent] - rig.h[parent]
         rest_child = rig.t[name] - rig.h[name]
         normal = np.cross(rest_parent, rest_child)
-        if np.linalg.norm(normal) > math.sin(math.radians(8)) * np.linalg.norm(
-            rest_parent
-        ) * np.linalg.norm(rest_child):
+        if np.linalg.norm(normal) > math.sin(math.radians(8)) * np.linalg.norm(rest_parent) * np.linalg.norm(
+            rest_child
+        ):
             axis = max((0, 2), key=lambda a: abs(rig.R[name][:, a] @ normal))
             axis_source = "rest_bend_plane"
         else:
-            axis = next(
-                a
-                for a, key in enumerate(("rx", "ry", "rz"))
-                if roles[name][key] == "bend"
-            )
+            axis = next(a for a, key in enumerate(("rx", "ry", "rz")) if roles[name][key] == "bend")
             axis_source = "start_pose_axis_role"
         entry = rig.slices.get(name)
         if entry is None or isinstance(entry, slice) or axis not in entry[1]:
@@ -1018,9 +898,7 @@ def find_hinges(meta, facing=(0, -1, 0), up=(0, 0, 1)):
             continue
         straight = math.atan2(sine, cosine)
         start_angle = angles[axis]
-        bend = math.acos(
-            float(np.clip(direction(start_angle) @ parent_direction, -1, 1))
-        )
+        bend = math.acos(float(np.clip(direction(start_angle) @ parent_direction, -1, 1)))
         knee = role.startswith(("Shin", "Tibia"))
         plus = direction(start_angle + 0.15)
         minus = direction(start_angle - 0.15)
@@ -1029,11 +907,7 @@ def find_hinges(meta, facing=(0, -1, 0), up=(0, 0, 1)):
             direction_source = "start_pose_fold"
         else:
             displacement = float((plus - minus) @ facing)
-            sign = (
-                (1 if displacement < 0 else -1)
-                if knee
-                else (1 if displacement > 0 else -1)
-            )
+            sign = (1 if displacement < 0 else -1) if knee else (1 if displacement > 0 else -1)
             direction_source = "knee_back" if knee else "elbow_front"
         intervals = []
         for winding in (-1, 0, 1):
@@ -1049,9 +923,7 @@ def find_hinges(meta, facing=(0, -1, 0), up=(0, 0, 1)):
             else [max(anatomical[0], old[axis, 0]), min(anatomical[1], old[axis, 1])]
         )
         if bounds[1] <= bounds[0]:
-            raise ValueError(
-                f"{name}: geometric hinge and existing limits do not intersect"
-            )
+            raise ValueError(f"{name}: geometric hinge and existing limits do not intersect")
         old[axis] = bounds
         bone["limits_rad"] = old.tolist()
         out[name] = {
@@ -1218,11 +1090,7 @@ def _flat_foot_vectors(rig, reference):
         i = 2 * rig.index[name]
         direction = X[i + 1] - X[i]
         length = np.linalg.norm(direction)
-        if (
-            length < 1e-10
-            or X[i + 1, 2] - rig.floor >= 0.05 * rig.height
-            or abs(direction[2]) / length > 0.8
-        ):
+        if length < 1e-10 or X[i + 1, 2] - rig.floor >= 0.05 * rig.height or abs(direction[2]) / length > 0.8:
             continue
         lateral = np.cross([0, 0, 1], direction / length)
         lateral /= np.linalg.norm(lateral)
@@ -1233,15 +1101,11 @@ def _flat_foot_vectors(rig, reference):
 def _foot_roll_observed(rig, name, readings, confidence):
     """A flat-contact prior must not override multi-view evidence of foot roll."""
     anchors = [k for k, owner in enumerate(rig.point_bones) if owner == name]
-    anchors += [2 * rig.index[n] for n in rig.order
-                if rig.parents[n] == name and n not in rig.motion_roots]
-    valid = [k for k in anchors if np.isfinite(readings[k]).all()
-             and np.count_nonzero(confidence[:, k] >= 0.6) >= 2]
+    anchors += [2 * rig.index[n] for n in rig.order if rig.parents[n] == name and n not in rig.motion_roots]
+    valid = [k for k in anchors if np.isfinite(readings[k]).all() and np.count_nonzero(confidence[:, k] >= 0.6) >= 2]
     if len(valid) < 3:
         return False
-    source = np.array([rig.h[rig.point_bones[k]]
-                       + rig.R[rig.point_bones[k]] @ rig.local_points[k]
-                       for k in valid])
+    source = np.array([rig.h[rig.point_bones[k]] + rig.R[rig.point_bones[k]] @ rig.local_points[k] for k in valid])
     singular = np.linalg.svd(source - source.mean(0), compute_uv=False)
     return bool(singular[1] > max(singular[0] * 1e-6, rig.height * 1e-8))
 
@@ -1256,6 +1120,7 @@ def _resolve_frame_end_pairs(rig, cameras, uv_t, conf_t, previous_points):
     for i1, i2 in end_pairs:
         vis_views = [v for v in range(len(cameras)) if conf_out[v, i1] > 0.2 and conf_out[v, i2] > 0.2]
         if len(vis_views) >= 2:
+
             def _pair_triang_err(u_cand, c_cand):
                 X_tri = triangulate(cameras, u_cand, c_cand, previous_points)
                 if not np.isfinite(X_tri[[i1, i2]]).all():
@@ -1281,17 +1146,24 @@ def _resolve_frame_end_pairs(rig, cameras, uv_t, conf_t, previous_points):
             # Align 3D end1/end2 label orientation to the closer previous 3D endpoints.
             X_tri = triangulate(cameras, uv_out, conf_out, previous_points)
             owner = rig.point_bones[i1]
-            anchors = [k for k, name in enumerate(rig.point_bones)
-                       if name == owner and k not in (i1, i2)
-                       and np.count_nonzero(conf_out[:, k] >= 0.5) >= 2
-                       and np.isfinite(X_tri[k]).all()]
+            anchors = [
+                k
+                for k, name in enumerate(rig.point_bones)
+                if name == owner
+                and k not in (i1, i2)
+                and np.count_nonzero(conf_out[:, k] >= 0.5) >= 2
+                and np.isfinite(X_tri[k]).all()
+            ]
             if anchors:
                 local = rig.local_points
+
                 def shape_error(first, second):
-                    return sum(abs(np.linalg.norm(X_tri[k] - X_tri[observed])
-                                   - np.linalg.norm(local[k] - local[expected]))
-                               for k in anchors
-                               for observed, expected in ((first, i1), (second, i2)))
+                    return sum(
+                        abs(np.linalg.norm(X_tri[k] - X_tri[observed]) - np.linalg.norm(local[k] - local[expected]))
+                        for k in anchors
+                        for observed, expected in ((first, i1), (second, i2))
+                    )
+
                 keep_error = shape_error(i1, i2)
                 flip_error = shape_error(i2, i1)
                 if abs(keep_error - flip_error) > 1e-4 * rig.height:
@@ -1300,8 +1172,12 @@ def _resolve_frame_end_pairs(rig, cameras, uv_t, conf_t, previous_points):
                         conf_out[:, [i1, i2]] = conf_out[:, [i2, i1]]
                     continue
             if np.isfinite(X_tri[[i1, i2]]).all() and np.isfinite(previous_points[[i1, i2]]).all():
-                d_keep = np.linalg.norm(X_tri[i1] - previous_points[i1]) + np.linalg.norm(X_tri[i2] - previous_points[i2])
-                d_flip = np.linalg.norm(X_tri[i2] - previous_points[i1]) + np.linalg.norm(X_tri[i1] - previous_points[i2])
+                d_keep = np.linalg.norm(X_tri[i1] - previous_points[i1]) + np.linalg.norm(
+                    X_tri[i2] - previous_points[i2]
+                )
+                d_flip = np.linalg.norm(X_tri[i2] - previous_points[i1]) + np.linalg.norm(
+                    X_tri[i1] - previous_points[i2]
+                )
                 if d_flip + 0.05 * rig.height < d_keep:
                     uv_out[:, [i1, i2]] = uv_out[:, [i2, i1]]
                     conf_out[:, [i1, i2]] = conf_out[:, [i2, i1]]
@@ -1346,19 +1222,13 @@ def body_picture(rig, cameras, p, uv_t, scale=0.5, window=2):
     name_to_idx = {str(n): i for i, n in enumerate(skin_bones)}
     actor_bone_ids = {i for i, n in enumerate(skin_bones) if not str(n).startswith("Prop_")}
     allowed_by_k = [
-        {
-            name_to_idx[n]
-            for n in bone_neighbours(rig.meta, str(rig.point_bones[k]))
-            if n in name_to_idx
-        }
+        {name_to_idx[n] for n in bone_neighbours(rig.meta, str(rig.point_bones[k])) if n in name_to_idx}
         for k in range(K)
     ]
     for v, cam in enumerate(cameras):
         W = max(int(round(cam.width * scale)), 1)
         H = max(int(round(cam.height * scale)), 1)
-        tri_buf, _, _ = rasterize_triangles_numpy(
-            cam.project(posed) * scale, cam.depth(posed), tris, (W, H)
-        )
+        tri_buf, _, _ = rasterize_triangles_numpy(cam.project(posed) * scale, cam.depth(posed), tris, (W, H))
         owner_buf = np.where(tri_buf >= 0, tri_owner[np.maximum(tri_buf, 0)], -1)
         for k in range(K):
             if not np.isfinite(uv_t[v, k]).all():
@@ -1491,21 +1361,12 @@ def fit_clip_2d_reprojection(
         or stable_scale < 1
         or flat_feet < 0
     ):
-        raise ValueError(
-            "Solver scales must be finite: Cauchy > 0, stable >= 1, feet >= 0"
-        )
+        raise ValueError("Solver scales must be finite: Cauchy > 0, stable >= 1, feet >= 0")
     uv = np.asarray(uv, float)
     raw_confidence = np.asarray(confidence, float)
     conf = np.where(np.isfinite(raw_confidence), np.clip(raw_confidence, 0, 1), 0.0)
-    if (
-        uv.ndim != 4
-        or uv.shape[:3] != conf.shape
-        or uv.shape[1] != len(cameras)
-        or uv.shape[2] != len(rig.point_names)
-    ):
-        raise ValueError(
-            "Expected observations [T,V,K,2], confidences [T,V,K] matching the rig"
-        )
+    if uv.ndim != 4 or uv.shape[:3] != conf.shape or uv.shape[1] != len(cameras) or uv.shape[2] != len(rig.point_names):
+        raise ValueError("Expected observations [T,V,K,2], confidences [T,V,K] matching the rig")
     conf = np.where(np.isfinite(uv).all(-1), conf, 0).copy()
     uv = np.nan_to_num(uv, nan=0.0, posinf=0.0, neginf=0.0).copy()
     depth_arr = np.asarray(depth, dtype=float) if depth is not None else None
@@ -1517,11 +1378,7 @@ def fit_clip_2d_reprojection(
     stable = _stable_readings(rig, cameras, uv, conf)
     feet = _flat_foot_vectors(rig, reference) if flat_feet else []
     prop_roots = [n for n in rig.order if n in rig.motion_roots and n.startswith("Prop_")]
-    prior_w = (
-        rig.prior_weights(one_view=(len(cameras) == 1)) * (float(w_prior) / 2.0)
-        if w_prior > 0
-        else None
-    )
+    prior_w = rig.prior_weights(one_view=(len(cameras) == 1)) * (float(w_prior) / 2.0) if w_prior > 0 else None
     body_indices = np.array(
         [
             k
@@ -1538,9 +1395,7 @@ def fit_clip_2d_reprojection(
         for t in range(len(uv)):
             prev = params[-1] if params else reference
             if getattr(rig, "end_pairs", ()):
-                uv[t], conf[t] = _resolve_frame_end_pairs(
-                    rig, cameras, uv[t], conf[t], previous_points
-                )
+                uv[t], conf[t] = _resolve_frame_end_pairs(rig, cameras, uv[t], conf[t], previous_points)
             scales = np.where(stable[t], cauchy_px * stable_scale, cauchy_px)[..., None]
             # Kernel widening alone can still prefer a higher-confidence
             # jittering panel. Smooth sure tracks also receive the configured
@@ -1556,9 +1411,7 @@ def fit_clip_2d_reprojection(
                     weights,
                     zero_contradicted=zero_contradicted_elsewhere,
                 )
-            read = triangulate(
-                cameras, uv[t], conf[t], previous_points if read_one_panel else None
-            )
+            read = triangulate(cameras, uv[t], conf[t], previous_points if read_one_panel else None)
             # Triangulation fills unseen slots from the previous frame. Those
             # placeholders are not observations of a bone's roll or attachment.
             read[np.max(conf[t], axis=0) <= 0] = np.nan
@@ -1567,13 +1420,8 @@ def fit_clip_2d_reprojection(
                 tip = 2 * rig.index[name] + 1
                 # Hold contact membership fixed during a solve: tilting/lifting cannot turn
                 # the residual off. Visible airborne feet are exempt in their current frame.
-                z = (
-                    read[tip, 2]
-                    if np.isfinite(read[tip]).all()
-                    else previous_points[tip, 2]
-                )
-                if (z - rig.floor < 0.05 * rig.height
-                        and not _foot_roll_observed(rig, name, read, conf[t])):
+                z = read[tip, 2] if np.isfinite(read[tip]).all() else previous_points[tip, 2]
+                if z - rig.floor < 0.05 * rig.height and not _foot_roll_observed(rig, name, read, conf[t]):
                     planted.append((name, local))
 
             use_scipy_loss = robust_mode in ("scipy_hybrid", "scipy_video2rig")
@@ -1598,21 +1446,14 @@ def fit_clip_2d_reprojection(
                     r = u - uv[t, v]
                     if use_scipy_loss:
                         residual.extend((r * weights[v]).ravel())
-                        rows.extend(
-                            (
-                                np.einsum("kij,kjl->kil", P, J)
-                                * weights[v, :, None]
-                            ).reshape(-1, rig.size)
-                        )
+                        rows.extend((np.einsum("kij,kjl->kil", P, J) * weights[v, :, None]).reshape(-1, rig.size))
                     else:
                         cr, derivative = _cauchy(r, np.broadcast_to(scales[v], r.shape))
                         residual.extend((cr * weights[v]).ravel())
                         rows.extend(
-                            (
-                                np.einsum("kij,kjl->kil", P, J)
-                                * derivative[..., None]
-                                * weights[v, :, None]
-                            ).reshape(-1, rig.size)
+                            (np.einsum("kij,kjl->kil", P, J) * derivative[..., None] * weights[v, :, None]).reshape(
+                                -1, rig.size
+                            )
                         )
                 if depth_arr is not None and w_depth > 0:
                     mid = X[body_indices].mean(axis=0)
@@ -1705,11 +1546,17 @@ def fit_clip_2d_reprojection(
             read_result = run(("read", read_cand))
             read_points, read_jac, _, _ = rig.fk(read_result[2], jac=True)
             read_guard = rig.guard(read_points, read_jac)[0]
-            dense_fit = (len(cameras) >= 2 and np.all(conf[t] >= .99)
-                         and prior_w is None
-                         and max(float(np.linalg.norm(c.project(read_points) - uv[t, v], axis=-1).max())
-                                 for v, c in enumerate(cameras)) < .01
-                         and float(np.max(read_guard, initial=0.0)) < 1e-6)
+            dense_fit = (
+                len(cameras) >= 2
+                and np.all(conf[t] >= 0.99)
+                and prior_w is None
+                and max(
+                    float(np.linalg.norm(c.project(read_points) - uv[t, v], axis=-1).max())
+                    for v, c in enumerate(cameras)
+                )
+                < 0.01
+                and float(np.max(read_guard, initial=0.0)) < 1e-6
+            )
             candidates = [read_result]
             if not dense_fit:
                 candidates.extend(run(s) for s in starts if s[0] != "read")
@@ -1717,17 +1564,8 @@ def fit_clip_2d_reprojection(
 
             def error(p):
                 X = rig.fk(p)[0]
-                errors = np.stack(
-                    [
-                        np.linalg.norm(c.project(X) - uv[t, v], axis=-1)
-                        for v, c in enumerate(cameras)
-                    ]
-                )
-                return (
-                    float(np.median(errors[conf[t] > 0.5]))
-                    if np.any(conf[t] > 0.5)
-                    else float("inf")
-                )
+                errors = np.stack([np.linalg.norm(c.project(X) - uv[t, v], axis=-1) for v, c in enumerate(cameras)])
+                return float(np.median(errors[conf[t] > 0.5])) if np.any(conf[t] > 0.5) else float("inf")
 
             current_error = error(best[2])
             if not dense_fit and (current_error > 1.5 * previous_error or not params):
@@ -1740,11 +1578,7 @@ def fit_clip_2d_reprojection(
                 current_error = error(best[2])
             pre_turn_error = current_error
             root = next(
-                (
-                    n
-                    for n in rig.order
-                    if n in rig.motion_roots and not n.startswith("Prop_")
-                ),
+                (n for n in rig.order if n in rig.motion_roots and not n.startswith("Prop_")),
                 None,
             )
             if current_error > 8.0 and np.any(conf[t] > 0.5) and root is not None:
@@ -1752,9 +1586,7 @@ def fit_clip_2d_reprojection(
                 escape_base = best[2].copy()
                 for angle in (-45, 45, -90, 90, 180):
                     start = escape_base.copy()
-                    R = exp_so3([0, 0, math.radians(angle)]) @ exp_so3(
-                        start[sl.start : sl.start + 3]
-                    )
+                    R = exp_so3([0, 0, math.radians(angle)]) @ exp_so3(start[sl.start : sl.start + 3])
                     start[sl.start : sl.start + 3] = Rotation.from_matrix(R).as_rotvec()
                     candidates.append(run((f"turn_{angle}", start)))
                 best = min(candidates, key=lambda x: x[0])
@@ -1765,15 +1597,11 @@ def fit_clip_2d_reprojection(
             diagnostics.append(
                 {
                     "start": best[1],
-                    "median_error_px": current_error
-                    if np.isfinite(current_error)
-                    else None,
+                    "median_error_px": current_error if np.isfinite(current_error) else None,
                     "observed_points": int(np.count_nonzero(conf[t] > 0.5)),
                     "stable_points": int(np.count_nonzero(stable[t])),
                     "planted_feet": [n for n, _ in planted],
-                    "pre_turn_error_px": pre_turn_error
-                    if np.isfinite(pre_turn_error)
-                    else None,
+                    "pre_turn_error_px": pre_turn_error if np.isfinite(pre_turn_error) else None,
                     "starts": [c[1] for c in candidates],
                     "candidate_costs": {c[1]: c[0] for c in candidates},
                 }
@@ -1781,9 +1609,7 @@ def fit_clip_2d_reprojection(
     values = np.array(params).reshape(len(uv), rig.size)
     for n, sl in rig.slices.items():
         if isinstance(sl, slice) and len(values):
-            values[:, sl.start : sl.start + 3] = unwrap_rotvecs(
-                values[:, sl.start : sl.start + 3]
-            )
+            values[:, sl.start : sl.start + 3] = unwrap_rotvecs(values[:, sl.start : sl.start + 3])
     return values, {
         "solver": "v3-cauchy-2d",
         "frames": diagnostics,
@@ -1793,45 +1619,40 @@ def fit_clip_2d_reprojection(
 
 
 def sample_v3_pose(
-    meta, eulers, rng, skin=None, cameras=None, events=None, diagnostics=None,
+    meta,
+    eulers,
+    rng,
+    skin=None,
+    cameras=None,
+    events=None,
+    diagnostics=None,
     root_offsets=None,
 ):
     """Sample anatomical contacts and calibrated root motion with explicit event evidence."""
     from pose_sampling_v3 import (
-        sampling_events,
         body_surface_targets,
         posed_surface,
         sample_roaming_translation,
+        sampling_events,
     )
 
-    rig = RigModel(
-        meta, names=skin["bone_names"] if skin is not None else None, skin=skin
-    )
+    rig = RigModel(meta, names=skin["bone_names"] if skin is not None else None, skin=skin)
     report = {} if diagnostics is None else diagnostics
     events = dict(sampling_events(rng) if events is None else events)
     report["events"] = events
     report["motion_roots"] = sorted(rig.motion_roots)
     report["fitted_bones"] = sorted(
-        n for n, entry in rig.slices.items()
-        if isinstance(entry, slice) or len(entry[0]) > 0
+        n for n, entry in rig.slices.items() if isinstance(entry, slice) or len(entry[0]) > 0
     )
     p = rig.zero()
-    root = next(
-        n for n in rig.order if n in rig.motion_roots and not n.startswith("Prop_")
-    )
+    root = next(n for n in rig.order if n in rig.motion_roots and not n.startswith("Prop_"))
     for n, entry in rig.slices.items():
         if not isinstance(entry, slice):
             ix, ch = entry
-            p[ix] = np.clip(
-                np.asarray(eulers.get(n, [0, 0, 0]))[ch], rig.lower[ix], rig.upper[ix]
-            )
+            p[ix] = np.clip(np.asarray(eulers.get(n, [0, 0, 0]))[ch], rig.lower[ix], rig.upper[ix])
     hands = [n for n in rig.names if n.startswith(("Hand", "FrontPaw", "WingHand"))]
     targets = {}
-    surface = (
-        body_surface_targets(rig, p, skin, rng)
-        if hands and events.get("reach")
-        else np.empty((0, 3))
-    )
+    surface = body_surface_targets(rig, p, skin, rng) if hands and events.get("reach") else np.empty((0, 3))
     X = rig.fk(p)[0]
     if hands and events.get("reach") == "together":
         chest = [n for n in rig.names if meta[n].get("kind") == "spine"]
@@ -1843,10 +1664,7 @@ def sample_v3_pose(
         center = body + np.array([0, -0.02, 0]) * rig.height
         report["reach_center"] = center.tolist()
         for n in hands:
-            targets[2 * rig.index[n] + 1] = (
-                center
-                + np.array([0.02 if n.endswith(".L") else -0.02, 0, 0]) * rig.height
-            )
+            targets[2 * rig.index[n] + 1] = center + np.array([0.02 if n.endswith(".L") else -0.02, 0, 0]) * rig.height
     elif hands and events.get("reach") == "onto_body" and len(surface):
         n = rng.choice(hands)
         point = 2 * rig.index[n] + 1
@@ -1870,16 +1688,12 @@ def sample_v3_pose(
             full[moving] = q
             X, J, _, _ = rig.fk(full, True)
             residual = np.r_[
-                np.concatenate(
-                    [(X[k] - target) / rig.height for k, target in targets.items()]
-                ),
+                np.concatenate([(X[k] - target) / rig.height for k, target in targets.items()]),
                 0.01 * (q - initial[moving]),
             ]
             jac = np.vstack(
                 [
-                    np.concatenate(
-                        [J[k][:, moving] / rig.height for k in targets], axis=0
-                    ),
+                    np.concatenate([J[k][:, moving] / rig.height for k in targets], axis=0),
                     np.eye(len(moving)) * 0.01,
                 ]
             )
@@ -1894,12 +1708,9 @@ def sample_v3_pose(
         )
         p[moving] = solved.x
         actual = rig.fk(p)[0]
-        report["reach_targets"] = {
-            rig.point_names[k]: target.tolist() for k, target in targets.items()
-        }
+        report["reach_targets"] = {rig.point_names[k]: target.tolist() for k, target in targets.items()}
         report["reach_error_H"] = {
-            rig.point_names[k]: float(np.linalg.norm(actual[k] - target) / rig.height)
-            for k, target in targets.items()
+            rig.point_names[k]: float(np.linalg.norm(actual[k] - target) / rig.height) for k, target in targets.items()
         }
     sl = rig.slices[root]
     root_euler = np.array(eulers.get(root, [0, 0, 0]), float)
@@ -1912,10 +1723,7 @@ def sample_v3_pose(
     if skin is not None:
         vertices = posed_surface(rig, p, skin)
         actor_bones = np.array([not n.startswith("Prop_") for n in rig.names])
-        actor_mass = (
-            np.asarray(skin["skin_weights"])
-            * actor_bones[np.asarray(skin["skin_indices"])]
-        ).sum(-1)
+        actor_mass = (np.asarray(skin["skin_weights"]) * actor_bones[np.asarray(skin["skin_indices"])]).sum(-1)
         vertices = vertices[actor_mass > 0.5]
         if not len(vertices):
             raise ValueError("Sampling requires a deforming character surface")
@@ -1930,9 +1738,7 @@ def sample_v3_pose(
     if events.get("roam"):
         if cameras is None:
             raise ValueError("V3 roaming requires calibrated cameras")
-        translation += sample_roaming_translation(
-            list(cameras), center, rig.height, rng
-        )
+        translation += sample_roaming_translation(list(cameras), center, rig.height, rng)
     if root_offsets is not None:
         translation = np.asarray(root_offsets.get(root, [0, 0, 0]), dtype=float)
     p[sl.start + 3 : sl.stop] = translation
@@ -1940,11 +1746,7 @@ def sample_v3_pose(
     if events.get("jaw"):
         for n in rig.names:
             entry = rig.slices.get(n)
-            if (
-                n.startswith("Jaw")
-                and entry is not None
-                and not isinstance(entry, slice)
-            ):
+            if n.startswith("Jaw") and entry is not None and not isinstance(entry, slice):
                 ix, ch = entry
                 jaw_meta = rig.meta.get(n, {}).get("jaw_hinge") or rig.meta.get(n, {}).get("hinge") or {}
                 open_ax = int(jaw_meta.get("axis", 0))
@@ -1973,30 +1775,18 @@ def sample_v3_pose(
             report["motion_root_world_eulers"][n] = prop_euler.tolist()
         elif events.get("hold_prop") and hands:
             hand = rng.choice(hands)
-            target = (
-                X[2 * rig.index[hand] + 1]
-                + np.array([rng.uniform(-0.015, 0.015) for _ in range(3)]) * rig.height
-            )
+            target = X[2 * rig.index[hand] + 1] + np.array([rng.uniform(-0.015, 0.015) for _ in range(3)]) * rig.height
             rotation = rots[hand]
             held[n] = {
                 "hand": hand,
-                "grip_distance_H": float(
-                    np.linalg.norm(target - X[2 * rig.index[hand] + 1]) / rig.height
-                ),
+                "grip_distance_H": float(np.linalg.norm(target - X[2 * rig.index[hand] + 1]) / rig.height),
             }
         else:
-            target = (
-                heads[root]
-                + np.array([rng.uniform(-0.4, 0.4) for _ in range(3)]) * rig.height
-            )
-            rotation = Rotation.from_euler(
-                "xyz", [rng.uniform(-np.pi, np.pi) for _ in range(3)]
-            ).as_matrix()
+            target = heads[root] + np.array([rng.uniform(-0.4, 0.4) for _ in range(3)]) * rig.height
+            rotation = Rotation.from_euler("xyz", [rng.uniform(-np.pi, np.pi) for _ in range(3)]).as_matrix()
         if root_offsets is None:
             report["motion_root_world_eulers"][n] = Rotation.from_matrix(rotation).as_euler("xyz").tolist()
-        p[entry.start : entry.start + 3] = Rotation.from_matrix(
-            rotation @ rig.R[n].T
-        ).as_rotvec()
+        p[entry.start : entry.start + 3] = Rotation.from_matrix(rotation @ rig.R[n].T).as_rotvec()
         p[entry.start + 3 : entry.stop] = target - rig.h[n]
         props[n] = (target - rig.h[n]).tolist()
     _, heads, rots = rig.fk(p)
@@ -2005,10 +1795,7 @@ def sample_v3_pose(
     for n in rig.names:
         parent = rig.parents[n]
         base = rots[parent] @ rig.R[parent].T @ rig.R[n] if parent else rig.R[n]
-        base_head = (
-            heads[parent] + rots[parent] @ rig.R[parent].T @ (rig.h[n] - rig.h[parent])
-            if parent else rig.h[n]
-        )
+        base_head = heads[parent] + rots[parent] @ rig.R[parent].T @ (rig.h[n] - rig.h[parent]) if parent else rig.h[n]
         out[n] = Rotation.from_matrix(base.T @ rots[n]).as_euler("xyz").tolist()
         location = base.T @ (heads[n] - base_head)
         if np.linalg.norm(location) > 1e-12:

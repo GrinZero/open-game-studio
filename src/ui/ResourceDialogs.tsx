@@ -248,8 +248,7 @@ export function ResourceLibrary({
               onChoose={async (r) => {
                 if (
                   guard &&
-                  (!guard.isActive() ||
-                    guard.projectId !== snapshot.project.id)
+                  (!guard.isActive() || guard.projectId !== snapshot.project.id)
                 ) {
                   onClose();
                   return;
@@ -371,7 +370,7 @@ export function GenerationComposer({
   const idempotency = useRef(crypto.randomUUID()),
     createdTask = useRef<GenerationTask | undefined>(undefined);
   useEffect(() => {
-    call("generation_capabilities", {})
+    call<{ available: boolean }>("generation_capabilities", {})
       .then((c) => setAvailable(c.available))
       .catch((e) => {
         setAvailable(false);
@@ -655,7 +654,9 @@ export function GenerationDetails({
     style: t("dialog.gen.settingStyle"),
   };
   const formattedSettings = Object.entries(task.settings || {})
-    .filter(([, value]) => value !== undefined && value !== null && value !== "")
+    .filter(
+      ([, value]) => value !== undefined && value !== null && value !== "",
+    )
     .map(([key, value]) => {
       const label = settingLabels[key] || key;
       let display: string;

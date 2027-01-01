@@ -2,6 +2,7 @@
 
 import math
 from copy import deepcopy
+
 import numpy as np
 
 SAMPLING_CONTRACT = "monster-calibrated-sampling-v2"
@@ -30,30 +31,21 @@ def sampling_audit_inputs(records, bones):
     for record, report in zip(records, reports):
         if set(report.get("fitted_bones", ())) != fitted:
             raise ValueError("Sampling changed fitted channels within one dataset")
-        joints = {
-            n: {"euler_xyz": deepcopy(b["euler_xyz"])}
-            for n, b in record["joints"].items()
-        }
+        joints = {n: {"euler_xyz": deepcopy(b["euler_xyz"])} for n, b in record["joints"].items()}
         roots = report.get("motion_roots", ())
         world = report.get("motion_root_world_eulers") or {}
         for name in roots:
             if name not in world:
-                raise ValueError(
-                    f"Sampling audit lacks actual world-root angles for {name}"
-                )
+                raise ValueError(f"Sampling audit lacks actual world-root angles for {name}")
             joints[name]["euler_xyz"] = deepcopy(world[name])
-        audit.append(
-            {"sampling_regime": record.get("sampling_regime"), "joints": joints}
-        )
+        audit.append({"sampling_regime": record.get("sampling_regime"), "joints": joints})
     return audit, meta
 
 
 def sampling_events(rng, *, calm=False, motion_blur=False):
     reach = rng.random()
     return {
-        "reach": "together"
-        if reach < 0.18
-        else ("onto_body" if reach < 0.35 else None),
+        "reach": "together" if reach < 0.18 else ("onto_body" if reach < 0.35 else None),
         "yaw": not calm and rng.random() < 0.25,
         "pitch": not calm and rng.random() < 0.20,
         "roam": not calm and rng.random() < 0.50,
@@ -73,21 +65,26 @@ def sample_start_pose(rig, rng):
     """
     from scipy.spatial.transform import Rotation
 
-    calm = rng.random() < .3
-    scale = .4 if calm else 1.0
+    calm = rng.random() < 0.3
+    scale = 0.4 if calm else 1.0
     p0 = rig.start_params()
     eulers = {}
     for name in rig.order:
         entry = rig.slices.get(name)
         initial = Rotation.from_matrix(rig.basis[name][:3, :3]).as_euler("xyz")
         if isinstance(entry, slice):
-            initial = Rotation.from_rotvec(p0[entry.start:entry.start + 3]).as_euler("xyz")
+            initial = Rotation.from_rotvec(p0[entry.start : entry.start + 3]).as_euler("xyz")
             # World Z is up here; the source uses its measured up/facing axes.
-            delta = np.radians([
-                np.clip(rng.gauss(0, 8), -25, 25),
-                np.clip(rng.gauss(0, 4), -12, 12),
-                np.clip(rng.gauss(0, 12), -30, 30),
-            ]) * scale
+            delta = (
+                np.radians(
+                    [
+                        np.clip(rng.gauss(0, 8), -25, 25),
+                        np.clip(rng.gauss(0, 4), -12, 12),
+                        np.clip(rng.gauss(0, 12), -30, 30),
+                    ]
+                )
+                * scale
+            )
             initial = (Rotation.from_euler("xyz", delta) * Rotation.from_euler("xyz", initial)).as_euler("xyz")
         elif entry is not None:
             indices, channels = entry
@@ -100,7 +97,7 @@ def sample_start_pose(rig, rng):
                     continue
                 lo, hi, start = rig.lower[slot], rig.upper[slot], p0[slot]
                 role = roles.get(("rx", "ry", "rz")[axis], "twist" if axis == 1 else "bend")
-                factor, cap = {"bend": (.5, 1.6), "twist": (.3, 1.2), "side": (.4, 1.2)}.get(role, (.5, 1.6))
+                factor, cap = {"bend": (0.5, 1.6), "twist": (0.3, 1.2), "side": (0.4, 1.2)}.get(role, (0.5, 1.6))
                 sd = factor * min(max(hi - start, start - lo), cap)
                 value = rng.uniform(lo, hi) if hinge.get("axis") == int(axis) else start + rng.gauss(0, sd)
                 initial[axis] = np.clip(start + scale * (value - start), lo, hi)
@@ -134,11 +131,7 @@ def body_surface_targets(rig, params, skin, rng, count=32):
     ids = np.asarray(skin["skin_indices"])
     weights = np.asarray(skin["skin_weights"])
     trunk = np.array(
-        [
-            rig.meta[n].get("kind") in ("root", "spine", "neck")
-            and not n.startswith("Prop_")
-            for n in rig.names
-        ]
+        [rig.meta[n].get("kind") in ("root", "spine", "neck") and not n.startswith("Prop_") for n in rig.names]
     )
     ownership = (weights * trunk[ids]).sum(-1)
     triangles = np.asarray(skin["triangles"], int)
@@ -146,9 +139,7 @@ def body_surface_targets(rig, params, skin, rng, count=32):
     if not len(eligible):
         return np.empty((0, 3))
     faces = vertices[eligible]
-    area = np.linalg.norm(
-        np.cross(faces[:, 1] - faces[:, 0], faces[:, 2] - faces[:, 0]), axis=-1
-    )
+    area = np.linalg.norm(np.cross(faces[:, 1] - faces[:, 0], faces[:, 2] - faces[:, 0]), axis=-1)
     if area.sum() < 1e-10:
         return np.empty((0, 3))
     cumulative = np.cumsum(area) / area.sum()
@@ -190,9 +181,7 @@ def sample_roaming_translation(cameras, center, height, rng, margin=0.03):
     extent = max(
         [height * 2]
         + [
-            c.scale
-            if c.type == "ortho"
-            else max(c.width, c.height) * abs(float(c.depth(center))) / c.focal_px
+            c.scale if c.type == "ortho" else max(c.width, c.height) * abs(float(c.depth(center))) / c.focal_px
             for c in cameras
         ]
     )
@@ -207,28 +196,16 @@ def sample_roaming_translation(cameras, center, height, rng, margin=0.03):
                 edge = pixel - principal[axis]
                 if camera.type == "ortho":
                     normal = sign * camera.height / camera.scale * camera.R[axis]
-                    constant = sign * (
-                        camera.height / camera.scale * camera.t[axis] - edge
-                    )
+                    constant = sign * (camera.height / camera.scale * camera.t[axis] - edge)
                 else:
-                    normal = sign * (
-                        camera.focal_px * camera.R[axis] - edge * camera.R[2]
-                    )
-                    constant = sign * (
-                        camera.focal_px * camera.t[axis] - edge * camera.t[2]
-                    )
-                polygon = _clip_polygon(
-                    polygon, normal[:2], -constant - normal @ center
-                )
+                    normal = sign * (camera.focal_px * camera.R[axis] - edge * camera.R[2])
+                    constant = sign * (camera.focal_px * camera.t[axis] - edge * camera.t[2])
+                polygon = _clip_polygon(polygon, normal[:2], -constant - normal @ center)
         if camera.type == "persp":
             normal = -camera.R[2]
-            polygon = _clip_polygon(
-                polygon, normal[:2], camera.t[2] - 0.001 * height - normal @ center
-            )
+            polygon = _clip_polygon(polygon, normal[:2], camera.t[2] - 0.001 * height - normal @ center)
     if len(polygon) < 3:
-        raise ValueError(
-            "Calibrated panels have no shared roaming region at this height"
-        )
+        raise ValueError("Calibrated panels have no shared roaming region at this height")
     centroid = polygon.mean(0)
     triangles = np.stack([polygon, np.roll(polygon, -1, axis=0)], axis=1)
     a = triangles[:, 0] - centroid
@@ -236,14 +213,8 @@ def sample_roaming_translation(cameras, center, height, rng, margin=0.03):
     areas = np.abs(a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0])
     if areas.sum() < 1e-12:
         raise ValueError("Degenerate calibrated roaming region")
-    index = min(
-        np.searchsorted(np.cumsum(areas) / areas.sum(), rng.random()), len(areas) - 1
-    )
+    index = min(np.searchsorted(np.cumsum(areas) / areas.sum(), rng.random()), len(areas) - 1)
     u = math.sqrt(rng.random())
     v = rng.random()
-    point = (
-        (1 - u) * centroid
-        + u * (1 - v) * triangles[index, 0]
-        + u * v * triangles[index, 1]
-    )
+    point = (1 - u) * centroid + u * (1 - v) * triangles[index, 0] + u * v * triangles[index, 1]
     return np.r_[point, 0.0]

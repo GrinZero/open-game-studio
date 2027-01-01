@@ -208,8 +208,7 @@ export function prepareCharacterSession(
   const hasNode = run.dag?.length
     ? run.dag.some((node) => node.key === args.nodeKey)
     : isKnownDagNodeKey(args.nodeKey);
-  if (!hasNode)
-    throw new StudioError(400, "角色制作步骤不存在");
+  if (!hasNode) throw new StudioError(400, "角色制作步骤不存在");
   if (
     args.slotKey &&
     (!MULTIVIEW_SLOT_META.some((slot) => slot.key === args.slotKey) ||

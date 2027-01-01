@@ -52,7 +52,9 @@ export interface VrmStageRuntimeDeps {
     addEventListener(type: string, listener: () => void): void;
     removeEventListener(type: string, listener: () => void): void;
   };
-  loadVrm?: (src: string) => Promise<{ scene: THREE.Object3D; userData: { vrm?: VRM } }>;
+  loadVrm?: (
+    src: string,
+  ) => Promise<{ scene: THREE.Object3D; userData: { vrm?: VRM } }>;
   scheduleFrame?: (cb: (now: number) => void) => number;
   cancelFrame?: (id: number) => void;
   now?: () => number;
@@ -195,7 +197,8 @@ export function createVrmStage(
   controls.addEventListener("change", onControlChange);
 
   const docRef =
-    deps?.documentRef ?? (typeof document !== "undefined" ? document : undefined);
+    deps?.documentRef ??
+    (typeof document !== "undefined" ? document : undefined);
   const onVisibilityChange = () => {
     if (docRef) controller.setPageVisible(docRef.visibilityState !== "hidden");
   };

@@ -109,11 +109,16 @@ test("R1 P0-1: 快照发布 STATE_SYNC_CONFLICT / 确认阶段异常 / STATE_EXP
         nodeKey: "head_multiview",
         agentId: "agent-p01",
       });
-      const lease = claimed.dag!.find((n) => n.key === "head_multiview")!.lease!;
+      const lease = claimed.dag!.find(
+        (n) => n.key === "head_multiview",
+      )!.lease!;
       const refs: string[] = [];
       const expectedBySlot: Buffer[] = [];
       for (const slot of ["f", "l", "r", "b"]) {
-        const bytes = Buffer.concat([TINY_PNG, Buffer.from(`p01-${mode}-${slot}`)]);
+        const bytes = Buffer.concat([
+          TINY_PNG,
+          Buffer.from(`p01-${mode}-${slot}`),
+        ]);
         const p = path.join(dir, `${slot}.png`);
         writeFileSync(p, bytes);
         refs.push(p);
@@ -147,7 +152,9 @@ test("R1 P0-1: 快照发布 STATE_SYNC_CONFLICT / 确认阶段异常 / STATE_EXP
             }
           ).data,
         );
-        const node = runRow.dag.find((n: any) => n.key === "head_multiview");
+        const node = runRow.dag.find(
+          (n: { key: string }) => n.key === "head_multiview",
+        );
         assert.equal(node.status, "succeeded");
         assert.equal(node.outputRevisionIds.length, 4);
 
@@ -202,7 +209,10 @@ test("R1 P0-2: 并发查重绝不引用另一事务未提交文件 + 暖命中�
     // Scenario 1: Tx A moves shared.png into .game-studio/assets BEFORE commit;
     // Tx B prepares identical shared.png concurrently; Tx A rolls back & cleans up;
     // Tx B commits and its registered file MUST exist with exact content!
-    const sharedBytes = Buffer.concat([TINY_PNG, Buffer.from("shared-concurrent")]);
+    const sharedBytes = Buffer.concat([
+      TINY_PNG,
+      Buffer.from("shared-concurrent"),
+    ]);
     const extSharedA = path.join(dir, "shared.png");
     writeFileSync(extSharedA, sharedBytes);
 
@@ -369,9 +379,27 @@ test("R1 P0-3: 本地蒙皮旧输入产物在省略 expectedRevision 时仍被 4
     writeFileSync(npzPath, FAKE_NPZ);
     writeFileSync(repPath, JSON.stringify({ passed: true }));
     const entries: BatchImportEntry[] = [
-      { filePaths: [blendPath], fileNames: ["rig_vnext_geodesic.blend"], allowExternalCopy: true, name: "rig", runId: run0.id },
-      { filePaths: [npzPath], fileNames: ["vnext_rig_data.npz"], allowExternalCopy: true, name: "npz", runId: run0.id },
-      { filePaths: [repPath], fileNames: ["gate1_rig_report.json"], allowExternalCopy: true, name: "rep", runId: run0.id },
+      {
+        filePaths: [blendPath],
+        fileNames: ["rig_vnext_geodesic.blend"],
+        allowExternalCopy: true,
+        name: "rig",
+        runId: run0.id,
+      },
+      {
+        filePaths: [npzPath],
+        fileNames: ["vnext_rig_data.npz"],
+        allowExternalCopy: true,
+        name: "npz",
+        runId: run0.id,
+      },
+      {
+        filePaths: [repPath],
+        fileNames: ["gate1_rig_report.json"],
+        allowExternalCopy: true,
+        name: "rep",
+        runId: run0.id,
+      },
     ];
 
     const assetsBefore = core.snapshot(project.id).assets.length;
@@ -391,7 +419,7 @@ test("R1 P0-3: 本地蒙皮旧输入产物在省略 expectedRevision 时仍被 4
           },
           entries,
         ),
-      (err: any) => err instanceof StudioError && err.status === 409,
+      (err: unknown) => err instanceof StudioError && err.status === 409,
     );
     // Also OMITTING expectedRevision via external fileRefs -> MUST 409 reject!
     assert.throws(
@@ -405,13 +433,19 @@ test("R1 P0-3: 本地蒙皮旧输入产物在省略 expectedRevision 时仍被 4
           leaseGeneration: skinLease.leaseGeneration,
           fileRefs: [blendPath, npzPath, repPath],
         }),
-      (err: any) => err instanceof StudioError && err.status === 409,
+      (err: unknown) => err instanceof StudioError && err.status === 409,
     );
 
     const after = core.snapshot(project.id);
-    assert.equal(after.assets.length, assetsBefore, "rejected stale attempt must create 0 assets");
+    assert.equal(
+      after.assets.length,
+      assetsBefore,
+      "rejected stale attempt must create 0 assets",
+    );
     const runAfter = after.runs.find((r) => r.id === run0.id)!;
-    const skinNode = runAfter.dag!.find((n) => n.key === "monster_rig_skinning")!;
+    const skinNode = runAfter.dag!.find(
+      (n) => n.key === "monster_rig_skinning",
+    )!;
     const gate1 = runAfter.dag!.find((n) => n.key === "monster_rig_gate")!;
     assert.notEqual(skinNode.status, "succeeded");
     assert.notEqual(gate1.status, "awaiting_review");
@@ -476,10 +510,7 @@ test("R1 P1-1: 同游标绝不返回陈旧项目元数据 + relocate 旋转 sync
     assert.equal(relocDelta.mode, "full");
     clientSnap = applySnapshotDelta(clientSnap, relocDelta);
     const fullAfterReloc = core.snapshot(project.id);
-    assert.equal(
-      clientSnap.exports[0].path,
-      fullAfterReloc.exports[0].path,
-    );
+    assert.equal(clientSnap.exports[0].path, fullAfterReloc.exports[0].path);
     assert.ok(clientSnap.exports[0].path.startsWith(realpathSync(newRoot)));
     assert.deepEqual(clientSnap, fullAfterReloc);
   } finally {
@@ -535,7 +566,7 @@ test("R1 P1-2: 缺失 liveSeq、滚动升级未归档心跳与窗口内缺失日
     const uiMissingLive = (await uiRequest(core, {
       path: `/api/projects/${project.id}/delta?changeSeq=${clientSnap.sync!.changeSeq}&syncEpoch=${clientSnap.sync!.syncEpoch}`,
       method: "GET",
-    })) as any;
+    })) as { mode: string };
     assert.equal(uiMissingLive.mode, "full");
     clientSnap = applySnapshotDelta(clientSnap, missingLiveDelta);
     assert.equal(
@@ -601,7 +632,9 @@ test("R1 P1-2: 缺失 liveSeq、滚动升级未归档心跳与窗口内缺失日
     );
     try {
       rawDb2
-        .prepare("DELETE FROM entity_changes WHERE entity_type='assets' AND entity_id=?")
+        .prepare(
+          "DELETE FROM entity_changes WHERE entity_type='assets' AND entity_id=?",
+        )
         .run(asset.id);
     } finally {
       rawDb2.close();
@@ -677,7 +710,11 @@ test("R1 P1-3: 阶段 1 旧库首次纯读严格执行 0 条 DDL、触发器保�
     const ddlSqls = sqls.filter((s) =>
       /\b(CREATE\s+TRIGGER|CREATE\s+TABLE|CREATE\s+INDEX)\b/i.test(s),
     );
-    assert.deepEqual(ddlSqls, [], "pure reads on Stage 1 DB must execute 0 DDL");
+    assert.deepEqual(
+      ddlSqls,
+      [],
+      "pure reads on Stage 1 DB must execute 0 DDL",
+    );
 
     const roDb = new DatabaseSync(dbPath, { readOnly: true });
     try {
@@ -832,7 +869,11 @@ test("R1 P1-5: 同尺寸合法编辑后首次桥接总读 ≤ 2.1× 文件大小
       if (ch.eof) break;
     }
     // Phase 1 verified once (1x) + Phase 2 reused identity (0x) + bridge chunks (1x) => total 2.0x (NOT 3.0x)!
-    assert.equal(verifyBytes, sz, `verify read after edit must be 1x (${sz}), got ${verifyBytes}`);
+    assert.equal(
+      verifyBytes,
+      sz,
+      `verify read after edit must be 1x (${sz}), got ${verifyBytes}`,
+    );
     assert.equal(chunkBytes, sz);
     assert.ok(verifyBytes + chunkBytes <= sz * 2.05);
 
@@ -919,7 +960,7 @@ test("R1 P1-6: MCP 分块上传 commit 前篡改 0.part 必须拒绝 + 解码前
           method: "POST",
           body: { sessionId: init.sessionId },
         }),
-      (err: any) =>
+      (err: unknown) =>
         err instanceof StudioError &&
         err.status === 409 &&
         err.code === "UPLOAD_STAGED_TAMPERED",
@@ -1059,7 +1100,10 @@ test("R2 P1 双向对照：合法重做蒙皮（updateMonsterConfig 换模型 / 
       sourceModelRevisionId: glbA.id,
     });
 
-    const makeSkinEntries = (attemptId: string, tag: string): BatchImportEntry[] => {
+    const makeSkinEntries = (
+      attemptId: string,
+      tag: string,
+    ): BatchImportEntry[] => {
       const attemptDir = path.join(
         project.root,
         "scratch",
@@ -1076,9 +1120,27 @@ test("R2 P1 双向对照：合法重做蒙皮（updateMonsterConfig 换模型 / 
       writeFileSync(npzPath, Buffer.concat([FAKE_NPZ, Buffer.from(tag)]));
       writeFileSync(repPath, JSON.stringify({ passed: true, tag }));
       return [
-        { filePaths: [blendPath], fileNames: ["rig_vnext_geodesic.blend"], allowExternalCopy: true, name: `rig-${tag}`, runId: run0.id },
-        { filePaths: [npzPath], fileNames: ["vnext_rig_data.npz"], allowExternalCopy: true, name: `npz-${tag}`, runId: run0.id },
-        { filePaths: [repPath], fileNames: ["gate1_rig_report.json"], allowExternalCopy: true, name: `rep-${tag}`, runId: run0.id },
+        {
+          filePaths: [blendPath],
+          fileNames: ["rig_vnext_geodesic.blend"],
+          allowExternalCopy: true,
+          name: `rig-${tag}`,
+          runId: run0.id,
+        },
+        {
+          filePaths: [npzPath],
+          fileNames: ["vnext_rig_data.npz"],
+          allowExternalCopy: true,
+          name: `npz-${tag}`,
+          runId: run0.id,
+        },
+        {
+          filePaths: [repPath],
+          fileNames: ["gate1_rig_report.json"],
+          allowExternalCopy: true,
+          name: `rep-${tag}`,
+          runId: run0.id,
+        },
       ];
     };
 
@@ -1089,7 +1151,9 @@ test("R2 P1 双向对照：合法重做蒙皮（updateMonsterConfig 换模型 / 
       nodeKey: "monster_intake",
       agentId: "agent-intake",
     });
-    const intakeLeaseA = intakeClaimA.dag!.find((n) => n.key === "monster_intake")!.lease!;
+    const intakeLeaseA = intakeClaimA.dag!.find(
+      (n) => n.key === "monster_intake",
+    )!.lease!;
     submitDagNodeOutput(core, {
       projectId: project.id,
       runId: run0.id,
@@ -1105,7 +1169,9 @@ test("R2 P1 双向对照：合法重做蒙皮（updateMonsterConfig 换模型 / 
       nodeKey: "monster_rig_skinning",
       agentId: "local-monster-runner",
     });
-    const skinLease1 = skinClaim1.dag!.find((n) => n.key === "monster_rig_skinning")!.lease!;
+    const skinLease1 = skinClaim1.dag!.find(
+      (n) => n.key === "monster_rig_skinning",
+    )!.lease!;
     const afterSkin1 = submitDagNodeOutput(
       core,
       {
@@ -1120,7 +1186,10 @@ test("R2 P1 双向对照：合法重做蒙皮（updateMonsterConfig 换模型 / 
       },
       makeSkinEntries(skinLease1.attemptId!, "attempt-1"),
     );
-    assert.equal(afterSkin1.dag!.find((n) => n.key === "monster_rig_gate")!.status, "awaiting_review");
+    assert.equal(
+      afterSkin1.dag!.find((n) => n.key === "monster_rig_gate")!.status,
+      "awaiting_review",
+    );
 
     // Path ①: updateMonsterConfig swaps GLB A -> GLB B (marks monster_rig_skinning stale=true)
     const afterSwapB = updateMonsterConfig(core, {
@@ -1129,7 +1198,10 @@ test("R2 P1 双向对照：合法重做蒙皮（updateMonsterConfig 换模型 / 
       sourceModelRevisionId: glbB.id,
       expectedRevision: afterSkin1.revision,
     });
-    assert.equal(afterSwapB.dag!.find((n) => n.key === "monster_rig_skinning")!.stale, true);
+    assert.equal(
+      afterSwapB.dag!.find((n) => n.key === "monster_rig_skinning")!.stale,
+      true,
+    );
 
     const skinClaim2 = claimDagNode(core, {
       projectId: project.id,
@@ -1138,7 +1210,9 @@ test("R2 P1 双向对照：合法重做蒙皮（updateMonsterConfig 换模型 / 
       agentId: "local-monster-runner",
       expectedRevision: afterSwapB.revision,
     });
-    const skinNode2Claimed = skinClaim2.dag!.find((n) => n.key === "monster_rig_skinning")!;
+    const skinNode2Claimed = skinClaim2.dag!.find(
+      (n) => n.key === "monster_rig_skinning",
+    )!;
     const skinLease2 = skinNode2Claimed.lease!;
     assert.equal(skinLease2.claimedInputStamp, skinNode2Claimed.inputStamp);
 
@@ -1156,11 +1230,18 @@ test("R2 P1 双向对照：合法重做蒙皮（updateMonsterConfig 换模型 / 
       },
       makeSkinEntries(skinLease2.attemptId!, "attempt-2-B"),
     );
-    const skinNode2Done = afterSkin2.dag!.find((n) => n.key === "monster_rig_skinning")!;
-    const gate1AfterB = afterSkin2.dag!.find((n) => n.key === "monster_rig_gate")!;
+    const skinNode2Done = afterSkin2.dag!.find(
+      (n) => n.key === "monster_rig_skinning",
+    )!;
+    const gate1AfterB = afterSkin2.dag!.find(
+      (n) => n.key === "monster_rig_gate",
+    )!;
     assert.equal(skinNode2Done.status, "succeeded");
     assert.equal(skinNode2Done.stale, false);
-    assert.equal(skinNode2Done.completedInputStamp, skinNode2Claimed.inputStamp);
+    assert.equal(
+      skinNode2Done.completedInputStamp,
+      skinNode2Claimed.inputStamp,
+    );
     assert.equal(gate1AfterB.status, "awaiting_review");
     assert.equal(gate1AfterB.stale, false);
 
@@ -1171,7 +1252,9 @@ test("R2 P1 双向对照：合法重做蒙皮（updateMonsterConfig 换模型 / 
       nodeKey: "monster_intake",
       agentId: "agent-intake-c",
     });
-    const intakeLeaseC = intakeClaimC.dag!.find((n) => n.key === "monster_intake")!.lease!;
+    const intakeLeaseC = intakeClaimC.dag!.find(
+      (n) => n.key === "monster_intake",
+    )!.lease!;
     const afterIntakeC = submitDagNodeOutput(core, {
       projectId: project.id,
       runId: run0.id,
@@ -1181,7 +1264,10 @@ test("R2 P1 双向对照：合法重做蒙皮（updateMonsterConfig 换模型 / 
       leaseGeneration: intakeLeaseC.leaseGeneration,
       revisionIds: [glbC.id],
     });
-    assert.equal(afterIntakeC.dag!.find((n) => n.key === "monster_rig_skinning")!.stale, true);
+    assert.equal(
+      afterIntakeC.dag!.find((n) => n.key === "monster_rig_skinning")!.stale,
+      true,
+    );
 
     const skinClaim3 = claimDagNode(core, {
       projectId: project.id,
@@ -1190,7 +1276,9 @@ test("R2 P1 双向对照：合法重做蒙皮（updateMonsterConfig 换模型 / 
       agentId: "local-monster-runner",
       expectedRevision: afterIntakeC.revision,
     });
-    const skinLease3 = skinClaim3.dag!.find((n) => n.key === "monster_rig_skinning")!.lease!;
+    const skinLease3 = skinClaim3.dag!.find(
+      (n) => n.key === "monster_rig_skinning",
+    )!.lease!;
     const afterSkin3 = submitDagNodeOutput(
       core,
       {
@@ -1205,8 +1293,14 @@ test("R2 P1 双向对照：合法重做蒙皮（updateMonsterConfig 换模型 / 
       },
       makeSkinEntries(skinLease3.attemptId!, "attempt-3-C"),
     );
-    assert.equal(afterSkin3.dag!.find((n) => n.key === "monster_rig_skinning")!.status, "succeeded");
-    assert.equal(afterSkin3.dag!.find((n) => n.key === "monster_rig_skinning")!.stale, false);
+    assert.equal(
+      afterSkin3.dag!.find((n) => n.key === "monster_rig_skinning")!.status,
+      "succeeded",
+    );
+    assert.equal(
+      afterSkin3.dag!.find((n) => n.key === "monster_rig_skinning")!.stale,
+      false,
+    );
 
     // Path ③: Gate 1 request_changes -> re-claim & submit skinning succeeds
     const afterReject = decideDagGate(core, {
@@ -1217,7 +1311,10 @@ test("R2 P1 双向对照：合法重做蒙皮（updateMonsterConfig 换模型 / 
       comment: "肩部权重需要微调",
       expectedRevision: afterSkin3.revision,
     });
-    assert.equal(afterReject.dag!.find((n) => n.key === "monster_rig_skinning")!.stale, true);
+    assert.equal(
+      afterReject.dag!.find((n) => n.key === "monster_rig_skinning")!.stale,
+      true,
+    );
 
     const skinClaim4 = claimDagNode(core, {
       projectId: project.id,
@@ -1226,7 +1323,9 @@ test("R2 P1 双向对照：合法重做蒙皮（updateMonsterConfig 换模型 / 
       agentId: "local-monster-runner",
       expectedRevision: afterReject.revision,
     });
-    const skinLease4 = skinClaim4.dag!.find((n) => n.key === "monster_rig_skinning")!.lease!;
+    const skinLease4 = skinClaim4.dag!.find(
+      (n) => n.key === "monster_rig_skinning",
+    )!.lease!;
     const afterSkin4 = submitDagNodeOutput(
       core,
       {
@@ -1241,8 +1340,14 @@ test("R2 P1 双向对照：合法重做蒙皮（updateMonsterConfig 换模型 / 
       },
       makeSkinEntries(skinLease4.attemptId!, "attempt-4-rework"),
     );
-    assert.equal(afterSkin4.dag!.find((n) => n.key === "monster_rig_skinning")!.status, "succeeded");
-    assert.equal(afterSkin4.dag!.find((n) => n.key === "monster_rig_skinning")!.stale, false);
+    assert.equal(
+      afterSkin4.dag!.find((n) => n.key === "monster_rig_skinning")!.status,
+      "succeeded",
+    );
+    assert.equal(
+      afterSkin4.dag!.find((n) => n.key === "monster_rig_skinning")!.stale,
+      false,
+    );
 
     // Negative guard ④: Claim on current input C, then mid-flight intake swap to A -> old lease MUST 409 (with & without expectedRevision)!
     const skinClaim5 = claimDagNode(core, {
@@ -1251,14 +1356,18 @@ test("R2 P1 双向对照：合法重做蒙皮（updateMonsterConfig 换模型 / 
       nodeKey: "monster_rig_skinning",
       agentId: "local-monster-runner",
     });
-    const skinLease5 = skinClaim5.dag!.find((n) => n.key === "monster_rig_skinning")!.lease!;
+    const skinLease5 = skinClaim5.dag!.find(
+      (n) => n.key === "monster_rig_skinning",
+    )!.lease!;
     const intakeClaimA2 = claimDagNode(core, {
       projectId: project.id,
       runId: run0.id,
       nodeKey: "monster_intake",
       agentId: "agent-intake-midflight",
     });
-    const intakeLeaseA2 = intakeClaimA2.dag!.find((n) => n.key === "monster_intake")!.lease!;
+    const intakeLeaseA2 = intakeClaimA2.dag!.find(
+      (n) => n.key === "monster_intake",
+    )!.lease!;
     submitDagNodeOutput(core, {
       projectId: project.id,
       runId: run0.id,
@@ -1268,7 +1377,10 @@ test("R2 P1 双向对照：合法重做蒙皮（updateMonsterConfig 换模型 / 
       leaseGeneration: intakeLeaseA2.leaseGeneration,
       revisionIds: [glbA.id],
     });
-    const staleEntries = makeSkinEntries(skinLease5.attemptId!, "attempt-5-stale");
+    const staleEntries = makeSkinEntries(
+      skinLease5.attemptId!,
+      "attempt-5-stale",
+    );
     assert.throws(
       () =>
         submitDagNodeOutput(
@@ -1284,7 +1396,7 @@ test("R2 P1 双向对照：合法重做蒙皮（updateMonsterConfig 换模型 / 
           },
           staleEntries,
         ),
-      (err: any) => err instanceof StudioError && err.status === 409,
+      (err: unknown) => err instanceof StudioError && err.status === 409,
     );
     assert.throws(
       () =>
@@ -1302,7 +1414,7 @@ test("R2 P1 双向对照：合法重做蒙皮（updateMonsterConfig 换模型 / 
           },
           staleEntries,
         ),
-      (err: any) => err instanceof StudioError && err.status === 409,
+      (err: unknown) => err instanceof StudioError && err.status === 409,
     );
   } finally {
     core.close();
@@ -1320,7 +1432,9 @@ test("R2 边界打磨：upload-sessions 对 1 MiB + 1..5 字节超限单片全�
   try {
     const oneMiB = 1024 * 1024;
     for (const extra of [1, 2, 3, 4, 5]) {
-      const encoded = origFrom(Buffer.alloc(oneMiB + extra, 65)).toString("base64");
+      const encoded = origFrom(Buffer.alloc(oneMiB + extra, 65)).toString(
+        "base64",
+      );
       const s = mgr.create({
         projectId: "p1",
         projectWorkDir: dir,
@@ -1328,9 +1442,9 @@ test("R2 边界打磨：upload-sessions 对 1 MiB + 1..5 字节超限单片全�
         failFn,
       });
       let base64Decodes = 0;
-      Buffer.from = ((...args: any[]) => {
+      Buffer.from = ((...args: unknown[]) => {
         if (args[1] === "base64") base64Decodes++;
-        return (origFrom as any)(...args);
+        return Reflect.apply(origFrom, Buffer, args) as Buffer;
       }) as typeof Buffer.from;
       try {
         assert.throws(
@@ -1343,7 +1457,7 @@ test("R2 边界打磨：upload-sessions 对 1 MiB + 1..5 字节超限单片全�
               base64: encoded,
               failFn,
             }),
-          (err: any) => err instanceof StudioError && err.status === 400,
+          (err: unknown) => err instanceof StudioError && err.status === 400,
         );
       } finally {
         Buffer.from = origFrom;

@@ -1,11 +1,11 @@
 """Canonical frames and native sanitizer/Heat binding contracts."""
 
-from pathlib import Path
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
 from scipy.spatial.transform import Rotation
@@ -30,9 +30,7 @@ class RigPreparationTests(unittest.TestCase):
             ):
                 base = aligned_rest_rotation(head, head + direction)
                 translated = E @ head + [0.2, -0.1, 0.3]
-                frame = aligned_rest_rotation(
-                    translated, translated + E @ direction, left
-                )
+                frame = aligned_rest_rotation(translated, translated + E @ direction, left)
                 np.testing.assert_allclose(frame, E @ base, atol=1e-12)
                 np.testing.assert_allclose(frame.T @ frame, np.eye(3), atol=1e-12)
                 self.assertAlmostEqual(np.linalg.det(frame), 1.0, places=12)
@@ -42,9 +40,7 @@ class RigPreparationTests(unittest.TestCase):
                 if np.linalg.norm(projected) < 1e-6:
                     np.testing.assert_allclose(frame[:, 0], [0, 0, 1], atol=1e-7)
                 else:
-                    np.testing.assert_allclose(
-                        frame[:, 0], projected / np.linalg.norm(projected), atol=1e-12
-                    )
+                    np.testing.assert_allclose(frame[:, 0], projected / np.linalg.norm(projected), atol=1e-12)
 
     def native(self, script, marker):
         with tempfile.TemporaryDirectory() as temporary:

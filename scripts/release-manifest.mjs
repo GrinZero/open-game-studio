@@ -100,10 +100,20 @@ export function readTarGzEntries(archivePath) {
     }
     if (allZero) break;
 
-    const rawName = header.subarray(0, 100).toString("utf8").replace(/\0.*$/, "");
-    const rawPrefix = header.subarray(345, 500).toString("utf8").replace(/\0.*$/, "");
+    const rawName = header
+      .subarray(0, 100)
+      .toString("utf8")
+      .replace(/\0.*$/, "");
+    const rawPrefix = header
+      .subarray(345, 500)
+      .toString("utf8")
+      .replace(/\0.*$/, "");
     const fullName = rawPrefix ? `${rawPrefix}/${rawName}` : rawName;
-    const sizeStr = header.subarray(124, 136).toString("utf8").replace(/\0.*$/, "").trim();
+    const sizeStr = header
+      .subarray(124, 136)
+      .toString("utf8")
+      .replace(/\0.*$/, "")
+      .trim();
     const size = sizeStr ? parseInt(sizeStr, 8) : 0;
     const typeflag = String.fromCharCode(header[156]);
     offset += 512;
@@ -123,7 +133,9 @@ export function readTarGzEntries(archivePath) {
       }
       entries[fullName] = content;
     } else if (typeflag !== "5") {
-      throw new Error(`Unsupported tar entry type '${typeflag}' for ${fullName}`);
+      throw new Error(
+        `Unsupported tar entry type '${typeflag}' for ${fullName}`,
+      );
     }
   }
   return entries;
@@ -134,7 +146,11 @@ export function readTarGzEntries(archivePath) {
  * against the expected canonical Monster identity. Rejects tampered archives and
  * same-version different-source archive mismatches.
  */
-export function verifyMonsterArchive(archivePath, expectedMonster, options = {}) {
+export function verifyMonsterArchive(
+  archivePath,
+  expectedMonster,
+  options = {},
+) {
   const absArchive = path.resolve(archivePath);
   if (!existsSync(absArchive)) {
     throw new Error(`Monster archive not found: ${absArchive}`);
@@ -151,7 +167,9 @@ export function verifyMonsterArchive(archivePath, expectedMonster, options = {})
     codepointSort(a[0], b[0]),
   )) {
     if (!entryName.startsWith("monster/")) {
-      throw new Error(`Monster archive contains non-monster entry: ${entryName}`);
+      throw new Error(
+        `Monster archive contains non-monster entry: ${entryName}`,
+      );
     }
     const rel = entryName.slice("monster/".length);
     if (rel === "release-manifest.json") continue;
@@ -198,8 +216,7 @@ export function verifyMonsterArchive(archivePath, expectedMonster, options = {})
   }
 
   const companionNotebook =
-    options.notebookPath ||
-    absArchive.replace(/\.tar\.gz$/, ".ipynb");
+    options.notebookPath || absArchive.replace(/\.tar\.gz$/, ".ipynb");
   let notebookVerified = false;
   if (existsSync(companionNotebook)) {
     const nb = JSON.parse(readFileSync(companionNotebook, "utf8"));
@@ -212,7 +229,11 @@ export function verifyMonsterArchive(archivePath, expectedMonster, options = {})
         `Companion notebook ${path.basename(companionNotebook)} does not reference archive ${archiveBase}`,
       );
     }
-    if (!allSource.includes(`EXPECTED_RELEASE_ID = "${archiveManifest.release_id}"`)) {
+    if (
+      !allSource.includes(
+        `EXPECTED_RELEASE_ID = "${archiveManifest.release_id}"`,
+      )
+    ) {
       throw new Error(
         `Companion notebook ${path.basename(companionNotebook)} does not bind EXPECTED_RELEASE_ID = "${archiveManifest.release_id}"`,
       );
@@ -314,7 +335,10 @@ export function computeMonsterIdentity(repo = process.cwd()) {
  * Excludes generated `src/shared/version.ts` timestamp file so identical source yields
  * identical `contentDigest` while any real source change is 100% distinguishable.
  */
-export function computeRootSourceDigest(repo = process.cwd(), monsterIdentity = null) {
+export function computeRootSourceDigest(
+  repo = process.cwd(),
+  monsterIdentity = null,
+) {
   const srcFiles = {};
   walkTreeFiles(path.join(repo, "src"), repo, srcFiles, {
     filter: (rel, full) => {
@@ -339,9 +363,14 @@ export function computeRootSourceDigest(repo = process.cwd(), monsterIdentity = 
   });
 
   const monsterEvalsFiles = {};
-  walkTreeFiles(path.join(repo, "packages/monster/evals"), repo, monsterEvalsFiles, {
-    filter: (_rel, full) => runtimeCopyFilter("packages", full, repo),
-  });
+  walkTreeFiles(
+    path.join(repo, "packages/monster/evals"),
+    repo,
+    monsterEvalsFiles,
+    {
+      filter: (_rel, full) => runtimeCopyFilter("packages", full, repo),
+    },
+  );
 
   const skillsManifest = buildControlledSkillsManifest(repo);
   const skillsFiles = {};
@@ -484,7 +513,9 @@ function collectHttpArtifacts(repo, versionMarker) {
 
   const scriptSrcs = extractHtmlScriptSrcs(indexHtml);
   if (scriptSrcs.length === 0) {
-    throw new Error("dist/ui/index.html does not reference any JS script bundle");
+    throw new Error(
+      "dist/ui/index.html does not reference any JS script bundle",
+    );
   }
   const referencedScripts = scriptSrcs.map((src) => {
     const cleanRel = src.replace(/^\/+/, "");
@@ -507,7 +538,9 @@ function collectHttpArtifacts(repo, versionMarker) {
     const cleanRel = href.replace(/^\/+/, "");
     const absPath = path.join(uiDir, cleanRel);
     if (!existsSync(absPath)) {
-      throw new Error(`dist/ui/index.html references missing stylesheet: ${href}`);
+      throw new Error(
+        `dist/ui/index.html references missing stylesheet: ${href}`,
+      );
     }
     const bytes = readFileSync(absPath);
     return {
@@ -571,10 +604,18 @@ export function buildReleaseManifest(repo = process.cwd()) {
     : buildControlledSkillsManifest(repo);
   const skillsManifestSha256 = existsSync(skillsManifestPath)
     ? sha256File(skillsManifestPath)
-    : sha256Bytes(Buffer.from(JSON.stringify(skillsManifest, null, 2) + "\n", "utf8"));
+    : sha256Bytes(
+        Buffer.from(JSON.stringify(skillsManifest, null, 2) + "\n", "utf8"),
+      );
 
-  const httpArtifacts = collectHttpArtifacts(repo, versionInfo.studioVersionMarker);
-  const mcpArtifacts = collectMcpArtifact(repo, versionInfo.studioVersionMarker);
+  const httpArtifacts = collectHttpArtifacts(
+    repo,
+    versionInfo.studioVersionMarker,
+  );
+  const mcpArtifacts = collectMcpArtifact(
+    repo,
+    versionInfo.studioVersionMarker,
+  );
 
   const manifestBody = {
     schemaVersion: 1,
@@ -631,7 +672,8 @@ export function verifyReleaseSurfaces(manifest, observations, options = {}) {
   const errors = [];
   const expectedMarker = manifest?.studioVersionMarker;
   const expectedHttpIndexSha = manifest?.artifacts?.http?.indexHtml?.sha256;
-  const expectedHttpScripts = manifest?.artifacts?.http?.referencedScripts || [];
+  const expectedHttpScripts =
+    manifest?.artifacts?.http?.referencedScripts || [];
   const expectedHttpStyles = manifest?.artifacts?.http?.referencedStyles || [];
   const expectedMcpSha = manifest?.artifacts?.mcp?.indexHtml?.sha256;
 
@@ -642,7 +684,10 @@ export function verifyReleaseSurfaces(manifest, observations, options = {}) {
   // 1. HTTP surface check
   if (observations?.http) {
     const httpObs = observations.http;
-    if (httpObs.indexHtmlSha256 && httpObs.indexHtmlSha256 !== expectedHttpIndexSha) {
+    if (
+      httpObs.indexHtmlSha256 &&
+      httpObs.indexHtmlSha256 !== expectedHttpIndexSha
+    ) {
       errors.push(
         `HTTP index.html SHA-256 mismatch: expected ${expectedHttpIndexSha}, got ${httpObs.indexHtmlSha256}`,
       );
@@ -650,10 +695,14 @@ export function verifyReleaseSurfaces(manifest, observations, options = {}) {
     if (Array.isArray(httpObs.scripts)) {
       for (const expectedScript of expectedHttpScripts) {
         const matched = httpObs.scripts.find(
-          (item) => item.src === expectedScript.src || item.path === expectedScript.path,
+          (item) =>
+            item.src === expectedScript.src ||
+            item.path === expectedScript.path,
         );
         if (!matched) {
-          errors.push(`HTTP surface missing referenced script: ${expectedScript.src}`);
+          errors.push(
+            `HTTP surface missing referenced script: ${expectedScript.src}`,
+          );
         } else if (matched.sha256 !== expectedScript.sha256) {
           errors.push(
             `HTTP script ${expectedScript.src} SHA-256 mismatch: expected ${expectedScript.sha256}, got ${matched.sha256}`,
@@ -671,10 +720,14 @@ export function verifyReleaseSurfaces(manifest, observations, options = {}) {
     if (Array.isArray(httpObs.styles)) {
       for (const expectedStyle of expectedHttpStyles) {
         const matched = httpObs.styles.find(
-          (item) => item.href === expectedStyle.href || item.path === expectedStyle.path,
+          (item) =>
+            item.href === expectedStyle.href ||
+            item.path === expectedStyle.path,
         );
         if (!matched) {
-          errors.push(`HTTP surface missing referenced stylesheet: ${expectedStyle.href}`);
+          errors.push(
+            `HTTP surface missing referenced stylesheet: ${expectedStyle.href}`,
+          );
         } else if (matched.sha256 !== expectedStyle.sha256) {
           errors.push(
             `HTTP stylesheet ${expectedStyle.href} SHA-256 mismatch: expected ${expectedStyle.sha256}, got ${matched.sha256}`,
@@ -738,7 +791,11 @@ export function verifyReleaseSurfaces(manifest, observations, options = {}) {
         `Main window still displays stale build ${mainWindow.versionMarker || "none"} (expected ${expectedMarker}); refreshing a separate verification page does not satisfy hot-update acceptance`,
       );
     }
-  } else if (mainWindow && mainWindow.versionMarker && mainWindow.versionMarker !== expectedMarker) {
+  } else if (
+    mainWindow &&
+    mainWindow.versionMarker &&
+    mainWindow.versionMarker !== expectedMarker
+  ) {
     errors.push(
       `Observed main window is stale: expected ${expectedMarker}, got ${mainWindow.versionMarker}`,
     );

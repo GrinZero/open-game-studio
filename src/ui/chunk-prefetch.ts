@@ -33,7 +33,10 @@ function extractSameOriginAssetUrl(error: unknown): string | undefined {
   if (!match) return undefined;
   try {
     const parsed = new URL(match[0]);
-    if (parsed.origin === location.origin && parsed.pathname.includes("/assets/")) {
+    if (
+      parsed.origin === location.origin &&
+      parsed.pathname.includes("/assets/")
+    ) {
       return `${parsed.origin}${parsed.pathname}`;
     }
   } catch {

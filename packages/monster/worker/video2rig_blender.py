@@ -4,21 +4,13 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 import sys
+from pathlib import Path
 from typing import Any
 
 import numpy as np
-from scipy.spatial import cKDTree
-
-# Auto-add local blender site-packages if available (env or user home, never hardcoded username)
-_EXTRA_SITE = os.environ.get("MONSTER_BPY_SITE_PACKAGES") or str(
-    Path.home() / ".local/share/codex-integrations/game-studio-local/blender-python-5.2.3/lib/python3.13/site-packages"
-)
-if _EXTRA_SITE not in sys.path and Path(_EXTRA_SITE).is_dir():
-    sys.path.append(_EXTRA_SITE)
-
 from reprojection_solver import aligned_rest_rotation, find_hinges
+from scipy.spatial import cKDTree
 from skeleton_postprocess import (
     find_facing,
     manylegs_build,
@@ -27,8 +19,14 @@ from skeleton_postprocess import (
     rest_coords,
     voxelize,
 )
-from strip_renderer import StripRenderer  # compatibility export
 from studio_camera import Camera
+
+# Auto-add local blender site-packages if available (env or user home, never hardcoded username)
+_EXTRA_SITE = os.environ.get("MONSTER_BPY_SITE_PACKAGES") or str(
+    Path.home() / ".local/share/codex-integrations/game-studio-local/blender-python-5.2.3/lib/python3.13/site-packages"
+)
+if _EXTRA_SITE not in sys.path and Path(_EXTRA_SITE).is_dir():
+    sys.path.append(_EXTRA_SITE)
 
 
 def mesh_arrays(meshes: list[Any]) -> tuple[np.ndarray, np.ndarray]:
@@ -39,16 +37,13 @@ def mesh_arrays(meshes: list[Any]) -> tuple[np.ndarray, np.ndarray]:
     valid_meshes = [
         obj
         for obj in meshes
-        if not any(c.name == "glTF_not_exported" for c in obj.users_collection)
-        and not obj.name.startswith("glTF_")
+        if not any(c.name == "glTF_not_exported" for c in obj.users_collection) and not obj.name.startswith("glTF_")
     ]
     for obj in valid_meshes:
         v = np.array([list(obj.matrix_world @ p.co) for p in obj.data.vertices])
         obj.data.calc_loop_triangles()
         vertices.extend(v)
-        triangles.extend(
-            [[offset + int(i) for i in tri.vertices] for tri in obj.data.loop_triangles]
-        )
+        triangles.extend([[offset + int(i) for i in tri.vertices] for tri in obj.data.loop_triangles])
         offset += len(v)
     return np.asarray(vertices, float), np.asarray(triangles, int)
 
@@ -277,7 +272,13 @@ def _bind_welded_bone_heat(meshes: list[Any], arm: Any, height: float | None = N
         and len(obj.data.vertices) > 0
     ]
     if not char_meshes:
-        return {"method": "mesh_heat", "skinning_mode": "bone_heat", "fallback": False, "direct_coverage": 0.0, "mesh_weighted_fraction": 0.0}
+        return {
+            "method": "mesh_heat",
+            "skinning_mode": "bone_heat",
+            "fallback": False,
+            "direct_coverage": 0.0,
+            "mesh_weighted_fraction": 0.0,
+        }
 
     if height is None:
         sv, _ = mesh_arrays(char_meshes)
@@ -333,7 +334,11 @@ def _bind_welded_bone_heat(meshes: list[Any], arm: Any, height: float | None = N
 
         # 3. Filter connected components >= 2% of height
         n_v = len(tmp_mesh.data.vertices)
-        edges = np.array([e.vertices[:] for e in tmp_mesh.data.edges], dtype=int) if tmp_mesh.data.edges else np.empty((0, 2), int)
+        edges = (
+            np.array([e.vertices[:] for e in tmp_mesh.data.edges], dtype=int)
+            if tmp_mesh.data.edges
+            else np.empty((0, 2), int)
+        )
         if len(edges) > 0:
             adj = coo_matrix((np.ones(len(edges)), (edges[:, 0], edges[:, 1])), shape=(n_v, n_v))
             adj = adj + adj.T
@@ -416,7 +421,9 @@ def _bind_welded_bone_heat(meshes: list[Any], arm: Any, height: float | None = N
             # Fallback for unweighted points: assign to nearest bone head
             unweighted = np.where(W_mesh.sum(axis=1) <= 1e-5)[0]
             if len(unweighted) > 0 and len(deform_names) > 0:
-                bone_heads = np.array([list(arm.matrix_world @ arm.data.bones[b_nm].head_local) for b_nm in deform_names])
+                bone_heads = np.array(
+                    [list(arm.matrix_world @ arm.data.bones[b_nm].head_local) for b_nm in deform_names]
+                )
                 b_kd = cKDTree(bone_heads)
                 _, nearest_b = b_kd.query(v_coords[unweighted], k=1)
                 W_mesh[unweighted, nearest_b] = 1.0
@@ -549,13 +556,11 @@ def prepare_candidate(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Clean, re-rig and skin candidate character supporting welded bone_heat or skintokens folding."""
     import bpy
-    from mathutils import Matrix, Vector
     from bone_taxonomy import classify_rig_bones
+    from mathutils import Matrix, Vector
 
     explicit_skinning_mode = skinning_mode
-    skinning_mode = (
-        skinning_mode or os.environ.get("MONSTER_SKINNING_MODE", "bone_heat")
-    ).strip().lower()
+    skinning_mode = (skinning_mode or os.environ.get("MONSTER_SKINNING_MODE", "bone_heat")).strip().lower()
     if skinning_mode not in ("bone_heat", "skintokens"):
         skinning_mode = "bone_heat"
 
@@ -593,8 +598,7 @@ def prepare_candidate(
         meshes = [
             o
             for o in cand_or_meshes
-            if not any(c.name == "glTF_not_exported" for c in o.users_collection)
-            and not o.name.startswith("glTF_")
+            if not any(c.name == "glTF_not_exported" for c in o.users_collection) and not o.name.startswith("glTF_")
         ]
         arm = args[0] if len(args) > 0 else kwargs.get("arm")
         out_dir = Path(args[1] if len(args) > 1 else kwargs.get("out_dir", "prepared"))
@@ -616,13 +620,9 @@ def prepare_candidate(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # Capture start pose deformation in case the input armature is posed (p0 != I)
-    had_nonzero_pose = any(
-        np.max(np.abs(np.array(pb.matrix_basis) - np.eye(4))) > 1e-6
-        for pb in arm.pose.bones
-    )
+    had_nonzero_pose = any(np.max(np.abs(np.array(pb.matrix_basis) - np.eye(4))) > 1e-6 for pb in arm.pose.bones)
     initial_deform_local = {
-        pb.name: (pb.matrix.copy() @ arm.data.bones[pb.name].matrix_local.inverted())
-        for pb in arm.pose.bones
+        pb.name: (pb.matrix.copy() @ arm.data.bones[pb.name].matrix_local.inverted()) for pb in arm.pose.bones
     }
     target_eval_verts = (
         {obj.name: _evaluated_vertices_world(obj).copy() for obj in meshes if not obj.name.startswith("Prop_")}
@@ -639,18 +639,12 @@ def prepare_candidate(
     shell, vertices, faces = export_shell(meshes, out_dir / "shell.npz", voxel_share=0.01)
     height = max(float(np.ptp(vertices[:, 2])), 1e-4)
 
-    raw_names = (
-        list(raw_bones.keys())
-        if isinstance(raw_bones, dict)
-        else [str(b.get("name", "")) for b in raw_bones]
-    )
+    raw_names = list(raw_bones.keys()) if isinstance(raw_bones, dict) else [str(b.get("name", "")) for b in raw_bones]
     all_canonical = len(raw_names) > 0 and all(parse_anatomical_name(n) is not None for n in raw_names)
 
     # 3. Detect facing and run postprocess_skintokens_skeleton
     facing = find_facing(vertices, faces, shell=shell, bones=raw_bones)
-    processed, report = postprocess_skintokens_skeleton(
-        raw_bones, shell=shell, facing=facing, fold_digits=fold_digits
-    )
+    processed, report = postprocess_skintokens_skeleton(raw_bones, shell=shell, facing=facing, fold_digits=fold_digits)
 
     # Multileg arthropod support (>=6 grounded legs)
     roots = [n for n in processed if processed[n].get("parent") not in processed]
@@ -729,7 +723,7 @@ def prepare_candidate(
         R = aligned_rest_rotation(np.asarray(b_info["head"]), np.asarray(b_info["tail"]))
         eb.align_roll(rot @ Vector(R[:, 2]))
         eb.use_connect = False
-        eb.use_deform = (b_info.get("role") != "root")
+        eb.use_deform = b_info.get("role") != "root"
 
     for name, b_info in processed.items():
         p_name = b_info.get("parent")
@@ -806,17 +800,17 @@ def prepare_candidate(
             for obj in meshes:
                 if obj.name not in target_eval_verts:
                     continue
-                vg_to_b = {
-                    g.index: bone_idx_map[g.name]
-                    for g in obj.vertex_groups
-                    if g.name in bone_idx_map
-                }
+                vg_to_b = {g.index: bone_idx_map[g.name] for g in obj.vertex_groups if g.name in bone_idx_map}
                 V_cnt = len(obj.data.vertices)
                 s_idx = np.zeros((V_cnt, 4), dtype=int)
                 s_w = np.zeros((V_cnt, 4), dtype=float)
                 for vi, v in enumerate(obj.data.vertices):
                     pairs = sorted(
-                        [(vg_to_b[g.group], float(g.weight)) for g in v.groups if g.group in vg_to_b and g.weight > 1e-6],
+                        [
+                            (vg_to_b[g.group], float(g.weight))
+                            for g in v.groups
+                            if g.group in vg_to_b and g.weight > 1e-6
+                        ],
                         key=lambda x: x[1],
                         reverse=True,
                     )[:4]
@@ -830,10 +824,9 @@ def prepare_candidate(
                             s_w[vi, k_i] = w / w_sum
                 new_rest_world = rest_coords(target_eval_verts[obj.name], s_idx, s_w, rest_mats, pose_mats)
                 inv_mw = np.array(obj.matrix_world.inverted())
-                local_co = (
-                    inv_mw
-                    @ np.pad(new_rest_world, ((0, 0), (0, 1)), constant_values=1.0)[..., None]
-                )[..., :3, 0]
+                local_co = (inv_mw @ np.pad(new_rest_world, ((0, 0), (0, 1)), constant_values=1.0)[..., None])[
+                    ..., :3, 0
+                ]
                 obj.data.vertices.foreach_set("co", local_co.astype(np.float32).ravel())
                 obj.data.update()
             bpy.context.view_layer.update()
@@ -854,15 +847,11 @@ def prepare_candidate(
 
     for name, info in processed.items():
         bone = arm.data.bones[name]
-        info["rest_rot_mat_world"] = np.asarray(
-            (arm.matrix_world @ bone.matrix_local).to_3x3()
-        ).tolist()
+        info["rest_rot_mat_world"] = np.asarray((arm.matrix_world @ bone.matrix_local).to_3x3()).tolist()
         info["pose_basis"] = np.array(arm.pose.bones[name].matrix_basis).tolist()
         info["matrix_local"] = np.array(bone.matrix_local).tolist()
 
-    processed = classify_rig_bones(
-        processed, vertices.min(0).tolist(), vertices.max(0).tolist()
-    )
+    processed = classify_rig_bones(processed, vertices.min(0).tolist(), vertices.max(0).tolist())
     for name, info in processed.items():
         info["pose_basis"] = np.array(arm.pose.bones[name].matrix_basis).tolist()
         info["matrix_local"] = np.array(arm.data.bones[name].matrix_local).tolist()
@@ -895,9 +884,7 @@ def attach_reader_points(
         points.extend([arm.matrix_world @ pb.head, arm.matrix_world @ pb.tail])
         owners.extend([n, n])
     for p in extra:
-        points.append(
-            arm.matrix_world @ arm.pose.bones[p["bone"]].matrix @ Vector(p["local"])
-        )
+        points.append(arm.matrix_world @ arm.pose.bones[p["bone"]].matrix @ Vector(p["local"]))
         owners.append(p["bone"])
     pts_3d = np.array([list(p) for p in points], dtype=float)
     record["reader_points"] = {}
@@ -906,8 +893,7 @@ def attach_reader_points(
         record["reader_points"][view] = {
             "uv": camera.project(pts_3d).tolist(),
             "visibility": [
-                float(visibility.label(p, n, obj, calib)["visibility_ratio"])
-                for p, n in zip(points, owners)
+                float(visibility.label(p, n, obj, calib)["visibility_ratio"]) for p, n in zip(points, owners)
             ],
         }
     return pts_3d, owners
@@ -921,14 +907,15 @@ def render_v3_review(
     out_dir: str | Path,
 ) -> dict[str, Any]:
     """Actual GLB bake/readback and calibrated original/3/4/silhouette review frames."""
-    import bpy
-    import cv2
     import math
     import subprocess
-    from PIL import Image
+
+    import bpy
+    import cv2
     from mathutils import Matrix, Vector
-    from studio_camera import cameras_from_calibration
+    from PIL import Image
     from studio_bpy_worker import bake_3d_joints_to_animated_glb, load_glb_and_find_rig
+    from studio_camera import cameras_from_calibration
     from video_timing import VideoTiming
 
     out = Path(out_dir)
@@ -940,9 +927,7 @@ def render_v3_review(
         raise ValueError("G3 requires a nonempty measured trajectory that passed synchronization")
 
     baked = out / "stage4_exam_reconstructed.glb"
-    bake_3d_joints_to_animated_glb(
-        str(blend_path), str(trajectory_path), str(baked), meta_path=str(meta_path)
-    )
+    bake_3d_joints_to_animated_glb(str(blend_path), str(trajectory_path), str(baked), meta_path=str(meta_path))
     meshes, arm = load_glb_and_find_rig(str(baked), fps=timing.fps)
     expected = set(data["bones_meta"])
     actual = {b.name for b in arm.data.bones}
@@ -986,15 +971,9 @@ def render_v3_review(
     quarter = bpy.data.objects.new(cd.name, cd)
     bpy.context.collection.objects.link(quarter)
     quarter.location = Vector(
-        center
-        + dist
-        * np.array(
-            [np.sin(yaw) * np.cos(pitch), -np.cos(yaw) * np.cos(pitch), np.sin(pitch)]
-        )
+        center + dist * np.array([np.sin(yaw) * np.cos(pitch), -np.cos(yaw) * np.cos(pitch), np.sin(pitch)])
     )
-    quarter.rotation_euler = (
-        (Vector(center) - quarter.location).to_track_quat("-Z", "Y").to_euler()
-    )
+    quarter.rotation_euler = (Vector(center) - quarter.location).to_track_quat("-Z", "Y").to_euler()
 
     capture = cv2.VideoCapture(str(video_path))
     if not capture.isOpened():

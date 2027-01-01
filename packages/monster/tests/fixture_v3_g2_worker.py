@@ -1,19 +1,13 @@
 """Native G2 test renderer: real pose/audit/label pipeline with Workbench pixels."""
 
+import argparse
+import sys
 from pathlib import Path
-import argparse, sys
 
 root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root / "worker"))
-sys.path.append(
-    str(
-        root
-        / ".venv/lib"
-        / f"python{sys.version_info.major}.{sys.version_info.minor}"
-        / "site-packages"
-    )
-)
-import studio_bpy_worker as worker
+sys.path.append(str(root / ".venv/lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"))
+import studio_bpy_worker as worker  # noqa: E402
 
 parser = argparse.ArgumentParser()
 for name in ("mode", "blend_path", "meta_path", "limits_path", "out_dir"):

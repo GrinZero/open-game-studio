@@ -56,7 +56,10 @@ test("A2 影子对照：完整变更序列、删除、心跳与元数据修改�
   try {
     let clientSnap = fx.core.snapshot(fx.project.id);
     assert.ok(clientSnap.sync);
-    let lastLegacy = legacyFullTableChangeDigest(fx.core, fx.project.id).version;
+    let lastLegacy = legacyFullTableChangeDigest(
+      fx.core,
+      fx.project.id,
+    ).version;
     let lastNew = projectChangeVersion(fx.core, fx.project.id).version;
 
     const assertShadowSync = (

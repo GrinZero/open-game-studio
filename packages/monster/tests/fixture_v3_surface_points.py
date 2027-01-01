@@ -1,8 +1,9 @@
 """Native rolled, posed, split-mesh landmarks through production skin and label export."""
 
-from pathlib import Path
 import json
 import sys
+from pathlib import Path
+
 import numpy as np
 
 repo = Path(__file__).resolve().parents[3]
@@ -15,14 +16,14 @@ sys.path.append(
         / "site-packages"
     )
 )
-import bpy
-from bpy_extras.object_utils import world_to_camera_view
-from mathutils import Euler, Vector
-from studio_bpy_worker import extract_complete_rig_skinning
-from video2rig_blender import attach_reader_points
-from reprojection_solver import RigModel, surface_keypoints
-from pose_visibility import SurfaceVisibilitySampler
-from studio_camera import export_cameras, cameras_from_calibration
+import bpy  # noqa: E402
+from bpy_extras.object_utils import world_to_camera_view  # noqa: E402
+from mathutils import Euler, Vector  # noqa: E402
+from pose_visibility import SurfaceVisibilitySampler  # noqa: E402
+from reprojection_solver import RigModel, surface_keypoints  # noqa: E402
+from studio_bpy_worker import extract_complete_rig_skinning  # noqa: E402
+from studio_camera import cameras_from_calibration, export_cameras  # noqa: E402
+from video2rig_blender import attach_reader_points  # noqa: E402
 
 out = Path(sys.argv[sys.argv.index("--") + 1])
 out.mkdir(parents=True, exist_ok=True)
@@ -76,14 +77,7 @@ for part in range(2):
         if i % 2 != part:
             continue
         # Full-rank, non-circular transverse surface, with exactly known quantiles.
-        local = np.array(
-            [
-                [x, y, z]
-                for x in np.linspace(-0.12, 0.12, 51)
-                for y in (0.1, 0.5)
-                for z in (-0.04, 0.04)
-            ]
-        )
+        local = np.array([[x, y, z] for x in np.linspace(-0.12, 0.12, 51) for y in (0.1, 0.5) for z in (-0.04, 0.04)])
         M = np.array(arm.data.bones[name].matrix_local)
         coords = M[:3, 3] + local @ M[:3, :3].T
         start = len(points)
@@ -121,9 +115,7 @@ names = sorted(meta)
 skin = extract_complete_rig_skinning(meshes, arm, list(reversed(names)))
 extra = surface_keypoints(meta, names, skin)
 lookup = {p["name"]: p for p in extra}
-assert (
-    "Hips.tip" not in lookup and "Hand.L.tip" not in lookup and "Head.tip" not in lookup
-)
+assert "Hips.tip" not in lookup and "Hand.L.tip" not in lookup and "Head.tip" not in lookup
 assert "Finger1_1.L.tip" in lookup and "Jaw.tip" in lookup
 for name, cloud in expected_support.items():
     if name + ".tip" in lookup:
@@ -135,16 +127,12 @@ for name, cloud in expected_support.items():
     if name + ".sidea1" in lookup:
         sidea = np.array([lookup[f"{name}.sidea{j}"]["local"] for j in (1, 2)])
         sideb = np.array([lookup[f"{name}.sideb{j}"]["local"] for j in (1, 2)])
-        np.testing.assert_allclose(
-            np.sort(sidea[:, 0]), np.quantile(cloud[:, 0], [0.01, 0.99]), atol=2e-6
-        )
+        np.testing.assert_allclose(np.sort(sidea[:, 0]), np.quantile(cloud[:, 0], [0.01, 0.99]), atol=2e-6)
         np.testing.assert_allclose(sidea[:, 1:], [[0.3, 0], [0.3, 0]], atol=2e-6)
         np.testing.assert_allclose(np.sort(sideb[:, 2]), [-0.04, 0.04], atol=2e-6)
         np.testing.assert_allclose(sideb[:, :2], [[0, 0.3], [0, 0.3]], atol=2e-6)
 for label, y in [("end1", 0.1), ("end2", 0.5), ("mid", 0.3)]:
-    np.testing.assert_allclose(
-        lookup["Prop_tool." + label]["local"], [0, y, 0], atol=2e-6
-    )
+    np.testing.assert_allclose(lookup["Prop_tool." + label]["local"], [0, y, 0], atol=2e-6)
 rig = RigModel(meta, names, skin)
 # The production model snaps landmarks to real skin vertices. Quantile checks
 # above cover the unsnapped construction; Blender must project the fitted points.
@@ -153,13 +141,9 @@ points = rig.fk(rig.start_params())[0]
 expected_world = []
 for name in names:
     pb = arm.pose.bones[name]
-    expected_world.extend(
-        [list(arm.matrix_world @ pb.head), list(arm.matrix_world @ pb.tail)]
-    )
+    expected_world.extend([list(arm.matrix_world @ pb.head), list(arm.matrix_world @ pb.tail)])
 for p in extra:
-    expected_world.append(
-        list(arm.matrix_world @ arm.pose.bones[p["bone"]].matrix @ Vector(p["local"]))
-    )
+    expected_world.append(list(arm.matrix_world @ arm.pose.bones[p["bone"]].matrix @ Vector(p["local"])))
 np.testing.assert_allclose(points, expected_world, atol=2e-6)
 scene = bpy.context.scene
 scene.render.resolution_percentage = 100
@@ -174,9 +158,7 @@ for kind, position in [("ortho", (1, -5, 3)), ("persp", (5, -2, 4))]:
     cam = bpy.data.objects.new(kind, data)
     bpy.context.collection.objects.link(cam)
     cam.location = position
-    cam.rotation_euler = (
-        (Vector(calib["center"]) - cam.location).to_track_quat("-Z", "Y").to_euler()
-    )
+    cam.rotation_euler = (Vector(calib["center"]) - cam.location).to_track_quat("-Z", "Y").to_euler()
     cameras[kind] = cam
 bpy.context.view_layer.update()
 visibility = SurfaceVisibilitySampler(arm, names, calib["depth_scale"])
@@ -204,9 +186,7 @@ for width, height in [(640, 480), (480, 640)]:
             case_error = float(np.max(np.linalg.norm(actual - oracle, axis=1)))
             error = max(error, case_error)
             assert case_error < 0.001, (width, height, fit, kind, case_error)
-            np.testing.assert_allclose(
-                exported[kind].project(points), actual, atol=0.001
-            )
+            np.testing.assert_allclose(exported[kind].project(points), actual, atol=0.001)
             assert len(record["reader_points"][kind]["visibility"]) == len(points)
             cases.append(
                 dict(

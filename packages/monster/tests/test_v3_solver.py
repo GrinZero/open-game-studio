@@ -2,9 +2,10 @@
 
 import copy
 import math
-from pathlib import Path
 import sys
 import unittest
+from pathlib import Path
+
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "worker"))
@@ -65,9 +66,7 @@ def radial_rig(foot=False):
             kind="rigid",
             fixed_local=True,
             rest_head_world=h.tolist(),
-            rest_tail_world=(
-                h + [0.3 * np.cos(angle), 0.3 * np.sin(angle), 0.15]
-            ).tolist(),
+            rest_tail_world=(h + [0.3 * np.cos(angle), 0.3 * np.sin(angle), 0.15]).tolist(),
         )
     if foot:
         meta["Foot.L"] = dict(
@@ -124,9 +123,7 @@ class SolverBehaviorTests(unittest.TestCase):
             conf = np.ones(uv.shape[:-1])
             conf[0, key] = confidence
             conf[1, key] = other
-            result = _apply_body_picture_weights(
-                rig, cams, X, uv, conf, conf[..., None]
-            )
+            result = _apply_body_picture_weights(rig, cams, X, uv, conf, conf[..., None])
             self.assertAlmostEqual(result[0, key, 0], confidence * factor)
             self.assertEqual(result[1, key, 0], other)
             self.assertEqual(conf[0, key], confidence)
@@ -146,14 +143,10 @@ class SolverBehaviorTests(unittest.TestCase):
         )
         self.assertTrue(frame["start"].startswith("turn_"))
         costs = frame["candidate_costs"]
-        self.assertLess(
-            costs[frame["start"]], 0.001 * min(costs["prev"], costs["read"])
-        )
+        self.assertLess(costs[frame["start"]], 0.001 * min(costs["prev"], costs["read"]))
         self.assertLess(frame["median_error_px"], 0.001)
         np.testing.assert_allclose(exp_so3(result[1, :3]), exp_so3(q[:3]), atol=1e-6)
-        self.assertFalse(
-            any(s.startswith("turn_") for s in report["frames"][0]["starts"])
-        )
+        self.assertFalse(any(s.startswith("turn_") for s in report["frames"][0]["starts"]))
 
     def test_hidden_foot_roll_flattens_on_landing_and_is_free_in_air(self):
         rig, cams = radial_rig(foot=True), cameras()
@@ -172,9 +165,7 @@ class SolverBehaviorTests(unittest.TestCase):
         self.assertGreater(unconstrained[1, twist], 0.65)
         self.assertLess(abs(result[1, twist]), 0.001)
         np.testing.assert_allclose(result[[0, 2], twist], 0.7, atol=2e-5)
-        self.assertEqual(
-            [d["planted_feet"] for d in report["frames"]], [[], ["Foot.L"], []]
-        )
+        self.assertEqual([d["planted_feet"] for d in report["frames"]], [[], ["Foot.L"], []])
         self.assertLess(max(d["median_error_px"] for d in report["frames"]), 0.001)
 
     def test_vertical_hoof_is_not_forced_to_be_a_flat_foot(self):
@@ -199,9 +190,7 @@ class SolverBehaviorTests(unittest.TestCase):
 
     def test_lateral_vector_jacobian_in_rotated_ancestor_frames(self):
         meta = copy.deepcopy(radial_rig(foot=True).meta)
-        meta["Spine1"].update(
-            kind="spine", fixed_local=False, limits_rad=[[-1, 1], [0.15, 0.15], [-1, 1]]
-        )
+        meta["Spine1"].update(kind="spine", fixed_local=False, limits_rad=[[-1, 1], [0.15, 0.15], [-1, 1]])
         meta["Foot.L"]["limits_rad"] = [[-0.8, 0.8]] * 3
         rig = rig_from(meta)
         p = np.linspace(-0.24, 0.31, rig.size)
@@ -221,9 +210,7 @@ class SolverBehaviorTests(unittest.TestCase):
         )
         np.testing.assert_allclose(actual, rotations["Foot.L"] @ vector, atol=1e-12)
         np.testing.assert_allclose(jac, numeric, atol=3e-9)
-        np.testing.assert_array_equal(
-            jac[:, 3:6], 0
-        )  # a direction ignores root translation
+        np.testing.assert_array_equal(jac[:, 3:6], 0)  # a direction ignores root translation
 
     def test_sure_smooth_view_overcomes_jittering_contradictory_panel(self):
         rig = rig_from(
@@ -243,9 +230,7 @@ class SolverBehaviorTests(unittest.TestCase):
         conf[:, 0, 0] = 0.65
         for t in range(9):
             uv[t, 0, 0, 1] -= 448 / 3 * (0.3 if t < 2 else 0)
-            uv[t, 1, 0, 1] -= (
-                448 / 3 * (0.3 if t < 2 else (0.36 if t % 2 == 0 else 0.15))
-            )
+            uv[t, 1, 0, 1] -= 448 / 3 * (0.3 if t < 2 else (0.36 if t % 2 == 0 else 0.15))
         normal, _ = fit_clip_2d_reprojection(rig, cams, uv, conf, stable_scale=1)
         widened, report = fit_clip_2d_reprojection(rig, cams, uv, conf)
         self.assertGreater(np.mean(abs(normal[3:, 5])), 0.2)
@@ -273,9 +258,7 @@ class SolverBehaviorTests(unittest.TestCase):
         conf[1:36] = 0
         uv[1:36] = np.nan
         result, report = fit_clip_2d_reprojection(rig, cams, uv, conf)
-        np.testing.assert_allclose(
-            result[1:36], np.tile(result[0], (35, 1)), atol=1e-10
-        )
+        np.testing.assert_allclose(result[1:36], np.tile(result[0], (35, 1)), atol=1e-10)
         for frame in report["frames"][1:36]:
             self.assertEqual(frame["stable_points"], 0)
             self.assertIsNone(frame["median_error_px"])
@@ -310,25 +293,19 @@ class SolverBehaviorTests(unittest.TestCase):
         )
         rig.capsules = [("Root", 0.25)]
         uv = observations(rig, cameras(), [rig.zero()])
-        result, report = fit_clip_2d_reprojection(
-            rig, cameras(), uv, np.ones(uv.shape[:-1]), max_nfev=150
-        )
+        result, report = fit_clip_2d_reprojection(rig, cameras(), uv, np.ones(uv.shape[:-1]), max_nfev=150)
         X = rig.fk(result[0])[0]
         body = 2 * rig.index["Root"]
         limb = 2 * rig.index["Arm.L"]
         a, b = X[body : body + 2]
         midpoint = X[limb : limb + 2].mean(0)
-        nearest = a + np.clip((midpoint - a) @ (b - a) / np.dot(b - a, b - a), 0, 1) * (
-            b - a
-        )
+        nearest = a + np.clip((midpoint - a) @ (b - a) / np.dot(b - a, b - a), 0, 1) * (b - a)
         self.assertGreater(np.linalg.norm(midpoint - nearest), 0.25 - 1e-4 * rig.height)
         self.assertLess(report["frames"][0]["median_error_px"], 1)
         # Even a confidently read location below the floor cannot drag the whole body down.
         uv2 = observations(rig, cameras(), [rig.zero()])
         uv2[..., 1] += 448 / 3 * 0.1
-        result2, _ = fit_clip_2d_reprojection(
-            rig, cameras(), uv2, np.ones(uv2.shape[:-1])
-        )
+        result2, _ = fit_clip_2d_reprojection(rig, cameras(), uv2, np.ones(uv2.shape[:-1]))
         self.assertGreater(rig.fk(result2[0])[0][:, 2].min(), -1e-4 * rig.height)
 
     def test_at_limit_requires_over_quarter_and_includes_two_degree_boundary(self):

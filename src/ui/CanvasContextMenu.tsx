@@ -21,6 +21,8 @@ export function CanvasContextMenu({
   onClose: () => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   const [at, setAt] = useState(position);
   useLayoutEffect(() => {
     const menu = ref.current!;
@@ -34,9 +36,9 @@ export function CanvasContextMenu({
     });
     menu.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus();
     const outside = (e: PointerEvent) => {
-      if (!menu.contains(e.target as globalThis.Node)) onClose();
+      if (!menu.contains(e.target as globalThis.Node)) onCloseRef.current();
     };
-    const close = () => onClose();
+    const close = () => onCloseRef.current();
     document.addEventListener("pointerdown", outside, true);
     window.addEventListener("resize", close);
     return () => {

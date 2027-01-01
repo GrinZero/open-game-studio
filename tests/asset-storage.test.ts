@@ -145,7 +145,12 @@ test("storage relocation preserves versions and provenance, updates frozen input
       ),
     );
     assert.deepEqual(
-      state.revisions.map((r: any) => r.files[0].relativePath).sort(),
+      state.revisions
+        .map(
+          (r: { files: Array<{ relativePath: string }> }) =>
+            r.files[0].relativePath,
+        )
+        .sort(),
       x.entries.map((entry) => entry.to).sort(),
     );
     for (const entry of x.entries)

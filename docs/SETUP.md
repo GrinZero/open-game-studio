@@ -55,17 +55,17 @@ Character production data follows the [character workspace v1 contract](../packa
 
 ## Paths and configuration
 
-| Setting | Default | Meaning |
-| --- | --- | --- |
-| `STUDIO_HOME` | `~/.game-studio` | Registry directory; use the same absolute path for HTTP and MCP |
-| `PORT` | `4310` | Browser service and signed media URL port; HTTP and MCP must agree |
-| `STUDIO_CODEX_BIN` | `/opt/homebrew/bin/codex` | Local executor for asset production; configure in the actual HTTP/MCP service environment |
-| Runtime | `~/.local/share/codex-integrations/game-studio-local/runtime` | Installed code and dependencies, outside the plugin cache |
-| Registry | `~/.game-studio/registry.db` | Registered project locations |
-| Project metadata | `<project>/.game-studio/studio.db` | Authoritative project database |
-| Asset revisions | `<project>/.game-studio/assets/` | Immutable imported file sets |
-| Production outputs | `<project>/.game-studio/generated/` | Task files, logs and receipts |
-| Exports | `<project>/.game-studio/exports/` | Version-specific delivery folders and manifests |
+| Setting            | Default                                                       | Meaning                                                                                   |
+| ------------------ | ------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `STUDIO_HOME`      | `~/.game-studio`                                              | Registry directory; use the same absolute path for HTTP and MCP                           |
+| `PORT`             | `4310`                                                        | Browser service and signed media URL port; HTTP and MCP must agree                        |
+| `STUDIO_CODEX_BIN` | `/opt/homebrew/bin/codex`                                     | Local executor for asset production; configure in the actual HTTP/MCP service environment |
+| Runtime            | `~/.local/share/codex-integrations/game-studio-local/runtime` | Installed code and dependencies, outside the plugin cache                                 |
+| Registry           | `~/.game-studio/registry.db`                                  | Registered project locations                                                              |
+| Project metadata   | `<project>/.game-studio/studio.db`                            | Authoritative project database                                                            |
+| Asset revisions    | `<project>/.game-studio/assets/`                              | Immutable imported file sets                                                              |
+| Production outputs | `<project>/.game-studio/generated/`                           | Task files, logs and receipts                                                             |
+| Exports            | `<project>/.game-studio/exports/`                             | Version-specific delivery folders and manifests                                           |
 
 For example, set `STUDIO_HOME` and `PORT` when invoking the installer to configure both services:
 

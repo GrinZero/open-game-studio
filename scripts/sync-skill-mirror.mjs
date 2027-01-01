@@ -74,7 +74,9 @@ export function readMarker(dstDir) {
   }
   try {
     const data = JSON.parse(readFileSync(markerPath, "utf8"));
-    return data && typeof data === "object" && !Array.isArray(data) ? data : null;
+    return data && typeof data === "object" && !Array.isArray(data)
+      ? data
+      : null;
   } catch {
     throw new Error(`技能安装标记 JSON 损坏: ${markerPath}`);
   }
@@ -159,7 +161,11 @@ function markerMatchesSource(marker, expectedSource, skillName) {
  * to this plugin (either exact match to incoming source, or exact unmodified match to a
  * known verified historical release baseline). Never adopts modified or unknown directories.
  */
-function matchUnmarkedLegacyOwnership(dstFilesCurrent, srcFiles, knownBaselines = []) {
+function matchUnmarkedLegacyOwnership(
+  dstFilesCurrent,
+  srcFiles,
+  knownBaselines = [],
+) {
   if (!("SKILL.md" in dstFilesCurrent)) {
     return { matched: false, reason: "missing_skill_md" };
   }
@@ -179,7 +185,8 @@ function matchUnmarkedLegacyOwnership(dstFilesCurrent, srcFiles, knownBaselines 
 
   // 2. Exact unmodified match against verified known historical baselines
   for (const baseline of knownBaselines) {
-    if (!baseline || typeof baseline !== "object" || Array.isArray(baseline)) continue;
+    if (!baseline || typeof baseline !== "object" || Array.isArray(baseline))
+      continue;
     const baseFiles =
       baseline.files && typeof baseline.files === "object"
         ? baseline.files
@@ -350,7 +357,9 @@ export function planSkillDirSync(srcDir, dstDir, options = {}) {
       if (curHash === nextHash) continue;
       const prevHash = prevManaged[rel];
       if (typeof prevHash !== "string") {
-        conflicts.push(`${rel} (unmanaged user file collides with incoming file)`);
+        conflicts.push(
+          `${rel} (unmanaged user file collides with incoming file)`,
+        );
       } else if (curHash !== prevHash) {
         conflicts.push(`${rel} (user modified managed file)`);
       }
@@ -412,7 +421,11 @@ export function planSkillDirSync(srcDir, dstDir, options = {}) {
     if (existedBefore) {
       assertSafePathWithin(d, dstAbs, `目标技能文件 ${rel}`);
     }
-    if (existedBefore && dstFilesCurrent[rel] === srcFiles[rel] && existsSync(d)) {
+    if (
+      existedBefore &&
+      dstFilesCurrent[rel] === srcFiles[rel] &&
+      existsSync(d)
+    ) {
       unchangedFiles.push(rel);
       continue;
     }
@@ -507,7 +520,11 @@ export function applySkillDirPlan(plan, tracker = null) {
 
   const removedFiles = [];
   for (const item of plan.filesToRemove) {
-    assertSafePathWithin(item.dstPath, plan.dstAbs, `待删除技能文件 ${item.rel}`);
+    assertSafePathWithin(
+      item.dstPath,
+      plan.dstAbs,
+      `待删除技能文件 ${item.rel}`,
+    );
     if (tracker?.beforeMutateFile) {
       tracker.beforeMutateFile(item.dstPath, plan.dstAbs);
     }
@@ -518,7 +535,11 @@ export function applySkillDirPlan(plan, tracker = null) {
 
   const writtenFiles = [];
   for (const item of plan.filesToWrite) {
-    assertSafePathWithin(item.dstPath, plan.dstAbs, `待写入技能文件 ${item.rel}`);
+    assertSafePathWithin(
+      item.dstPath,
+      plan.dstAbs,
+      `待写入技能文件 ${item.rel}`,
+    );
     ensureDirTracked(path.dirname(item.dstPath), plan.dstAbs, tracker);
     if (tracker?.beforeMutateFile) {
       tracker.beforeMutateFile(item.dstPath, plan.dstAbs);
@@ -744,7 +765,8 @@ export function planSkillsRootSync(srcSkillsRoot, dstSkillsRoot, options = {}) {
           Boolean(manifestSkills && !options.requireExplicitMarker),
         requireExplicitMarker: Boolean(options.requireExplicitMarker),
         knownBaselines: baselinesForSkill,
-        onConflict: options.onConflict || (manifestSkills ? "preserve" : "throw"),
+        onConflict:
+          options.onConflict || (manifestSkills ? "preserve" : "throw"),
       }),
     );
   }

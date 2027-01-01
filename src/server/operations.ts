@@ -375,9 +375,9 @@ export function dispatch(
   args: unknown,
 ): unknown {
   if (!Object.hasOwn(tools, name)) throw new StudioError(404, "工具不存在");
-  const a = tools[name as ToolName].schema.parse(args) as Record<string, any>;
-  switch (name) {
+  switch (name as ToolName) {
     case "studio_open": {
+      const a = tools.studio_open.schema.parse(args);
       const roots = a.workspaceRoot
         ? [a.workspaceRoot]
         : a.workspaceRoots || [];
@@ -387,7 +387,7 @@ export function dispatch(
       const projects = core.listProjects();
       const projectId = a.projectId || workspaceProject(projects, roots);
       const project = projectId ? core.snapshot(projectId) : undefined;
-      const hasTarget = [
+      const targetKeys = [
         "canvasId",
         "nodeId",
         "assetId",
@@ -397,7 +397,8 @@ export function dispatch(
         "stepKey",
         "taskId",
         "view",
-      ].some((key) => a[key]);
+      ] as const;
+      const hasTarget = targetKeys.some((key) => a[key]);
       if (hasTarget && !project)
         throw new StudioError(400, "打开目标需要明确项目或匹配的工作区");
       let target;
@@ -432,36 +433,47 @@ export function dispatch(
       };
     }
     case "project_manage":
-      return core.projectManage(a);
-    case "project_open":
+      return core.projectManage(tools.project_manage.schema.parse(args));
+    case "project_open": {
+      const a = tools.project_open.schema.parse(args);
       return core.projectProjection(a.projectId, {
         sections: a.sections,
         canvasId: a.canvasId,
         includeRevisions: a.includeRevisions,
         taskSummaryOnly: a.taskSummaryOnly,
       });
-    case "asset_search":
+    }
+    case "asset_search": {
+      const a = tools.asset_search.schema.parse(args);
       return core.searchAssets(a.projectId, {
         query: a.query,
         kind: a.kind,
         cursor: a.cursor,
         limit: a.limit,
       });
+    }
     case "document_save":
-      return core.documentSave(a);
+      return core.documentSave(tools.document_save.schema.parse(args));
     case "generation_capabilities":
+      tools.generation_capabilities.schema.parse(args);
       return generationCapabilities();
     case "generation_create":
-      return core.generationCreate(a);
-    case "generation_get":
+      return core.generationCreate(tools.generation_create.schema.parse(args));
+    case "generation_get": {
+      const a = tools.generation_get.schema.parse(args);
       return core.generationGet(a.projectId, a.taskId);
+    }
     case "generation_start":
-      return startGeneration(core, a as any);
+      return startGeneration(core, tools.generation_start.schema.parse(args));
     case "generation_control":
-      return controlGeneration(core, a as any);
+      return controlGeneration(
+        core,
+        tools.generation_control.schema.parse(args),
+      );
     case "generation_adopt":
-      return core.generationAdopt(a as any);
-    case "generation_complete":
+      return core.generationAdopt(tools.generation_adopt.schema.parse(args));
+    case "generation_complete": {
+      const a = tools.generation_complete.schema.parse(args);
       return core.generationComplete(
         a.projectId,
         a.taskId,
@@ -469,23 +481,31 @@ export function dispatch(
         a.fileRefs,
         a.summary,
       );
-    case "asset_import":
+    }
+    case "asset_import": {
+      const a = tools.asset_import.schema.parse(args);
       return core.importPaths(a.projectId, a.fileRefs, a);
+    }
     case "asset_manage":
-      return core.assetManage(a);
-    case "asset_inspect":
+      return core.assetManage(tools.asset_manage.schema.parse(args));
+    case "asset_inspect": {
+      const a = tools.asset_inspect.schema.parse(args);
       return core.inspectAsset(a.projectId, a.assetId);
-    case "canvas_open":
+    }
+    case "canvas_open": {
+      const a = tools.canvas_open.schema.parse(args);
       return core.openCanvas(a.projectId, a.canvasId);
+    }
     case "canvas_manage":
-      return core.canvasManage(a);
+      return core.canvasManage(tools.canvas_manage.schema.parse(args));
     case "canvas_patch":
-      return core.canvasPatch(a);
+      return core.canvasPatch(tools.canvas_patch.schema.parse(args));
     case "workflow_prepare":
-      return core.prepare(a);
+      return core.prepare(tools.workflow_prepare.schema.parse(args));
     case "workflow_start":
-      return core.start(a);
+      return core.start(tools.workflow_start.schema.parse(args));
     case "workflow_get": {
+      const a = tools.workflow_get.schema.parse(args);
       const { run: r, reviews } = core.getWorkflowRunWithReviews(
         a.projectId,
         a.runId,
@@ -502,8 +522,9 @@ export function dispatch(
       };
     }
     case "workflow_decide":
-      return core.decide(a);
+      return core.decide(tools.workflow_decide.schema.parse(args));
     case "workflow_submit_artifact": {
+      const a = tools.workflow_submit_artifact.schema.parse(args);
       const snap = core.snapshot(a.projectId);
       const targetRun = snap.runs.find((r) => r.id === a.runId);
       const isDagNodeKey = targetRun?.dag
@@ -527,6 +548,7 @@ export function dispatch(
       return core.submit(a);
     }
     case "job_control": {
+      const a = tools.job_control.schema.parse(args);
       if (a.action === "cancel")
         return core.cancel(
           a.projectId,
@@ -559,8 +581,10 @@ export function dispatch(
       return core.rerun(a);
     }
     case "export_bundle":
-      return core.exportBundle(a);
-    case "selection_context":
+      return core.exportBundle(tools.export_bundle.schema.parse(args));
+    case "selection_context": {
+      const a = tools.selection_context.schema.parse(args);
       return core.context(a.projectId, a.canvasId, a.nodeIds);
+    }
   }
 }

@@ -70,7 +70,11 @@ test("runtimeCopyFilter and isProtectedRuntimeRelativePath protect user envs, re
     "src/server/__pycache__/x.pyc",
   ];
   for (const rel of protectedPaths) {
-    assert.equal(isProtectedRuntimeRelativePath(rel), true, `expected protected: ${rel}`);
+    assert.equal(
+      isProtectedRuntimeRelativePath(rel),
+      true,
+      `expected protected: ${rel}`,
+    );
   }
 
   const managedPaths = [
@@ -83,6 +87,10 @@ test("runtimeCopyFilter and isProtectedRuntimeRelativePath protect user envs, re
     "node_modules/tsx/dist/cli.mjs",
   ];
   for (const rel of managedPaths) {
-    assert.equal(isProtectedRuntimeRelativePath(rel), false, `expected managed: ${rel}`);
+    assert.equal(
+      isProtectedRuntimeRelativePath(rel),
+      false,
+      `expected managed: ${rel}`,
+    );
   }
 });

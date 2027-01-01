@@ -259,7 +259,7 @@ test("草稿可采用真实产物，未完成任务不能作为引用或复制�
       taskId: t.id,
       expectedRevision: t.revision,
       revisionId: r.id,
-    }) as any;
+    }) as { outputRevisionId: string };
     assert.equal(result.outputRevisionId, r.id);
     assert.equal(x.core.snapshot(x.p.id).assets.length, 1);
   } finally {
@@ -282,13 +282,13 @@ test("本地 worker 真正执行、自动入库，重复启动只执行一次；
       projectId: x.p.id,
       taskId: t.id,
       expectedRevision: 0,
-    }) as any;
+    }) as { status: string; workerPid: number };
     assert.equal(running.status, "running");
     const repeated = dispatch(x.core, "generation_start", {
       projectId: x.p.id,
       taskId: t.id,
       expectedRevision: 0,
-    }) as any;
+    }) as { workerPid: number };
     assert.equal(repeated.workerPid, running.workerPid);
     for (let i = 0; i < 60; i++) {
       const status = x.core.generationGet(x.p.id, t.id).task.status;

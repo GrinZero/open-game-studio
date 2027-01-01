@@ -141,7 +141,12 @@ export async function verifyResourceComposer({
       return {
         className: menu.className,
         position: style.position,
-        menuRect: { top: mr.top, bottom: mr.bottom, left: mr.left, right: mr.right },
+        menuRect: {
+          top: mr.top,
+          bottom: mr.bottom,
+          left: mr.left,
+          right: mr.right,
+        },
         firstRect: fr
           ? { top: fr.top, bottom: fr.bottom, left: fr.left, right: fr.right }
           : null,
@@ -165,7 +170,11 @@ export async function verifyResourceComposer({
       menuGeometry.firstRect.bottom <= menuGeometry.innerHeight + 1,
     "添加资源菜单首项必须落在视口内",
   );
-  assert.equal(menuGeometry.firstFocused, true, "打开添加资源菜单应自动聚焦首项");
+  assert.equal(
+    menuGeometry.firstFocused,
+    true,
+    "打开添加资源菜单应自动聚焦首项",
+  );
   const menu = ui.getByRole("menu", { name: "添加资源", exact: true });
   await menu.locator('button[role="menuitem"]').first().press("ArrowDown");
   const secondFocused = await menu.evaluate((el) => {

@@ -221,7 +221,10 @@ test("A1 P0-5 + P1-3：100 轮双实例竞争、同名重复认领拒绝、可�
       const revBeforeHb = x.coreA
         .snapshot(x.project.id)
         .runs.find((r) => r.id === x.run.id)!.revision;
-      const versionBeforeHb = projectChangeVersion(x.coreA, x.project.id).version;
+      const versionBeforeHb = projectChangeVersion(
+        x.coreA,
+        x.project.id,
+      ).version;
       await x.coreA.flushProjectExports(x.project.id);
       await x.coreB.flushProjectExports(x.project.id);
       const past = new Date(Date.now() - 30_000);
@@ -238,7 +241,11 @@ test("A1 P0-5 + P1-3：100 轮双实例竞争、同名重复认领拒绝、可�
         progress: 55,
         message: `round ${round}`,
       });
-      assert.equal(hbRun.revision, revBeforeHb, "心跳进度不得递增整条 run 主版本");
+      assert.equal(
+        hbRun.revision,
+        revBeforeHb,
+        "心跳进度不得递增整条 run 主版本",
+      );
       assert.equal(
         hbRun.dag!.find((n) => n.key === "monster_track_retarget")!.lease!
           .progress,
@@ -249,7 +256,10 @@ test("A1 P0-5 + P1-3：100 轮双实例竞争、同名重复认领拒绝、可�
         statBeforeHb.mtimeMs,
         "心跳进度不得改写 state.json",
       );
-      const versionAfterHb = projectChangeVersion(x.coreA, x.project.id).version;
+      const versionAfterHb = projectChangeVersion(
+        x.coreA,
+        x.project.id,
+      ).version;
       assert.notEqual(
         versionAfterHb,
         versionBeforeHb,
@@ -397,8 +407,15 @@ test("A1 P0-5c：经真实 dispatch(job_control / workflow_submit_artifact) 贯�
       agentId: "dispatch-worker-1",
       agentName: "Dispatch Worker 1",
       leaseSeconds: 120,
-    })) as { dag: Array<{ key: string; lease?: { attemptId?: string; leaseGeneration?: number } }> };
-    const lease1 = claimed.dag.find((n) => n.key === "monster_track_retarget")!.lease!;
+    })) as {
+      dag: Array<{
+        key: string;
+        lease?: { attemptId?: string; leaseGeneration?: number };
+      }>;
+    };
+    const lease1 = claimed.dag.find(
+      (n) => n.key === "monster_track_retarget",
+    )!.lease!;
     assert.ok(lease1.attemptId);
     assert.equal(lease1.leaseGeneration, 1);
 
@@ -480,7 +497,9 @@ test("A1 P0-5c：经真实 dispatch(job_control / workflow_submit_artifact) 贯�
         lease?: { attemptId?: string; leaseGeneration?: number };
       }>;
     };
-    const lease2 = claimed2.dag.find((n) => n.key === "monster_track_retarget")!.lease!;
+    const lease2 = claimed2.dag.find(
+      (n) => n.key === "monster_track_retarget",
+    )!.lease!;
     assert.equal(lease2.leaseGeneration, 2);
 
     assert.throws(
@@ -597,10 +616,14 @@ try {
       leaseGeneration?: number;
       status?: number;
     }>((resolve, reject) => {
-      const child = spawn(process.execPath, ["--import", "tsx", workerScript, ...args], {
-        cwd: repoRoot,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
+      const child = spawn(
+        process.execPath,
+        ["--import", "tsx", workerScript, ...args],
+        {
+          cwd: repoRoot,
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
       let out = "";
       let err = "";
       child.stdout.on("data", (d) => (out += String(d)));
@@ -650,7 +673,11 @@ try {
       const [rA, rB] = await Promise.all([pA, pB]);
       const winners = [rA, rB].filter((r) => r.won);
       const losers = [rA, rB].filter((r) => !r.won);
-      assert.equal(winners.length, 1, `真实双进程第 ${round} 轮必须恰好 1 个胜者`);
+      assert.equal(
+        winners.length,
+        1,
+        `真实双进程第 ${round} 轮必须恰好 1 个胜者`,
+      );
       assert.equal(losers.length, 1);
       assert.equal(losers[0].status, 409);
 
@@ -744,7 +771,10 @@ test("A1 P0-6：活跃双轨并行合并保留 A/B 双方产物；cancel 同步�
   const y = setupMonsterRun({ acceptGate1: true });
   try {
     const revLate = y.coreA.importFiles(y.project.id, [
-      { name: "late_cancelled_motion.json", bytes: Buffer.from('{"track":"late"}') },
+      {
+        name: "late_cancelled_motion.json",
+        bytes: Buffer.from('{"track":"late"}'),
+      },
     ]);
     const claimed = claimDagNode(y.coreA, {
       projectId: y.project.id,
@@ -827,7 +857,11 @@ test("A1 P0-6：活跃双轨并行合并保留 A/B 双方产物；cancel 同步�
       (n) => n.key === "monster_track_retarget",
     )!;
     assert.equal(afterRun.status, "cancelled");
-    assert.deepEqual(afterNode.outputRevisionIds, [], "已取消轨道绝不可写入产物");
+    assert.deepEqual(
+      afterNode.outputRevisionIds,
+      [],
+      "已取消轨道绝不可写入产物",
+    );
   } finally {
     y.clean();
   }
@@ -1004,7 +1038,9 @@ test("A1 P1-4：子进程 timer 修复、未确认退出 stopConfirmed=false 与
     timeoutMs: 1000,
     spawnImpl: (() => {
       throw new Error("sync spawn boom");
-    }) as any,
+    }) as unknown as NonNullable<
+      Parameters<typeof runLocalChildProcess>[0]["spawnImpl"]
+    >,
   });
   assert.equal(syncErrRes.spawnErr, "sync spawn boom");
   assert.equal(syncErrRes.timedOut, false);
@@ -1030,12 +1066,15 @@ test("A1 P1-4：子进程 timer 修复、未确认退出 stopConfirmed=false 与
     timeoutMs: 30,
     killGraceMs: 50,
     spawnImpl: (() => {
-      const fake = new EventEmitter() as unknown as ChildProcess;
-      (fake as any).pid = 999999;
-      (fake as any).stderr = new EventEmitter();
-      (fake as any).kill = () => false; // kill failed & never emits close
-      return fake;
-    }) as any,
+      const fake = Object.assign(new EventEmitter(), {
+        pid: 999999,
+        stderr: new EventEmitter(),
+        kill: () => false, // kill failed & never emits close
+      });
+      return fake as unknown as ChildProcess;
+    }) as unknown as NonNullable<
+      Parameters<typeof runLocalChildProcess>[0]["spawnImpl"]
+    >,
   });
   assert.equal(unconfirmed.timedOut, true);
   assert.equal(unconfirmed.stopConfirmed, false);
@@ -1147,10 +1186,7 @@ exit 1
     const fakeVenvPy = makePlainExec(
       path.join(localBase, "blender-python-9.8", "bin", "python"),
     );
-    writeFileSync(
-      path.join(localBase, "blender-python-9.8", "pyvenv.cfg"),
-      "",
-    );
+    writeFileSync(path.join(localBase, "blender-python-9.8", "pyvenv.cfg"), "");
     assert.ok(existsSync(fakeVenvPy));
 
     // 正例: 真正可执行且导入 bpy 成功的已登记环境
@@ -1168,10 +1204,16 @@ exit 1
     assert.equal(r1.sopScript, pkgSop);
     assert.equal(r1.sopScriptSource, "package");
     assert.equal(r1.blenderPython, regBp);
-    assert.equal(r1.blenderPythonSource, "registered-runtime:blender-python-3.11");
+    assert.equal(
+      r1.blenderPythonSource,
+      "registered-runtime:blender-python-3.11",
+    );
     assert.equal(r1.blenderVersion, "4.3.2");
     assert.equal(r1.pythonVersion, "3.11.9");
-    assert.equal(existsSync(path.join(repoRoot, "packages/monster/.venv")), false);
+    assert.equal(
+      existsSync(path.join(repoRoot, "packages/monster/.venv")),
+      false,
+    );
 
     // 2. 显式无效路径必须明确抛 400（绝不静默回退到登记环境）
     assert.throws(
@@ -1276,10 +1318,16 @@ test("A1 R2 P0-2：仅传 leaseGeneration 缺身份/attemptId 经真实 dispatch
       revision: number;
       dag: Array<{
         key: string;
-        lease?: { attemptId?: string; leaseGeneration?: number; progress?: number };
+        lease?: {
+          attemptId?: string;
+          leaseGeneration?: number;
+          progress?: number;
+        };
       }>;
     };
-    const leaseA = claimed.dag.find((n) => n.key === "monster_track_retarget")!.lease!;
+    const leaseA = claimed.dag.find(
+      (n) => n.key === "monster_track_retarget",
+    )!.lease!;
     assert.equal(leaseA.leaseGeneration, 1);
 
     // Worker A 合法写入进度 10

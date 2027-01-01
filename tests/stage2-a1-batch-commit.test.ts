@@ -9,7 +9,11 @@ import {
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { StudioCore, StudioError, type BatchImportEntry } from "../src/server/core.js";
+import {
+  StudioCore,
+  StudioError,
+  type BatchImportEntry,
+} from "../src/server/core.js";
 import {
   claimDagNode,
   createStandaloneCharacterRun,
@@ -150,11 +154,31 @@ test("A1 批提交：外部 4 个 fileRefs 与本地蒙皮 5 项产物均合并�
     )!.lease!;
 
     const skinFiles = [
-      { path: path.join(dir, "out_preview.glb"), name: "rig_preview.glb", bytes: makeMinimalGlb() },
-      { path: path.join(dir, "out_rig.blend"), name: "rig_vnext_geodesic.blend", bytes: FAKE_BLEND },
-      { path: path.join(dir, "out_data.npz"), name: "vnext_rig_data.npz", bytes: FAKE_NPZ },
-      { path: path.join(dir, "out_pads.json"), name: "contact_pads.json", bytes: Buffer.from('{"pads":[]}') },
-      { path: path.join(dir, "out_gate1.json"), name: "gate1_rig_report.json", bytes: Buffer.from('{"passed":true}') },
+      {
+        path: path.join(dir, "out_preview.glb"),
+        name: "rig_preview.glb",
+        bytes: makeMinimalGlb(),
+      },
+      {
+        path: path.join(dir, "out_rig.blend"),
+        name: "rig_vnext_geodesic.blend",
+        bytes: FAKE_BLEND,
+      },
+      {
+        path: path.join(dir, "out_data.npz"),
+        name: "vnext_rig_data.npz",
+        bytes: FAKE_NPZ,
+      },
+      {
+        path: path.join(dir, "out_pads.json"),
+        name: "contact_pads.json",
+        bytes: Buffer.from('{"pads":[]}'),
+      },
+      {
+        path: path.join(dir, "out_gate1.json"),
+        name: "gate1_rig_report.json",
+        bytes: Buffer.from('{"passed":true}'),
+      },
     ];
     for (const f of skinFiles) writeFileSync(f.path, f.bytes);
     const batchEntries: BatchImportEntry[] = skinFiles.map((f) => ({
@@ -234,7 +258,9 @@ test("A1 批提交故障原子性：过期租约/冲突版本前置拒绝、中�
       agentId: "agent-A",
       leaseSeconds: 60,
     });
-    const leaseA = claimedA.dag!.find((n) => n.key === "head_multiview")!.lease!;
+    const leaseA = claimedA.dag!.find(
+      (n) => n.key === "head_multiview",
+    )!.lease!;
 
     // 1. Mid-batch validation failure on 3rd file (corrupt .png) -> 0 orphan assets/revisions & 0 batch dirs!
     const valid1 = path.join(dir, "ok1.png");
@@ -276,7 +302,7 @@ test("A1 批提交故障原子性：过期租约/冲突版本前置拒绝、中�
           leaseGeneration: 99,
           fileRefs: [valid1, valid2],
         }),
-      (err: any) => err instanceof StudioError && err.status === 409,
+      (err: unknown) => err instanceof StudioError && err.status === 409,
     );
     assert.equal(coreA.snapshot(project.id).assets.length, assetsBefore);
 
@@ -290,7 +316,7 @@ test("A1 批提交故障原子性：过期租约/冲突版本前置拒绝、中�
           expectedRevision: claimedA.revision - 1,
           fileRefs: [valid1, valid2],
         }),
-      (err: any) => err instanceof StudioError && err.status === 409,
+      (err: unknown) => err instanceof StudioError && err.status === 409,
     );
     assert.equal(coreA.snapshot(project.id).assets.length, assetsBefore);
 
@@ -302,7 +328,9 @@ test("A1 批提交故障原子性：过期租约/冲突版本前置拒绝、中�
       nodeKey: "body_multiview",
       agentId: "agent-B",
     });
-    const leaseB = claimedB.dag!.find((n) => n.key === "body_multiview")!.lease!;
+    const leaseB = claimedB.dag!.find(
+      (n) => n.key === "body_multiview",
+    )!.lease!;
 
     submitDagNodeOutput(coreA, {
       projectId: project.id,
