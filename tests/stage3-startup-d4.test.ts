@@ -572,58 +572,75 @@ test("D4: 源码入口边界、HTTP 首取 JS 体积守门（≥20% 降幅）与
   }
 });
 
+function hasPlaywrightChromium(): boolean {
+  try {
+    const executable = chromium.executablePath();
+    return Boolean(executable && existsSync(executable));
+  } catch {
+    return false;
+  }
+}
+
 test(
   "D4 Round 1 真实浏览器回归：P1-1 菜单视口/键盘、P1-2 切画布取消、P1-3 分包 404 恢复、P1-4 冷进角色页保草稿、P1-6 晚到 studio_open 不覆写新导航",
-  { skip: !existsSync("dist/ui/index.html") || !existsSync("dist/mcp/index.html") },
+  {
+    skip:
+      !existsSync("dist/ui/index.html") ||
+      !existsSync("dist/mcp/index.html") ||
+      !hasPlaywrightChromium(),
+  },
   async () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "studio-d4-r1-browser-"));
-    const probe = createServer();
-    await new Promise<void>((r) => probe.listen(0, "127.0.0.1", r));
-    const port = (probe.address() as { port: number }).port;
-    await new Promise<void>((r) => probe.close(() => r()));
-    const origin = `http://127.0.0.1:${port}`;
-    const env = {
-      ...process.env,
-      STUDIO_HOME: path.join(dir, "registry"),
-      PORT: String(port),
-    };
-
-    const httpProc = spawn(
-      process.execPath,
-      ["node_modules/tsx/dist/cli.mjs", "src/server/http.ts", "--production"],
-      { env, stdio: "pipe" },
-    );
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("HTTP startup timeout")), 15000);
-      httpProc.stdout.on("data", (d) => {
-        if (String(d).includes("Open Game Studio →")) {
-          clearTimeout(timer);
-          resolve();
-        }
-      });
-      httpProc.once("exit", (code) => {
-        clearTimeout(timer);
-        reject(new Error(`HTTP exited ${code}`));
-      });
-    });
-
-    const mcpClient = new Client({ name: "d4-r1-test", version: "1.0.0" });
-    await mcpClient.connect(
-      new StdioClientTransport({
-        command: process.execPath,
-        args: ["node_modules/tsx/dist/cli.mjs", "src/server/mcp.ts"],
-        env,
-        stderr: "pipe",
-      }),
-    );
-
-    const browser = await chromium.launch({ headless: true });
+    let httpProc: ReturnType<typeof spawn> | undefined;
+    let mcpClient: Client | undefined;
+    let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
     let hostServer: ReturnType<typeof createServer> | undefined;
     try {
+      const probe = createServer();
+      await new Promise<void>((r) => probe.listen(0, "127.0.0.1", r));
+      const port = (probe.address() as { port: number }).port;
+      await new Promise<void>((r) => probe.close(() => r()));
+      const origin = `http://127.0.0.1:${port}`;
+      const env = {
+        ...process.env,
+        STUDIO_HOME: path.join(dir, "registry"),
+        PORT: String(port),
+      };
+
+      httpProc = spawn(
+        process.execPath,
+        ["node_modules/tsx/dist/cli.mjs", "src/server/http.ts", "--production"],
+        { env, stdio: "pipe" },
+      );
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("HTTP startup timeout")), 15000);
+        httpProc!.stdout?.on("data", (d) => {
+          if (String(d).includes("Open Game Studio →")) {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+        httpProc!.once("exit", (code) => {
+          clearTimeout(timer);
+          reject(new Error(`HTTP exited ${code}`));
+        });
+      });
+
+      mcpClient = new Client({ name: "d4-r1-test", version: "1.0.0" });
+      await mcpClient.connect(
+        new StdioClientTransport({
+          command: process.execPath,
+          args: ["node_modules/tsx/dist/cli.mjs", "src/server/mcp.ts"],
+          env,
+          stderr: "pipe",
+        }),
+      );
+
+      browser = await chromium.launch({ headless: true });
       // Seed Project A (with 2 canvases) and Project B (with a character workflow run)
       const callToolResult = async (name: string, args: Record<string, unknown>) =>
         (
-          (await mcpClient.callTool({ name, arguments: args }))
+          (await mcpClient!.callTool({ name, arguments: args }))
             .structuredContent as { result: any }
         ).result;
       const projA = await callToolResult("project_manage", {
@@ -654,7 +671,7 @@ test(
 
       // === P1-1: ResourceMenu in viewport, fixed, auto-focused, ArrowDown works, wide dialog class ===
       {
-        const ctx = await browser.newContext({ viewport: { width: 1440, height: 960 } });
+        const ctx = await browser.newContext({ locale: "zh-CN", viewport: { width: 1440, height: 960 } });
         const page = await ctx.newPage();
         await page.goto(`${origin}/?projectId=${projA.id}&view=canvas`);
         await page.locator(".workspace").waitFor();
@@ -721,7 +738,7 @@ test(
 
       // === P1-2: Switching canvas while ResourceDialogs chunk is delayed cancels pending action ===
       {
-        const ctx = await browser.newContext({ viewport: { width: 1440, height: 960 } });
+        const ctx = await browser.newContext({ locale: "zh-CN", viewport: { width: 1440, height: 960 } });
         const page = await ctx.newPage();
         await page.route("**/assets/ResourceDialogs-*.js", async (route) => {
           await new Promise((r) => setTimeout(r, 900));
@@ -776,7 +793,7 @@ test(
       // === P1-3: Workspace-*.js and CharacterWorkflowPage-*.js 404 show recoverable UI & retry ===
       {
         // Case A: Workspace-*.js 404 -> #root preserved + recoverable -> retry succeeds
-        const ctxA = await browser.newContext({ viewport: { width: 1440, height: 960 } });
+        const ctxA = await browser.newContext({ locale: "zh-CN", viewport: { width: 1440, height: 960 } });
         const pageA = await ctxA.newPage();
         let failWorkspace = true;
         await pageA.route(/\/assets\/Workspace-[^/?]+\.js/, async (route) => {
@@ -804,7 +821,7 @@ test(
         await ctxA.close();
 
         // Case B: CharacterWorkflowPage-*.js 404 -> Workspace stays intact + local ErrorBoundary -> retry succeeds
-        const ctxB = await browser.newContext({ viewport: { width: 1440, height: 960 } });
+        const ctxB = await browser.newContext({ locale: "zh-CN", viewport: { width: 1440, height: 960 } });
         const pageB = await ctxB.newPage();
         let failChar = true;
         await pageB.route(
@@ -830,7 +847,7 @@ test(
 
       // === P1-4: Cold load CharacterWorkflowPage -> draft preserved across theme toggle re-render ===
       {
-        const ctx = await browser.newContext({ viewport: { width: 1440, height: 960 } });
+        const ctx = await browser.newContext({ locale: "zh-CN", viewport: { width: 1440, height: 960 } });
         const page = await ctx.newPage();
         let charakuruRequests = 0;
         page.on("request", (req) => {
@@ -869,7 +886,7 @@ test(
 
       // === P1-6: Delayed studio_open for Project A must NOT overwrite newer host navigation to Project B ===
       {
-        const resource = await mcpClient.readResource({ uri: "ui://game-studio/workbench" });
+        const resource = await mcpClient!.readResource({ uri: "ui://game-studio/workbench" });
         const savedLaunchScript = `<script type="application/json" id="studio-launch">${JSON.stringify({ projectId: projA.id, view: "canvas" })}</script>`;
         const htmlWithSavedA = (resource.contents[0] as { text: string }).text.replace(
           "</head>",
@@ -953,7 +970,7 @@ iframe.srcdoc = await (await fetch("/resource")).text();
                 await openAGate;
               }
               res.setHeader("Content-Type", "application/json");
-              res.end(JSON.stringify(await mcpClient.callTool(args)));
+              res.end(JSON.stringify(await mcpClient!.callTool(args)));
             } else {
               res.setHeader("Content-Type", "text/html");
               res.end(
@@ -968,7 +985,7 @@ iframe.srcdoc = await (await fetch("/resource")).text();
         await new Promise<void>((r) => hostServer!.listen(0, "127.0.0.1", r));
         const hostOrigin = `http://127.0.0.1:${(hostServer.address() as any).port}`;
 
-        const ctx = await browser.newContext({ viewport: { width: 1440, height: 960 } });
+        const ctx = await browser.newContext({ locale: "zh-CN", viewport: { width: 1440, height: 960 } });
         const page = await ctx.newPage();
         const mcpPageErrors: string[] = [];
         page.on("pageerror", (err) => mcpPageErrors.push(err.message));
@@ -1026,11 +1043,23 @@ iframe.srcdoc = await (await fetch("/resource")).text();
         await ctx.close();
       }
     } finally {
-      await browser.close().catch(() => {});
+      await browser?.close().catch(() => {});
       if (hostServer) await new Promise<void>((r) => hostServer!.close(() => r()));
-      await mcpClient.close().catch(() => {});
-      httpProc.kill("SIGTERM");
-      await once(httpProc, "exit").catch(() => {});
+      await mcpClient?.close().catch(() => {});
+      if (httpProc && httpProc.exitCode === null) {
+        httpProc.kill("SIGTERM");
+        await Promise.race([
+          once(httpProc, "exit").catch(() => {}),
+          new Promise<void>((resolve) =>
+            setTimeout(() => {
+              if (httpProc && httpProc.exitCode === null) {
+                httpProc.kill("SIGKILL");
+              }
+              resolve();
+            }, 3000),
+          ),
+        ]);
+      }
       rmSync(dir, { recursive: true, force: true });
     }
   },
