@@ -76,6 +76,7 @@ import {
   viewNodeKey,
 } from "./character-workflow-guidance";
 import { VrmPreview, type VrmViewerSettings } from "./VrmPreview";
+import { PreviewState } from "./PreviewState";
 
 function triggerDownload(projectId: string, revisionId: string, index = 0) {
   const route = fileUrl(projectId, revisionId, index);
@@ -95,15 +96,36 @@ function RevisionModelViewer({
   revisionId: string;
   name: string;
 }) {
-  const { url } = useAssetFileUrl(projectId, revisionId, 0);
-  if (!url) {
+  const { url, error, retry } = useAssetFileUrl(projectId, revisionId, 0);
+  if (error) {
     return (
-      <div className="char-slot-placeholder">
-        <span>加载 3D 模型中…</span>
-      </div>
+      <PreviewState
+        kind="error"
+        className="char-slot-placeholder"
+        message="无法加载 3D 模型"
+        detail={error}
+        onRetry={retry}
+      />
     );
   }
-  return <ModelPreview src={url} name={name} interactive detailed />;
+  if (!url) {
+    return (
+      <PreviewState
+        kind="loading"
+        className="char-slot-placeholder"
+        message="加载 3D 模型中…"
+      />
+    );
+  }
+  return (
+    <ModelPreview
+      src={url}
+      name={name}
+      interactive
+      detailed
+      onRetry={retry}
+    />
+  );
 }
 
 function RevisionVrmViewer({
@@ -119,13 +141,27 @@ function RevisionVrmViewer({
   settings: VrmViewerSettings;
   onSettingsChange: (change: Partial<VrmViewerSettings>) => void;
 }) {
-  const { url, error } = useAssetFileUrl(projectId, revisionId, 0);
-  if (!url)
+  const { url, error, retry } = useAssetFileUrl(projectId, revisionId, 0);
+  if (error) {
     return (
-      <div className="char-slot-placeholder" role={error ? "alert" : "status"}>
-        {error || "加载 VRM 文件中…"}
-      </div>
+      <PreviewState
+        kind="error"
+        className="char-slot-placeholder"
+        message="无法加载 VRM 文件"
+        detail={error}
+        onRetry={retry}
+      />
     );
+  }
+  if (!url) {
+    return (
+      <PreviewState
+        kind="loading"
+        className="char-slot-placeholder"
+        message="加载 VRM 文件中…"
+      />
+    );
+  }
   return (
     <VrmPreview
       key={url}
@@ -133,6 +169,7 @@ function RevisionVrmViewer({
       name={name}
       initialSettings={settings}
       onSettingsChange={onSettingsChange}
+      onRetry={retry}
     />
   );
 }
@@ -189,26 +226,55 @@ function RevisionImageThumb({
   showGuides?: boolean;
   emptyState?: ReactNode;
 }) {
-  const { url, error } = useAssetFileUrl(projectId, revisionId, 0);
+  const { url, error, retry } = useAssetFileUrl(projectId, revisionId, 0);
+  const [imgError, setImgError] = useState(false);
+  const [imgAttempt, setImgAttempt] = useState(0);
+
+  useEffect(() => {
+    setImgError(false);
+  }, [url, revisionId]);
+
   if (!revisionId) {
     return (
-      <div className="char-slot-placeholder">
-        <ImageIcon size={20} />
-        <span>{emptyState || "等待制作，请查看本阶段的操作指引。"}</span>
-      </div>
+      <PreviewState
+        kind="empty"
+        className="char-slot-placeholder"
+        icon={<ImageIcon size={20} aria-hidden="true" />}
+        message={emptyState || "等待制作，请查看本阶段的操作指引。"}
+      />
     );
   }
+  const handleRetry = () => {
+    setImgError(false);
+    setImgAttempt((count) => count + 1);
+    retry();
+  };
   return (
     <div className="char-slot-img-wrap">
-      {url && !error ? (
-        <img src={url} alt={alt} loading="lazy" />
+      {error || imgError ? (
+        <PreviewState
+          kind="error"
+          className="char-slot-placeholder"
+          message="无法加载图片"
+          detail={error || "图片加载或解码失败"}
+          onRetry={handleRetry}
+        />
+      ) : url ? (
+        <img
+          key={`${url}:${imgAttempt}`}
+          src={url}
+          alt={alt}
+          loading="lazy"
+          onError={() => setImgError(true)}
+        />
       ) : (
-        <div className="char-slot-placeholder">
-          <ImageIcon size={20} />
-          <span>加载中…</span>
-        </div>
+        <PreviewState
+          kind="loading"
+          className="char-slot-placeholder"
+          message="加载中…"
+        />
       )}
-      {showGuides && (
+      {showGuides && url && !error && !imgError && (
         <div className="char-alignment-guides" aria-hidden="true">
           <span className="guide-line eye" title="眼线基准 (Eye Line)" />
           <span className="guide-line shoulder" title="肩线基准 (Shoulder)" />

@@ -1,12 +1,12 @@
 import { launchRequest } from "./workbench-launch";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type { App } from "@modelcontextprotocol/ext-apps";
 import { AssetFileCache, type AssetFile } from "./asset-file-cache";
 import { CodexReferenceStore } from "./codex-references";
 import { validateWorkbenchHtml } from "../shared/workbench-html";
 
 let appTransport: App | undefined;
-export function installAppTransport(app: App) {
+export function installAppTransport(app?: App) {
   appTransport = app;
 }
 export function isEmbeddedApp() {
@@ -189,6 +189,13 @@ async function uploadFormDataChunked<T>(
   }
 }
 
+function sanitizeErrorExcerpt(raw: string, maxLength = 160): string {
+  const withoutTags = raw.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+  const text = withoutTags || raw.replace(/\s+/g, " ").trim();
+  if (!text) return "";
+  return text.length > maxLength ? `${text.slice(0, maxLength)}…` : text;
+}
+
 export async function request<T>(url: string, init?: RequestInit): Promise<T> {
   if (init?.body instanceof FormData) {
     const files = validateFormDataCollection(init.body);
@@ -227,9 +234,65 @@ export async function request<T>(url: string, init?: RequestInit): Promise<T> {
     );
   }
   const r = await fetch(url, init);
-  const data = await r.json();
-  if (!r.ok) throw new Error(data.error || `请求失败 ${r.status}`);
-  return data;
+  const raw = await r.text();
+  const trimmed = raw.trim();
+  let data: unknown;
+  let parsedJson = false;
+  if (trimmed) {
+    try {
+      data = JSON.parse(trimmed);
+      parsedJson = true;
+    } catch {
+      parsedJson = false;
+    }
+  }
+  if (!r.ok) {
+    if (
+      parsedJson &&
+      data &&
+      typeof data === "object" &&
+      "error" in data &&
+      typeof (data as { error?: unknown }).error === "string" &&
+      (data as { error: string }).error.trim()
+    ) {
+      throw new Error((data as { error: string }).error.trim());
+    }
+    const statusLabel = `请求失败 ${r.status}${r.statusText ? ` ${r.statusText}` : ""}`;
+    const excerpt = sanitizeErrorExcerpt(raw);
+    throw new Error(excerpt ? `${statusLabel}：${excerpt}` : statusLabel);
+  }
+  if (!trimmed) return undefined as T;
+  if (!parsedJson) {
+    const excerpt = sanitizeErrorExcerpt(raw);
+    throw new Error(
+      excerpt
+        ? `响应格式无效 (${r.status})：${excerpt}`
+        : `响应格式无效 (${r.status})`,
+    );
+  }
+  return data as T;
+}
+
+export type PreviewDocumentResult =
+  | { status: "empty" }
+  | { status: "ready"; text: string };
+
+export async function fetchPreviewText(
+  url: string,
+  options?: { signal?: AbortSignal; maxLength?: number; fetchImpl?: typeof fetch },
+): Promise<PreviewDocumentResult> {
+  const fetchFn = options?.fetchImpl ?? fetch;
+  const response = await fetchFn(url, { signal: options?.signal });
+  if (!response.ok) {
+    const statusLabel = `文档请求失败 ${response.status}${response.statusText ? ` ${response.statusText}` : ""}`;
+    throw new Error(statusLabel);
+  }
+  const content = await response.text();
+  if (content.length === 0) {
+    return { status: "empty" };
+  }
+  const maxLength = options?.maxLength ?? 15000;
+  return { status: "ready", text: content.slice(0, maxLength) };
 }
 export function call<T = any>(name: string, args: unknown) {
   return request<T>(`/api/tools/${name}`, {
@@ -402,17 +465,28 @@ async function readBridgeFile(
   throw new Error("文件传输失败");
 }
 const fileCache = new AssetFileCache(readFile);
+export function formatAssetRetryUrl(route: string, attempt: number): string {
+  if (!route) return "";
+  if (attempt <= 0) return route;
+  const separator = route.includes("?") ? "&" : "?";
+  return `${route}${separator}retry=${attempt}`;
+}
 export function useAssetFileUrl(
   projectId: string,
   revisionId?: string,
   index = 0,
 ) {
   const route = revisionId ? fileUrl(projectId, revisionId, index) : "";
+  const [attempt, setAttempt] = useState(0);
   const [loaded, setLoaded] = useState<{
     route: string;
+    attempt: number;
     url?: string;
     error?: string;
   }>();
+  const retry = useCallback(() => {
+    setAttempt((value) => value + 1);
+  }, []);
   useEffect(() => {
     setLoaded(undefined);
     if (!appTransport || !route) return;
@@ -420,21 +494,48 @@ export function useAssetFileUrl(
     const lease = fileCache.acquire(route);
     lease.promise
       .then(({ url }) => {
-        if (active) setLoaded({ route, url });
+        if (active) setLoaded({ route, attempt, url });
       })
       .catch((error) => {
-        if (active) setLoaded({ route, error: String(error) });
+        if (active)
+          setLoaded({
+            route,
+            attempt,
+            error: error instanceof Error ? error.message : String(error),
+          });
       });
     return () => {
       active = false;
       lease.release();
     };
-  }, [route]);
-  return appTransport
-    ? loaded?.route === route
-      ? loaded
-      : { route }
-    : { route, url: route || undefined };
+  }, [route, attempt]);
+
+  if (!route) {
+    return {
+      route,
+      url: undefined,
+      error: undefined,
+      loading: false,
+      retry,
+    };
+  }
+  if (!appTransport) {
+    return {
+      route,
+      url: formatAssetRetryUrl(route, attempt),
+      error: undefined,
+      loading: false,
+      retry,
+    };
+  }
+  const isCurrent = loaded?.route === route && loaded?.attempt === attempt;
+  return {
+    route,
+    url: isCurrent ? loaded.url : undefined,
+    error: isCurrent ? loaded.error : undefined,
+    loading: !isCurrent,
+    retry,
+  };
 }
 export async function downloadAssetFile(route: string) {
   const lease = fileCache.acquire(route);
