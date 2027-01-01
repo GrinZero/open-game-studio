@@ -631,6 +631,36 @@ export function GenerationDetails({
       !a.archived &&
       a.kind === (task.kind === "animation" ? "model" : task.kind),
   );
+  const settingLabels: Record<string, string> = {
+    aspectRatio: "画幅比例",
+    duration: "时长",
+    durationSec: "时长",
+    animation: "动作内容",
+    transparent: "透明背景",
+    transparentBackground: "透明背景",
+    size: "分辨率",
+    quality: "质量",
+    style: "风格",
+  };
+  const formattedSettings = Object.entries(task.settings || {})
+    .filter(([, value]) => value !== undefined && value !== null && value !== "")
+    .map(([key, value]) => {
+      const label = settingLabels[key] || key;
+      let display: string;
+      if (typeof value === "boolean") {
+        display = value ? "开启" : "关闭";
+      } else if (
+        (key === "duration" || key === "durationSec") &&
+        typeof value === "number"
+      ) {
+        display = `${value} 秒`;
+      } else if (typeof value === "object") {
+        display = JSON.stringify(value);
+      } else {
+        display = String(value);
+      }
+      return { key, label, display };
+    });
   return (
     <ResourceDialog title={task.name} onClose={onClose}>
       <div className="modal-body">
@@ -650,9 +680,19 @@ export function GenerationDetails({
         {!task.inputSnapshot.items.length && (
           <p className="panel-hint">根据文字描述制作。</p>
         )}
-        <pre className="task-settings">
-          {JSON.stringify(task.settings, null, 2)}
-        </pre>
+        {formattedSettings.length > 0 && (
+          <>
+            <h3>制作参数</h3>
+            <dl className="task-settings-list">
+              {formattedSettings.map((item) => (
+                <div key={item.key} className="task-settings-row">
+                  <dt>{item.label}</dt>
+                  <dd>{item.display}</dd>
+                </div>
+              ))}
+            </dl>
+          </>
+        )}
         {(task.error || error) && (
           <p role="alert" className="resource-error">
             {error || task.error}
@@ -660,11 +700,27 @@ export function GenerationDetails({
         )}
         {(task.status === "failed" || task.status === "interrupted") && (
           <p className="panel-hint">
-            查看项目 .game-studio/generated/{task.id}{" "}
-            内的任务记录。已提交任务应按原 ID
-            查询，可将完成文件上传到资源库，不会自动重提。
+            本次制作未自动完成。如已有外部生成的成品，可在下方直接采用并回填结果；系统不会自动重复提交已发出的远端任务。
           </p>
         )}
+        <details className="task-technical-details">
+          <summary>技术详情</summary>
+          <div className="task-technical-body">
+            <div>
+              <span>任务 ID</span>
+              <code className="mono">{task.id}</code>
+            </div>
+            {(task.status === "failed" || task.status === "interrupted") && (
+              <div>
+                <span>本地记录目录</span>
+                <code className="mono">.game-studio/generated/{task.id}</code>
+              </div>
+            )}
+            <pre className="task-settings">
+              {JSON.stringify(task.settings, null, 2)}
+            </pre>
+          </div>
+        </details>
         {["draft", "failed", "interrupted"].includes(task.status) && (
           <div className="resource-adopt">
             <label className="field">

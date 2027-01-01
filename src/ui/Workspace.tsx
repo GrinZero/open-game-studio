@@ -22,6 +22,7 @@ import {
   taskLabels,
   type AddResourceKind,
 } from "./ResourceComposer";
+import type { CharacterCreateDraft } from "./CharacterWorkflowPage";
 import { VersionBadge } from "./VersionBadge";
 import { ProjectLiveSync } from "./ProjectLiveSync";
 import {
@@ -57,7 +58,9 @@ import {
   LayoutGrid,
   Image as ImageIcon,
   Workflow,
+  History,
   Settings,
+  Terminal,
   ChevronRight,
   ChevronDown,
   ArrowLeft,
@@ -239,6 +242,9 @@ export function Workspace({
   activeCanvasId.current = canvasId;
   const [assetId, setAssetId] = useState<string | undefined>(launch.assetId);
   const [runId, setRunId] = useState<string | undefined>(launch.runId);
+  const [characterCreateDraft, setCharacterCreateDraft] =
+    useState<CharacterCreateDraft>();
+  const characterDraftSeq = useRef(0);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("all");
   const [categoryFilter, setCategoryFilter] = useState("all");
@@ -695,9 +701,22 @@ export function Workspace({
     ["assets", <ImageIcon size={15} />, "资源"],
     ["canvas", <Layers size={15} />, "画布"],
     ["character", <Workflow size={15} />, "角色工作流"],
-    ["runs", <Workflow size={15} />, "运行记录"],
+    ["runs", <History size={15} />, "运行记录"],
     ["settings", <Settings size={15} />, "项目设置"],
   ];
+
+  const openCharacterWorkflowFromNode = (node?: StudioNode) => {
+    if (!node?.data.revisionId) return;
+    const nodeAsset = s.assets.find((a) => a.id === node.data.assetId);
+    characterDraftSeq.current += 1;
+    setCharacterCreateDraft({
+      revisionId: node.data.revisionId,
+      title: node.data.title || nodeAsset?.name || "",
+      kind: nodeAsset?.kind,
+      requestId: characterDraftSeq.current,
+    });
+    navigate("character");
+  };
 
   return (
     <div className="workspace">
@@ -1006,9 +1025,16 @@ export function Workspace({
                   导入素材
                 </button>
                 <button
-                  className="button small primary"
+                  className="button small"
                   disabled={!selectedNode?.data.revisionId || saving}
-                  onClick={() => setModal("template")}
+                  title={
+                    !selectedNode?.data.revisionId
+                      ? "请先在画布中选中一个资源节点"
+                      : saving
+                        ? "正在保存画布，请稍候"
+                        : "使用选中素材发起角色制作工作流"
+                  }
+                  onClick={() => openCharacterWorkflowFromNode(selectedNode)}
                 >
                   <Workflow size={14} />
                   制作角色
@@ -1125,7 +1151,13 @@ export function Workspace({
                 onContext={(nodeIds) =>
                   setHandoff({ canvasId: c.id, nodeIds: [...nodeIds] })
                 }
-                onWorkflow={() => setModal("template")}
+                onWorkflow={() => {
+                  if (selectedNode?.data.revisionId) {
+                    openCharacterWorkflowFromNode(selectedNode);
+                  } else {
+                    setModal("template");
+                  }
+                }}
               />
               {inspector && (
                 <Inspector
@@ -1186,6 +1218,8 @@ export function Workspace({
               launchNodeKey:
                 runId === launch.runId ? launch.nodeKey : undefined,
               activeRunId: runId,
+              initialCreateDraft: characterCreateDraft,
+              onConsumeCreateDraft: () => setCharacterCreateDraft(undefined),
               onSelectRun: (id: string) => setRunId(id),
               refresh,
               notify,
@@ -1193,120 +1227,169 @@ export function Workspace({
           />
         )}
         {view === "assets" && (
-          <div className="content-page">
-            <div className="page-title">
-              <div>
-                <h1>项目资源</h1>
-                <p>集中查看与管理所有不可变素材及版本记录。</p>
-              </div>
-              <div style={{ display: "flex", gap: "8px" }}>
-                <button
-                  className="button small"
-                  onClick={() => openPathImportModal(undefined, "")}
-                >
-                  <FolderOpen size={14} />
-                  引用本地路径
-                </button>
-                <button
-                  className="button small primary"
-                  onClick={() => {
-                    setImportPosition(undefined);
-                    inputRef.current?.click();
-                  }}
-                >
-                  <Upload size={14} />
-                  导入资源
-                </button>
-              </div>
-            </div>
-            <div className="resource-toolbar">
-              <label className="resource-category-filter">
-                用途
-                <select
-                  aria-label="筛选用途分类"
-                  value={categoryFilter}
-                  onChange={(e) => setCategoryFilter(e.target.value)}
-                >
-                  <option value="all">全部分类</option>
-                  {assetCategories
-                    .filter((category) =>
-                      s.assets.some(
-                        (a) => !a.archived && assetCategory(a) === category,
-                      ),
-                    )
-                    .map((category) => (
-                      <option key={category} value={category}>
-                        {category}
-                      </option>
-                    ))}
-                </select>
-              </label>
-              <div className="filter-tabs">
-                {[
-                  ["all", "全部"],
-                  ["image", "图片"],
-                  ["model", "3D 模型"],
-                  ["document", "文档"],
-                  ["source", "源文件"],
-                  ["video", "视频"],
-                  ["audio", "音频"],
-                ].map(([v, n]) => (
+          <div className="assets-view-shell">
+            <div className="content-page">
+              <div className="page-title">
+                <div>
+                  <h1>项目资源</h1>
+                  <p>集中查看与管理所有不可变素材及版本记录。</p>
+                </div>
+                <div style={{ display: "flex", gap: "8px" }}>
                   <button
-                    key={v}
-                    className={filter === v ? "selected" : ""}
-                    onClick={() => setFilter(v)}
+                    className="button small"
+                    onClick={() => openPathImportModal(undefined, "")}
                   >
-                    {n}
+                    <FolderOpen size={14} />
+                    引用本地路径
+                  </button>
+                  <button
+                    className="button small primary"
+                    onClick={() => {
+                      setImportPosition(undefined);
+                      inputRef.current?.click();
+                    }}
+                  >
+                    <Upload size={14} />
+                    导入资源
+                  </button>
+                </div>
+              </div>
+              <div className="resource-toolbar">
+                <label className="resource-category-filter">
+                  用途
+                  <select
+                    aria-label="筛选用途分类"
+                    value={categoryFilter}
+                    onChange={(e) => setCategoryFilter(e.target.value)}
+                  >
+                    <option value="all">全部分类</option>
+                    {assetCategories
+                      .filter((category) =>
+                        s.assets.some(
+                          (a) => !a.archived && assetCategory(a) === category,
+                        ),
+                      )
+                      .map((category) => (
+                        <option key={category} value={category}>
+                          {category}
+                        </option>
+                      ))}
+                  </select>
+                </label>
+                <div className="filter-tabs">
+                  {[
+                    ["all", "全部"],
+                    ["image", "图片"],
+                    ["model", "3D 模型"],
+                    ["document", "文档"],
+                    ["source", "源文件"],
+                    ["video", "视频"],
+                    ["audio", "音频"],
+                  ].map(([v, n]) => (
+                    <button
+                      key={v}
+                      className={filter === v ? "selected" : ""}
+                      onClick={() => setFilter(v)}
+                    >
+                      {n}
+                    </button>
+                  ))}
+                </div>
+                <label className="search compact">
+                  <Search size={13} />
+                  <input
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                    placeholder="搜索名称、标签或分类…"
+                  />
+                </label>
+              </div>
+              <div className="asset-grid">
+                {assets.map((a) => (
+                  <button
+                    className={`asset-tile${assetId === a.id ? " selected" : ""}`}
+                    key={a.id}
+                    onClick={() => {
+                      setAssetId(a.id);
+                      setSelected([]);
+                    }}
+                  >
+                    <AssetThumb asset={a} projectId={s.project.id} large />
+                    <div>
+                      <h3>{a.name}</h3>
+                      <span>
+                        {kindName[a.kind]}
+                        <Badge>v{a.revisions[0]?.number}</Badge>
+                      </span>
+                    </div>
                   </button>
                 ))}
               </div>
-              <label className="search compact">
-                <Search size={13} />
-                <input
-                  value={query}
-                  onChange={(e) => setQuery(e.target.value)}
-                  placeholder="搜索名称、标签或分类…"
-                />
-              </label>
+              {!assets.length && (
+                <div className="empty-state">
+                  <ImageIcon size={28} />
+                  <p>暂无资源</p>
+                  <button
+                    className="button small"
+                    onClick={() => {
+                      setImportPosition(undefined);
+                      inputRef.current?.click();
+                    }}
+                  >
+                    导入素材
+                  </button>
+                </div>
+              )}
             </div>
-            <div className="asset-grid">
-              {assets.map((a) => (
-                <button
-                  className="asset-tile"
-                  key={a.id}
-                  onClick={() => {
-                    setAssetId(a.id);
-                    setSelected([]);
-                    setView("canvas");
-                    setInspector(true);
-                  }}
-                >
-                  <AssetThumb asset={a} projectId={s.project.id} large />
-                  <div>
-                    <h3>{a.name}</h3>
-                    <span>
-                      {kindName[a.kind]}
-                      <Badge>v{a.revisions[0]?.number}</Badge>
-                    </span>
-                  </div>
-                </button>
-              ))}
-            </div>
-            {!assets.length && (
-              <div className="empty-state">
-                <ImageIcon size={28} />
-                <p>暂无资源</p>
-                <button
-                  className="button small"
-                  onClick={() => {
+            {assetId &&
+              selectedAsset &&
+              (c || s.canvases[0]) && (
+                <Inspector
+                  key={`assets-drawer:${selectedAsset.id}`}
+                  snapshot={s}
+                  asset={selectedAsset}
+                  addAsset={addAsset}
+                  mutate={mutate}
+                  patch={patch}
+                  notify={notify}
+                  selected={[]}
+                  onContext={() => {}}
+                  canvas={(c || s.canvases[0])!}
+                  onPreviewNote={() => {}}
+                  onImportVersion={(id) => {
                     setImportPosition(undefined);
+                    setImportTarget(id);
                     inputRef.current?.click();
                   }}
-                >
-                  导入素材
-                </button>
-              </div>
-            )}
+                  onImportPathVersion={(id) =>
+                    openPathImportModal(undefined, id)
+                  }
+                  onClose={() => setAssetId(undefined)}
+                  onViewInCanvas={(targetAsset) => {
+                    const hostCanvas =
+                      s.canvases.find((cv) =>
+                        cv.nodes.some((n) => n.data.assetId === targetAsset.id),
+                      ) || c;
+                    const hostNode = hostCanvas?.nodes.find(
+                      (n) => n.data.assetId === targetAsset.id,
+                    );
+                    if (hostCanvas) setCanvasId(hostCanvas.id);
+                    if (hostNode) {
+                      setSelected([hostNode.id]);
+                      setAssetId(undefined);
+                    } else {
+                      setSelected([]);
+                      setAssetId(targetAsset.id);
+                    }
+                    setInspector(true);
+                    setView("canvas");
+                  }}
+                  onOpenCharacterWorkflow={(targetRunId) => {
+                    if (targetRunId) setRunId(targetRunId);
+                    navigate("character");
+                  }}
+                />
+              )}
           </div>
         )}
         {view === "runs" && (
@@ -1483,6 +1566,7 @@ export function Workspace({
             onBack={onBack}
             notify={notify}
             canvases={s.canvases}
+            runs={s.runs}
           />
         )}
       </main>
@@ -3826,6 +3910,8 @@ function Inspector({
   onImportPathVersion,
   onPreviewNote,
   onContext,
+  onClose,
+  onViewInCanvas,
   onOpenCharacterWorkflow,
 }: {
   snapshot: ProjectSnapshot;
@@ -3848,6 +3934,8 @@ function Inspector({
   onImportPathVersion: (id: string) => void;
   onPreviewNote: () => void;
   onContext: () => void;
+  onClose?: () => void;
+  onViewInCanvas?: (asset: Asset) => void;
   onOpenCharacterWorkflow?: (runId?: string) => void;
 }) {
   const [tab, setTab] = useState("preview");
@@ -3884,6 +3972,17 @@ function Inspector({
                 ? "制作便签"
                 : "画布详情"}
         </strong>
+        {onClose && (
+          <button
+            type="button"
+            className="icon-button"
+            aria-label="关闭资源详情"
+            title="关闭资源详情"
+            onClick={onClose}
+          >
+            <X size={14} />
+          </button>
+        )}
       </div>
       {run || node?.type === "workflow" ? (
         <WorkflowInspector
@@ -3961,6 +4060,15 @@ function Inspector({
                 </div>
               </div>
               <div className="inspector-action-stack">
+                {onViewInCanvas && (
+                  <button
+                    className="button small primary"
+                    onClick={() => onViewInCanvas(asset)}
+                  >
+                    <Layers size={13} />
+                    在画布中查看
+                  </button>
+                )}
                 {asset.kind === "image" &&
                   r.files.some((f) => f.mime.startsWith("image/")) && (
                     <button
@@ -5073,6 +5181,7 @@ function ProjectSettings({
   onBack,
   notify,
   canvases,
+  runs,
 }: {
   project: Project;
   refresh: () => Promise<void>;
@@ -5080,11 +5189,45 @@ function ProjectSettings({
   onBack: () => void;
   notify: (s: string) => void;
   canvases: Canvas[];
+  runs: WorkflowRun[];
 }) {
   const [name, setName] = useState(p.name);
   const [collection, setCollection] = useState(p.collection);
   const [engine, setEngine] = useState(p.engine);
   const [editingCover, setEditingCover] = useState(false);
+  const [capabilities, setCapabilities] = useState<{
+    executor: string;
+    available: boolean;
+    executable?: string;
+    kinds?: string[];
+    detail?: string;
+  }>();
+  const [capabilitiesError, setCapabilitiesError] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    call<{
+      executor: string;
+      available: boolean;
+      executable?: string;
+      kinds?: string[];
+      detail?: string;
+    }>("generation_capabilities", {})
+      .then((res) => {
+        if (!active) return;
+        setCapabilities(res);
+        setCapabilitiesError(false);
+      })
+      .catch(() => {
+        if (!active) return;
+        setCapabilitiesError(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const latestRun = runs[runs.length - 1];
   const saveSettings = () =>
     mutate("project_manage", {
       action: "update",
@@ -5198,7 +5341,7 @@ function ProjectSettings({
       <div className="settings-capabilities">
         <h3>能力与验证</h3>
         <div>
-          <span>本地资产存储与 CAS</span>
+          <span>本地资产存储与版本校验</span>
           <Badge tone="green">正常</Badge>
         </div>
         <div>
@@ -5206,10 +5349,85 @@ function ProjectSettings({
           <Badge tone="green">已支持</Badge>
         </div>
         <div>
-          <span>生成 Provider</span>
-          <Badge>待接入</Badge>
+          <span>
+            AI 资源生成服务
+            {capabilities?.kinds?.length ? (
+              <small className="muted" style={{ marginLeft: 8 }}>
+                {capabilities.kinds
+                  .map(
+                    (k) =>
+                      generationLabels[k as keyof typeof generationLabels] || k,
+                  )
+                  .join(" / ")}
+              </small>
+            ) : null}
+          </span>
+          {capabilitiesError ? (
+            <Badge tone="amber">检测失败</Badge>
+          ) : !capabilities ? (
+            <Badge>检测中…</Badge>
+          ) : capabilities.available ? (
+            <Badge tone="green">已就绪</Badge>
+          ) : (
+            <Badge tone="amber">未就绪</Badge>
+          )}
         </div>
       </div>
+      <details className="settings-developer-details">
+        <summary>
+          <Terminal size={14} />
+          高级设置 · 开发者接入协议 (REST / MCP)
+        </summary>
+        <div className="settings-developer-body">
+          <p className="muted">
+            供开发者与外部自动化工具（Codex、Claude Code、Blender MCP Worker 或
+            Tripo Worker）通过 HTTP 接口或 MCP 工具并发认领就绪节点、续期租约并回填不可变版本。
+          </p>
+          <div className="char-protocol-grid">
+            <div className="char-protocol-box">
+              <strong>1. 查询可并行认领节点 (GET)</strong>
+              <pre className="mono">{`GET /api/projects/${p.id}/character-workflow/claimable${latestRun ? `?runId=${latestRun.id}` : ""}`}</pre>
+              <small>
+                返回所有就绪的并行节点、冻结输入文件绝对路径及技能契约。
+              </small>
+            </div>
+            <div className="char-protocol-box">
+              <strong>2. 认领节点并获取租约 (POST / MCP)</strong>
+              <pre className="mono">{`POST /api/projects/${p.id}/character-workflow/claim
+{
+  "runId": "${latestRun?.id || "run_xxx"}",
+  "nodeKey": "head_multiview",
+  "agentId": "tripo-worker-01",
+  "agentName": "Tripo 3D Agent",
+  "leaseSeconds": 300
+}`}</pre>
+              <small>
+                或调用 MCP 工具：
+                <code>
+                  job_control(action="claim_dag_node", nodeKey="head_multiview")
+                </code>
+              </small>
+            </div>
+            <div className="char-protocol-box">
+              <strong>3. 提交节点产物并解锁下游 (POST / MCP)</strong>
+              <pre className="mono">{`POST /api/projects/${p.id}/character-workflow/submit
+{
+  "runId": "${latestRun?.id || "run_xxx"}",
+  "nodeKey": "head_multiview",
+  "fileRefs": ["/abs/path/to/output.png"],
+  "note": "完成制作"
+}`}</pre>
+              <small>
+                或调用 MCP 工具：
+                <code>
+                  workflow_submit_artifact(stepKey="head_multiview",
+                  revisionIds=[...])
+                </code>
+              </small>
+            </div>
+          </div>
+        </div>
+      </details>
       <div className="settings-capabilities">
         <h3>画布管理</h3>
         {canvases.map((c) => (

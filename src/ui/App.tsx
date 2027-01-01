@@ -147,6 +147,7 @@ export function App() {
   const [error, setError] = useState(() => initialBoot.resolved.error || "");
   const [toast, setToast] = useState("");
   const [newProject, setNewProject] = useState<"create" | "link" | null>(null);
+  const [relocateProject, setRelocateProject] = useState<Project>();
   const [coverProject, setCoverProject] = useState<Project>();
   const [group, setGroup] = useState("全部项目");
   const [query, setQuery] = useState("");
@@ -627,9 +628,7 @@ export function App() {
                         onClick={() =>
                           p.available
                             ? setProjectId(p.id)
-                            : setError(
-                                "项目目录丢失。可在关联已有项目后恢复原路径，或使用 MCP project_manage 的 relocate 操作。",
-                              )
+                            : setRelocateProject(p)
                         }
                       >
                         <div className="project-card-cover">
@@ -714,6 +713,23 @@ export function App() {
             } catch (e) {
               setError((e as Error).message);
             }
+          }}
+        />
+      )}
+      {relocateProject && (
+        <RelocateProjectModal
+          project={relocateProject}
+          onClose={() => setRelocateProject(undefined)}
+          onRelocate={async (root) => {
+            const relocated = await call<Project>("project_manage", {
+              action: "relocate",
+              projectId: relocateProject.id,
+              root,
+            });
+            await refreshProjects();
+            setRelocateProject(undefined);
+            setProjectId(relocated.id);
+            notify("项目目录已重新定位");
           }}
         />
       )}
@@ -950,6 +966,139 @@ function ProjectModal({
           >
             {busy ? <Loader2 className="spin" size={14} /> : <Plus size={14} />}{" "}
             {mode === "create" ? "创建项目" : "关联项目"}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+function RelocateProjectModal({
+  project,
+  onRelocate,
+  onClose,
+}: {
+  project: Project;
+  onRelocate: (root: string) => Promise<void>;
+  onClose: () => void;
+}) {
+  const [root, setRoot] = useState(project.root);
+  const [picking, setPicking] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [modalError, setModalError] = useState("");
+
+  const chooseDirectory = async () => {
+    setModalError("");
+    setPicking(true);
+    try {
+      const result = await request<{ path: string | null }>(
+        "/api/directories/pick",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            mode: "link",
+            initialPath: root || undefined,
+          }),
+        },
+      );
+      if (result.path) {
+        setRoot(result.path);
+      }
+    } catch (error) {
+      setModalError((error as Error).message);
+    } finally {
+      setPicking(false);
+    }
+  };
+
+  const submit = async () => {
+    const trimmed = root.trim();
+    if (!trimmed) return;
+    setModalError("");
+    setBusy(true);
+    try {
+      await onRelocate(trimmed);
+    } catch (error) {
+      setModalError((error as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal
+      title="重新定位项目目录"
+      onClose={busy || picking ? () => {} : onClose}
+    >
+      <form
+        onSubmit={async (e) => {
+          e.preventDefault();
+          if (busy || picking) return;
+          await submit();
+        }}
+      >
+        <p className="modal-description">
+          未能找到项目「{project.name}」的原始目录。请选择或输入移动后的新文件夹路径以恢复访问。
+        </p>
+        <div className="field">
+          <label htmlFor="relocate-project-directory">新项目目录</label>
+          <div className="directory-input">
+            <input
+              id="relocate-project-directory"
+              aria-describedby="relocate-project-directory-help"
+              autoFocus
+              required
+              value={root}
+              maxLength={4096}
+              disabled={busy || picking}
+              onChange={(e) => setRoot(e.target.value)}
+              placeholder="选择或填写项目的新文件夹绝对路径"
+            />
+            <button
+              type="button"
+              className="button"
+              disabled={busy || picking}
+              onClick={chooseDirectory}
+            >
+              {picking ? (
+                <Loader2 size={14} className="spin" />
+              ) : (
+                <FolderOpen size={14} />
+              )}
+              {picking ? "选择中…" : "选择文件夹"}
+            </button>
+          </div>
+          <small id="relocate-project-directory-help">
+            原路径：<span className="mono">{project.root}</span>
+          </small>
+          {modalError && (
+            <p className="directory-error" role="alert">
+              {modalError}
+            </p>
+          )}
+        </div>
+        <div className="modal-footer">
+          <button
+            type="button"
+            className="button small"
+            disabled={busy || picking}
+            onClick={onClose}
+          >
+            取消
+          </button>
+          <button
+            className="button small primary"
+            disabled={busy || picking || !root.trim()}
+            type={isEmbeddedApp() ? "button" : "submit"}
+            onClick={isEmbeddedApp() ? submit : undefined}
+          >
+            {busy ? (
+              <Loader2 className="spin" size={14} />
+            ) : (
+              <FolderOpen size={14} />
+            )}{" "}
+            确认重定位
           </button>
         </div>
       </form>
