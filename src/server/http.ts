@@ -425,8 +425,9 @@ const stop = () => {
   clearInterval(generationRecovery);
   changeHub.close();
   server.close(() => {
-    core.close();
-    process.exit(0);
+    void core.close().finally(() => {
+      process.exit(0);
+    });
   });
 };
 process.on("SIGINT", stop);

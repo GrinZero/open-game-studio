@@ -629,7 +629,7 @@ test("移动目录重新登记时身份和资源版本不变", () => {
     x.clean();
   }
 });
-test("项目内文件直接路径引用零复制，上传相同文件自动去重，随仓库克隆自动恢复", () => {
+test("项目内文件直接路径引用零复制，上传相同文件自动去重，随仓库克隆自动恢复", async () => {
   const x = setup();
   try {
     const spritesDir = path.join(x.p.root, "sprites");
@@ -657,6 +657,7 @@ test("项目内文件直接路径引用零复制，上传相同文件自动去�
       name: "可移植仓库项目",
       cover: { revisionId: rev1.id, fileIndex: 0 },
     });
+    await x.core.flushProjectExports(x.p.id);
 
     const clonedRoot = path.join(x.dir, "cloned-repo");
     mkdirSync(path.join(clonedRoot, "sprites"), { recursive: true });

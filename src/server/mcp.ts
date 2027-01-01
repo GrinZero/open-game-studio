@@ -197,6 +197,7 @@ class StudioTransport extends StdioServerTransport {
 }
 await server.connect(new StudioTransport());
 process.on("SIGTERM", () => {
-  core.close();
-  process.exit(0);
+  void core.close().finally(() => {
+    process.exit(0);
+  });
 });

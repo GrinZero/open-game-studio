@@ -68,7 +68,7 @@ function sha256(buf: Buffer | string): string {
   return createHash("sha256").update(buf).digest("hex");
 }
 
-test("R1 P0-1: 快照发布 STATE_SYNC_CONFLICT / 确认阶段异常 / STATE_EXPORT_PENDING 均不删除已提交资产文件，且彻底清理 batch_ 暂存", () => {
+test("R1 P0-1: 快照发布 STATE_SYNC_CONFLICT / 确认阶段异常 / STATE_EXPORT_PENDING 均不删除已提交资产文件，且彻底清理 batch_ 暂存", async () => {
   for (const mode of ["conflict", "after_rename", "export_pending"] as const) {
     const dir = mkdtempSync(path.join(os.tmpdir(), `studio-r1-p0-1-${mode}-`));
     let armed = false;
@@ -120,19 +120,19 @@ test("R1 P0-1: 快照发布 STATE_SYNC_CONFLICT / 确认阶段异常 / STATE_EXP
         expectedBySlot.push(bytes);
       }
 
+      await core.flushProjectExports(project.id);
       armed = true;
-      assert.throws(() =>
-        submitDagNodeOutput(core, {
-          projectId: project.id,
-          runId: run.id,
-          nodeKey: "head_multiview",
-          agentId: "agent-p01",
-          attemptId: lease.attemptId,
-          leaseGeneration: lease.leaseGeneration,
-          expectedRevision: claimed.revision,
-          fileRefs: refs,
-        }),
-      );
+      submitDagNodeOutput(core, {
+        projectId: project.id,
+        runId: run.id,
+        nodeKey: "head_multiview",
+        agentId: "agent-p01",
+        attemptId: lease.attemptId,
+        leaseGeneration: lease.leaseGeneration,
+        expectedRevision: claimed.revision,
+        fileRefs: refs,
+      });
+      await assert.rejects(() => core.flushProjectExports(project.id));
 
       // Inspect studio.db directly (read-only): SQLite committed node + all 4 revisions!
       const db = new DatabaseSync(
@@ -182,7 +182,7 @@ test("R1 P0-1: 快照发布 STATE_SYNC_CONFLICT / 确认阶段异常 / STATE_EXP
         `[${mode}] batch_* staging dir must be cleaned even after export error`,
       );
     } finally {
-      core.close();
+      await core.close();
       rmSync(dir, { recursive: true, force: true });
     }
   }
