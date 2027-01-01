@@ -25,7 +25,6 @@ import {
   Sliders,
   ShieldCheck,
   GitBranch,
-  Terminal,
   Copy,
   FolderOpen,
   ChevronRight,
@@ -204,10 +203,10 @@ function formatMetricValue(value: string | number | boolean): string {
 
 const statusLabelMap: Record<string, string> = {
   pending: "等待前置",
-  awaiting_agent: "可认领 (Agent)",
+  awaiting_agent: "待生成",
   awaiting_manual: "待执行",
   awaiting_review: "待审核把关",
-  running: "执行中 (Lease)",
+  running: "制作中",
   succeeded: "已完成",
   failed: "失败",
   cancelled: "已取消",
@@ -369,12 +368,12 @@ function DagFlowNodeCard({ data }: NodeProps) {
       <div className="char-dag-node-head">
         <span className="char-dag-mode-tag">
           {isGate
-            ? "GATE 审核"
+            ? "人工审核"
             : node.mode === "agent"
-              ? "AGENT"
+              ? "智能制作"
               : node.mode === "local"
-                ? "LOCAL"
-                : "MANUAL"}
+                ? "本地处理"
+                : "手动步骤"}
         </span>
         <span className={`char-dag-status-dot ${statusClass}`} />
       </div>
@@ -382,7 +381,7 @@ function DagFlowNodeCard({ data }: NodeProps) {
       <div className="char-dag-node-meta">
         <span>
           {node.stale
-            ? "需重跑 (Stale)"
+            ? "需重新生成"
             : statusLabelMap[node.status] || node.status}
         </span>
         {node.outputRevisionIds.length > 0 && (
@@ -411,10 +410,19 @@ const dagNodeTypes = {
   charDag: DagFlowNodeCard,
 };
 
+export interface CharacterCreateDraft {
+  revisionId: string;
+  title?: string;
+  kind?: Asset["kind"];
+  requestId: number;
+}
+
 export function CharacterWorkflowPage({
   s,
   activeRunId,
   launchNodeKey,
+  initialCreateDraft,
+  onConsumeCreateDraft,
   onSelectRun,
   refresh,
   notify,
@@ -422,6 +430,8 @@ export function CharacterWorkflowPage({
   s: ProjectSnapshot;
   activeRunId?: string;
   launchNodeKey?: string;
+  initialCreateDraft?: CharacterCreateDraft;
+  onConsumeCreateDraft?: () => void;
   onSelectRun: (runId: string) => void;
   refresh: () => Promise<void>;
   notify: (msg: string) => void;
@@ -481,7 +491,6 @@ export function CharacterWorkflowPage({
   const [localCharakuru, setLocalCharakuru] = useState<
     LocalCharakuruProjectInfo[]
   >([]);
-  const [showAgentProtocol, setShowAgentProtocol] = useState(false);
   const [showFlow, setShowFlow] = useState(false);
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [newTemplateId, setNewTemplateId] =
@@ -495,6 +504,32 @@ export function CharacterWorkflowPage({
   const [newMonsterArchetype, setNewMonsterArchetype] =
     useState<MonsterArchetype>("quadruped");
   const [newMonsterModelRevId, setNewMonsterModelRevId] = useState("");
+  const lastConsumedDraftRef = useRef<number | undefined>(undefined);
+
+  useEffect(() => {
+    if (
+      !initialCreateDraft ||
+      lastConsumedDraftRef.current === initialCreateDraft.requestId
+    ) {
+      return;
+    }
+    lastConsumedDraftRef.current = initialCreateDraft.requestId;
+    setShowCreateModal(true);
+    if (initialCreateDraft.kind === "model") {
+      setNewTemplateId("monster_vnext");
+      setNewMonsterModelRevId(initialCreateDraft.revisionId);
+      if (initialCreateDraft.title?.trim()) {
+        setNewMonsterName(initialCreateDraft.title.trim());
+      }
+    } else {
+      setNewTemplateId("character_whole");
+      setNewCharImageRevId(initialCreateDraft.revisionId);
+      if (initialCreateDraft.title?.trim()) {
+        setNewCharName(initialCreateDraft.title.trim());
+      }
+    }
+    onConsumeCreateDraft?.();
+  }, [initialCreateDraft, onConsumeCreateDraft]);
   const [newMonsterPrompt, setNewMonsterPrompt] = useState(
     "拓扑契约骨架净化 + 0.9s 流形测地扩散蒙皮 + 双轨动作时空求解 + 10 项硬门禁",
   );
@@ -991,7 +1026,7 @@ export function CharacterWorkflowPage({
               onClick={() =>
                 handleImportCharakit(
                   localCharakuru[0].archivePath,
-                  "青绿衣装少女 (Charakuru 迁移)",
+                  localCharakuru[0].name,
                 )
               }
             >
@@ -999,13 +1034,6 @@ export function CharacterWorkflowPage({
               一键导入本机 Charakuru 角色
             </button>
           )}
-          <button
-            type="button"
-            className="button small"
-            onClick={() => setShowAgentProtocol(!showAgentProtocol)}
-          >
-            <Terminal size={14} />多 Agent 接入协议
-          </button>
           <button
             type="button"
             className="button small"
@@ -1128,10 +1156,7 @@ export function CharacterWorkflowPage({
                       className="button small primary"
                       disabled={busy}
                       onClick={() =>
-                        handleImportCharakit(
-                          item.archivePath,
-                          "青绿衣装少女 (Charakuru)",
-                        )
+                        handleImportCharakit(item.archivePath, item.name)
                       }
                     >
                       导入此项目
@@ -1267,77 +1292,6 @@ export function CharacterWorkflowPage({
               </div>
             </div>
           )}
-        </div>
-      )}
-
-      {/* Multi-Agent Protocol Drawer */}
-      {showAgentProtocol && (
-        <div className="char-drawer-card protocol">
-          <div className="char-drawer-head">
-            <div>
-              <h3>
-                多 Agent 接入与并行任务认领协议 (External Agent DAG Protocol)
-              </h3>
-              <p className="muted">
-                无需手动复制 SKILL：Codex、Claude Code、Blender MCP Worker 或
-                Tripo Worker 可直接通过 MCP 工具或 HTTP
-                接口并发认领就绪节点、续期租约并回填不可变版本。
-              </p>
-            </div>
-            <button
-              type="button"
-              className="button small"
-              onClick={() => setShowAgentProtocol(false)}
-            >
-              关闭面板
-            </button>
-          </div>
-          <div className="char-protocol-grid">
-            <div className="char-protocol-box">
-              <strong>1. 查询可并行认领节点 (GET)</strong>
-              <pre className="mono">{`GET /api/projects/${s.project.id}/character-workflow/claimable${run ? `?runId=${run.id}` : ""}`}</pre>
-              <small>
-                返回所有处于 awaiting_agent / stale
-                的并行节点、冻结输入文件绝对路径及技能契约。
-              </small>
-            </div>
-            <div className="char-protocol-box">
-              <strong>2. 认领节点并获取租约 (POST / MCP)</strong>
-              <pre className="mono">{`POST /api/projects/${s.project.id}/character-workflow/claim
-{
-  "runId": "${run?.id || "run_xxx"}",
-  "nodeKey": "${selectedDagNode?.key || "head_multiview"}",
-  "agentId": "tripo-worker-01",
-  "agentName": "Tripo 3D Agent",
-  "leaseSeconds": 300
-}`}</pre>
-              <small>
-                或调用 MCP 工具：
-                <code>
-                  job_control(action="claim_dag_node", nodeKey="
-                  {selectedDagNode?.key || "head_multiview"}")
-                </code>
-              </small>
-            </div>
-            <div className="char-protocol-box">
-              <strong>3. 提交节点产物并解锁下游 (POST / MCP)</strong>
-              <pre className="mono">{`POST /api/projects/${s.project.id}/character-workflow/submit
-{
-  "runId": "${run?.id || "run_xxx"}",
-  "nodeKey": "${selectedDagNode?.key || "head_multiview"}",
-  "fileRefs": ["/abs/path/to/output.png"],
-  "note": "Agent 完成制作"
-}`}</pre>
-              <small>
-                或调用 MCP 工具：
-                <code>
-                  workflow_submit_artifact(stepKey="
-                  {selectedDagNode?.key || "head_multiview"}",
-                  revisionIds=[...])
-                </code>
-              </small>
-            </div>
-          </div>
         </div>
       )}
 
@@ -1566,7 +1520,7 @@ export function CharacterWorkflowPage({
                         className={`char-badge ${selectedDagNode.status === "succeeded" && !selectedDagNode.stale ? "green" : "accent"}`}
                       >
                         {selectedDagNode.stale
-                          ? "上游已变更 (Stale)"
+                          ? "上游已变更，需重跑"
                           : statusLabelMap[selectedDagNode.status] ||
                             selectedDagNode.status}
                       </span>
@@ -2156,7 +2110,7 @@ export function CharacterWorkflowPage({
                             {gate1Guidance.complete
                               ? "已通过放行"
                               : gate1Node?.stale
-                                ? "已打回返修 (Stale)"
+                                ? "已打回返修"
                                 : gate1Guidance.ready
                                   ? "待人工决策"
                                   : "等待绑定完成"}
@@ -2375,7 +2329,7 @@ export function CharacterWorkflowPage({
                             className={`char-badge ${node?.status === "succeeded" && !node.stale ? "green" : "accent"}`}
                           >
                             {node?.stale
-                              ? "需重跑 (Stale)"
+                              ? "需重新生成"
                               : statusLabelMap[node?.status || "pending"]}
                           </span>
                         </div>
@@ -2481,7 +2435,7 @@ export function CharacterWorkflowPage({
                           className={`char-badge ${solveNode?.status === "succeeded" && !solveNode.stale ? "green" : "accent"}`}
                         >
                           {solveNode?.stale
-                            ? "需重跑 (Stale)"
+                            ? "需重新生成"
                             : statusLabelMap[solveNode?.status || "pending"]}
                         </span>
                       </div>
@@ -2753,7 +2707,7 @@ export function CharacterWorkflowPage({
                             {gate2Guidance.complete
                               ? "已放行入库"
                               : gate2Node?.stale
-                                ? "已打回返修 (Stale)"
+                                ? "已打回返修"
                                 : gate2Guidance.ready
                                   ? "待人工放行"
                                   : "等待 10 项审计"}
