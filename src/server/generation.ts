@@ -143,6 +143,8 @@ export function startGeneration(
 ) {
   const { task, projectRoot } = core.generationGet(a.projectId, a.taskId);
   if (task.status === "running" || task.status === "succeeded") return task;
+  if (task.status !== "draft")
+    throw new StudioError(409, `当前任务状态不允许此操作：${task.status}`);
   if (!generationCapabilities().available)
     throw new StudioError(
       503,
