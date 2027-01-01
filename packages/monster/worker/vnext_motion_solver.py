@@ -1690,8 +1690,16 @@ def solve_spatiotemporal_trajectory(
         else:
             with torch.no_grad():
                 root_init_periodic = obs_root_dev - linear_stride
-                c_root_init = Phi_pinv @ root_init_periodic
-                c_joint_init = torch.einsum("mt,tbd->mbd", Phi_pinv, obs_omega_dev)
+                root_dc = root_init_periodic.mean(dim=0, keepdim=True)
+                joint_dc = obs_omega_dev.mean(dim=0, keepdim=True)
+                c_root_init = torch.cat(
+                    [root_dc, Phi_pinv[1:] @ (root_init_periodic - root_dc)],
+                    dim=0,
+                )
+                c_joint_init = torch.cat(
+                    [joint_dc, torch.einsum("mt,tbd->mbd", Phi_pinv[1:], obs_omega_dev - joint_dc)],
+                    dim=0,
+                )
                 damp = 1.0 / (1.0 + 0.015 * k4_weights)
                 c_root_init = (c_root_init * damp[:, None]) / k_precond_r
                 c_joint_init = (c_joint_init * damp[:, None, None]) / k_precond_j
@@ -1735,7 +1743,11 @@ def solve_spatiotemporal_trajectory(
                 c_j = c_joint  # type: ignore[assignment]
             cr = c_r * k_precond_r
             cj = c_j * k_precond_j
-            return (Phi @ cr) + linear_stride, torch.einsum("tm,mbd->tbd", Phi, cj), cr, cj
+            ac_r = Phi[:, 1:] @ cr[1:]
+            ac_j = torch.einsum("tm,mbd->tbd", Phi[:, 1:], cj[1:])
+            rp = cr[0:1] + (ac_r - ac_r.mean(dim=0, keepdim=True)) + linear_stride
+            jo = cj[0:1] + (ac_j - ac_j.mean(dim=0, keepdim=True))
+            return rp, jo, cr, cj
     else:
         if cache_hit and cached_entry is not None:
             root_pos_var = cached_entry["root_pos"].to(device=device, dtype=torch.float32).clone().detach().requires_grad_(True)

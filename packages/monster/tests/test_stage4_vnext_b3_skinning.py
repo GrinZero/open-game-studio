@@ -1426,9 +1426,20 @@ else:
 dt = time.perf_counter() - t0
 _, peak = tracemalloc.get_traced_memory()
 tracemalloc.stop()
-rss_raw = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-# macOS reports ru_maxrss in bytes, Linux reports KiB
-rss_mib = rss_raw / (1024 * 1024) if sys.platform == "darwin" else rss_raw / 1024.0
+rss_mib = None
+if sys.platform.startswith("linux"):
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as _f:
+            for _line in _f:
+                if _line.startswith("VmHWM:"):
+                    rss_mib = int(_line.split()[1]) / 1024.0
+                    break
+    except OSError:
+        rss_mib = None
+if rss_mib is None:
+    rss_raw = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    # macOS reports ru_maxrss in bytes, Linux reports KiB
+    rss_mib = rss_raw / (1024 * 1024) if sys.platform == "darwin" else rss_raw / 1024.0
 print(json.dumps({
     "mode": mode,
     "elapsed_s": dt,
