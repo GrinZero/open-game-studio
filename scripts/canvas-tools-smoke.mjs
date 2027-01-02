@@ -83,7 +83,7 @@ export async function verifyCanvasTools({
         (await saved()).nodes.find((n) => n.id === note.id).position.x,
     )
     .toBeGreaterThan(note.position.x + 5);
-  await ui.getByRole("button", { name: "撤销布局", exact: true }).click();
+  await ui.getByRole("button", { name: "撤销", exact: true }).click();
   await expect
     .poll(async () => positions(await saved()))
     .toEqual(positions(beforeSelect));

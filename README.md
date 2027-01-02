@@ -155,7 +155,7 @@ Real screenshots from an isolated local demo, using the repository’s original 
 
 - **Preview is not acceptance:** GLB structure checks and file hashes do not establish mesh quality, editable Blend files, rig deformation or engine compatibility. Export manifests keep engine validation at `not_verified`.
 
-- **Pinned means pinned:** new asset versions do not replace versions already used in canvases or reviews. SVG and glTF files with external dependencies are not supported for import. Undo/redo currently covers layout, not every graph operation.
+- **Pinned means pinned:** new asset versions do not replace versions already used in canvases or reviews. SVG and glTF files with external dependencies are not supported for import. Canvas undo/redo covers both graph edits (adding, removing with connections, pasting, duplicating, note edits, and connecting/disconnecting edges) and layout edits (moving and resizing).
 
 - **Host support varies:** the MCP App entrypoint is registered and tested in a sandbox. Its visibility, caching and refresh behavior in the native Codex host depend on the host.
 

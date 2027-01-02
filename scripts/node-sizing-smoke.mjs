@@ -49,7 +49,7 @@ export async function verifyNodeSizing({
     [480, 320],
   );
   assert.equal((await saved()).graphRevision, canvas.graphRevision);
-  await ui.getByRole("button", { name: "撤销布局", exact: true }).click();
+  await ui.getByRole("button", { name: "撤销", exact: true }).click();
   for (
     let i = 0;
     i < 60 &&
@@ -61,7 +61,7 @@ export async function verifyNodeSizing({
     (await saved()).nodes.find((n) => n.id === note.id).width,
     undefined,
   );
-  await ui.getByRole("button", { name: "重做布局", exact: true }).click();
+  await ui.getByRole("button", { name: "重做", exact: true }).click();
   await waitSize(480, 320);
   await card.click();
   const corner = card.locator(
@@ -110,7 +110,7 @@ export async function verifyNodeSizing({
   const shifted = await waitSize(resized.width + 40, resized.height + 30);
   assert.ok(Math.abs(shifted.position.x - resized.position.x + 40) <= 4);
   assert.ok(Math.abs(shifted.position.y - resized.position.y + 30) <= 4);
-  await ui.getByRole("button", { name: "撤销布局", exact: true }).click();
+  await ui.getByRole("button", { name: "撤销", exact: true }).click();
   const undone = await waitSize(resized.width, resized.height);
   assert.deepEqual(undone.position, resized.position);
   await page.screenshot({ path: `var/qa/${prefix}-node-sizing.png` });

@@ -55,6 +55,7 @@ export function pasteCanvasSelection(
   }));
   return {
     nodes,
+    edges,
     ops: [
       ...nodes.map((node) => ({ op: "add", node })),
       ...edges.map((edge) => ({ op: "connect", edge })),
