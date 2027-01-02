@@ -33,6 +33,17 @@ import {
   reconcileEnrichedNodes,
 } from "./canvas-nodes";
 import {
+  beginTemporarySpacePan,
+  endTemporarySpacePan,
+  getCanvasShortcutHints,
+  isMacPlatform,
+  isPanningActive,
+  isSpaceKeyEvent,
+  resolveCanvasShortcut,
+  type CanvasTool,
+  type SpacePanState,
+} from "./canvas-shortcuts";
+import {
   ReactFlow,
   Background,
   Controls,
@@ -2969,11 +2980,23 @@ function CanvasBoard({
   const [redo, setRedo] = useState<typeof history>([]);
   const before = useRef<ReturnType<typeof layoutSnapshot>>([]);
   const flow = useRef<ReactFlowInstance<Node, Edge> | null>(null);
+  const canvasAreaRef = useRef<HTMLDivElement>(null);
+  const lastPointerScreen = useRef<{ x: number; y: number } | null>(null);
   const dragging = useRef(false);
   const launchFocusing = useRef(false);
   const [zoom, setZoom] = useState(c.viewport.zoom);
-  const [canvasTool, setCanvasTool] = useState<"select" | "pan">("select");
-  const panning = canvasTool === "pan";
+  const [panState, setPanState] = useState<SpacePanState>({
+    tool: "select",
+    temporaryPan: false,
+  });
+  const setCanvasTool = useCallback(
+    (tool: CanvasTool) => setPanState({ tool, temporaryPan: false }),
+    [],
+  );
+  const panning = isPanningActive(panState);
+  const isMac = useMemo(() => isMacPlatform(), []);
+  const shortcutHints = useMemo(() => getCanvasShortcutHints(isMac), [isMac]);
+  const copyToast = `已复制，可按 ${shortcutHints.paste} 或在本项目画布右键粘贴`;
 
   const beginLayout = useCallback(() => {
     setMenu(undefined);
@@ -3186,8 +3209,27 @@ function CanvasBoard({
     menuNodes.length > 0 &&
     menuNodes.every((n) => n.type !== "workflow" && n.type !== "generation");
   const single = menuNodes.length === 1 ? menuNodes[0] : undefined;
-  async function paste(value = canvasClipboard, position = menu?.position) {
-    if (!value || !position) return;
+  function getFallbackPastePosition(): { x: number; y: number } {
+    if (lastPointerScreen.current && flow.current) {
+      return flow.current.screenToFlowPosition(lastPointerScreen.current);
+    }
+    if (canvasAreaRef.current && flow.current) {
+      const rect = canvasAreaRef.current.getBoundingClientRect();
+      return flow.current.screenToFlowPosition({
+        x: rect.left + rect.width / 2,
+        y: rect.top + rect.height / 2,
+      });
+    }
+    return {
+      x: (160 - c.viewport.x) / c.viewport.zoom,
+      y: (100 - c.viewport.y) / c.viewport.zoom,
+    };
+  }
+  async function paste(
+    value = canvasClipboard,
+    position = menu?.position ?? getFallbackPastePosition(),
+  ) {
+    if (!value || !position || value.projectId !== s.project.id) return;
     const result = pasteCanvasSelection(value, s.project.id, position, () =>
       uuid(),
     );
@@ -3199,6 +3241,110 @@ function CanvasBoard({
     screen: { x: number; y: number };
     position: { x: number; y: number };
   }>();
+  const handleCanvasKeyDownRef = useRef<(event: KeyboardEvent) => void>(
+    () => {},
+  );
+  handleCanvasKeyDownRef.current = (event: KeyboardEvent) => {
+    if (saving || menu || addMenu || sizeEditor) return;
+    if (document.querySelector('dialog[open], [role="dialog"]')) return;
+
+    const action = resolveCanvasShortcut(event, { isMac });
+    if (!action) return;
+
+    const selectedNodes = c.nodes.filter((n) => selectedSet.has(n.id));
+    const copyableSelected = selectedNodes.filter(
+      (n) => n.type !== "workflow" && n.type !== "generation",
+    );
+
+    switch (action) {
+      case "undo":
+        event.preventDefault();
+        if (history.length > 0) void undo();
+        return;
+      case "redo":
+        event.preventDefault();
+        if (redo.length > 0) void undo(true);
+        return;
+      case "copy": {
+        if (window.getSelection()?.toString()) return;
+        if (!copyableSelected.length) return;
+        event.preventDefault();
+        copyCanvasSelection(
+          c,
+          copyableSelected.map((n) => n.id),
+          s.project.id,
+        );
+        notify(copyToast);
+        return;
+      }
+      case "paste": {
+        if (!canvasClipboard || canvasClipboard.projectId !== s.project.id) {
+          return;
+        }
+        event.preventDefault();
+        void paste(canvasClipboard, getFallbackPastePosition()).catch(() => {});
+        return;
+      }
+      case "duplicate": {
+        if (!copyableSelected.length) return;
+        event.preventDefault();
+        const copied = copyCanvasSelection(
+          c,
+          copyableSelected.map((n) => n.id),
+          s.project.id,
+        );
+        void paste(copied, {
+          x: Math.min(...copyableSelected.map((n) => n.position.x)) + 40,
+          y: Math.min(...copyableSelected.map((n) => n.position.y)) + 40,
+        }).catch(() => {});
+        return;
+      }
+      case "select-all": {
+        if (!c.nodes.length) return;
+        event.preventDefault();
+        onSelect(c.nodes.map((n) => n.id));
+        return;
+      }
+      case "tool-select":
+        event.preventDefault();
+        setCanvasTool("select");
+        return;
+      case "tool-pan":
+        event.preventDefault();
+        setCanvasTool("pan");
+        return;
+      case "fit-view":
+        event.preventDefault();
+        void flow.current?.fitView({ padding: 0.2, duration: 180, maxZoom: 1 });
+        return;
+      case "pan-hold":
+        event.preventDefault();
+        if (!event.repeat) {
+          setPanState((current) => beginTemporarySpacePan(current));
+        }
+        return;
+    }
+  };
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) =>
+      handleCanvasKeyDownRef.current(event);
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (isSpaceKeyEvent(event)) {
+        setPanState((current) => endTemporarySpacePan(current));
+      }
+    };
+    const onBlur = () => {
+      setPanState((current) => endTemporarySpacePan(current));
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, []);
   const menuGroups: CanvasMenuAction[][] = !menu
     ? []
     : menu.kind === "pane"
@@ -3246,6 +3392,7 @@ function CanvasBoard({
             {
               label: "粘贴节点",
               icon: <Clipboard size={15} />,
+              hint: shortcutHints.paste,
               disabled:
                 saving ||
                 !canvasClipboard ||
@@ -3255,12 +3402,14 @@ function CanvasBoard({
             {
               label: "撤销布局",
               icon: <Undo2 size={15} />,
+              hint: shortcutHints.undo,
               disabled: saving || !history.length,
               run: () => undo(),
             },
             {
               label: "重做布局",
               icon: <Redo2 size={15} />,
+              hint: shortcutHints.redo,
               disabled: saving || !redo.length,
               run: () => undo(true),
             },
@@ -3269,12 +3418,14 @@ function CanvasBoard({
             {
               label: "全选节点",
               icon: <MousePointer2 size={15} />,
+              hint: shortcutHints.selectAll,
               disabled: !c.nodes.length,
               run: () => onSelect(c.nodes.map((n) => n.id)),
             },
             {
               label: "适应全部节点",
               icon: <Maximize size={15} />,
+              hint: shortcutHints.fitView,
               run: () => flow.current?.fitView({ padding: 0.2, maxZoom: 1 }),
             },
           ],
@@ -3385,15 +3536,17 @@ function CanvasBoard({
               {
                 label: "复制节点",
                 icon: <Copy size={15} />,
+                hint: shortcutHints.copy,
                 disabled: !canCopy,
                 run: () => {
                   copyCanvasSelection(c, menu.ids, s.project.id);
-                  notify("已复制，可在本项目画布右键粘贴");
+                  notify(copyToast);
                 },
               },
               {
                 label: "创建副本",
                 icon: <Plus size={15} />,
+                hint: shortcutHints.duplicate,
                 disabled: saving || !canCopy,
                 run: () =>
                   paste(copyCanvasSelection(c, menu.ids, s.project.id), {
@@ -3421,8 +3574,15 @@ function CanvasBoard({
           ];
   return (
     <div
+      ref={canvasAreaRef}
       className={`canvas-area${panning ? " is-panning" : ""}`}
       tabIndex={-1}
+      onPointerMove={(e) => {
+        lastPointerScreen.current = { x: e.clientX, y: e.clientY };
+      }}
+      onPointerLeave={() => {
+        lastPointerScreen.current = null;
+      }}
       onDragOver={(e) => {
         if (!acceptsCanvasDrop(e.dataTransfer)) return;
         e.preventDefault();
@@ -3487,6 +3647,7 @@ function CanvasBoard({
       <div className="canvas-floating-tools">
         <IconButton
           label="撤销布局"
+          title={`撤销布局 (${shortcutHints.undo})`}
           disabled={!history.length || saving}
           onClick={() => undo()}
         >
@@ -3494,6 +3655,7 @@ function CanvasBoard({
         </IconButton>
         <IconButton
           label="重做布局"
+          title={`重做布局 (${shortcutHints.redo})`}
           disabled={!redo.length || saving}
           onClick={() => undo(true)}
         >
@@ -3523,7 +3685,7 @@ function CanvasBoard({
           type="button"
           className="icon-button"
           aria-label="选择"
-          title="选择 · 拖动卡片或框选"
+          title={`选择 · 拖动卡片或框选 (${shortcutHints.toolSelect})`}
           aria-pressed={!panning}
           onClick={() => {
             closeMenu();
@@ -3537,7 +3699,7 @@ function CanvasBoard({
           type="button"
           className="icon-button"
           aria-label="抓手"
-          title="抓手 · 在卡片或空白处拖动画布"
+          title={`抓手 · 在卡片或空白处拖动画布 (${shortcutHints.toolPan} / 按住 ${shortcutHints.panHold})`}
           aria-pressed={panning}
           onClick={() => {
             closeMenu();
@@ -3550,7 +3712,7 @@ function CanvasBoard({
           type="button"
           className="icon-button"
           aria-label="适应画布"
-          title="适应画布"
+          title={`适应画布 (${shortcutHints.fitView})`}
           onClick={() =>
             flow.current?.fitView({ padding: 0.2, duration: 180, maxZoom: 1 })
           }

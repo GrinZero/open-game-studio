@@ -41,6 +41,7 @@ export function LocaleSwitcher() {
 export function IconButton({
   children,
   label,
+  title,
   onClick,
   disabled = false,
   expanded,
@@ -48,6 +49,7 @@ export function IconButton({
 }: {
   children: ReactNode;
   label: string;
+  title?: string;
   onClick: () => void;
   disabled?: boolean;
   expanded?: boolean;
@@ -57,7 +59,7 @@ export function IconButton({
     <button
       type="button"
       className="icon-button"
-      title={label}
+      title={title ?? label}
       aria-label={label}
       aria-expanded={expanded}
       aria-controls={controls}
