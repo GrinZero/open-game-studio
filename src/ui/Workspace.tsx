@@ -1,5 +1,8 @@
 import {
+  createContext,
+  memo,
   useCallback,
+  useContext,
   useEffect,
   useMemo,
   useRef,
@@ -49,6 +52,7 @@ import {
   type ReactFlowInstance,
   useNodesInitialized,
   useReactFlow,
+  useStore,
 } from "@xyflow/react";
 import {
   Boxes,
@@ -2800,7 +2804,9 @@ function CanvasModelPreview({
   );
 }
 
-function AssetNode({ data, selected }: NodeProps) {
+const CanvasSavingContext = createContext(false);
+
+const AssetNode = memo(function AssetNode({ data, selected }: NodeProps) {
   const { locale, t } = useLocale();
   const d = data as any;
   return (
@@ -2860,9 +2866,9 @@ function AssetNode({ data, selected }: NodeProps) {
       <Handle type="source" position={Position.Right} />
     </div>
   );
-}
+});
 
-function NoteNode({ data, selected }: NodeProps) {
+const NoteNode = memo(function NoteNode({ data, selected }: NodeProps) {
   const { t } = useLocale();
   const text = String(data.text || "");
   return (
@@ -2901,9 +2907,9 @@ function NoteNode({ data, selected }: NodeProps) {
       <Handle type="source" position={Position.Right} />
     </div>
   );
-}
+});
 
-function WorkflowNode({ data, selected }: NodeProps) {
+const WorkflowNode = memo(function WorkflowNode({ data, selected }: NodeProps) {
   const { locale, t } = useLocale();
   const run = data.run as WorkflowRun | undefined;
   const step = run?.steps.find((s) => s.status.startsWith("awaiting"));
@@ -2973,29 +2979,63 @@ function WorkflowNode({ data, selected }: NodeProps) {
       </div>
     </div>
   );
-}
+});
 
-function ResizableNode(props: NodeProps) {
+const SelectedNodeResizer = memo(function SelectedNodeResizer({
+  id,
+  onResizeStart,
+  onResizeEnd,
+}: {
+  id: string;
+  onResizeStart: () => void;
+  onResizeEnd: (
+    id: string,
+    size: { x: number; y: number; width: number; height: number },
+  ) => void;
+}) {
+  const saving = useContext(CanvasSavingContext);
+  const handleResizeStart = useCallback(() => {
+    onResizeStart();
+  }, [onResizeStart]);
+  const handleResizeEnd = useCallback(
+    (
+      _event: unknown,
+      size: { x: number; y: number; width: number; height: number },
+    ) => {
+      onResizeEnd(id, size);
+    },
+    [id, onResizeEnd],
+  );
+  return (
+    <NodeResizer
+      isVisible={!saving}
+      minWidth={160}
+      minHeight={120}
+      maxWidth={4000}
+      maxHeight={4000}
+      color="var(--accent-blue)"
+      onResizeStart={handleResizeStart}
+      onResizeEnd={handleResizeEnd}
+    />
+  );
+});
+
+const ResizableNode = memo(function ResizableNode(props: NodeProps) {
   const Content = nodeContents[props.type as keyof typeof nodeContents];
+  const onResizeStart = props.data.onResizeStart as () => void;
+  const onResizeEnd = props.data.onResizeEnd as (
+    id: string,
+    size: { x: number; y: number; width: number; height: number },
+  ) => void;
   return (
     <>
-      <NodeResizer
-        isVisible={props.selected && !props.data.saving}
-        minWidth={160}
-        minHeight={120}
-        maxWidth={4000}
-        maxHeight={4000}
-        color="var(--accent-blue)"
-        onResizeStart={() => (props.data.onResizeStart as () => void)()}
-        onResizeEnd={(_event, size) =>
-          (
-            props.data.onResizeEnd as (
-              id: string,
-              size: { x: number; y: number; width: number; height: number },
-            ) => void
-          )(props.id, size)
-        }
-      />
+      {props.selected && (
+        <SelectedNodeResizer
+          id={props.id}
+          onResizeStart={onResizeStart}
+          onResizeEnd={onResizeEnd}
+        />
+      )}
       <div
         className={`resizable-node ${props.data.customSize ? "has-custom-size" : ""}`}
       >
@@ -3003,7 +3043,19 @@ function ResizableNode(props: NodeProps) {
       </div>
     </>
   );
-}
+});
+
+const CanvasZoomBadge = memo(function CanvasZoomBadge() {
+  const zoomPercent = useStore((s) => Math.round(s.transform[2] * 100));
+  return <span className="mono">{zoomPercent}%</span>;
+});
+
+const minimapNodeColor = (n: Node) =>
+  n.type === "note"
+    ? "#fbbf24"
+    : n.type === "workflow"
+      ? "#38bdf8"
+      : "#71717a";
 
 const nodeContents = {
   asset: AssetNode,
@@ -3154,15 +3206,18 @@ function CanvasBoard({
   const flow = useRef<ReactFlowInstance<Node, Edge> | null>(null);
   const dragging = useRef(false);
   const launchFocusing = useRef(false);
-  const [zoom, setZoom] = useState(c.viewport.zoom);
   const [canvasTool, setCanvasTool] = useState<"select" | "pan">("select");
   const panning = canvasTool === "pan";
+  const canvasRef = useRef(c);
+  canvasRef.current = c;
+  const patchRef = useRef(patch);
+  patchRef.current = patch;
 
   const beginLayout = useCallback(() => {
     setMenu(undefined);
     dragging.current = true;
-    before.current = layoutSnapshot(c);
-  }, [c]);
+    before.current = layoutSnapshot(canvasRef.current);
+  }, []);
 
   const finishResize = useCallback(
     async (
@@ -3170,16 +3225,17 @@ function CanvasBoard({
       size: { x: number; y: number; width: number; height: number },
     ) => {
       try {
-        await patch("layout", [
+        await patchRef.current("layout", [
           { op: "resize", id, width: size.width, height: size.height },
           { op: "move", id, position: { x: size.x, y: size.y } },
         ]);
         setHistory((h) => [...h.slice(-29), before.current]);
         setRedo([]);
       } catch {
+        const latestCanvas = canvasRef.current;
         setNodes((current) =>
           current.map((node) => {
-            const saved = c.nodes.find((n) => n.id === node.id);
+            const saved = latestCanvas.nodes.find((n) => n.id === node.id);
             return saved
               ? {
                   ...node,
@@ -3199,7 +3255,7 @@ function CanvasBoard({
         dragging.current = false;
       }
     },
-    [c, patch],
+    [],
   );
 
   const assetIndex = useMemo(() => buildAssetLookupIndex(s.assets), [s.assets]);
@@ -3214,6 +3270,16 @@ function CanvasBoard({
     for (const n of c.nodes) map.set(n.id, n);
     return map;
   }, [c.nodes]);
+  const nodeByIdRef = useRef(nodeById);
+  nodeByIdRef.current = nodeById;
+
+  const handleNoteReadById = useCallback(
+    (id: string) => {
+      const node = nodeByIdRef.current.get(id);
+      if (node) onNote(node.position, node, true);
+    },
+    [onNote],
+  );
 
   const enrichContext = useMemo(
     () => ({
@@ -3222,10 +3288,10 @@ function CanvasBoard({
       latestRunByInstanceId,
       selectedSet,
       projectId: s.project.id,
-      saving,
       onResizeStart: beginLayout,
       onResizeEnd: finishResize,
       onNote,
+      onReadNode: handleNoteReadById,
     }),
     [
       assetIndex,
@@ -3233,12 +3299,14 @@ function CanvasBoard({
       latestRunByInstanceId,
       selectedSet,
       s.project.id,
-      saving,
       beginLayout,
       finishResize,
       onNote,
+      handleNoteReadById,
     ],
   );
+  const enrichContextRef = useRef(enrichContext);
+  enrichContextRef.current = enrichContext;
 
   const [nodes, setNodes] = useState<Node[]>(() =>
     reconcileEnrichedNodes([], c.nodes, enrichContext),
@@ -3753,7 +3821,8 @@ function CanvasBoard({
           <Maximize size={20} />
         </button>
       </div>
-      <ReactFlow
+      <CanvasSavingContext.Provider value={saving}>
+        <ReactFlow
         nodes={nodes}
         edges={edges}
         nodeTypes={nodeTypes}
@@ -3825,7 +3894,11 @@ function CanvasBoard({
             setRedo([]);
           } catch {
             setNodes((current) =>
-              reconcileEnrichedNodes(current, c.nodes, enrichContext),
+              reconcileEnrichedNodes(
+                current,
+                canvasRef.current.nodes,
+                enrichContextRef.current,
+              ),
             );
           } finally {
             dragging.current = false;
@@ -3861,7 +3934,6 @@ function CanvasBoard({
             return false;
           }
         }}
-        onMove={(_e, v) => setZoom(v.zoom)}
         onMoveEnd={(event, v) => {
           if (launchFocusing.current) {
             launchFocusing.current = false;
@@ -3897,13 +3969,7 @@ function CanvasBoard({
           size={1}
         />
         <MiniMap
-          nodeColor={(n) =>
-            n.type === "note"
-              ? "#fbbf24"
-              : n.type === "workflow"
-                ? "#38bdf8"
-                : "#71717a"
-          }
+          nodeColor={minimapNodeColor}
           maskColor={
             resolvedTheme === "dark"
               ? "rgba(18, 18, 20, 0.75)"
@@ -3911,7 +3977,16 @@ function CanvasBoard({
           }
         />
         <Controls showInteractive={false} />
+        <div className="canvas-caption">
+          <span>
+            {panning
+              ? t("ws.board.footerPanHint")
+              : t("ws.board.footerConnectHint")}
+          </span>
+          <CanvasZoomBadge />
+        </div>
       </ReactFlow>
+      </CanvasSavingContext.Provider>
       {sizeEditor && (
         <Modal
           title={t("ws.board.setNodeSize")}
@@ -4101,14 +4176,6 @@ function CanvasBoard({
           <p>{t("ws.board.emptyDesc")}</p>
         </div>
       )}
-      <div className="canvas-caption">
-        <span>
-          {panning
-            ? t("ws.board.footerPanHint")
-            : t("ws.board.footerConnectHint")}
-        </span>
-        <span className="mono">{Math.round(zoom * 100)}%</span>
-      </div>
     </div>
   );
 }

@@ -1,6 +1,7 @@
 import {
   Suspense,
   lazy,
+  memo,
   useEffect,
   useMemo,
   useRef,
@@ -302,7 +303,10 @@ export function Markdown({ text }: { text: string }) {
   );
 }
 
-export function GenerationNode({ data, selected }: NodeProps) {
+export const GenerationNode = memo(function GenerationNode({
+  data,
+  selected,
+}: NodeProps) {
   const { locale, t } = useLocale();
   const d = data as unknown as { title: string; task?: GenerationTask };
   const task = d.task;
@@ -335,7 +339,7 @@ export function GenerationNode({ data, selected }: NodeProps) {
       {task?.error && <small>{task.error}</small>}
     </div>
   );
-}
+});
 
 export function CanvasDocumentPreview({
   projectId,
