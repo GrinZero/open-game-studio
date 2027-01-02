@@ -6,6 +6,7 @@ import {
   existsSync,
   fsyncSync,
   linkSync,
+  lstatSync,
   mkdirSync,
   openSync,
   promises as fsPromises,
@@ -60,6 +61,7 @@ import {
   selectSingleGlbFileFromRevision,
 } from "./glb-contract.js";
 import {
+  captureFileIdentityFromStat,
   copyFileStreamingVerified,
   identifyFilePath,
   ProjectFileDedupIndex,
@@ -133,6 +135,11 @@ export interface StudioStateHooks {
   onChunkBytesRead?: (bytes: number, filePath: string) => void;
   onDedupDirWalk?: (root: string, fileCount: number) => void;
   onDedupHashRead?: (filePath: string, cacheHit: boolean) => void;
+  onStateReconcileRead?: (ctx: {
+    projectId?: string;
+    stateFile: string;
+    cacheHit: boolean;
+  }) => void;
   exportCoalesceMs?: number;
 }
 export interface ProjectExportError {
@@ -1185,15 +1192,49 @@ export interface ProjectProjectionOptions {
   includeRevisions?: boolean;
   taskSummaryOnly?: boolean;
 }
+const MAX_EXTERNAL_STATE_IDENTITY_CACHE = 512;
+const COARSE_MTIME_SAFETY_WINDOW_MS = 1500;
+
+interface ExternalStateCacheEntry {
+  root: string;
+  identityKey: string;
+  sha256: string;
+  verifiedAt: number;
+}
+
+function statRegularStateIdentity(filePath: string):
+  | {
+      identity: FileIdentity;
+      key: string;
+      coarseSecondFs: boolean;
+      mtimeMs: number;
+    }
+  | undefined {
+  try {
+    const st = lstatSync(filePath, { bigint: true });
+    // Never trust symlinks, non-regular files, or filesystems with zero/unreliable inodes on the cache fast path.
+    if (!st.isFile() || st.ino === 0n) return undefined;
+    const identity = captureFileIdentityFromStat(st);
+    const coarseSecondFs =
+      st.mtimeNs % 1_000_000_000n === 0n && st.ctimeNs % 1_000_000_000n === 0n;
+    const latestNs = st.mtimeNs > st.ctimeNs ? st.mtimeNs : st.ctimeNs;
+    return {
+      identity,
+      key: serializeFileIdentity(identity),
+      coarseSecondFs,
+      mtimeMs: Number(latestNs / 1_000_000n),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 export class StudioCore {
   registry: DatabaseSync;
   readonly transfers = new AssetTransferManager();
   readonly uploadSessions = new BoundedUploadSessionManager();
   readonly dedupIndex = new ProjectFileDedupIndex();
-  private externalStateIdentityCache = new Map<
-    string,
-    { identityKey: string; verifiedAt: number }
-  >();
+  private externalStateIdentityCache = new Map<string, ExternalStateCacheEntry>();
   private projectExporters = new Map<string, ProjectExportSchedulerState>();
   private closing = false;
   private closePromise: Promise<void> | null = null;
@@ -1640,6 +1681,59 @@ export class StudioCore {
     }
     return project;
   }
+  private setExternalStateIdentityCache(
+    projectId: string,
+    entry: ExternalStateCacheEntry,
+  ): void {
+    this.externalStateIdentityCache.delete(projectId);
+    if (
+      this.externalStateIdentityCache.size >= MAX_EXTERNAL_STATE_IDENTITY_CACHE
+    ) {
+      const oldestKey = this.externalStateIdentityCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.externalStateIdentityCache.delete(oldestKey);
+      }
+    }
+    this.externalStateIdentityCache.set(projectId, entry);
+  }
+  private cacheVerifiedStateFile(
+    projectId: string | undefined,
+    root: string,
+    stateFile: string,
+    sha256: string,
+    identityBefore?: string,
+  ): void {
+    if (!projectId) return;
+    try {
+      const after = statRegularStateIdentity(stateFile);
+      if (!after) {
+        this.externalStateIdentityCache.delete(projectId);
+        return;
+      }
+      if (identityBefore !== undefined && identityBefore !== after.key) {
+        // File changed concurrently while reading/hashing; do not cache a stale digest.
+        this.externalStateIdentityCache.delete(projectId);
+        return;
+      }
+      const verifiedAt = Date.now();
+      if (
+        after.coarseSecondFs &&
+        verifiedAt - after.mtimeMs < COARSE_MTIME_SAFETY_WINDOW_MS
+      ) {
+        // On 1-second-granularity filesystems, avoid caching a racily-clean file modified in the current second.
+        this.externalStateIdentityCache.delete(projectId);
+        return;
+      }
+      this.setExternalStateIdentityCache(projectId, {
+        root,
+        identityKey: after.key,
+        sha256,
+        verifiedAt,
+      });
+    } catch {
+      this.externalStateIdentityCache.delete(projectId);
+    }
+  }
   private reconcileStateOnOpen(
     db: DatabaseSync,
     root: string,
@@ -1661,11 +1755,34 @@ export class StudioCore {
 
     // Case 1: Fresh DB / cloned repository bootstrap from portable state.json.
     if (!storedId) {
-      if (!fileExists) return project;
+      if (!fileExists) {
+        if (project) this.externalStateIdentityCache.delete(project.id);
+        return project;
+      }
+      const identityBefore = statRegularStateIdentity(stateFile)?.key;
+      this.stateHooks?.onStateReconcileRead?.({
+        projectId: project?.id,
+        stateFile,
+        cacheHit: false,
+      });
       const raw = readFileSync(within(root, stateFile), "utf8");
       const sha256 = createHash("sha256").update(raw).digest("hex");
       const parsed = parseAndValidatePortableState(raw);
-      return this.hydrateFromExternalState(db, root, project, parsed, sha256);
+      const hydrated = this.hydrateFromExternalState(
+        db,
+        root,
+        project,
+        parsed,
+        sha256,
+      );
+      this.cacheVerifiedStateFile(
+        project ? (hydrated?.id ?? project.id) : undefined,
+        root,
+        stateFile,
+        sha256,
+        identityBefore,
+      );
+      return hydrated;
     }
 
     // Case 2: Local DB has committed mutations not yet confirmed exported.
@@ -1675,6 +1792,12 @@ export class StudioCore {
         ? this.projectExporters.get(project.id)?.inFlightExportSha
         : undefined;
       if (fileExists) {
+        const identityBefore = statRegularStateIdentity(stateFile)?.key;
+        this.stateHooks?.onStateReconcileRead?.({
+          projectId: project?.id ?? storedId,
+          stateFile,
+          cacheHit: false,
+        });
         const raw = readFileSync(within(root, stateFile), "utf8");
         const fileSha = createHash("sha256").update(raw).digest("hex");
         if (
@@ -1699,6 +1822,8 @@ export class StudioCore {
           if (fileSha === currentPayload.sha256) {
             // Pure read paths MUST NOT write meta even to confirm rename-before-confirm.
             // Write and repair paths re-verify seq & disk digest inside the write transaction before confirming.
+            let confirmedSha = fileSha;
+            let confirmedIdentityBefore = identityBefore;
             if (options.allowRepairExport) {
               transaction(db, () => {
                 const freshChangeSeq = getMetaInt(db, "changeSeq");
@@ -1714,6 +1839,8 @@ export class StudioCore {
                     "STATE_SYNC_CONFLICT",
                   );
                 }
+                confirmedIdentityBefore =
+                  statRegularStateIdentity(stateFile)?.key;
                 const liveRaw = readFileSync(within(root, stateFile), "utf8");
                 const liveSha = createHash("sha256").update(liveRaw).digest("hex");
                 const freshPayload = this.buildPortableState(
@@ -1734,17 +1861,34 @@ export class StudioCore {
                 }
                 setMeta(db, "exportedSeq", String(freshTargetSeq));
                 setMeta(db, "stateSha256", liveSha);
+                confirmedSha = liveSha;
               });
             }
+            this.cacheVerifiedStateFile(
+              project?.id,
+              root,
+              stateFile,
+              confirmedSha,
+              confirmedIdentityBefore,
+            );
             return project;
           }
+          if (project) this.externalStateIdentityCache.delete(project.id);
           fail(
             "项目状态冲突：本地数据库存在待发布提交，且 .game-studio/state.json 已被外部修改；已保留双方数据，禁止盲目覆盖或回灌。",
             409,
             "STATE_SYNC_CONFLICT",
           );
         }
+        this.cacheVerifiedStateFile(
+          project?.id,
+          root,
+          stateFile,
+          fileSha,
+          identityBefore,
+        );
       } else {
+        if (project) this.externalStateIdentityCache.delete(project.id);
         // Check if an orphaned displacement backup holds an unknown external edit from a crash mid-swap.
         for (const bak of this.findOrphanedStateBackups(root)) {
           try {
@@ -1770,17 +1914,73 @@ export class StudioCore {
     }
 
     // Case 3: DB has no pending local commits; sync external legitimate edits if file hash changed.
-    if (!fileExists) return project;
+    if (!fileExists) {
+      if (project) this.externalStateIdentityCache.delete(project.id);
+      return project;
+    }
+    const currentStat = statRegularStateIdentity(stateFile);
+    const currentIdentityKey = currentStat?.key;
+    if (project && recordedSha && !options.strictRetry && currentStat) {
+      const cached = this.externalStateIdentityCache.get(project.id);
+      if (
+        cached &&
+        cached.root === root &&
+        cached.identityKey === currentStat.key &&
+        cached.sha256 === recordedSha &&
+        (!currentStat.coarseSecondFs ||
+          cached.verifiedAt - currentStat.mtimeMs >=
+            COARSE_MTIME_SAFETY_WINDOW_MS)
+      ) {
+        // Refresh LRU recency WITHOUT mutating verifiedAt so periodic backstop verification stays intact.
+        this.setExternalStateIdentityCache(project.id, cached);
+        this.stateHooks?.onStateReconcileRead?.({
+          projectId: project.id,
+          stateFile,
+          cacheHit: true,
+        });
+        return project;
+      }
+    }
+    if (project) this.externalStateIdentityCache.delete(project.id);
+    this.stateHooks?.onStateReconcileRead?.({
+      projectId: project?.id ?? storedId,
+      stateFile,
+      cacheHit: false,
+    });
     const raw = readFileSync(within(root, stateFile), "utf8");
     const sha256 = createHash("sha256").update(raw).digest("hex");
-    if (recordedSha === sha256) return project;
+    if (recordedSha === sha256) {
+      this.cacheVerifiedStateFile(
+        project?.id,
+        root,
+        stateFile,
+        sha256,
+        currentIdentityKey,
+      );
+      return project;
+    }
     const parsed = parseAndValidatePortableState(raw);
-    return this.hydrateFromExternalState(db, root, project, parsed, sha256, {
-      storedId,
-      recordedSha,
-      changeSeq,
-      exportedSeq,
-    });
+    const hydrated = this.hydrateFromExternalState(
+      db,
+      root,
+      project,
+      parsed,
+      sha256,
+      {
+        storedId,
+        recordedSha,
+        changeSeq,
+        exportedSeq,
+      },
+    );
+    this.cacheVerifiedStateFile(
+      project ? (hydrated?.id ?? project.id) : undefined,
+      root,
+      stateFile,
+      sha256,
+      currentIdentityKey,
+    );
+    return hydrated;
   }
   private async exportProjectState(
     db: DatabaseSync,
@@ -1830,6 +2030,7 @@ export class StudioCore {
       let expectedDiskSha: string | undefined;
 
       if (preFileExists) {
+        const preIdentityKey = statRegularStateIdentity(stateFile)?.key;
         let diskRaw: string;
         try {
           diskRaw = await fsPromises.readFile(within(p.root, stateFile), "utf8");
@@ -1857,6 +2058,13 @@ export class StudioCore {
               setMeta(db, "stateSha256", payload.sha256);
             }
           });
+          this.cacheVerifiedStateFile(
+            p.id,
+            p.root,
+            stateFile,
+            payload.sha256,
+            preIdentityKey,
+          );
           return;
         }
         // Always verify digest BEFORE any sequence check: higher external diskSeq is a conflict, NOT success!
@@ -1887,6 +2095,13 @@ export class StudioCore {
           exportedSeq >= targetSeq &&
           (!options.forceIfMissing || (recordedSha && diskSha === recordedSha))
         ) {
+          this.cacheVerifiedStateFile(
+            p.id,
+            p.root,
+            stateFile,
+            diskSha,
+            preIdentityKey,
+          );
           return;
         }
         if (
@@ -1895,6 +2110,13 @@ export class StudioCore {
           recordedSha &&
           diskSha === recordedSha
         ) {
+          this.cacheVerifiedStateFile(
+            p.id,
+            p.root,
+            stateFile,
+            diskSha,
+            preIdentityKey,
+          );
           return;
         }
       }
@@ -1909,6 +2131,7 @@ export class StudioCore {
       );
       let backupPreserved = false;
       let backupMatchesExpected = false;
+      let publishedTmpIdentity: FileIdentity | undefined;
       const exporterState = this.projectExporters.get(p.id);
       if (exporterState) {
         exporterState.inFlightExportSha = payload.sha256;
@@ -1925,6 +2148,7 @@ export class StudioCore {
           });
           // Write and fsync tmpFile completely BEFORE re-checking target stateFile.
           await writeAndFsyncTempFileAsync(tmpFile, payload.serialized);
+          publishedTmpIdentity = statRegularStateIdentity(tmpFile)?.identity;
 
           this.stateHooks?.onBeforeStateSwap?.({
             projectId: p.id,
@@ -2113,6 +2337,7 @@ export class StudioCore {
           );
         }
 
+        let confirmed = false;
         transaction(db, () => {
           const curExported = getMetaInt(db, "exportedSeq");
           const curSha = getMeta(db, "stateSha256");
@@ -2125,16 +2350,39 @@ export class StudioCore {
             }
             setMeta(db, "exportedSeq", String(effectiveSeq));
             setMeta(db, "stateSha256", payload.sha256);
+            confirmed = true;
           }
         });
         try {
-          if (await pathExistsAsync(stateFile)) {
-            this.externalStateIdentityCache.set(p.id, {
-              identityKey: serializeFileIdentity(statFileIdentity(stateFile)),
-              verifiedAt: Date.now(),
+          const liveStat =
+            confirmed && publishedTmpIdentity
+              ? statRegularStateIdentity(stateFile)
+              : undefined;
+          const verifiedAt = Date.now();
+          // Verify stateFile is still the exact inode/size/mtime we wrote & linked (link+unlink only changes ctime),
+          // so concurrent external edits between publish and confirm can NEVER poison the cache.
+          if (
+            liveStat &&
+            publishedTmpIdentity &&
+            liveStat.identity.dev === publishedTmpIdentity.dev &&
+            liveStat.identity.ino === publishedTmpIdentity.ino &&
+            liveStat.identity.size === publishedTmpIdentity.size &&
+            liveStat.identity.mtimeNs === publishedTmpIdentity.mtimeNs &&
+            (!liveStat.coarseSecondFs ||
+              verifiedAt - liveStat.mtimeMs >= COARSE_MTIME_SAFETY_WINDOW_MS)
+          ) {
+            this.setExternalStateIdentityCache(p.id, {
+              root: p.root,
+              identityKey: liveStat.key,
+              sha256: payload.sha256,
+              verifiedAt,
             });
+          } else {
+            this.externalStateIdentityCache.delete(p.id);
           }
-        } catch {}
+        } catch {
+          this.externalStateIdentityCache.delete(p.id);
+        }
       } finally {
         if (exporterState && exporterState.inFlightExportSha === payload.sha256) {
           exporterState.inFlightExportSha = undefined;
@@ -2475,6 +2723,7 @@ export class StudioCore {
                   existingById.available = true;
                   existingById.updatedAt = now();
                   put(this.registry, "projects", existingById);
+                  this.externalStateIdentityCache.delete(existingById.id);
                 } else if (!existingById) {
                   const project: Project = {
                     id,
@@ -2526,15 +2775,6 @@ export class StudioCore {
         });
       const synced = this.reconcileStateOnOpen(d, p.root, p, options);
       if (synced) p = synced;
-      const stateFile = path.join(p.root, ".game-studio", "state.json");
-      try {
-        if (existsSync(stateFile)) {
-          this.externalStateIdentityCache.set(p.id, {
-            identityKey: serializeFileIdentity(statFileIdentity(stateFile)),
-            verifiedAt: Date.now(),
-          });
-        }
-      } catch {}
       return { db: d, project: p };
     } catch (error) {
       d.close();
@@ -2798,6 +3038,7 @@ export class StudioCore {
         d.close();
       }
       p.root = root;
+      this.externalStateIdentityCache.delete(p.id);
     } else {
       if (a.cover !== undefined) {
         if (a.cover === null) delete p.cover;
@@ -2971,20 +3212,23 @@ export class StudioCore {
     const nowMs = Date.now();
     const intervalMs = options.externalCheckIntervalMs ?? 10_000;
     let needsExternalVerify = Boolean(options.verifyExternalState) || !existsSync(dbFile);
-    let currentStateIdentity: string | undefined;
+    let forceStrictVerify = Boolean(options.verifyExternalState);
     if (existsSync(stateFile)) {
-      try {
-        currentStateIdentity = serializeFileIdentity(statFileIdentity(stateFile));
-        const cached = this.externalStateIdentityCache.get(projectId);
-        if (
-          !cached ||
-          cached.identityKey !== currentStateIdentity ||
-          nowMs - cached.verifiedAt >= intervalMs
-        ) {
-          needsExternalVerify = true;
-        }
-      } catch {
+      const currentStat = statRegularStateIdentity(stateFile);
+      const cached = this.externalStateIdentityCache.get(projectId);
+      if (
+        !currentStat ||
+        !cached ||
+        cached.root !== project.root ||
+        cached.identityKey !== currentStat.key ||
+        (currentStat.coarseSecondFs &&
+          cached.verifiedAt - currentStat.mtimeMs <
+            COARSE_MTIME_SAFETY_WINDOW_MS)
+      ) {
         needsExternalVerify = true;
+      } else if (nowMs - cached.verifiedAt >= intervalMs) {
+        needsExternalVerify = true;
+        forceStrictVerify = true;
       }
     } else if (this.externalStateIdentityCache.has(projectId)) {
       needsExternalVerify = true;
@@ -2993,7 +3237,7 @@ export class StudioCore {
     if (needsExternalVerify) {
       const { db, project: synced } = this.openProjectDb(projectId, {
         allowRepairExport: false,
-        strictRetry: false,
+        strictRetry: forceStrictVerify,
       });
       try {
         const { cursor } = this.buildSyncCursor(db, synced);
