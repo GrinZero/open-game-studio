@@ -183,12 +183,19 @@ try {
   await page.locator(".note-node").first().waitFor();
   await page.locator(".asset-node").first().waitFor({ state: "visible" });
   await page.getByRole("button", { name: "fit view" }).click();
-  await page.locator(".asset-node").first().click();
-  await page.getByRole("button", { name: "制作角色", exact: true }).click();
+  await page.locator(".note-node").first().click({ button: "right" });
+  await page
+    .getByRole("menuitem", { name: "以所选节点制作角色", exact: true })
+    .click();
   await page.getByRole("button", { name: "添加制作分组", exact: true }).click();
   await page.locator(".workflow-node").first().waitFor();
-  // Zoom to fit the material and newly expanded workflow, then persist the view.
+  // Zoom to fit the material and newly expanded workflow, then connect the asset input.
   await page.getByRole("button", { name: "fit view" }).click();
+  await page.locator(".asset-node .react-flow__handle.source").first().click();
+  await page
+    .locator(".workflow-node .react-flow__handle.target")
+    .first()
+    .click();
   await page.waitForTimeout(500);
   await page.locator(".workflow-node").first().click();
   await verifyCanvasTools({

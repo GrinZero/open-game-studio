@@ -44,3 +44,30 @@
   npm run monster:check
   ```
 - `packages/monster/requirements-ci.txt` 仅用于 CI 与本地纯 CPU 回归验证；Colab GPU worker 依赖仍维护在 `packages/monster/worker/requirements.txt`。
+
+## 浏览器冒烟测试本地验证
+
+- 为与 `.github/workflows/core-ci.yml` 中的 `browser-smoke` 任务保持一致，在本地运行真实浏览器回归前，先安装 Playwright Chromium（Linux 环境如缺少系统库可补充安装依赖）：
+  ```sh
+  npx playwright install chromium
+  # 仅 Linux 环境需要系统库时执行：
+  npx playwright install-deps chromium
+  ```
+- 运行浏览器冒烟前先构建独立 HTTP 与 MCP 内嵌工作台产物（生成 `dist/ui/index.html` 与 `dist/mcp/index.html`）：
+  ```sh
+  npm run build
+  ```
+- 按以下顺序执行与 CI 一致的真实浏览器回归套件：
+  ```sh
+  # 1. MCP 内嵌工作台冒烟（自带本地 HTTP 与 MCP 服务启停）
+  npm run test:mcp-ui
+
+  # 2. 独立 HTTP 工作台冒烟（托管临时端口与隔离 STUDIO_HOME 服务）
+  npm run test:ui:ci
+  # 如需连接已在本地运行的服务，可直接运行：
+  # STUDIO_TEST_URL=http://127.0.0.1:4311 npm run test:ui
+
+  # 3. D4 Round 1 真实浏览器回归（确认所有用例执行且无 skipped）
+  npx tsx --test tests/stage3-startup-d4.test.ts
+  ```
+- 若浏览器冒烟失败，失败截图会输出至 `var/qa/` 目录便于排查。
