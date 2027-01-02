@@ -108,20 +108,53 @@ const TASK_KEYS: Record<GenerationTask["status"], TranslationKey> = {
   cancelled: "task.cancelled",
 };
 
+export const SERVER_ERROR_KEYS: Record<string, TranslationKey> = {
+  STATE_LOCK_TIMEOUT: "serverError.STATE_LOCK_TIMEOUT",
+  UPLOAD_STAGED_TAMPERED: "serverError.UPLOAD_STAGED_TAMPERED",
+  INPUT_CHANGED_DURING_FREEZE: "serverError.INPUT_CHANGED_DURING_FREEZE",
+  DEDUP_TARGET_CHANGED: "serverError.DEDUP_TARGET_CHANGED",
+  STATE_EXPORT_PENDING: "serverError.STATE_EXPORT_PENDING",
+  STATE_FILE_CORRUPT: "serverError.STATE_FILE_CORRUPT",
+  STATE_SYNC_CONFLICT: "serverError.STATE_SYNC_CONFLICT",
+};
+
 export type TranslationParams = Record<string, string | number>;
 
 export function isSupportedLocale(value: unknown): value is Locale {
   return value === "en" || value === "zh-CN";
 }
 
-export function detectBrowserLocale(language?: string | null): Locale {
-  const candidate =
-    language ??
-    (typeof navigator !== "undefined"
-      ? navigator.language || navigator.languages?.[0]
-      : undefined);
-  if (candidate && candidate.toLowerCase().startsWith("zh")) {
-    return "zh-CN";
+function matchLocaleTag(tag?: string | null): Locale | undefined {
+  if (!tag) return undefined;
+  const lower = tag.toLowerCase();
+  if (lower.startsWith("zh")) return "zh-CN";
+  if (lower.startsWith("en")) return "en";
+  return undefined;
+}
+
+export function detectBrowserLocale(
+  language?: string | readonly string[] | null,
+): Locale {
+  if (Array.isArray(language)) {
+    for (const candidate of language) {
+      const matched = matchLocaleTag(candidate);
+      if (matched) return matched;
+    }
+    return "en";
+  }
+  if (language !== undefined && language !== null) {
+    return (language as string).toLowerCase().startsWith("zh") ? "zh-CN" : "en";
+  }
+  if (typeof navigator !== "undefined") {
+    if (Array.isArray(navigator.languages) && navigator.languages.length > 0) {
+      for (const candidate of navigator.languages) {
+        const matched = matchLocaleTag(candidate);
+        if (matched) return matched;
+      }
+    }
+    if (navigator.language) {
+      return navigator.language.toLowerCase().startsWith("zh") ? "zh-CN" : "en";
+    }
   }
   return "en";
 }
@@ -224,6 +257,18 @@ export function getTaskLabel(
   locale: Locale = activeLocale,
 ): string {
   return translate(TASK_KEYS[status], undefined, locale);
+}
+
+export function getServerErrorMessage(
+  code?: string | null,
+  fallback?: string,
+  locale: Locale = activeLocale,
+): string | undefined {
+  if (code) {
+    const key = SERVER_ERROR_KEYS[code];
+    if (key) return translate(key, undefined, locale);
+  }
+  return fallback;
 }
 
 export interface LocaleContextValue {

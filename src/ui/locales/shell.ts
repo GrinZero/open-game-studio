@@ -401,6 +401,22 @@ export const shellEn = {
   "sync.reconnectingTitle": "Click to reconnect and refresh now",
   "sync.reconnectingAction": "Reconnecting · Retry",
   "sync.connecting": "Connecting live sync…",
+
+  // Server structured error codes
+  "serverError.STATE_LOCK_TIMEOUT":
+    "Project state export lock timed out. Please retry shortly.",
+  "serverError.UPLOAD_STAGED_TAMPERED":
+    "Staged upload integrity check failed. Please upload again.",
+  "serverError.INPUT_CHANGED_DURING_FREEZE":
+    "Input file changed during freeze validation. Please retry.",
+  "serverError.DEDUP_TARGET_CHANGED":
+    "Target file changed during deduplication. Please retry.",
+  "serverError.STATE_EXPORT_PENDING":
+    "Project state export is pending. Please retry shortly.",
+  "serverError.STATE_FILE_CORRUPT":
+    "Project state file is corrupted and cannot be loaded.",
+  "serverError.STATE_SYNC_CONFLICT":
+    "Project state was modified externally. Refresh and retry.",
 } as const satisfies Record<string, string>;
 
 export type ShellTranslationKey = keyof typeof shellEn;
@@ -782,4 +798,14 @@ export const shellZhCN: Record<ShellTranslationKey, string> = {
   "sync.reconnectingTitle": "点击立即重连并刷新",
   "sync.reconnectingAction": "协作同步重连中 · 点击重试",
   "sync.connecting": "正在连接协作同步…",
+
+  // Server structured error codes
+  "serverError.STATE_LOCK_TIMEOUT": "项目状态文件导出锁等待超时，请稍后重试",
+  "serverError.UPLOAD_STAGED_TAMPERED": "上传暂存文件校验失败，请重新上传",
+  "serverError.INPUT_CHANGED_DURING_FREEZE":
+    "输入文件在冻结校验期间发生变化，请重试",
+  "serverError.DEDUP_TARGET_CHANGED": "去重目标文件发生变化，请重试",
+  "serverError.STATE_EXPORT_PENDING": "项目状态文件正在导出，请稍后重试",
+  "serverError.STATE_FILE_CORRUPT": "项目状态文件已损坏，无法读取",
+  "serverError.STATE_SYNC_CONFLICT": "项目状态已在外部更新，请刷新后重试",
 };

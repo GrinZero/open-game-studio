@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   LOCALE_STORAGE_KEY,
+  SERVER_ERROR_KEYS,
   SUPPORTED_LOCALES,
   applyLocale,
   detectBrowserLocale,
@@ -14,6 +15,7 @@ import {
   getCurrentLocale,
   getEngineName,
   getKindName,
+  getServerErrorMessage,
   getStatusName,
   persistLocale,
   resolveInitialLocale,
@@ -21,6 +23,7 @@ import {
   type Locale,
   type TranslationKey,
 } from "../src/ui/i18n";
+import { request } from "../src/ui/api";
 import {
   assetCategories,
   assetCategoryTags,
@@ -445,6 +448,115 @@ test("non-React helper modules resolve localized copy dynamically on locale swit
       translate("codex.ref.clearedNotice", undefined, "zh-CN"),
     );
   } finally {
+    applyLocale(prevLocale);
+  }
+});
+
+test("detectBrowserLocale and resolveInitialLocale prioritize navigator.languages", () => {
+  assert.equal(detectBrowserLocale(["en-US", "zh-CN"]), "en");
+  assert.equal(detectBrowserLocale(["fr-FR", "zh-CN"]), "zh-CN");
+  assert.equal(detectBrowserLocale(["zh-TW", "en-US"]), "zh-CN");
+  assert.equal(detectBrowserLocale(["ja-JP", "de-DE"]), "en");
+
+  const emptyStorage = {
+    getItem: () => null,
+    setItem: () => {},
+  };
+  withGlobals(
+    {
+      window: { localStorage: emptyStorage },
+      navigator: { languages: ["en-GB", "zh-CN"], language: "zh-CN" },
+    },
+    () => {
+      assert.equal(resolveInitialLocale(), "en");
+    },
+  );
+  withGlobals(
+    {
+      window: { localStorage: emptyStorage },
+      navigator: { languages: ["fr-FR", "zh-Hans"], language: "en-US" },
+    },
+    () => {
+      assert.equal(resolveInitialLocale(), "zh-CN");
+    },
+  );
+  withGlobals(
+    {
+      window: { localStorage: emptyStorage },
+      navigator: { languages: ["fr-FR", "de-DE"], language: "zh-TW" },
+    },
+    () => {
+      assert.equal(resolveInitialLocale(), "zh-CN");
+    },
+  );
+});
+
+test("getServerErrorMessage maps structured server error codes for both locales", () => {
+  for (const code of Object.keys(SERVER_ERROR_KEYS)) {
+    const enMsg = getServerErrorMessage(code, "fallback", "en");
+    const zhMsg = getServerErrorMessage(code, "fallback", "zh-CN");
+    assert.ok(enMsg && enMsg !== "fallback", `Missing en message for ${code}`);
+    assert.ok(zhMsg && zhMsg !== "fallback", `Missing zh-CN message for ${code}`);
+    assert.notEqual(enMsg, zhMsg);
+  }
+  assert.equal(
+    getServerErrorMessage("unknown_code", "Original server message", "en"),
+    "Original server message",
+  );
+  assert.equal(
+    getServerErrorMessage(undefined, "Original server message", "zh-CN"),
+    "Original server message",
+  );
+});
+
+test("request() localizes structured server error codes and falls back to raw error", async () => {
+  const prevFetch = globalThis.fetch;
+  const prevLocale = getCurrentLocale();
+  try {
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          code: "STATE_LOCK_TIMEOUT",
+          error: "项目状态文件导出锁等待超时，请稍后重试",
+        }),
+        { status: 503, headers: { "Content-Type": "application/json" } },
+      )) as typeof fetch;
+
+    applyLocale("en");
+    await assert.rejects(
+      () => request("/api/projects"),
+      (err: unknown) =>
+        err instanceof Error &&
+        err.message ===
+          translate("serverError.STATE_LOCK_TIMEOUT", undefined, "en"),
+    );
+
+    applyLocale("zh-CN");
+    await assert.rejects(
+      () => request("/api/projects"),
+      (err: unknown) =>
+        err instanceof Error &&
+        err.message ===
+          translate("serverError.STATE_LOCK_TIMEOUT", undefined, "zh-CN"),
+    );
+
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          code: "UNMAPPED_CODE",
+          error: "Custom raw backend message",
+        }),
+        { status: 400, headers: { "Content-Type": "application/json" } },
+      )) as typeof fetch;
+
+    applyLocale("en");
+    await assert.rejects(
+      () => request("/api/projects"),
+      (err: unknown) =>
+        err instanceof Error && err.message === "Custom raw backend message",
+    );
+  } finally {
+    globalThis.fetch = prevFetch;
     applyLocale(prevLocale);
   }
 });
