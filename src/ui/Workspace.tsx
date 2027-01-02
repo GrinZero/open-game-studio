@@ -145,6 +145,26 @@ import {
   pasteCanvasSelection,
 } from "./canvas-clipboard";
 import {
+  buildAddNodesCommand,
+  buildConnectEdgeCommand,
+  buildDisconnectEdgesCommand,
+  buildMoveNodesCommand,
+  buildNoteEditCommand,
+  buildRemoveElementsCommand,
+  buildResizeNodeCommand,
+  captureLayoutSnapshot,
+  commitCanvasHistoryStep,
+  formatCanvasHistoryError,
+  getCanvasHistoryStack,
+  peekCanvasHistory,
+  pushCanvasHistory,
+  resolveCanvasHistoryShortcut,
+  shouldIgnoreCanvasHistoryShortcut,
+  type CanvasHistoryCommand,
+  type CanvasHistoryMap,
+  type NodeLayoutSnapshot,
+} from "./canvas-history";
+import {
   Badge,
   Brand,
   ENGINE_IDS,
@@ -357,6 +377,12 @@ export function Workspace({
   const [pathImportError, setPathImportError] = useState("");
   const [templateError, setTemplateError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [historyMap, setHistoryMap] = useState<CanvasHistoryMap>({});
+  const historyMapRef = useRef(historyMap);
+  historyMapRef.current = historyMap;
+  const historyBusyRef = useRef(false);
+  const savingRef = useRef(false);
+  savingRef.current = saving || busy;
 
   useEffect(() => {
     if (modal !== "template") setTemplateError("");
@@ -438,11 +464,12 @@ export function Workspace({
     async (
       target: "graph" | "layout",
       ops: unknown[],
+      historyCommand?: CanvasHistoryCommand | null,
       options?: PerformOptions,
     ) => {
       const cv = latest.current.canvases.find((x) => x.id === canvasId);
       if (!cv) return;
-      return mutate(
+      const saved = await mutate(
         "canvas_patch",
         {
           projectId: s.project.id,
@@ -454,9 +481,101 @@ export function Workspace({
         },
         options,
       );
+      if (saved && historyCommand) {
+        setHistoryMap((prev) => pushCanvasHistory(prev, cv.id, historyCommand));
+      }
+      return saved;
     },
     [canvasId, mutate, s.project.id],
   );
+
+  const activeCanvasHistory = getCanvasHistoryStack(historyMap, c?.id);
+
+  const runHistoryStep = useCallback(
+    async (direction: "undo" | "redo") => {
+      if (savingRef.current || historyBusyRef.current) return;
+      const cv = latest.current.canvases.find((x) => x.id === canvasId);
+      if (!cv) return;
+      const command = peekCanvasHistory(historyMapRef.current, cv.id, direction);
+      if (!command) return;
+      const ops = direction === "undo" ? command.undoOps : command.redoOps;
+      if (!ops.length) return;
+      historyBusyRef.current = true;
+      setSaving(true);
+      setSaveError(false);
+      try {
+        await call("canvas_patch", {
+          projectId: s.project.id,
+          canvasId: cv.id,
+          target: command.target,
+          expectedRevision:
+            command.target === "graph" ? cv.graphRevision : cv.layoutRevision,
+          ops,
+        });
+        await refresh();
+        setHistoryMap((prev) =>
+          commitCanvasHistoryStep(prev, cv.id, direction),
+        );
+      } catch (error) {
+        setSaveError(true);
+        const { message, isConflict } = formatCanvasHistoryError(
+          direction,
+          error,
+        );
+        notify(message);
+        if (isConflict) {
+          await refresh().catch(() => {});
+        }
+      } finally {
+        historyBusyRef.current = false;
+        setSaving(false);
+      }
+    },
+    [canvasId, notify, refresh, s.project.id],
+  );
+
+  useEffect(() => {
+    if (view !== "canvas" || !c) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      const shortcut = resolveCanvasHistoryShortcut(event);
+      if (!shortcut) return;
+      const hasOpenModal =
+        modal !== null ||
+        Boolean(renameNote) ||
+        Boolean(resourceMenu) ||
+        Boolean(resourceAction) ||
+        Boolean(handoff) ||
+        Boolean(taskDetailsId) ||
+        pathModalOpen ||
+        pendingFiles.length > 0;
+      const hasOpenDialog = Boolean(document.querySelector("dialog[open]"));
+      if (
+        shouldIgnoreCanvasHistoryShortcut(
+          event.target,
+          hasOpenModal,
+          hasOpenDialog,
+        )
+      ) {
+        return;
+      }
+      event.preventDefault();
+      void runHistoryStep(shortcut);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    view,
+    c,
+    modal,
+    renameNote,
+    resourceMenu,
+    resourceAction,
+    handoff,
+    taskDetailsId,
+    pathModalOpen,
+    pendingFiles.length,
+    runHistoryStep,
+  ]);
 
   const addAsset = async (
     a: Asset,
@@ -470,7 +589,11 @@ export function Workspace({
       position: dropPosition || freePosition(c, { x: 80, y: 60 }),
       data: { title: a.name, assetId: a.id, revisionId: r.id },
     };
-    await patch("graph", [{ op: "add", node: n }]);
+    await patch(
+      "graph",
+      [{ op: "add", node: n }],
+      buildAddNodesCommand([n], [], "添加资源节点"),
+    );
     setView("canvas");
     setSelected([n.id]);
     setAssetId(undefined);
@@ -600,6 +723,7 @@ export function Workspace({
             await patch(
               "graph",
               [{ op: "add", node }],
+              buildAddNodesCommand([node], [], "添加资源节点"),
               { silentGlobalError: true },
             );
             chooseNodes([node.id]);
@@ -653,6 +777,7 @@ export function Workspace({
             await patch(
               "graph",
               [{ op: "add", node }],
+              buildAddNodesCommand([node], [], "添加资源节点"),
               { silentGlobalError: true },
             );
             chooseNodes([node.id]);
@@ -729,6 +854,13 @@ export function Workspace({
             expectedRevision: board.graphRevision,
             ops: nodes.map((node) => ({ op: "add", node })),
           });
+          setHistoryMap((prev) =>
+            pushCanvasHistory(
+              prev,
+              targetCanvasId,
+              buildAddNodesCommand(nodes, [], "添加图片节点"),
+            ),
+          );
         } catch (error) {
           await refresh();
           if (nodes.length)
@@ -1187,6 +1319,10 @@ export function Workspace({
                 focusNodeId={launch.nodeId}
                 onSelect={chooseNodes}
                 patch={patch}
+                canUndo={activeCanvasHistory.undo.length > 0}
+                canRedo={activeCanvasHistory.redo.length > 0}
+                onUndo={() => runHistoryStep("undo")}
+                onRedo={() => runHistoryStep("redo")}
                 saving={saving || busy}
                 addAsset={addAsset}
                 onImageDrop={dropImages}
@@ -2100,9 +2236,15 @@ export function Workspace({
           initialValue={renameNote.data.title}
           onClose={() => setRenameNote(undefined)}
           onSave={async (title) => {
+            const nextTitle = title.trim();
             const saved = await patch(
               "graph",
-              [{ op: "note", id: renameNote.id, title: title.trim() }],
+              [{ op: "note", id: renameNote.id, title: nextTitle }],
+              buildNoteEditCommand(
+                renameNote,
+                { title: nextTitle },
+                "重命名便签",
+              ),
               { silentGlobalError: true },
             );
             if (!saved) throw new Error("Note was not renamed");
@@ -2120,9 +2262,15 @@ export function Workspace({
           onClose={() => setModal(null)}
           onSave={async (text, title) => {
             if (noteAction.node) {
-              const saved = await patch("graph", [
-                { op: "note", id: noteAction.node.id, text, title },
-              ]);
+              const saved = await patch(
+                "graph",
+                [{ op: "note", id: noteAction.node.id, text, title }],
+                buildNoteEditCommand(
+                  noteAction.node,
+                  { text, title },
+                  "编辑便签",
+                ),
+              );
               if (!saved) throw new Error("Note was not saved");
               setModal(null);
               return;
@@ -2135,7 +2283,11 @@ export function Workspace({
                 freePosition(c, { x: 100, y: 80 }, 220, 210),
               data: { title, text },
             };
-            const saved = await patch("graph", [{ op: "add", node: n }]);
+            const saved = await patch(
+              "graph",
+              [{ op: "add", node: n }],
+              buildAddNodesCommand([n], [], "添加便签"),
+            );
             if (!saved) throw new Error("Note was not saved");
             setModal(null);
             chooseNodes([n.id]);
@@ -2246,6 +2398,7 @@ export function Workspace({
                             ),
                           },
                         ],
+                        null,
                         { silentGlobalError: true },
                       );
                       setTemplateError("");
@@ -2952,13 +3105,6 @@ const nodeTypes = {
   workflow: ResizableNode,
   generation: ResizableNode,
 };
-const layoutSnapshot = (canvas: Canvas) =>
-  canvas.nodes.map(({ id, position, width, height }) => ({
-    id,
-    position: { ...position },
-    width,
-    height,
-  }));
 
 function CanvasLaunchFocus({
   nodeId,
@@ -2992,6 +3138,10 @@ function CanvasBoard({
   focusNodeId,
   onSelect,
   patch,
+  canUndo,
+  canRedo,
+  onUndo,
+  onRedo,
   saving,
   addAsset,
   onImageDrop,
@@ -3012,7 +3162,15 @@ function CanvasBoard({
   selected: string[];
   focusNodeId?: string;
   onSelect: (ids: string[]) => void;
-  patch: (target: "graph" | "layout", ops: unknown[]) => Promise<any>;
+  patch: (
+    target: "graph" | "layout",
+    ops: unknown[],
+    historyCommand?: CanvasHistoryCommand | null,
+  ) => Promise<any>;
+  canUndo: boolean;
+  canRedo: boolean;
+  onUndo: () => Promise<void>;
+  onRedo: () => Promise<void>;
   saving: boolean;
   addAsset: (
     a: Asset,
@@ -3081,11 +3239,7 @@ function CanvasBoard({
       edgeId: kind === "edge" ? id : undefined,
     });
   }
-  const [history, setHistory] = useState<
-    Array<ReturnType<typeof layoutSnapshot>>
-  >([]);
-  const [redo, setRedo] = useState<typeof history>([]);
-  const before = useRef<ReturnType<typeof layoutSnapshot>>([]);
+  const before = useRef<NodeLayoutSnapshot[]>([]);
   const flow = useRef<ReactFlowInstance<Node, Edge> | null>(null);
   const dragging = useRef(false);
   const launchFocusing = useRef(false);
@@ -3096,7 +3250,7 @@ function CanvasBoard({
   const beginLayout = useCallback(() => {
     setMenu(undefined);
     dragging.current = true;
-    before.current = layoutSnapshot(c);
+    before.current = captureLayoutSnapshot(c);
   }, [c]);
 
   const finishResize = useCallback(
@@ -3105,12 +3259,20 @@ function CanvasBoard({
       size: { x: number; y: number; width: number; height: number },
     ) => {
       try {
-        await patch("layout", [
-          { op: "resize", id, width: size.width, height: size.height },
-          { op: "move", id, position: { x: size.x, y: size.y } },
-        ]);
-        setHistory((h) => [...h.slice(-29), before.current]);
-        setRedo([]);
+        const prev = before.current.find((item) => item.id === id);
+        const command = buildResizeNodeCommand(prev, id, {
+          width: size.width,
+          height: size.height,
+          position: { x: size.x, y: size.y },
+        });
+        await patch(
+          "layout",
+          [
+            { op: "resize", id, width: size.width, height: size.height },
+            { op: "move", id, position: { x: size.x, y: size.y } },
+          ],
+          command,
+        );
       } catch {
         setNodes((current) =>
           current.map((node) => {
@@ -3251,52 +3413,34 @@ function CanvasBoard({
       setSizeError("宽度需为 160–4000，高度需为 120–4000。");
       return;
     }
-    const previous = layoutSnapshot(c);
+    const prev = captureLayoutSnapshot(c).find(
+      (item) => item.id === sizeEditor.id,
+    );
+    const nextWidth = reset ? null : width;
+    const nextHeight = reset ? null : height;
+    const command = buildResizeNodeCommand(
+      prev,
+      sizeEditor.id,
+      { width: nextWidth, height: nextHeight },
+      reset ? "恢复默认大小" : "设置节点大小",
+    );
     try {
-      await patch("layout", [
-        {
-          op: "resize",
-          id: sizeEditor.id,
-          width: reset ? null : width,
-          height: reset ? null : height,
-        },
-      ]);
-      setHistory((h) => [...h.slice(-29), previous]);
-      setRedo([]);
+      await patch(
+        "layout",
+        [
+          {
+            op: "resize",
+            id: sizeEditor.id,
+            width: nextWidth,
+            height: nextHeight,
+          },
+        ],
+        command,
+      );
       setSizeEditor(undefined);
     } catch (error) {
       setSizeError(String(error));
     }
-  }
-
-  async function undo(forward = false) {
-    const stack = forward ? redo : history;
-    const to = stack.at(-1);
-    if (!to) return;
-    try {
-      const current = layoutSnapshot(c);
-      await patch(
-        "layout",
-        to
-          .filter((n) => c.nodes.some((c) => c.id === n.id))
-          .flatMap((n) => [
-            { op: "move", id: n.id, position: n.position },
-            {
-              op: "resize",
-              id: n.id,
-              width: n.width ?? null,
-              height: n.height ?? null,
-            },
-          ]),
-      );
-      if (forward) {
-        setRedo(redo.slice(0, -1));
-        setHistory([...history, current]);
-      } else {
-        setHistory(history.slice(0, -1));
-        setRedo([...redo, current]);
-      }
-    } catch {}
   }
 
   const menuNodes = c.nodes.filter((n) => menu?.ids.includes(n.id));
@@ -3309,7 +3453,11 @@ function CanvasBoard({
     const result = pasteCanvasSelection(value, s.project.id, position, () =>
       uuid(),
     );
-    await patch("graph", result.ops);
+    await patch(
+      "graph",
+      result.ops,
+      buildAddNodesCommand(result.nodes, result.edges, "粘贴节点"),
+    );
     onSelect(result.nodes.map((n) => n.id));
     notify("已粘贴节点与选中节点之间的连线");
   }
@@ -3371,16 +3519,18 @@ function CanvasBoard({
               run: () => paste(),
             },
             {
-              label: "撤销布局",
+              label: "撤销",
               icon: <Undo2 size={15} />,
-              disabled: saving || !history.length,
-              run: () => undo(),
+              disabled: saving || !canUndo,
+              hint: "Ctrl/⌘+Z",
+              run: () => onUndo(),
             },
             {
-              label: "重做布局",
+              label: "重做",
               icon: <Redo2 size={15} />,
-              disabled: saving || !redo.length,
-              run: () => undo(true),
+              disabled: saving || !canRedo,
+              hint: "Ctrl+Y / ⇧⌘Z",
+              run: () => onRedo(),
             },
           ],
           [
@@ -3404,8 +3554,19 @@ function CanvasBoard({
                 label: "断开输入连线",
                 icon: <Unplug size={15} />,
                 disabled: saving,
-                run: () =>
-                  patch("graph", [{ op: "disconnect", id: menu.edgeId }]),
+                run: () => {
+                  if (!menu.edgeId) return;
+                  const command = buildDisconnectEdgesCommand(
+                    c,
+                    [menu.edgeId],
+                    "断开输入连线",
+                  );
+                  return patch(
+                    "graph",
+                    [{ op: "disconnect", id: menu.edgeId }],
+                    command,
+                  );
+                },
               },
             ],
           ]
@@ -3528,10 +3689,18 @@ function CanvasBoard({
                 disabled: saving || !canCopy,
                 hint: canCopy ? "保留素材" : "保留运行记录",
                 run: async () => {
-                  await patch(
-                    "graph",
-                    menu.ids.map((id) => ({ op: "remove", id })),
+                  const { command, blockedNodes } = buildRemoveElementsCommand(
+                    c,
+                    menu.ids,
+                    [],
+                    "移除节点",
                   );
+                  if (blockedNodes.length) {
+                    notify("制作分组和生成任务节点不支持移除");
+                    return;
+                  }
+                  if (!command) return;
+                  await patch("graph", command.redoOps, command);
                   onSelect([]);
                 },
               },
@@ -3604,16 +3773,16 @@ function CanvasBoard({
       )}
       <div className="canvas-floating-tools">
         <IconButton
-          label="撤销布局"
-          disabled={!history.length || saving}
-          onClick={() => undo()}
+          label="撤销"
+          disabled={!canUndo || saving}
+          onClick={() => void onUndo()}
         >
           <Undo2 size={14} />
         </IconButton>
         <IconButton
-          label="重做布局"
-          disabled={!redo.length || saving}
-          onClick={() => undo(true)}
+          label="重做"
+          disabled={!canRedo || saving}
+          onClick={() => void onRedo()}
         >
           <Redo2 size={14} />
         </IconButton>
@@ -3736,16 +3905,9 @@ function CanvasBoard({
         onNodeDragStart={beginLayout}
         onNodeDragStop={async (_e, _n, moved) => {
           try {
-            await patch(
-              "layout",
-              moved.map((n) => ({
-                op: "move",
-                id: n.id,
-                position: n.position,
-              })),
-            );
-            setHistory((h) => [...h.slice(-29), before.current]);
-            setRedo([]);
+            const command = buildMoveNodesCommand(before.current, moved);
+            if (!command) return;
+            await patch("layout", command.redoOps, command);
           } catch {
             setNodes((current) =>
               reconcileEnrichedNodes(current, c.nodes, enrichContext),
@@ -3755,18 +3917,16 @@ function CanvasBoard({
           }
         }}
         onConnect={(connection) => {
-          if (connection.source && connection.target)
-            patch("graph", [
-              {
-                op: "connect",
-                edge: {
-                  id: uuid("e"),
-                  source: connection.source,
-                  target: connection.target,
-                  kind: "reference",
-                },
-              },
-            ]).catch(() => {});
+          if (connection.source && connection.target) {
+            const edge = {
+              id: uuid("e"),
+              source: connection.source,
+              target: connection.target,
+              kind: "reference" as const,
+            };
+            const command = buildConnectEdgeCommand(edge);
+            patch("graph", command.redoOps, command).catch(() => {});
+          }
         }}
         isValidConnection={(connection) =>
           !!connection.source &&
@@ -3775,10 +3935,17 @@ function CanvasBoard({
         }
         onBeforeDelete={async ({ nodes, edges }) => {
           try {
-            await patch("graph", [
-              ...nodes.map((n) => ({ op: "remove", id: n.id })),
-              ...edges.map((e) => ({ op: "disconnect", id: e.id })),
-            ]);
+            const { command, blockedNodes } = buildRemoveElementsCommand(
+              c,
+              nodes.map((n) => n.id),
+              edges.map((e) => e.id),
+            );
+            if (blockedNodes.length > 0) {
+              notify("制作分组和生成任务节点不支持通过快捷键删除");
+              return false;
+            }
+            if (!command) return false;
+            await patch("graph", command.redoOps, command);
             return true;
           } catch {
             return false;
@@ -4073,7 +4240,11 @@ function Inspector({
     position?: { x: number; y: number },
   ) => Promise<void>;
   mutate: (name: string, a: unknown) => Promise<any>;
-  patch: (target: "graph" | "layout", ops: unknown[]) => Promise<any>;
+  patch: (
+    target: "graph" | "layout",
+    ops: unknown[],
+    historyCommand?: CanvasHistoryCommand | null,
+  ) => Promise<any>;
   notify: (s: string) => void;
   selected: string[];
   canvas: Canvas;
@@ -4382,24 +4553,41 @@ function Inspector({
           <button
             className="button small primary"
             disabled={!noteTitle.trim()}
-            onClick={() =>
-              patch("graph", [
-                {
-                  op: "note",
-                  id: node.id,
-                  text: note,
-                  title: noteTitle.trim(),
-                },
-              ]).catch(() => {})
-            }
+            onClick={() => {
+              const nextTitle = noteTitle.trim();
+              const command = buildNoteEditCommand(
+                node,
+                { text: note, title: nextTitle },
+                "编辑便签",
+              );
+              patch(
+                "graph",
+                [
+                  {
+                    op: "note",
+                    id: node.id,
+                    text: note,
+                    title: nextTitle,
+                  },
+                ],
+                command,
+              ).catch(() => {});
+            }}
           >
             保存便签
           </button>
           <button
             className="button small danger"
-            onClick={() =>
-              patch("graph", [{ op: "remove", id: node.id }]).catch(() => {})
-            }
+            onClick={() => {
+              const { command } = buildRemoveElementsCommand(
+                canvas,
+                [node.id],
+                [],
+                "移除节点",
+              );
+              if (!command) return;
+              patch("graph", command.redoOps, command).catch(() => {});
+            }}
           >
             移除节点
           </button>

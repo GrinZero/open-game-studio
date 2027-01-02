@@ -16,7 +16,7 @@ Canvas references, reviews and exports select explicit versions. Importing a new
 
 ## Canvas editing
 
-Each project can have multiple canvases with their own saved viewport. Drag nodes, box-select, zoom or pan. Layout undo/redo covers positions; full graph undo/redo is unfinished.
+Each project can have multiple canvases with their own saved viewport. Drag nodes, box-select, zoom or pan. Unified per-canvas undo/redo (`Ctrl/Cmd+Z`, `Ctrl+Y`, `Cmd/Ctrl+Shift+Z`, up to 50 steps) covers both graph operations (add, remove with incident connections, paste, duplicate, note edits, connect, disconnect) and layout operations (move and resize).
 
 Drag PNG, JPG, WebP or GIF images from Codex conversation thumbnails or local files onto the canvas to import them and create pinned image nodes at the drop position. Up to 12 images (200 MB total) can be dropped at once; each becomes a separate resource and node. Image HTML/data URLs are also accepted when the host supplies them. URL-only drags that cannot be read show an error; save the image and drag the file instead. The workbench copies image bytes into the project, so refreshing keeps the nodes and their previews.
 
@@ -24,7 +24,7 @@ The toolbar's add-resource control, lower-left **+**, and blank-canvas context m
 
 | Context          | Actions                                                                                                               |
 | ---------------- | --------------------------------------------------------------------------------------------------------------------- |
-| Blank canvas     | Add a note, import at the clicked position, open the resource dock, paste, undo/redo layout, select all and fit view  |
+| Blank canvas     | Add a note, import at the clicked position, open the resource dock, paste, undo/redo, select all and fit view         |
 | Asset node       | Inspect, download its pinned main file, add conversation references, duplicate selected nodes or remove the reference |
 | Note             | Rename, edit its name and text, copy or remove it                                                                     |
 | Connection       | Disconnect the input                                                                                                  |
