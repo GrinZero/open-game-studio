@@ -43,7 +43,8 @@ export function createProjectLiveSyncController(
   const embedded = options.embedded ?? isEmbeddedApp();
   const requestVersion =
     options.requestVersion ??
-    ((url: string, init?: RequestInit) => request<{ version: string }>(url, init));
+    ((url: string, init?: RequestInit) =>
+      request<{ version: string }>(url, init));
   const createEventSource =
     options.createEventSource ??
     ((url: string) => new EventSource(url) as unknown as EventSourceLike);
@@ -52,7 +53,8 @@ export function createProjectLiveSyncController(
     (typeof document !== "undefined" ? document : undefined);
   const now = options.now ?? (() => Date.now());
   const setIntervalFn =
-    options.setIntervalFn ?? ((cb: () => void, ms: number) => setInterval(cb, ms));
+    options.setIntervalFn ??
+    ((cb: () => void, ms: number) => setInterval(cb, ms));
   const clearIntervalFn =
     options.clearIntervalFn ??
     ((id: unknown) => clearInterval(id as ReturnType<typeof setInterval>));

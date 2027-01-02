@@ -24,7 +24,6 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-
 # Empirical CPU crossover thresholds for topology-layered batched FK vs serial traversal.
 # Pure chains (avg_width == 1.0) and small skeletons (<16 bones or <8 saved serial steps)
 # incur gather/cat allocation overhead on CPU and stay on the direct serial path.
@@ -155,9 +154,7 @@ def compute_constraint_version(
         "base": str(base_version),
         "weights": {str(k): float(v) for k, v in sorted(weights.items())},
         "thresholds": (
-            {str(k): float(v) for k, v in sorted(physics_gate_thresholds.items())}
-            if physics_gate_thresholds
-            else {}
+            {str(k): float(v) for k, v in sorted(physics_gate_thresholds.items())} if physics_gate_thresholds else {}
         ),
     }
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
@@ -235,11 +232,14 @@ def so3_exp(omega: torch.Tensor) -> torch.Tensor:
 
     wx, wy, wz = omega[..., 0], omega[..., 1], omega[..., 2]
     z = torch.zeros_like(wx)
-    K = torch.stack([
-        torch.stack([z, -wz, wy], dim=-1),
-        torch.stack([wz, z, -wx], dim=-1),
-        torch.stack([-wy, wx, z], dim=-1),
-    ], dim=-2)
+    K = torch.stack(
+        [
+            torch.stack([z, -wz, wy], dim=-1),
+            torch.stack([wz, z, -wx], dim=-1),
+            torch.stack([-wy, wx, z], dim=-1),
+        ],
+        dim=-2,
+    )
     eye = torch.eye(3, dtype=omega.dtype, device=omega.device).expand_as(K)
     return eye + A[..., None] * K + B[..., None] * (K @ K)
 
@@ -275,9 +275,7 @@ def swing_twist_angles_y(omega: torch.Tensor) -> tuple[torch.Tensor, torch.Tenso
     return swing_angle, twist_angle, swing_xz
 
 
-def batch_segment_distance(
-    p1: torch.Tensor, q1: torch.Tensor, p2: torch.Tensor, q2: torch.Tensor
-) -> torch.Tensor:
+def batch_segment_distance(p1: torch.Tensor, q1: torch.Tensor, p2: torch.Tensor, q2: torch.Tensor) -> torch.Tensor:
     """Vectorized exact shortest distance between 3D line-segment pairs [T, P, 3]."""
     u = q1 - p1
     v = q2 - p2
@@ -324,7 +322,26 @@ class DifferentiableRig:
     ) -> None:
         if fk_mode not in ("auto", "layered", "serial"):
             raise ValueError(f"Unsupported fk_mode={fk_mode!r}; expected 'auto', 'layered', or 'serial'")
-        data = load_npz_strict(rig_data, required_keys=("bone_names", "parents", "roles", "rest_local", "rest_world", "lengths", "swing_max", "twist_lim", "is_hinge", "z_floor", "height")) if isinstance(rig_data, (Path, str)) else rig_data
+        data = (
+            load_npz_strict(
+                rig_data,
+                required_keys=(
+                    "bone_names",
+                    "parents",
+                    "roles",
+                    "rest_local",
+                    "rest_world",
+                    "lengths",
+                    "swing_max",
+                    "twist_lim",
+                    "is_hinge",
+                    "z_floor",
+                    "height",
+                ),
+            )
+            if isinstance(rig_data, (Path, str))
+            else rig_data
+        )
         self.device = torch.device(device)
         self.fk_mode = fk_mode
         self.bone_names = [str(x) for x in data["bone_names"]]
@@ -342,7 +359,9 @@ class DifferentiableRig:
         self.is_hinge = torch.tensor(data["is_hinge"], dtype=torch.bool, device=self.device)
         col_pairs_raw = np.asarray(data["col_pairs"], dtype=np.int64).reshape(-1, 2)
         self.col_pairs = torch.tensor(col_pairs_raw, dtype=torch.long, device=self.device)
-        self.col_min_dists = torch.tensor(np.asarray(data["col_min_dists"], dtype=np.float32).reshape(-1), dtype=torch.float32, device=self.device)
+        self.col_min_dists = torch.tensor(
+            np.asarray(data["col_min_dists"], dtype=np.float32).reshape(-1), dtype=torch.float32, device=self.device
+        )
         self.z_floor = float(np.asarray(data["z_floor"]).ravel()[0])
         self.height = float(np.asarray(data["height"]).ravel()[0])
         self.archetype = str(np.asarray(data["archetype"]).ravel()[0]) if "archetype" in data else None
@@ -389,19 +408,23 @@ class DifferentiableRig:
                 if verts_t.shape[0] == 0:
                     bidx_t = bidx_t.reshape(0, 4) if bidx_t.numel() == 0 else bidx_t
                     bw_t = bw_t.reshape(0, 4) if bw_t.numel() == 0 else bw_t
-                self.contact_pads_lbs.append({
-                    "mode": "lbs",
-                    "verts_w": verts_t,
-                    "bidx": bidx_t,
-                    "bw": bw_t,
-                })
+                self.contact_pads_lbs.append(
+                    {
+                        "mode": "lbs",
+                        "verts_w": verts_t,
+                        "bidx": bidx_t,
+                        "bw": bw_t,
+                    }
+                )
             else:
                 pad_loc_t = torch.tensor(rec["pad_local"], dtype=torch.float32, device=self.device).reshape(-1, 3)
-                self.contact_pads_lbs.append({
-                    "mode": "rigid",
-                    "bone_idx": int(rec["bone_idx"]),
-                    "pad_local": pad_loc_t,
-                })
+                self.contact_pads_lbs.append(
+                    {
+                        "mode": "rigid",
+                        "bone_idx": int(rec["bone_idx"]),
+                        "pad_local": pad_loc_t,
+                    }
+                )
         self.n_contacts = len(self.contact_names)
 
         # Precompute static skinning inverses and packed masked contact pad buffers.
@@ -429,7 +452,9 @@ class DifferentiableRig:
                 depths[idx] = 0
                 return 0
             if p >= n:
-                raise ValueError(f"Bone {idx} ({self.bone_names[idx]}) references out-of-range parent {p} (n_bones={n})")
+                raise ValueError(
+                    f"Bone {idx} ({self.bone_names[idx]}) references out-of-range parent {p} (n_bones={n})"
+                )
             visiting.add(idx)
             d = _compute_depth(p) + 1
             visiting.remove(idx)
@@ -456,7 +481,7 @@ class DifferentiableRig:
 
         self.topo_order: list[int] = topo_order
         self.inv_topo_order: list[int] = inv_topo_order
-        self._is_topo_identity: bool = (topo_order == list(range(n)))
+        self._is_topo_identity: bool = topo_order == list(range(n))
         self._topo_order_t = torch.tensor(topo_order, dtype=torch.long, device=self.device)
         self._inv_topo_order_t = torch.tensor(inv_topo_order, dtype=torch.long, device=self.device)
 
@@ -681,27 +706,45 @@ class DifferentiableRig:
                 bi = pad["bidx"]
                 bw = pad["bw"]
                 refs.extend((v, bi, bw))
-                pad_items.append((
-                    "lbs",
-                    id(v), getattr(v, "_version", None), tuple(v.shape) if isinstance(v, torch.Tensor) else None,
-                    id(bi), getattr(bi, "_version", None), tuple(bi.shape) if isinstance(bi, torch.Tensor) else None,
-                    id(bw), getattr(bw, "_version", None), tuple(bw.shape) if isinstance(bw, torch.Tensor) else None,
-                ))
+                pad_items.append(
+                    (
+                        "lbs",
+                        id(v),
+                        getattr(v, "_version", None),
+                        tuple(v.shape) if isinstance(v, torch.Tensor) else None,
+                        id(bi),
+                        getattr(bi, "_version", None),
+                        tuple(bi.shape) if isinstance(bi, torch.Tensor) else None,
+                        id(bw),
+                        getattr(bw, "_version", None),
+                        tuple(bw.shape) if isinstance(bw, torch.Tensor) else None,
+                    )
+                )
             else:
                 pl = pad["pad_local"]
                 refs.append(pl)
-                pad_items.append((
-                    "rigid",
-                    int(pad["bone_idx"]),  # type: ignore[arg-type]
-                    id(pl), getattr(pl, "_version", None), tuple(pl.shape) if isinstance(pl, torch.Tensor) else None,
-                ))
+                pad_items.append(
+                    (
+                        "rigid",
+                        int(pad["bone_idx"]),  # type: ignore[arg-type]
+                        id(pl),
+                        getattr(pl, "_version", None),
+                        tuple(pl.shape) if isinstance(pl, torch.Tensor) else None,
+                    )
+                )
         if self.has_lbs_floor_guard:
             refs.extend((self.fg_verts, self.fg_bidx, self.fg_bw))
             fg_state: tuple[Any, ...] = (
                 True,
-                id(self.fg_verts), getattr(self.fg_verts, "_version", None), tuple(self.fg_verts.shape),
-                id(self.fg_bidx), getattr(self.fg_bidx, "_version", None), tuple(self.fg_bidx.shape),
-                id(self.fg_bw), getattr(self.fg_bw, "_version", None), tuple(self.fg_bw.shape),
+                id(self.fg_verts),
+                getattr(self.fg_verts, "_version", None),
+                tuple(self.fg_verts.shape),
+                id(self.fg_bidx),
+                getattr(self.fg_bidx, "_version", None),
+                tuple(self.fg_bidx.shape),
+                id(self.fg_bw),
+                getattr(self.fg_bw, "_version", None),
+                tuple(self.fg_bw.shape),
             )
         else:
             fg_state = (False,)
@@ -781,7 +824,9 @@ class DifferentiableRig:
                 _hash_array_into(h, "pl", pad["pad_local"])
         return h.hexdigest()
 
-    def _fk_serial(self, root_pos: torch.Tensor, joint_omega: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def _fk_serial(
+        self, root_pos: torch.Tensor, joint_omega: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Direct topological-order serial FK (optimal for short chains and small rigs on CPU)."""
         T = root_pos.shape[0]
         if self.n_bones == 0:
@@ -812,7 +857,9 @@ class DifferentiableRig:
         world_tails = world_t + torch.matmul(world_R, self._local_tail_col).squeeze(-1)
         return world_R, world_t, world_tails
 
-    def _fk_layered(self, root_pos: torch.Tensor, joint_omega: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def _fk_layered(
+        self, root_pos: torch.Tensor, joint_omega: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Topology-depth batched FK: reduces O(n_bones) serial matmuls to O(max_depth)."""
         T = root_pos.shape[0]
         if self.n_bones == 0:
@@ -934,14 +981,22 @@ class DifferentiableRig:
         lbs_pts: torch.Tensor | None = None
         if include_fg and self._pad_combined_fg_lbs and self._pad_fg_verts is not None:
             combined = self.lbs_transform_from_skinning(
-                S_R, S_t, self._pad_fg_verts, self._pad_fg_bidx, self._pad_fg_bw  # type: ignore[arg-type]
+                S_R,
+                S_t,
+                self._pad_fg_verts,
+                self._pad_fg_bidx,
+                self._pad_fg_bw,  # type: ignore[arg-type]
             )
             lbs_pts = combined[:, : self._n_pad_lbs_verts]
             fg_pts = combined[:, self._n_pad_lbs_verts :]
         else:
             if self._pad_lbs_verts is not None:
                 lbs_pts = self.lbs_transform_from_skinning(
-                    S_R, S_t, self._pad_lbs_verts, self._pad_lbs_bidx, self._pad_lbs_bw  # type: ignore[arg-type]
+                    S_R,
+                    S_t,
+                    self._pad_lbs_verts,
+                    self._pad_lbs_bidx,
+                    self._pad_lbs_bw,  # type: ignore[arg-type]
                 )
             if include_fg and self.has_lbs_floor_guard:
                 fg_pts = self.lbs_transform_from_skinning(S_R, S_t, self.fg_verts, self.fg_bidx, self.fg_bw)  # type: ignore[arg-type]
@@ -1016,9 +1071,7 @@ def evaluate_loop_continuity_residuals(
         ang_step_deg = 2.0 * torch.acos(dot_step) * 180.0 / math.pi
         wrap_rot_step_max_deg = float(ang_step_deg[-1].max().item()) if ang_step_deg.numel() > 0 else 0.0
         interior_rot_step_max_deg = (
-            float(ang_step_deg[:-1].max().item())
-            if (ang_step_deg.shape[0] > 1 and ang_step_deg.numel() > 0)
-            else 0.0
+            float(ang_step_deg[:-1].max().item()) if (ang_step_deg.shape[0] > 1 and ang_step_deg.numel() > 0) else 0.0
         )
         wrap_rot_limit_deg = max(20.0, interior_rot_step_max_deg * 1.5 + 3.0)
         return {
@@ -1090,13 +1143,12 @@ def evaluate_physics_evidence(
     checks: dict[str, bool] = {
         "floor_pen": math.isfinite(max_floor_pen_mm) and max_floor_pen_mm <= th["max_floor_pen_mm"],
         "self_collision": math.isfinite(max_self_collision_mm) and max_self_collision_mm <= th["max_self_collision_mm"],
-        "anat_limit": math.isfinite(max_anat_limit_viol_deg) and max_anat_limit_viol_deg <= th["max_anat_limit_viol_deg"],
+        "anat_limit": math.isfinite(max_anat_limit_viol_deg)
+        and max_anat_limit_viol_deg <= th["max_anat_limit_viol_deg"],
     }
     if require_contact_evidence:
         cov_ok = bool(contact_coverage_complete)
-        checks["contact_coverage"] = (
-            cov_ok and (mean_stance_hover_mm is not None) and (p95_foot_slip_mms is not None)
-        )
+        checks["contact_coverage"] = cov_ok and (mean_stance_hover_mm is not None) and (p95_foot_slip_mms is not None)
         checks["stance_hover"] = (
             mean_stance_hover_mm is not None
             and math.isfinite(mean_stance_hover_mm)
@@ -1111,7 +1163,9 @@ def evaluate_physics_evidence(
         if contact_coverage_complete is not None:
             checks["contact_coverage"] = bool(contact_coverage_complete)
         if mean_stance_hover_mm is not None:
-            checks["stance_hover"] = math.isfinite(mean_stance_hover_mm) and mean_stance_hover_mm <= th["mean_stance_hover_mm"]
+            checks["stance_hover"] = (
+                math.isfinite(mean_stance_hover_mm) and mean_stance_hover_mm <= th["mean_stance_hover_mm"]
+            )
         if p95_foot_slip_mms is not None:
             checks["foot_slip_p95"] = math.isfinite(p95_foot_slip_mms) and p95_foot_slip_mms <= th["p95_foot_slip_mms"]
 
@@ -1175,7 +1229,6 @@ def compute_batched_pad_losses(
     ):
         return zero_scalar, zero_scalar, zero_scalar, zero_scalar, evidence
 
-    C = pads_packed.shape[1]
     pad_mask_u0 = rig._pad_mask_u0  # [1, C, M_max] bool
     pad_mask_f = rig._pad_mask_f  # [1, C, M_max] float
     valid_row = rig._pad_valid_row  # [C] bool
@@ -1243,10 +1296,9 @@ def compute_batched_pad_losses(
                 slip_chunks: list[torch.Tensor] = []
                 pair_contact_count = 0
                 dt = 1.0 / max(float(fps_ref), 1e-3)
-                centers_xy = (
-                    torch.where(mask_act_u0.unsqueeze(-1), pads_packed[:, :C_act, :, :2], zero_scalar).sum(dim=2)
-                    * inv_cnt_act.unsqueeze(-1)
-                )
+                centers_xy = torch.where(mask_act_u0.unsqueeze(-1), pads_packed[:, :C_act, :, :2], zero_scalar).sum(
+                    dim=2
+                ) * inv_cnt_act.unsqueeze(-1)
                 for ci in range(C_act):
                     if not bool(valid_row[ci].item()):
                         continue
@@ -1467,9 +1519,7 @@ def compute_motion_metrics(
         sw_viol = F.relu(sw - rig.swing_max[1:].unsqueeze(0))
         tw_viol = F.relu(tw - rig.twist_lim[1:, 1].unsqueeze(0)) + F.relu(rig.twist_lim[1:, 0].unsqueeze(0) - tw)
         max_anat_viol_deg = (
-            float(max(sw_viol.max().item(), tw_viol.max().item()) * 180.0 / math.pi)
-            if sw_viol.numel() > 0
-            else 0.0
+            float(max(sw_viol.max().item(), tw_viol.max().item()) * 180.0 / math.pi) if sw_viol.numel() > 0 else 0.0
         )
 
         r_next = torch.roll(root_pos, shifts=-1, dims=0)
@@ -1604,7 +1654,11 @@ def solve_spatiotemporal_trajectory(
         stride_pad_xy = torch.zeros((T, 1, 1, 2), dtype=torch.float32, device=device)
         stride_pad_xy[-1, 0, 0] = stride_dev[:2]
 
-    c_act = min(rig.n_contacts, int(cw_dev.shape[1])) if (cw_dev is not None and rig.n_contacts > 0 and cw_dev.shape[1] > 0) else 0
+    c_act = (
+        min(rig.n_contacts, int(cw_dev.shape[1]))
+        if (cw_dev is not None and rig.n_contacts > 0 and cw_dev.shape[1] > 0)
+        else 0
+    )
     cw_active_static: torch.Tensor | None = None
     cw_pair_static: torch.Tensor | None = None
     if c_act > 0 and not cw_needs_grad and cw_dev is not None:
@@ -1670,9 +1724,11 @@ def solve_spatiotemporal_trajectory(
         Phi = build_fourier_basis(T, K, device)
         Phi_pinv = torch.linalg.pinv(Phi)
         t_frac = torch.linspace(0.0, 1.0, T + 1, device=device)[:-1].unsqueeze(-1)
-        linear_stride = t_frac * stride_dev.unsqueeze(0) if stride_dev is not None else torch.zeros((T, 3), device=device)
+        linear_stride = (
+            t_frac * stride_dev.unsqueeze(0) if stride_dev is not None else torch.zeros((T, 3), device=device)
+        )
 
-        k_orders = [0.0] + [float(k ** 4) for k in range(1, K + 1) for _ in range(2)]
+        k_orders = [0.0] + [float(k**4) for k in range(1, K + 1) for _ in range(2)]
         k4_weights = torch.tensor(k_orders, dtype=torch.float32, device=device)
         k_precond = torch.tensor(
             [1.0] + [1.0 / (1.0 + 0.75 * k) for k in range(1, K + 1) for _ in range(2)],
@@ -1717,9 +1773,16 @@ def solve_spatiotemporal_trajectory(
                 hard_tracking = (
                     w["obs_rot"] > 20.0
                     or w["obs_pos"] > 40.0
-                    or (w["smooth_vel"] == 0.0 and w["smooth_acc"] == 0.0 and w["smooth_jerk"] == 0.0 and w["spectral_k4"] == 0.0)
+                    or (
+                        w["smooth_vel"] == 0.0
+                        and w["smooth_acc"] == 0.0
+                        and w["smooth_jerk"] == 0.0
+                        and w["spectral_k4"] == 0.0
+                    )
                 )
-                use_spectral_warmup = not (hard_tracking or hf_amp_joint > 0.08 or hf_amp_root > 0.05 or hf_ratio > 0.12)
+                use_spectral_warmup = not (
+                    hard_tracking or hf_amp_joint > 0.08 or hf_amp_root > 0.05 or hf_ratio > 0.12
+                )
 
         warmup_max_steps = max(16, int(round(0.15 * n_adam_steps))) if use_spectral_warmup else 0
         if use_spectral_warmup and m_low < m_full:
@@ -1735,7 +1798,13 @@ def solve_spatiotemporal_trajectory(
             opt_params = [c_root, c_joint]
 
         def decode_traj() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-            if split_fourier and c_root_lo is not None and c_root_hi is not None and c_joint_lo is not None and c_joint_hi is not None:
+            if (
+                split_fourier
+                and c_root_lo is not None
+                and c_root_hi is not None
+                and c_joint_lo is not None
+                and c_joint_hi is not None
+            ):
                 c_r = torch.cat([c_root_lo, c_root_hi], dim=0)
                 c_j = torch.cat([c_joint_lo, c_joint_hi], dim=0)
             else:
@@ -1750,8 +1819,12 @@ def solve_spatiotemporal_trajectory(
             return rp, jo, cr, cj
     else:
         if cache_hit and cached_entry is not None:
-            root_pos_var = cached_entry["root_pos"].to(device=device, dtype=torch.float32).clone().detach().requires_grad_(True)
-            joint_omega_var = cached_entry["joint_omega"].to(device=device, dtype=torch.float32).clone().detach().requires_grad_(True)
+            root_pos_var = (
+                cached_entry["root_pos"].to(device=device, dtype=torch.float32).clone().detach().requires_grad_(True)
+            )
+            joint_omega_var = (
+                cached_entry["joint_omega"].to(device=device, dtype=torch.float32).clone().detach().requires_grad_(True)
+            )
         else:
             root_pos_var = obs_root_dev.clone().detach().requires_grad_(True)
             joint_omega_var = obs_omega_dev.clone().detach().requires_grad_(True)
@@ -1773,7 +1846,9 @@ def solve_spatiotemporal_trajectory(
 
         tgt_t_child = tgt_t[:, 1:] if tgt_t_child_static is None else tgt_t_child_static
         tgt_tail_child = tgt_tail[:, 1:] if tgt_tail_child_static is None else tgt_tail_child_static
-        l_obs_pos = F.huber_loss(wt[:, 1:], tgt_t_child, delta=0.05) + F.huber_loss(wtail[:, 1:], tgt_tail_child, delta=0.05)
+        l_obs_pos = F.huber_loss(wt[:, 1:], tgt_t_child, delta=0.05) + F.huber_loss(
+            wtail[:, 1:], tgt_tail_child, delta=0.05
+        )
         l_obs_rot = F.huber_loss(joint_omega, obs_omega_dev, delta=0.08)
         loss_obs = w["obs_pos"] * l_obs_pos + w["obs_rot"] * l_obs_rot
 
@@ -1820,7 +1895,10 @@ def solve_spatiotemporal_trajectory(
             cw_active_cur = None
             cw_pair_cur = None
 
-        pen_bones = (F.relu(rig.z_floor - wt[:, 1:, 2]).pow(2).sum(dim=-1) + F.relu(rig.z_floor - wtail[:, 1:, 2]).pow(2).sum(dim=-1)).mean()
+        pen_bones = (
+            F.relu(rig.z_floor - wt[:, 1:, 2]).pow(2).sum(dim=-1)
+            + F.relu(rig.z_floor - wtail[:, 1:, 2]).pow(2).sum(dim=-1)
+        ).mean()
         pen_global = F.relu(rig.z_floor - fg[..., 2]).pow(2).sum(dim=-1).mean() if fg is not None else zero_scalar
         pen_pads, stance_z_loss, foot_slip_loss, _, pad_ev = compute_batched_pad_losses(
             rig,
@@ -1834,7 +1912,9 @@ def solve_spatiotemporal_trajectory(
             fps_ref=fps,
         )
 
-        obs_rz_clamped = torch.clamp(obs_root_dev[:, 2], min=rig.z_floor) if obs_rz_clamped_static is None else obs_rz_clamped_static
+        obs_rz_clamped = (
+            torch.clamp(obs_root_dev[:, 2], min=rig.z_floor) if obs_rz_clamped_static is None else obs_rz_clamped_static
+        )
         l_torso_z = F.relu(obs_rz_clamped - root_pos[:, 2] - 0.025).pow(2).mean()
         loss_contact = (
             w["floor"] * (pen_bones + pen_pads + pen_global)
@@ -1873,7 +1953,9 @@ def solve_spatiotemporal_trajectory(
                     z_candidates.append(float(fg[..., 2].min().item()))
                 min_z = min(z_candidates) if z_candidates else rig.z_floor
                 max_floor_pen_mm = max(0.0, (rig.z_floor - min_z) * 1000.0)
-                max_col_mm = float(pen_col.max().item() * 1000.0) if (pen_col is not None and pen_col.numel() > 0) else 0.0
+                max_col_mm = (
+                    float(pen_col.max().item() * 1000.0) if (pen_col is not None and pen_col.numel() > 0) else 0.0
+                )
                 if sw_excess.numel() > 0:
                     max_anat_deg = float(max(sw_excess.max().item(), tw_excess.max().item()) * 180.0 / math.pi)
                 else:
@@ -1905,7 +1987,9 @@ def solve_spatiotemporal_trajectory(
         return loss_obs + loss_smooth + loss_contact + loss_col + loss_anat
 
     # Minimum steps before full-order early stopping is eligible.
-    min_full_adam_steps = max(30, int(round(0.22 * n_adam_steps))) if not cache_hit else max(15, int(round(0.10 * n_adam_steps)))
+    min_full_adam_steps = (
+        max(30, int(round(0.22 * n_adam_steps))) if not cache_hit else max(15, int(round(0.10 * n_adam_steps)))
+    )
     controller = AdaptiveConvergenceController(
         enabled=adaptive_budget,
         total_steps=n_adam_steps,
@@ -1919,7 +2003,9 @@ def solve_spatiotemporal_trajectory(
     adam_steps_run = 0
     high_modes_active = not split_fourier
 
-    def _promote_high_modes(opt_ref: torch.optim.Optimizer, sched_ref: torch.optim.lr_scheduler.CosineAnnealingLR, step_mark: int) -> None:
+    def _promote_high_modes(
+        opt_ref: torch.optim.Optimizer, sched_ref: torch.optim.lr_scheduler.CosineAnnealingLR, step_mark: int
+    ) -> None:
         nonlocal high_modes_active, promoted_step
         if high_modes_active:
             return
@@ -1971,7 +2057,13 @@ def solve_spatiotemporal_trajectory(
             _promote_high_modes(opt, sched, adam_steps_run)
 
     # Consolidate split Fourier parameters into full tensors for L-BFGS / export.
-    if split_fourier and c_root_lo is not None and c_root_hi is not None and c_joint_lo is not None and c_joint_hi is not None:
+    if (
+        split_fourier
+        and c_root_lo is not None
+        and c_root_hi is not None
+        and c_joint_lo is not None
+        and c_joint_hi is not None
+    ):
         c_root = torch.cat([c_root_lo.detach(), c_root_hi.detach()], dim=0).requires_grad_(True)
         c_joint = torch.cat([c_joint_lo.detach(), c_joint_hi.detach()], dim=0).requires_grad_(True)
         split_fourier = False
@@ -1984,10 +2076,10 @@ def solve_spatiotemporal_trajectory(
         def closure_full() -> torch.Tensor:
             nonlocal lbfgs_evals_run
             lbfgs_full.zero_grad()
-            l = compute_loss()
-            l.backward()
+            loss = compute_loss()
+            loss.backward()
             lbfgs_evals_run += 1
-            return l
+            return loss
 
         lbfgs_full.step(closure_full)
 
@@ -2005,10 +2097,10 @@ def solve_spatiotemporal_trajectory(
             def closure_chunk() -> torch.Tensor:
                 nonlocal lbfgs_evals_run
                 lbfgs.zero_grad()
-                l = compute_loss()
-                l.backward()
+                loss = compute_loss()
+                loss.backward()
                 lbfgs_evals_run += 1
-                return l
+                return loss
 
             with torch.no_grad():
                 prev_lbfgs_loss = float(compute_loss(collect_evidence=True).item())
@@ -2023,7 +2115,11 @@ def solve_spatiotemporal_trajectory(
                 abs_imp = prev_lbfgs_loss - cur_lbfgs_loss
                 rel_imp = abs_imp / max(abs(prev_lbfgs_loss), 1e-6)
                 prev_lbfgs_loss = cur_lbfgs_loss
-                if bool(last_evidence.get("passed", False)) and math.isfinite(cur_lbfgs_loss) and (rel_imp < 0.01 or abs_imp < 5.0e-4):
+                if (
+                    bool(last_evidence.get("passed", False))
+                    and math.isfinite(cur_lbfgs_loss)
+                    and (rel_imp < 0.01 or abs_imp < 5.0e-4)
+                ):
                     lbfgs_early_stopped = lbfgs_iters_done < n_lbfgs_steps
                     break
 
@@ -2031,7 +2127,11 @@ def solve_spatiotemporal_trajectory(
     with torch.no_grad():
         final_loss = float(compute_loss(collect_evidence=True).item())
 
-    if adaptive_budget and (controller.early_stopped or lbfgs_early_stopped) and not bool(last_evidence.get("passed", False)):
+    if (
+        adaptive_budget
+        and (controller.early_stopped or lbfgs_early_stopped)
+        and not bool(last_evidence.get("passed", False))
+    ):
         rem_adam = n_adam_steps - adam_steps_run
         if rem_adam > 0:
             opt_rem = torch.optim.Adam(opt_params, lr=0.015, eps=1e-5)
@@ -2086,29 +2186,31 @@ def solve_spatiotemporal_trajectory(
             cache_stored = True
 
     if diagnostics_out is not None:
-        diagnostics_out.update({
-            "execution_mode": "adaptive" if adaptive_budget else "fixed",
-            "fk_mode": "layered" if rig.use_layered_fk else "serial",
-            "n_bones": rig.n_bones,
-            "n_fk_layers": rig.n_fk_layers,
-            "fps": float(fps),
-            "adaptive_budget": bool(adaptive_budget),
-            "spectral_warmup_used": bool(use_spectral_warmup),
-            "spectral_promoted_step": promoted_step,
-            "adam_steps_budget": int(n_adam_steps),
-            "adam_steps_executed": int(adam_steps_run),
-            "adam_early_stopped": bool(controller.early_stopped),
-            "lbfgs_steps_budget": int(n_lbfgs_steps),
-            "lbfgs_evals_executed": int(lbfgs_evals_run),
-            "lbfgs_early_stopped": bool(lbfgs_early_stopped),
-            "fallback_to_full_budget": bool(
-                adaptive_budget and not controller.early_stopped and not lbfgs_early_stopped
-            ),
-            "physics_evidence": dict(last_evidence),
-            "cache_hit": bool(cache_hit),
-            "cache_stored": bool(cache_stored),
-            "cache_key": cache_key,
-        })
+        diagnostics_out.update(
+            {
+                "execution_mode": "adaptive" if adaptive_budget else "fixed",
+                "fk_mode": "layered" if rig.use_layered_fk else "serial",
+                "n_bones": rig.n_bones,
+                "n_fk_layers": rig.n_fk_layers,
+                "fps": float(fps),
+                "adaptive_budget": bool(adaptive_budget),
+                "spectral_warmup_used": bool(use_spectral_warmup),
+                "spectral_promoted_step": promoted_step,
+                "adam_steps_budget": int(n_adam_steps),
+                "adam_steps_executed": int(adam_steps_run),
+                "adam_early_stopped": bool(controller.early_stopped),
+                "lbfgs_steps_budget": int(n_lbfgs_steps),
+                "lbfgs_evals_executed": int(lbfgs_evals_run),
+                "lbfgs_early_stopped": bool(lbfgs_early_stopped),
+                "fallback_to_full_budget": bool(
+                    adaptive_budget and not controller.early_stopped and not lbfgs_early_stopped
+                ),
+                "physics_evidence": dict(last_evidence),
+                "cache_hit": bool(cache_hit),
+                "cache_stored": bool(cache_stored),
+                "cache_key": cache_key,
+            }
+        )
 
     return rp_out.detach(), jo_out.detach(), elapsed, final_loss
 
@@ -2129,12 +2231,20 @@ def export_hemisphere_continuous_motion_npz(
     """Convert solved axis-angle trajectory to hemisphere-continuous unit quaternions, preserving contacts & metadata."""
     jo_t = joint_omega if isinstance(joint_omega, torch.Tensor) else torch.tensor(joint_omega, dtype=torch.float32)
     q = axis_angle_to_quat(jo_t).detach().cpu().numpy()
-    rp = root_pos.detach().cpu().numpy() if isinstance(root_pos, torch.Tensor) else np.asarray(root_pos, dtype=np.float32)
+    rp = (
+        root_pos.detach().cpu().numpy()
+        if isinstance(root_pos, torch.Tensor)
+        else np.asarray(root_pos, dtype=np.float32)
+    )
 
     if is_loop:
         q_closed = np.concatenate([q, q[0:1]], axis=0)
         if root_motion_stride is not None:
-            st = root_motion_stride.detach().cpu().numpy() if isinstance(root_motion_stride, torch.Tensor) else np.asarray(root_motion_stride, dtype=np.float32)
+            st = (
+                root_motion_stride.detach().cpu().numpy()
+                if isinstance(root_motion_stride, torch.Tensor)
+                else np.asarray(root_motion_stride, dtype=np.float32)
+            )
             r_end = rp[0:1] + st[None, :]
         else:
             r_end = rp[0:1]
@@ -2160,10 +2270,18 @@ def export_hemisphere_continuous_motion_npz(
         "is_loop": np.array([1 if is_loop else 0], dtype=np.int32),
     }
     if root_motion_stride is not None:
-        st_np = root_motion_stride.detach().cpu().numpy() if isinstance(root_motion_stride, torch.Tensor) else np.asarray(root_motion_stride, dtype=np.float32)
+        st_np = (
+            root_motion_stride.detach().cpu().numpy()
+            if isinstance(root_motion_stride, torch.Tensor)
+            else np.asarray(root_motion_stride, dtype=np.float32)
+        )
         save_kwargs["stride_vec"] = st_np.astype(np.float32)
     if contacts is not None:
-        c_np = contacts.detach().cpu().numpy() if isinstance(contacts, torch.Tensor) else np.asarray(contacts, dtype=np.float32)
+        c_np = (
+            contacts.detach().cpu().numpy()
+            if isinstance(contacts, torch.Tensor)
+            else np.asarray(contacts, dtype=np.float32)
+        )
         c_closed = np.concatenate([c_np, c_np[0:1]], axis=0) if (is_loop and c_np.shape[0] == jo_np.shape[0]) else c_np
         save_kwargs["contacts"] = c_closed.astype(np.float32)
     if pad_names is not None:

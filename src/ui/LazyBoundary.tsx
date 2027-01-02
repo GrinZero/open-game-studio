@@ -13,8 +13,7 @@ import { reloadWorkbench } from "./api";
 import { translate, useLocale } from "./i18n";
 
 export function isChunkLoadError(error: unknown): boolean {
-  const message =
-    error instanceof Error ? error.message : String(error ?? "");
+  const message = error instanceof Error ? error.message : String(error ?? "");
   return /dynamically imported module|chunkloaderror|loading chunk|failed to fetch|importing a module script failed/i.test(
     message,
   );

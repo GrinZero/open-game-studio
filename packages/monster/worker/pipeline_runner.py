@@ -22,17 +22,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-from pose_features import (
-    features_enabled,
-    dataset_cache_matches,
-    resolution_2k_enabled,
-    three_view_enabled,
-    studio_resolution,
-    studio_view_order,
-    idle_split_filename,
-)
 import os
-import math
 import shutil
 import struct
 import subprocess
@@ -42,14 +32,23 @@ import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any, Callable
-from surface_contact import assert_surface_contact_quality
 
+from blender_runtime import resolve_bpy_python
+from pose_features import (
+    features_enabled,
+    idle_split_filename,
+    resolution_2k_enabled,
+    studio_resolution,
+    studio_view_order,
+    three_view_enabled,
+)
+from surface_contact import assert_surface_contact_quality
 
 DRIVE_ROOT = Path(os.environ.get("MONSTER_DRIVE_ROOT", "/content/drive/MyDrive/MonsterStudio"))
 WORK_ROOT = Path(os.environ.get("MONSTER_WORK_ROOT", "/content/monster-studio"))
 SKINTOKENS_ROOT = Path(os.environ.get("SKINTOKENS_ROOT", "/content/skintokens-service"))
 SKINTOKENS_PY = SKINTOKENS_ROOT / "venv" / "bin" / "python"
-from blender_runtime import resolve_bpy_python
+
 H3_BASE = Path(os.environ.get("H3_LAB_DIR", "/content/h3-lab"))
 COMFY_DIR = H3_BASE / "ComfyUI"
 COMFY_PORT = int(os.environ.get("H3_COMFY_PORT", "8193"))
@@ -94,7 +93,9 @@ def validate_rigged_glb_binary(path: Path) -> dict[str, Any]:
         gltf = json.loads(f.read(length))
     skins = gltf.get("skins", [])
     primitives = [p for m in gltf.get("meshes", []) for p in m.get("primitives", [])]
-    if not skins or not all("JOINTS_0" in p.get("attributes", {}) and "WEIGHTS_0" in p.get("attributes", {}) for p in primitives):
+    if not skins or not all(
+        "JOINTS_0" in p.get("attributes", {}) and "WEIGHTS_0" in p.get("attributes", {}) for p in primitives
+    ):
         raise ValueError(f"Output {path} is missing skeleton skins or JOINTS_0/WEIGHTS_0 attributes")
     return {
         "file": path.name,
@@ -208,8 +209,18 @@ def run_stage1_skintokens_candidates(
     if not sanitized_glb.is_file():
         if not bpy_worker.is_file():
             raise FileNotFoundError("Blender worker is missing")
-        exec_cmd([py_bpy, str(bpy_worker), "--mode", "sanitize_input",
-                  "--input_glb", str(input_glb.resolve()), "--out_glb", str(sanitized_glb.resolve())])
+        exec_cmd(
+            [
+                py_bpy,
+                str(bpy_worker),
+                "--mode",
+                "sanitize_input",
+                "--input_glb",
+                str(input_glb.resolve()),
+                "--out_glb",
+                str(sanitized_glb.resolve()),
+            ]
+        )
 
     candidates = [cand_dir / f"candidate_{i}.glb" for i in range(num_candidates)]
     repo_dir = SKINTOKENS_ROOT / "upstream"
@@ -386,7 +397,6 @@ def register_new_monster(
 
     shutil.rmtree(synth_dir, ignore_errors=True)
     print(f"\n[PHASE A COMPLETE] Monster '{monster_id}' registered and certified in {monster_drive}")
-
 
 
 def _file_sha256(path: Path) -> str | None:
@@ -827,9 +837,17 @@ def reexam_existing_monster(
                 saved_key = saved_manifest.get("exam_input_key")
                 saved_gt_sha = saved_manifest.get("exam_gt_sha256")
                 saved_frame_hashes = saved_manifest.get("frame_files_sha256") or {}
-                saved_frames_dir = Path(saved_manifest["exam_frames_dir"]) if saved_manifest.get("exam_frames_dir") else exam_dir
+                saved_frames_dir = (
+                    Path(saved_manifest["exam_frames_dir"]) if saved_manifest.get("exam_frames_dir") else exam_dir
+                )
                 candidate_gt = saved_frames_dir / "exam_gt.json"
-                if saved_key == expected_input_key and saved_gt_sha and isinstance(saved_frame_hashes, dict) and len(saved_frame_hashes) > 0 and candidate_gt.is_file():
+                if (
+                    saved_key == expected_input_key
+                    and saved_gt_sha
+                    and isinstance(saved_frame_hashes, dict)
+                    and len(saved_frame_hashes) > 0
+                    and candidate_gt.is_file()
+                ):
                     cur_gt_sha = _file_sha256(candidate_gt)
                     frames_ok, cur_frame_hashes, _ = _collect_exam_frame_hashes(saved_frames_dir, candidate_gt)
                     if (
@@ -853,7 +871,13 @@ def reexam_existing_monster(
     exam_gt_verified = can_reuse_exam_frames
     active_exam_gt_path = active_exam_frames_dir / "exam_gt.json"
     if not can_reuse_exam_frames:
-        _emit("reexam_rendering", "复考视频重新渲染", f"正在为 {monster_id} 在隔离目录重新渲染 96 帧考试视频序列...", 15.0, "渲染中")
+        _emit(
+            "reexam_rendering",
+            "复考视频重新渲染",
+            f"正在为 {monster_id} 在隔离目录重新渲染 96 帧考试视频序列...",
+            15.0,
+            "渲染中",
+        )
         # P1 #5: Render into a brand-new staging dir so interrupted renders NEVER corrupt/mix with prior exam_dir!
         staging_frames_dir = exam_dir / "frames_bundles" / attempt_id
         staging_frames_dir.mkdir(parents=True, exist_ok=True)
@@ -883,7 +907,11 @@ def reexam_existing_monster(
             rendered_dir = staging_frames_dir
         else:
             after_legacy_gt = _snapshot_file_state(exam_gt_path)
-            if exam_gt_path.is_file() and exam_gt_path.stat().st_size > 0 and (before_legacy_gt is None or after_legacy_gt != before_legacy_gt):
+            if (
+                exam_gt_path.is_file()
+                and exam_gt_path.stat().st_size > 0
+                and (before_legacy_gt is None or after_legacy_gt != before_legacy_gt)
+            ):
                 rendered_dir = exam_dir
 
         if rendered_dir is not None:
@@ -937,10 +965,35 @@ def reexam_existing_monster(
                 "reused": False,
                 "source": reuse_reason,
             },
-            "exam_report": {"path": str(exam_report_path), "attempt_path": str(attempt_exam_report), "sha256": None, "verified_this_attempt": False, "source": "skipped_exam_frames_unverified"},
-            "exam_pred_traj": {"path": str(pred_traj_legacy_path), "attempt_path": str(attempt_pred_traj), "sha256": None, "verified_this_attempt": False, "source": "skipped_exam_frames_unverified"},
-            "reexam_glb": {"path": str(reexam_glb_path), "attempt_path": str(attempt_reexam_glb), "sha256": None, "verified_this_attempt": False, "source": "skipped_exam_frames_unverified"},
-            "roundtrip_report": {"path": str(roundtrip_report_path), "attempt_path": str(attempt_roundtrip_report), "sha256": None, "verified_this_attempt": False, "roundtrip_passed": None, "source": "skipped_exam_frames_unverified"},
+            "exam_report": {
+                "path": str(exam_report_path),
+                "attempt_path": str(attempt_exam_report),
+                "sha256": None,
+                "verified_this_attempt": False,
+                "source": "skipped_exam_frames_unverified",
+            },
+            "exam_pred_traj": {
+                "path": str(pred_traj_legacy_path),
+                "attempt_path": str(attempt_pred_traj),
+                "sha256": None,
+                "verified_this_attempt": False,
+                "source": "skipped_exam_frames_unverified",
+            },
+            "reexam_glb": {
+                "path": str(reexam_glb_path),
+                "attempt_path": str(attempt_reexam_glb),
+                "sha256": None,
+                "verified_this_attempt": False,
+                "source": "skipped_exam_frames_unverified",
+            },
+            "roundtrip_report": {
+                "path": str(roundtrip_report_path),
+                "attempt_path": str(attempt_roundtrip_report),
+                "sha256": None,
+                "verified_this_attempt": False,
+                "roundtrip_passed": None,
+                "source": "skipped_exam_frames_unverified",
+            },
         }
         fail_manifest = {
             "schema": "monster-reexam-attempt-manifest-v2",
@@ -989,7 +1042,13 @@ def reexam_existing_monster(
             "user_decision": "pending",
         }
 
-    _emit("reexam_inference", "快速复考推理", f"正在对 {monster_id} 执行 96 帧双视图姿态推理与骨骼误差评估...", 45.0, "推理中")
+    _emit(
+        "reexam_inference",
+        "快速复考推理",
+        f"正在对 {monster_id} 执行 96 帧双视图姿态推理与骨骼误差评估...",
+        45.0,
+        "推理中",
+    )
     before_exam_report = _snapshot_file_state(exam_report_path)
     before_pred_traj_active = _snapshot_file_state(active_exam_frames_dir / "exam_pred_traj.json")
     before_pred_traj_legacy = _snapshot_file_state(pred_traj_legacy_path)
@@ -1047,7 +1106,6 @@ def reexam_existing_monster(
     roundtrip_ok = False
     roundtrip_sha: str | None = None
     roundtrip_src = "skipped_missing_trajectory_or_blend"
-    roundtrip_data: dict[str, Any] | None = None
     rt_passed_val: bool | None = None
 
     if pred_traj_ok and blend_path.is_file():
@@ -1075,7 +1133,13 @@ def reexam_existing_monster(
         )
 
         if reexam_glb_ok and exam_gt_verified:
-            _emit("reexam_verifying", "复考 GLB 回读校验", f"正在回读验证 {monster_id} 的复考烘焙 GLB 误差...", 90.0, "校验中")
+            _emit(
+                "reexam_verifying",
+                "复考 GLB 回读校验",
+                f"正在回读验证 {monster_id} 的复考烘焙 GLB 误差...",
+                90.0,
+                "校验中",
+            )
             before_rt = _snapshot_file_state(roundtrip_report_path)
             exec_cmd(
                 [
@@ -1103,11 +1167,9 @@ def reexam_existing_monster(
                 if schema_ok:
                     roundtrip_ok = True
                     rt_passed_val = rt_quality
-                    roundtrip_data = parsed_rt
                 else:
                     roundtrip_ok = False
                     roundtrip_src = rt_reason
-                    roundtrip_data = parsed_rt
         else:
             roundtrip_src = "skipped_missing_glb_or_exam_gt"
 
@@ -1382,6 +1444,7 @@ def reexam_existing_monster(
 # Phase B: Action Video Generation via MiniMax H3 FL2VA + 3D IK Baking (Stages 5-6)
 # ==============================================================================
 
+
 def _build_split_screen_prompt_base(action_desc: str, enable_3view: bool | None = None) -> str:
     """Constructs the structured split-screen orthographic prompt for MiniMax H3."""
     use_3view = three_view_enabled() if enable_3view is None else bool(enable_3view)
@@ -1405,18 +1468,23 @@ def _build_split_screen_prompt_base(action_desc: str, enable_3view: bool | None 
 def build_split_screen_prompt(action_desc: str, enable_3view: bool | None = None) -> str:
     from reading_pipeline import NO_EFFECTS
     from video_timing import VideoTiming
-    scale=VideoTiming.from_environment().slow_motion_scale
-    if os.environ.get('MONSTER_STUDIO_LAYOUT')=='stacked':
-        use_3view=three_view_enabled() if enable_3view is None else bool(enable_3view)
+
+    scale = VideoTiming.from_environment().slow_motion_scale
+    if os.environ.get("MONSTER_STUDIO_LAYOUT") == "stacked":
+        use_3view = three_view_enabled() if enable_3view is None else bool(enable_3view)
         if use_3view:
-            raise ValueError('stacked layout requires two views')
-        prompt=('Vertically stacked two-panel technical character reference sheet. '
-                'Upper panel: side profile view. Lower panel: top view. '
-                f'Both panels show the exact same creature performing a synchronized {action_desc} motion. '
-                'Keep shared horizontal pixel columns, locked calibrated cameras and a static studio floor.')
-    else:prompt=_build_split_screen_prompt_base(action_desc,enable_3view)
-    prompt+=' '+NO_EFFECTS
-    if scale<1: prompt+=f' Perform in slow motion at {scale:g} times normal speed.'
+            raise ValueError("stacked layout requires two views")
+        prompt = (
+            "Vertically stacked two-panel technical character reference sheet. "
+            "Upper panel: side profile view. Lower panel: top view. "
+            f"Both panels show the exact same creature performing a synchronized {action_desc} motion. "
+            "Keep shared horizontal pixel columns, locked calibrated cameras and a static studio floor."
+        )
+    else:
+        prompt = _build_split_screen_prompt_base(action_desc, enable_3view)
+    prompt += " " + NO_EFFECTS
+    if scale < 1:
+        prompt += f" Perform in slow motion at {scale:g} times normal speed."
     return prompt
 
 
@@ -1445,12 +1513,14 @@ def build_minimax_h3_comfy_graph(
                 Hires-Fix refinement (`MMH3SplitUpscale`, `steps=4, denoise=0.30`).
     """
     from video_timing import VideoTiming
-    timing=VideoTiming.from_environment()
+
+    timing = VideoTiming.from_environment()
     if width is None or height is None:
-        panel_w,panel_h,def_w,def_h = studio_resolution()
-        if os.environ.get('MONSTER_STUDIO_LAYOUT')=='stacked':
-            if three_view_enabled():raise ValueError('stacked layout requires two views')
-            def_w,def_h=panel_w,panel_h*2
+        panel_w, panel_h, def_w, def_h = studio_resolution()
+        if os.environ.get("MONSTER_STUDIO_LAYOUT") == "stacked":
+            if three_view_enabled():
+                raise ValueError("stacked layout requires two views")
+            def_w, def_h = panel_w, panel_h * 2
         width = def_w if width is None else int(width)
         height = def_h if height is None else int(height)
     if int(width) % 32 != 0 or int(height) % 32 != 0:
@@ -1458,13 +1528,16 @@ def build_minimax_h3_comfy_graph(
     active_profile = profile or os.environ.get("H3_PROFILE", "full")
     files = H3_PROFILES.get(active_profile, H3_PROFILES["full"])
     two_stage_2k = int(width) > 1344 or int(height) > 768
-    portrait=int(height)>int(width)
+    portrait = int(height) > int(width)
     base_w = (768 if portrait else 1344) if two_stage_2k else int(width)
     base_h = (1344 if portrait else 768) if two_stage_2k else int(height)
 
     graph: dict[str, Any] = {
         "1": {"class_type": "UNETLoader", "inputs": {"unet_name": files["model"], "weight_dtype": "default"}},
-        "3": {"class_type": "CLIPLoader", "inputs": {"clip_name": files["text"], "type": "minimax", "device": "default"}},
+        "3": {
+            "class_type": "CLIPLoader",
+            "inputs": {"clip_name": files["text"], "type": "minimax", "device": "default"},
+        },
         "4": {"class_type": "VAELoader", "inputs": {"vae_name": files["video"]}},
         "5": {"class_type": "VAELoader", "inputs": {"vae_name": files["audio"]}},
         "7": {
@@ -1502,7 +1575,7 @@ def build_minimax_h3_comfy_graph(
             "inputs": {
                 "images": ["13", 0],
                 "audio": ["14", 0],
-                "frame_rate":timing.fps,
+                "frame_rate": timing.fps,
                 "loop_count": 0,
                 "filename_prefix": filename_prefix,
                 "format": "video/h264-mp4",
@@ -1637,9 +1710,7 @@ def ensure_comfyui_server_running(require_2k_nodes: bool = False) -> None:
                 nodes = requests.get(f"{COMFY_URL}/object_info", timeout=10).json()
                 for req_node in required_nodes:
                     if req_node not in nodes:
-                        raise RuntimeError(
-                            f"Required ComfyUI 2K node '{req_node}' missing. Re-run setup-comfy.py."
-                        )
+                        raise RuntimeError(f"Required ComfyUI 2K node '{req_node}' missing. Re-run setup-comfy.py.")
             return
     except RuntimeError:
         raise
@@ -1647,9 +1718,7 @@ def ensure_comfyui_server_running(require_2k_nodes: bool = False) -> None:
         pass
 
     if not (COMFY_DIR / "main.py").exists():
-        raise RuntimeError(
-            f"ComfyUI not found at {COMFY_DIR}. Run Cell 3 of MonsterStudio_Colab_G4.ipynb first."
-        )
+        raise RuntimeError(f"ComfyUI not found at {COMFY_DIR}. Run Cell 3 of MonsterStudio_Colab_G4.ipynb first.")
     H3_BASE.mkdir(parents=True, exist_ok=True)
     log_file = (H3_BASE / "comfy.log").open("a")
     proc = subprocess.Popen(
@@ -1700,10 +1769,11 @@ def submit_minimax_h3_comfy_job(
     import requests
 
     if width is None or height is None:
-        panel_w,panel_h,def_w,def_h = studio_resolution()
-        if os.environ.get('MONSTER_STUDIO_LAYOUT')=='stacked':
-            if three_view_enabled():raise ValueError('stacked layout requires two views')
-            def_w,def_h=panel_w,panel_h*2
+        panel_w, panel_h, def_w, def_h = studio_resolution()
+        if os.environ.get("MONSTER_STUDIO_LAYOUT") == "stacked":
+            if three_view_enabled():
+                raise ValueError("stacked layout requires two views")
+            def_w, def_h = panel_w, panel_h * 2
         width = def_w if width is None else int(width)
         height = def_h if height is None else int(height)
     active_profile = profile or os.environ.get("H3_PROFILE", "full")
@@ -1787,11 +1857,13 @@ def submit_minimax_h3_comfy_job(
         )
     except Exception:
         try:
+
             def _mark_uncertain(plist):
                 for item in reversed(plist):
                     if isinstance(item, dict) and item.get("client_id") == client_id:
                         item["status"] = "submit_uncertain"
                         break
+
             _mutate_comfy_registry(_mark_uncertain)
         except Exception:
             pass
@@ -1799,11 +1871,13 @@ def submit_minimax_h3_comfy_job(
 
     if not resp.ok:
         try:
+
             def _mark_http_err(plist):
                 for item in reversed(plist):
                     if isinstance(item, dict) and item.get("client_id") == client_id:
                         item["status"] = "failed"
                         break
+
             _mutate_comfy_registry(_mark_http_err)
         except Exception:
             pass
@@ -1811,17 +1885,20 @@ def submit_minimax_h3_comfy_job(
     resp_json = resp.json()
     if resp_json.get("node_errors") or "prompt_id" not in resp_json:
         try:
+
             def _mark_graph_err(plist):
                 for item in reversed(plist):
                     if isinstance(item, dict) and item.get("client_id") == client_id:
                         item["status"] = "failed"
                         break
+
             _mutate_comfy_registry(_mark_graph_err)
         except Exception:
             pass
         raise RuntimeError(f"ComfyUI graph error: {json.dumps(resp_json, ensure_ascii=False)}")
 
     prompt_id = resp_json["prompt_id"]
+
     # Atomically bind prompt_id to the pre-registered client_id entry (never swallow write failures!).
     def _bind_prompt_id(plist):
         for item in reversed(plist):
@@ -1860,7 +1937,9 @@ def submit_minimax_h3_comfy_job(
                     status_str = res.get("status", {}).get("status_str")
                     if status_str == "error":
                         msgs = res.get("status", {}).get("messages", [])
-                        raise RuntimeError(f"MiniMax H3 execution error: {json.dumps(msgs, ensure_ascii=False)[-2500:]}")
+                        raise RuntimeError(
+                            f"MiniMax H3 execution error: {json.dumps(msgs, ensure_ascii=False)[-2500:]}"
+                        )
                     gifs = res.get("outputs", {}).get("15", {}).get("gifs", [])
                     video_info = next((x for x in gifs if str(x.get("filename", "")).endswith(".mp4")), None)
                     if video_info:
@@ -1872,6 +1951,7 @@ def submit_minimax_h3_comfy_job(
             requests.post(f"{COMFY_URL}/interrupt", timeout=10)
             raise TimeoutError(f"MiniMax H3 generation timed out after {timeout_sec}s.")
     finally:
+        comfy_reg_path = os.environ.get("MONSTER_COMFY_PROMPT_REGISTRY")
         if comfy_reg_path:
             try:
                 reg_p = Path(comfy_reg_path)
@@ -1979,8 +2059,12 @@ def animate_monster_actions(
                     str(frames_dir),
                     "--out_json",
                     str(traj_json),
-                ] + (["--contact_events", str(action_work / "contact_events.json")]
-                     if (action_work / "contact_events.json").is_file() else [])
+                ]
+                + (
+                    ["--contact_events", str(action_work / "contact_events.json")]
+                    if (action_work / "contact_events.json").is_file()
+                    else []
+                )
             )
             with open(traj_json, "r", encoding="utf-8") as f:
                 last_res = json.load(f)
@@ -2049,11 +2133,15 @@ def main() -> None:
     p_anim.add_argument("--monster_id", required=True)
     p_anim.add_argument("--actions", nargs="+", required=True, help="e.g. idle:loop walk:loop slash:once")
     p_anim.add_argument("--max_retries", type=int, default=3)
-    p_anim.add_argument("--bake_glb_on_cloud", type=int, default=1, help="1 to bake GLB on cloud, 0 for trajectory only")
+    p_anim.add_argument(
+        "--bake_glb_on_cloud", type=int, default=1, help="1 to bake GLB on cloud, 0 for trajectory only"
+    )
 
     args = parser.parse_args()
     if args.cmd == "register":
-        register_new_monster(args.monster_id, args.input_glb, args.num_synth, args.epochs, skinning_mode=args.skinning_mode)
+        register_new_monster(
+            args.monster_id, args.input_glb, args.num_synth, args.epochs, skinning_mode=args.skinning_mode
+        )
     elif args.cmd == "reexam":
         reexam_existing_monster(args.monster_id, args.rerender_exam)
     elif args.cmd == "animate":

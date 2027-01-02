@@ -641,7 +641,10 @@ test("项目内文件直接路径引用零复制，上传相同文件自动去�
       name: "主角立绘",
     });
     assert.equal(rev1.files[0].relativePath, "sprites/hero.png");
-    assert.equal(existsSync(path.join(x.p.root, ".game-studio", "assets")), false);
+    assert.equal(
+      existsSync(path.join(x.p.root, ".game-studio", "assets")),
+      false,
+    );
 
     const rev2 = x.core.importFiles(
       x.p.id,
@@ -649,7 +652,10 @@ test("项目内文件直接路径引用零复制，上传相同文件自动去�
       { name: "重复上传立绘" },
     );
     assert.equal(rev2.files[0].relativePath, "sprites/hero.png");
-    assert.equal(existsSync(path.join(x.p.root, ".game-studio", "assets")), false);
+    assert.equal(
+      existsSync(path.join(x.p.root, ".game-studio", "assets")),
+      false,
+    );
 
     x.core.projectManage({
       action: "update",
@@ -662,10 +668,7 @@ test("项目内文件直接路径引用零复制，上传相同文件自动去�
     const clonedRoot = path.join(x.dir, "cloned-repo");
     mkdirSync(path.join(clonedRoot, "sprites"), { recursive: true });
     mkdirSync(path.join(clonedRoot, ".game-studio"), { recursive: true });
-    writeFileSync(
-      path.join(clonedRoot, "sprites", "hero.png"),
-      png().bytes,
-    );
+    writeFileSync(path.join(clonedRoot, "sprites", "hero.png"), png().bytes);
     writeFileSync(
       path.join(clonedRoot, ".game-studio", "state.json"),
       readFileSync(path.join(x.p.root, ".game-studio", "state.json")),
@@ -678,7 +681,10 @@ test("项目内文件直接路径引用零复制，上传相同文件自动去�
       assert.equal(projects.length, 1);
       assert.equal(projects[0].id, x.p.id);
       assert.equal(projects[0].name, "可移植仓库项目");
-      assert.deepEqual(projects[0].cover, { revisionId: rev1.id, fileIndex: 0 });
+      assert.deepEqual(projects[0].cover, {
+        revisionId: rev1.id,
+        fileIndex: 0,
+      });
       const snap = peerCore.snapshot(x.p.id);
       assert.equal(snap.assets.length, 2);
       assert.equal(

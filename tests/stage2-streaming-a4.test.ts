@@ -43,7 +43,9 @@ test("A4: 12 文件批内查重目录遍历 12 → 1 遍，保留项目文件优
     // Create 12 project files and 12 external copies (6 matching existing, 6 brand new)
     const extPaths: string[] = [];
     for (let i = 0; i < 12; i++) {
-      const content = Buffer.from(`batch-dedup-payload-${i}-${"x".repeat(i * 17)}`);
+      const content = Buffer.from(
+        `batch-dedup-payload-${i}-${"x".repeat(i * 17)}`,
+      );
       if (i < 6) {
         writeFileSync(path.join(assetsDir, `item_${i}.txt`), content);
       }
@@ -77,7 +79,10 @@ test("A4: 12 文件批内查重目录遍历 12 → 1 遍，保留项目文件优
       })),
     );
     assert.equal(dirWalks, 1);
-    assert.ok(warmHits >= 6, `expected warm hash cache hits >= 6, got ${warmHits}`);
+    assert.ok(
+      warmHits >= 6,
+      `expected warm hash cache hits >= 6, got ${warmHits}`,
+    );
     for (let i = 0; i < 6; i++) {
       assert.equal(rev2.files[i].relativePath, `art/item_${i}.txt`);
     }
@@ -129,7 +134,7 @@ test("A4: MCP 有界分块上传（session/chunk/commit/abort）正常提交与�
       path: `/api/projects/${project.id}/import/commit`,
       method: "POST",
       body: { sessionId: init.sessionId },
-    })) as any;
+    })) as { files: Array<{ sha256: string; sizeBytes: number }> };
     assert.equal(rev.files[0].sha256, expectedSha);
     assert.equal(rev.files[0].sizeBytes, payload.length);
 
@@ -236,7 +241,9 @@ test("A4: HTTP 流式上传、超过 200 MiB 即时拒绝零残留，且连续�
       { method: "POST", body: validForm },
     );
     assert.equal(okRes.status, 200);
-    const okJson = (await okRes.json()) as any;
+    const okJson = (await okRes.json()) as {
+      files: Array<{ sizeBytes: number }>;
+    };
     assert.equal(okJson.files[0].sizeBytes, validSize);
 
     // 2. Streaming multipart > 200 MiB (two 105 MiB parts = 210 MiB): rejected immediately on stream!
@@ -256,9 +263,7 @@ test("A4: HTTP 流式上传、超过 200 MiB 即时拒绝零残留，且连续�
           (res) => {
             let body = "";
             res.on("data", (d) => (body += d));
-            res.on("end", () =>
-              resolve({ status: res.statusCode || 0, body }),
-            );
+            res.on("end", () => resolve({ status: res.statusCode || 0, body }));
           },
         );
         req.on("error", () => {

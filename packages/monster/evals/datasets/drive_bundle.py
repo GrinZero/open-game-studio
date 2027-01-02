@@ -1,10 +1,10 @@
 """Google Drive fixture bundle packager, downloader, and SHA-256 verifier for Monster Studio Evals."""
+
 from __future__ import annotations
 
 import gzip
 import hashlib
 import http.cookiejar
-import io
 import json
 import os
 import re
@@ -69,8 +69,7 @@ def download_google_drive_file(url_or_id: str, destination: Path) -> Path:
 
     # Try direct usercontent endpoint first (works for large shared binaries with confirm=t)
     direct_url = (
-        f"https://drive.usercontent.google.com/download?id={urllib.parse.quote(file_id)}"
-        "&export=download&confirm=t"
+        f"https://drive.usercontent.google.com/download?id={urllib.parse.quote(file_id)}&export=download&confirm=t"
     )
     req = urllib.request.Request(direct_url, headers=headers)
     with opener.open(req, timeout=120) as resp:
@@ -168,7 +167,9 @@ def pack_from_starmaker_2k(
     creates `var/monster/evals/archives/fantasy_creature_2k_v2.tar.gz` for Google Drive sharing,
     and writes the exact SHA-256 lock manifest to `packages/monster/evals/benchmarks/<benchmark_id>/manifest.json`.
     """
-    if (BENCHMARKS_ROOT / benchmark_id / "manifest.json").exists() or (VAR_EVALS_ROOT / "fixtures" / benchmark_id).exists():
+    if (BENCHMARKS_ROOT / benchmark_id / "manifest.json").exists() or (
+        VAR_EVALS_ROOT / "fixtures" / benchmark_id
+    ).exists():
         raise FileExistsError(f"Refusing to overwrite archived benchmark {benchmark_id}; choose a new benchmark ID.")
 
     r2k = starmaker_runs_root / "fantasy_creature_train_2k_v0001_20261021"
@@ -185,7 +186,17 @@ def pack_from_starmaker_2k(
     src_obs = o3 / "observations.npz"
     src_receipt = o3 / "inference_receipt.json"
 
-    for required in (src_blend, src_meta, src_constraints, src_ckpt, src_video, src_motion_spec, src_gt_json, src_obs, src_receipt):
+    for required in (
+        src_blend,
+        src_meta,
+        src_constraints,
+        src_ckpt,
+        src_video,
+        src_motion_spec,
+        src_gt_json,
+        src_obs,
+        src_receipt,
+    ):
         if not required.is_file():
             raise FileNotFoundError(f"Required 2K source artifact missing: {required}")
 

@@ -1,4 +1,5 @@
 """Restore a Drive snapshot to a local uv cache; publish only after uv exits."""
+
 from __future__ import annotations
 
 import argparse
@@ -38,9 +39,12 @@ def fingerprint(cache):
     result = hashlib.sha256()
     for path in cache_entries(cache):
         st = path.lstat()
-        row = [path.relative_to(cache).as_posix(), st.st_size if not path.is_dir() else 0,
-               int(st.st_mtime) if not path.is_dir() else 0,
-               os.path.relpath(path.resolve(), cache.resolve()) if path.is_symlink() else ""]
+        row = [
+            path.relative_to(cache).as_posix(),
+            st.st_size if not path.is_dir() else 0,
+            int(st.st_mtime) if not path.is_dir() else 0,
+            os.path.relpath(path.resolve(), cache.resolve()) if path.is_symlink() else "",
+        ]
         result.update(json.dumps(row, ensure_ascii=True).encode())
     return result.hexdigest()
 
@@ -113,8 +117,13 @@ def save(cache, store):
                     tar.addfile(info)
         if fingerprint(cache) != before:
             raise RuntimeError("uv cache changed during snapshot; refusing to publish")
-        record = {"schema_version": 1, "archive": archive.name, "bytes": archive.stat().st_size,
-                  "sha256": digest(archive), "fingerprint": before}
+        record = {
+            "schema_version": 1,
+            "archive": archive.name,
+            "bytes": archive.stat().st_size,
+            "sha256": digest(archive),
+            "fingerprint": before,
+        }
         destination = store / archive.name
         shutil.copyfile(archive, destination)
         if destination.stat().st_size != record["bytes"] or digest(destination) != record["sha256"]:
@@ -133,7 +142,7 @@ def main():
     parser.add_argument("--key", required=True)
     argv = sys.argv[1:]
     boundary = argv.index("--") if "--" in argv else len(argv)
-    command = argv[boundary + 1:]
+    command = argv[boundary + 1 :]
     args = parser.parse_args(argv[:boundary])
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", args.key) or args.key in {".", ".."}:
         parser.error("Invalid cache key")

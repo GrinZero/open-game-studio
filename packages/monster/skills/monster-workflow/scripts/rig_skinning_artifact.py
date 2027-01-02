@@ -11,7 +11,10 @@ def load_probe_skinning(profile, blend_path, bones=None):
     if artifact is None:
         return None
     path = Path(artifact["path"])
-    digest = lambda p: hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
+    def digest(p):
+        return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
     if digest(blend_path) != artifact["blend_sha256"]:
         raise ValueError("Joint-limit skinning belongs to another approved blend")
     if digest(path) != artifact["sha256"]:

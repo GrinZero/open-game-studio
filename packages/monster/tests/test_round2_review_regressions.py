@@ -22,7 +22,6 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = PACKAGE_ROOT.parents[1]
 for rel in ("worker", "integration", "scripts", "skills/monster-workflow/scripts"):
@@ -110,7 +109,13 @@ class Round2ReviewRegressionTests(unittest.TestCase):
                     Path(cmd[cmd.index("--out_glb") + 1]).write_bytes(b"GLB_PROD")
                 elif mode == "verify_exam_glb":
                     Path(cmd[cmd.index("--out_report") + 1]).write_text(
-                        json.dumps({"glb_roundtrip_verified": True, "exam_passed": True, "baked_glb": "stage4_reexam_fixed.glb"}),
+                        json.dumps(
+                            {
+                                "glb_roundtrip_verified": True,
+                                "exam_passed": True,
+                                "baked_glb": "stage4_reexam_fixed.glb",
+                            }
+                        ),
                         encoding="utf-8",
                     )
 
@@ -125,7 +130,9 @@ class Round2ReviewRegressionTests(unittest.TestCase):
                 # 2. Second run (solver-only change) reuses compatible `exam_frames/` with 0 render_exam!
                 modes_seen.clear()
                 with patch.dict(os.environ, {"MONSTER_SOLVER_FINGERPRINT_SALT": "solver_v2"}):
-                    rep2 = self.pr.reexam_existing_monster("wolf_prod", rerender_exam=False, run_cmd_fn=prod_render_and_run)
+                    rep2 = self.pr.reexam_existing_monster(
+                        "wolf_prod", rerender_exam=False, run_cmd_fn=prod_render_and_run
+                    )
                 self.assertTrue(rep2["reused_exam_frames"])
                 self.assertTrue(rep2["verification_complete"])
                 self.assertEqual(modes_seen, ["exam", "bake_ik", "verify_exam_glb"])
@@ -139,7 +146,9 @@ class Round2ReviewRegressionTests(unittest.TestCase):
                 )
                 self.assertFalse(rep_miss["verification_complete"])
                 self.assertEqual(rep_miss["execution_status"], "failed")
-                self.assertEqual(modes_seen, ["render_exam"], "Must NOT run exam inference after frame validation fails!")
+                self.assertEqual(
+                    modes_seen, ["render_exam"], "Must NOT run exam inference after frame validation fails!"
+                )
                 self.assertIn("missing_exam_frame:exam_frames/exam_0002.jpg", rep_miss["reuse_reason"])
 
                 # 4. Mid-render cancellation propagates cleanly without corrupting previous verified frames.
@@ -228,9 +237,11 @@ class Round2ReviewRegressionTests(unittest.TestCase):
                         }
                 return real_read(path)
 
-            with patch.object(server, "DRIVE_ROOT", drive), \
-                 patch.object(server, "WORK_ROOT", work), \
-                 patch.object(server, "read_json_detailed", side_effect=flaky_read):
+            with (
+                patch.object(server, "DRIVE_ROOT", drive),
+                patch.object(server, "WORK_ROOT", work),
+                patch.object(server, "read_json_detailed", side_effect=flaky_read),
+            ):
                 summary = server.reconcile_persisted_state_on_startup()
                 self.assertIn(jid, summary["unverified_read_jobs"])
 
@@ -268,17 +279,21 @@ class Round2ReviewRegressionTests(unittest.TestCase):
                 return None
 
             try:
-                with patch.object(old_w, "DRIVE_ROOT", drive), \
-                     patch.object(old_w, "WORK_ROOT", work_old), \
-                     patch.object(old_w, "BOOT_LEASE_TTL_SEC", 0.25), \
-                     patch.object(old_w, "_run_managed_subprocess", side_effect=slow_anim), \
-                     patch.object(new_w, "DRIVE_ROOT", drive), \
-                     patch.object(new_w, "WORK_ROOT", work_new), \
-                     patch.object(new_w, "BOOT_LEASE_TTL_SEC", 0.25):
+                with (
+                    patch.object(old_w, "DRIVE_ROOT", drive),
+                    patch.object(old_w, "WORK_ROOT", work_old),
+                    patch.object(old_w, "BOOT_LEASE_TTL_SEC", 0.25),
+                    patch.object(old_w, "_run_managed_subprocess", side_effect=slow_anim),
+                    patch.object(new_w, "DRIVE_ROOT", drive),
+                    patch.object(new_w, "WORK_ROOT", work_new),
+                    patch.object(new_w, "BOOT_LEASE_TTL_SEC", 0.25),
+                ):
                     # Old Worker registers lease -> starts autonomous background renewer!
                     old_w.register_boot_lease({"url": "https://old.example", "token": "t1"}, drive_root=drive)
                     sub = json.loads(
-                        old_w.api_submit_job("generate_actions_batch", "wolf_01", json.dumps({"actions_csv": "idle:loop"}))
+                        old_w.api_submit_job(
+                            "generate_actions_batch", "wolf_01", json.dumps({"actions_csv": "idle:loop"})
+                        )
                     )
                     jid = sub["job_id"]
                     self.assertTrue(job_started.wait(timeout=2.0))
@@ -360,13 +375,17 @@ class Round2ReviewRegressionTests(unittest.TestCase):
             orig_sd = server.GUARD.request_safe_shutdown
 
             def tracked_sd(*args, **kwargs):
-                kwargs.setdefault("external_unassign_fn", lambda: unassign_calls.__setitem__("n", unassign_calls["n"] + 1))
+                kwargs.setdefault(
+                    "external_unassign_fn", lambda: unassign_calls.__setitem__("n", unassign_calls["n"] + 1)
+                )
                 return orig_sd(*args, **kwargs)
 
-            with patch.object(server, "DRIVE_ROOT", drive), \
-                 patch.object(server, "WORK_ROOT", work), \
-                 patch.object(server.GUARD, "request_safe_shutdown", side_effect=tracked_sd), \
-                 patch.object(server, "_run_managed_subprocess", return_value=None):
+            with (
+                patch.object(server, "DRIVE_ROOT", drive),
+                patch.object(server, "WORK_ROOT", work),
+                patch.object(server.GUARD, "request_safe_shutdown", side_effect=tracked_sd),
+                patch.object(server, "_run_managed_subprocess", return_value=None),
+            ):
                 # (a) Async generate_actions_batch with auto_shutdown_after=True & NO final_batch approval -> 0 unassign!
                 sub = json.loads(
                     server.api_submit_job(
@@ -462,9 +481,18 @@ class Round2ReviewRegressionTests(unittest.TestCase):
                 cli._capabilities = {"verified_shutdown": True}
                 cli._client = types.SimpleNamespace(
                     predict=lambda *a, api_name="": (
-                        json.dumps({"status": "READY", "active_job_count": 0, "queued_job_count": 0, "worker_boot_id": server.WORKER_BOOT_ID})
+                        json.dumps(
+                            {
+                                "status": "READY",
+                                "active_job_count": 0,
+                                "queued_job_count": 0,
+                                "worker_boot_id": server.WORKER_BOOT_ID,
+                            }
+                        )
                         if api_name == "/heartbeat"
-                        else (_ for _ in ()).throw(AssertionError("Client must block null/null before calling /shutdown!"))
+                        else (_ for _ in ()).throw(
+                            AssertionError("Client must block null/null before calling /shutdown!")
+                        )
                     )
                 )
                 cli_res = cli.shutdown(reason="local_scheduler_explicit_shutdown", drive_root=drive)
@@ -488,8 +516,7 @@ class Round2ReviewRegressionTests(unittest.TestCase):
                     body = json.dumps(
                         {
                             "queue_running": [
-                                [0, item["pid"], {}, {"client_id": item["cid"]}, []]
-                                for item in comfy_state["running"]
+                                [0, item["pid"], {}, {"client_id": item["cid"]}, []] for item in comfy_state["running"]
                             ],
                             "queue_pending": [],
                         }
@@ -565,9 +592,11 @@ class Round2ReviewRegressionTests(unittest.TestCase):
                 )
 
                 # Part A: Async job cancelled BEFORE /prompt returns prompt_id -> MUST stay cancelling/unverified!
-                with patch.object(server, "DRIVE_ROOT", drive), \
-                     patch.object(server, "WORK_ROOT", work), \
-                     patch.object(server, "COMFY_URL", comfy_url):
+                with (
+                    patch.object(server, "DRIVE_ROOT", drive),
+                    patch.object(server, "WORK_ROOT", work),
+                    patch.object(server, "COMFY_URL", comfy_url),
+                ):
                     orig_run_sub = server._run_managed_subprocess
 
                     def redirect_to_child(cmd, *, cancel_ctx=None, env=None, cwd=None):
@@ -776,7 +805,9 @@ class Round2ReviewRegressionTests(unittest.TestCase):
     # ------------------------------------------------------------------
     # Item 8 (P1 #4): Invalid/directory MONSTER_PYTHON consistent across Node & direct SOP + venv symlink preserved
     # ------------------------------------------------------------------
-    def test_r2_08_d1_directory_and_missing_monster_python_consistent_across_node_and_direct_sop_plus_venv_symlink(self):
+    def test_r2_08_d1_directory_and_missing_monster_python_consistent_across_node_and_direct_sop_plus_venv_symlink(
+        self,
+    ):
         sop_script = str(PACKAGE_ROOT / "skills" / "monster-workflow" / "scripts" / "monster_sop.py")
         run_mjs = str(PACKAGE_ROOT / "scripts" / "run-python.mjs")
 
@@ -889,11 +920,14 @@ class Round2ReviewRegressionTests(unittest.TestCase):
                                 ),
                                 encoding="utf-8",
                             )
+
                     return _run
 
                 with patch.object(self.pr, "DRIVE_ROOT", drive), patch.object(self.pr, "WORK_ROOT", work):
                     # Publish v1 cleanly
-                    rep1 = self.pr.reexam_existing_monster("wolf_mix", rerender_exam=True, run_cmd_fn=make_runner("v1", b"GLB_V1"))
+                    rep1 = self.pr.reexam_existing_monster(
+                        "wolf_mix", rerender_exam=True, run_cmd_fn=make_runner("v1", b"GLB_V1")
+                    )
                     self.assertTrue(rep1["published_to_drive"])
                     b1 = self.pr.load_latest_verified_reexam_bundle(m_drive)
                     self.assertTrue(b1["ok"])
@@ -928,7 +962,9 @@ class Round2ReviewRegressionTests(unittest.TestCase):
                     self.assertTrue(b_after["ok"])
                     self.assertEqual(b_after["attempt_id"], rep1["attempt_id"])
                     self.assertTrue(b_after["legacy_fixed_mirror_consistent"])
-                    self.assertEqual(json.loads((m_drive / "exam_report.json").read_text(encoding="utf-8"))["version"], "v1")
+                    self.assertEqual(
+                        json.loads((m_drive / "exam_report.json").read_text(encoding="utf-8"))["version"], "v1"
+                    )
                     self.assertEqual((m_drive / "stage4_reexam_fixed.glb").read_bytes(), b"GLB_V1")
                     self.assertEqual(
                         json.loads((m_drive / "exam_glb_roundtrip_report.json").read_text(encoding="utf-8"))["version"],

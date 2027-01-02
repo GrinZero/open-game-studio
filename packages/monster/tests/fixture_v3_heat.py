@@ -1,8 +1,8 @@
 """Native coverage-policy fault injection plus real double-wall shell Heat/transfer."""
 
-from pathlib import Path
 import json
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -16,10 +16,10 @@ sys.path.append(
         / "site-packages"
     )
 )
-import bpy
-import numpy as np
-from mathutils import Matrix
-import video2rig_blender as bridge
+import bpy  # noqa: E402
+import numpy as np  # noqa: E402
+import video2rig_blender as bridge  # noqa: E402
+from mathutils import Matrix  # noqa: E402
 
 out = Path(sys.argv[sys.argv.index("--") + 1])
 out.mkdir(parents=True, exist_ok=True)
@@ -48,9 +48,7 @@ def rig():
         b.head, b.tail = h, t
     arm.data.edit_bones["Head"].parent = arm.data.edit_bones["Root"]
     bpy.ops.object.mode_set(mode="OBJECT")
-    arm.matrix_world = Matrix.Translation((0.21, -0.16, 0.13)) @ Matrix.Rotation(
-        0.31, 4, "Z"
-    )
+    arm.matrix_world = Matrix.Translation((0.21, -0.16, 0.13)) @ Matrix.Rotation(0.31, 4, "Z")
     arm.pose.bones["Root"].rotation_mode = "XYZ"
     arm.pose.bones["Root"].rotation_euler = (0.03, -0.02, 0.04)
     bpy.context.view_layer.update()
@@ -61,19 +59,12 @@ def bind(obj, arm, name="Root"):
     obj.parent = arm
     obj.matrix_world = arm.matrix_world.copy()
     obj.modifiers.new("Armature", "ARMATURE").object = arm
-    obj.vertex_groups.new(name=name).add(
-        list(range(len(obj.data.vertices))), 1, "REPLACE"
-    )
+    obj.vertex_groups.new(name=name).add(list(range(len(obj.data.vertices))), 1, "REPLACE")
 
 
 def bone_weights(obj, arm):
     groups = {g.index for g in obj.vertex_groups if g.name in arm.data.bones}
-    return np.array(
-        [
-            sum(g.weight for g in v.groups if g.group in groups)
-            for v in obj.data.vertices
-        ]
-    )
+    return np.array([sum(g.weight for g in v.groups if g.group in groups) for v in obj.data.vertices])
 
 
 def welded_heat_case(*, shell_error=False):
@@ -106,9 +97,7 @@ def welded_heat_case(*, shell_error=False):
         return original(_arm)
 
     try:
-        with patch.object(
-            bridge, "_parent_heat_excluding_props", side_effect=observe_heat
-        ):
+        with patch.object(bridge, "_parent_heat_excluding_props", side_effect=observe_heat):
             report = bridge.heat_bind_updated_skeleton([actor, prop], arm)
     except RuntimeError as error:
         assert shell_error and "injected shell Heat failure" in str(error)
@@ -168,9 +157,7 @@ for fail in (False, True):
             raise RuntimeError("injected operator failure")
         return {"FINISHED"}
 
-    with patch.object(
-        bpy, "ops", SimpleNamespace(object=SimpleNamespace(parent_set=operation))
-    ):
+    with patch.object(bpy, "ops", SimpleNamespace(object=SimpleNamespace(parent_set=operation))):
         try:
             bridge._parent_heat_excluding_props(arm)
         except RuntimeError:
@@ -187,9 +174,7 @@ vertices, faces = [], []
 for shrink in (1, 0.86):
     for poly in polygons:
         start = len(vertices)
-        vertices.extend(
-            (np.array([0, 0, 1]) + (corners[poly] - [0, 0, 1]) * shrink).tolist()
-        )
+        vertices.extend((np.array([0, 0, 1]) + (corners[poly] - [0, 0, 1]) * shrink).tolist())
         faces.append(list(range(start, start + 4))[:: 1 if shrink == 1 else -1])
 bpy.data.objects.remove(source, do_unlink=True)
 data = bpy.data.meshes.new("DoubleWall")
@@ -214,24 +199,12 @@ restore = {"preserved": True}
 for obj in meshes:
     np.testing.assert_allclose(obj.matrix_world, worlds[obj], atol=1e-6)
     np.testing.assert_allclose(bone_weights(obj, arm), 1, atol=1e-6)
-    np.testing.assert_allclose(
-        bridge._evaluated_vertices_world(obj), start["vertices"][obj.name], atol=3e-5
-    )
+    np.testing.assert_allclose(bridge._evaluated_vertices_world(obj), start["vertices"][obj.name], atol=3e-5)
     for vertex in obj.data.vertices:
-        assert (
-            sum(
-                g.weight > 1e-6 and obj.vertex_groups[g.group].name in arm.data.bones
-                for g in vertex.groups
-            )
-            <= 4
-        )
+        assert sum(g.weight > 1e-6 and obj.vertex_groups[g.group].name in arm.data.bones for g in vertex.groups) <= 4
     if obj != prop:
         indices = {g.index for g in obj.vertex_groups if g.name.startswith("Prop_")}
-        assert not any(
-            g.weight > 1e-6 and g.group in indices
-            for v in obj.data.vertices
-            for g in v.groups
-        )
+        assert not any(g.weight > 1e-6 and g.group in indices for v in obj.data.vertices for g in v.groups)
 assert not any(o.name.startswith("__v3_heat_shell") for o in bpy.data.objects)
 bpy.ops.wm.save_as_mainfile(filepath=str(out / "double-wall.blend"))
 result = dict(

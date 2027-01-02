@@ -75,7 +75,9 @@ export function claimBootstrapProjects(): boolean {
   return true;
 }
 
-export function takePrefetchedProjectsPromise(): Promise<Project[]> | undefined {
+export function takePrefetchedProjectsPromise():
+  | Promise<Project[]>
+  | undefined {
   const p = state.projectsPromise;
   state.projectsPromise = undefined;
   return p;
@@ -89,7 +91,10 @@ export function peekBootstrapSnapshot(
 }
 
 export function claimBootstrapSnapshot(projectId: string): boolean {
-  if (!state.snapshots.has(projectId) || state.consumedSnapshots.has(projectId)) {
+  if (
+    !state.snapshots.has(projectId) ||
+    state.consumedSnapshots.has(projectId)
+  ) {
     return false;
   }
   state.consumedSnapshots.add(projectId);

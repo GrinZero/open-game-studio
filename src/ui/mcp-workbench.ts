@@ -76,7 +76,10 @@ app.ontoolresult = (result) => {
   if (!mounted && payload && typeof payload === "object") {
     const data = payload as StudioOpenServiceResponse;
     const latestProjectId = launchRequest().projectId;
-    if (data.project?.project?.id && data.project.project.id === latestProjectId) {
+    if (
+      data.project?.project?.id &&
+      data.project.project.id === latestProjectId
+    ) {
       primeWorkbenchBootstrap({
         projects: data.projects,
         snapshot: data.project,

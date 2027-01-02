@@ -1,8 +1,8 @@
 """Actual candidate semantic handoff, bone/group/action renaming and pose preservation."""
 
-from pathlib import Path
 import json
 import sys
+from pathlib import Path
 
 repo = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(repo / "packages/monster/worker"))
@@ -15,11 +15,11 @@ sys.path.append(
         / "site-packages"
     )
 )
-import bpy
-import numpy as np
-from test_v3_anatomy import paired_case
-import studio_bpy_worker as worker
-from video2rig_blender import _evaluated_vertices_world
+import bpy  # noqa: E402
+import numpy as np  # noqa: E402
+import studio_bpy_worker as worker  # noqa: E402
+from test_v3_anatomy import paired_case  # noqa: E402
+from video2rig_blender import _evaluated_vertices_world  # noqa: E402
 
 out = Path(sys.argv[sys.argv.index("--") + 1])
 out.mkdir(parents=True, exist_ok=True)
@@ -54,12 +54,7 @@ for part in range(2):
             continue
         start = len(vertices)
         center = 0.5 * (np.array(b["rest_head_world"]) + b["rest_tail_world"])
-        vertices.extend(
-            center + [x, y, z]
-            for x in (-0.008, 0.008)
-            for y in (-0.008, 0.008)
-            for z in (-0.008, 0.008)
-        )
+        vertices.extend(center + [x, y, z] for x in (-0.008, 0.008) for y in (-0.008, 0.008) for z in (-0.008, 0.008))
         faces.extend(tuple(start + v for v in face) for face in cube_faces)
         groups[name] = list(range(start, start + 8))
     data = bpy.data.meshes.new(f"Part{part}")
@@ -83,23 +78,15 @@ expected_vertices, expected_matrices = {}, {}
 for frame in (1, 3):
     bpy.context.scene.frame_set(frame)
     bpy.context.view_layer.update()
-    expected_vertices[frame] = {
-        obj.name: _evaluated_vertices_world(obj) for obj in meshes
-    }
-    expected_matrices[frame] = {
-        pb.name: np.array(arm.matrix_world @ pb.matrix) for pb in arm.pose.bones
-    }
+    expected_vertices[frame] = {obj.name: _evaluated_vertices_world(obj) for obj in meshes}
+    expected_matrices[frame] = {pb.name: np.array(arm.matrix_world @ pb.matrix) for pb in arm.pose.bones}
 bpy.context.scene.frame_set(1)
 for name, info in meta.items():
     info["pose_basis"] = np.array(arm.pose.bones[name].matrix_basis).tolist()
-result = worker._classify_and_canonicalize_candidate_rig(
-    meshes, arm, prepared_bones=meta
-)
+result = worker._classify_and_canonicalize_candidate_rig(meshes, arm, prepared_bones=meta)
 renames = result["canonical_rename_map"]
 for side in ("L", "R"):
-    for j, role in enumerate(
-        ("WingShoulder", "WingUpper", "WingForearm", "WingHand"), 1
-    ):
+    for j, role in enumerate(("WingShoulder", "WingUpper", "WingForearm", "WingHand"), 1):
         new = renames[logical[("wing", side, j)]]
         assert new == role + "." + side, (new, role)
         assert result["bones"][new]["kind"] == "wing"
@@ -122,14 +109,7 @@ for frame in (1, 3):
     for obj in meshes:
         surface_error = max(
             surface_error,
-            float(
-                np.max(
-                    abs(
-                        _evaluated_vertices_world(obj)
-                        - expected_vertices[frame][obj.name]
-                    )
-                )
-            ),
+            float(np.max(abs(_evaluated_vertices_world(obj) - expected_vertices[frame][obj.name]))),
         )
         assert all(g.name in result["bones"] for g in obj.vertex_groups)
         for vertex in obj.data.vertices:
@@ -137,19 +117,10 @@ for frame in (1, 3):
     for old, new in renames.items():
         matrix_error = max(
             matrix_error,
-            float(
-                np.max(
-                    abs(
-                        np.array(arm.matrix_world @ arm.pose.bones[new].matrix)
-                        - expected_matrices[frame][old]
-                    )
-                )
-            ),
+            float(np.max(abs(np.array(arm.matrix_world @ arm.pose.bones[new].matrix) - expected_matrices[frame][old]))),
         )
         actual_parent = arm.data.bones[new].parent
-        assert result["bones"][new]["parent"] == (
-            actual_parent.name if actual_parent else None
-        )
+        assert result["bones"][new]["parent"] == (actual_parent.name if actual_parent else None)
 assert surface_error < 2e-6 and matrix_error < 2e-6
 report = dict(
     wing_bones=sum(b["kind"] == "wing" for b in result["bones"].values()),

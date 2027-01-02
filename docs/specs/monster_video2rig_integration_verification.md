@@ -10,16 +10,16 @@
 
 ## 已执行证据
 
-| 检查 | 实际结果 |
-| --- | --- |
-| `MONSTER_TEST_BLENDER=/Applications/Blender.app/Contents/MacOS/Blender npm run monster:check` | 93 项测试全部通过、零跳过；语法、Notebook、API 契约及形式化门禁通过 |
-| 再运行默认 `npm run monster:check` | 93 项通过，其中 4 项按配置跳过真实 Blender；默认路径仍保持 CPU 可运行 |
-| `npm run monster:formal-gate -- self-test` | P1–P4 通过；新增 v3 FK/相机数值验证通过，FK 雅可比最大差分误差约 `1.58e-10` |
-| `npm run monster:eval -- run fantasy_creature_2k_v2 --tier fast` | 历史 2K 评测完成，9 个 golden-frame 探针全部 PASS |
-| `npm test` | 73 项通过，零失败/跳过 |
-| 实际 Blender v3 夹具 | 正交/透视投影与 Blender 原生投影一致；100 格外壳 Bone Heat、完整 16 副本条带、896 面板及局部密集标签生成通过 |
-| 实际标签 → CPU 训练 → 重载 → 推理 | 真实渲染标签进入生产训练函数，保存/重载所有新头及首帧参考成功；使用 TinyBackbone 的两轮 CPU 冒烟测试通过 |
-| 实际 GLB 回读 | 小数关键帧 `1.5` / `2.5` 经烘焙、导出和重新导入，生成同视角、3/4（50°/18°）与轮廓叠加片；报告标记 `actual_glb_readback=true` |
+| 检查                                                                                          | 实际结果                                                                                                                     |
+| --------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `MONSTER_TEST_BLENDER=/Applications/Blender.app/Contents/MacOS/Blender npm run monster:check` | 93 项测试全部通过、零跳过；语法、Notebook、API 契约及形式化门禁通过                                                          |
+| 再运行默认 `npm run monster:check`                                                            | 93 项通过，其中 4 项按配置跳过真实 Blender；默认路径仍保持 CPU 可运行                                                        |
+| `npm run monster:formal-gate -- self-test`                                                    | P1–P4 通过；新增 v3 FK/相机数值验证通过，FK 雅可比最大差分误差约 `1.58e-10`                                                  |
+| `npm run monster:eval -- run fantasy_creature_2k_v2 --tier fast`                              | 历史 2K 评测完成，9 个 golden-frame 探针全部 PASS                                                                            |
+| `npm test`                                                                                    | 73 项通过，零失败/跳过                                                                                                       |
+| 实际 Blender v3 夹具                                                                          | 正交/透视投影与 Blender 原生投影一致；100 格外壳 Bone Heat、完整 16 副本条带、896 面板及局部密集标签生成通过                 |
+| 实际标签 → CPU 训练 → 重载 → 推理                                                             | 真实渲染标签进入生产训练函数，保存/重载所有新头及首帧参考成功；使用 TinyBackbone 的两轮 CPU 冒烟测试通过                     |
+| 实际 GLB 回读                                                                                 | 小数关键帧 `1.5` / `2.5` 经烘焙、导出和重新导入，生成同视角、3/4（50°/18°）与轮廓叠加片；报告标记 `actual_glb_readback=true` |
 
 本机 Blender 为 `5.3.0 Beta`、Python 3.13。Colab 的 bpy 4.2/Python 3.11 依赖已写入 bootstrap；本次没有启动或重启云端 GPU，也未验证真实 DINOv2/角色训练精度、显存峰值或云端吞吐。TinyBackbone 和几何夹具只验证接口、梯度、坐标变换与产物真实性，不能代替真实角色的 G1/G2/G3。
 

@@ -59,7 +59,11 @@ export function verifyDistribution(options = {}) {
     `Missing ${RELEASE_MANIFEST_RELATIVE_PATH}; run npm run build`,
   );
   const manifest = JSON.parse(readFileSync(releaseManifestPath, "utf8"));
-  assert.equal(manifest.schemaVersion, 1, "Unsupported release manifest schemaVersion");
+  assert.equal(
+    manifest.schemaVersion,
+    1,
+    "Unsupported release manifest schemaVersion",
+  );
   assert.equal(
     manifest.manifestDigest,
     computeManifestSelfDigest(manifest),
@@ -259,7 +263,9 @@ export function verifyDistribution(options = {}) {
       Object.keys(expectedPackageSkills).sort(codepointSort),
       "Controlled package skill set differs from expected package skills",
     );
-    for (const [skillName, sourceRel] of Object.entries(expectedPackageSkills)) {
+    for (const [skillName, sourceRel] of Object.entries(
+      expectedPackageSkills,
+    )) {
       const sourceDir = path.join(repo, sourceRel);
       assert.ok(
         existsSync(path.join(sourceDir, "SKILL.md")),

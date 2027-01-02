@@ -1,6 +1,9 @@
 # @title 3. 安装/复用 ComfyUI + MiniMax H3 + DINOv2 依赖（v2.3；功能开关在 Cell 1）
 # 自动将 ~50GB 的 MiniMax H3 权重软链缓存至 Google Drive (/content/drive/MyDrive/MonsterStudio/cache/h3_models)，避免每次重下！
-import json, os, shutil, subprocess, sys, time
+import os
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 CACHE_MODELS_ON_DRIVE = os.environ.get("MONSTER_CACHE_MODELS_ON_DRIVE", "1") == "1"
@@ -35,6 +38,7 @@ PROFILES = {
     },
 }
 
+
 def checkout_repo(url: str, dest: Path, commit: str) -> None:
     if not (dest / ".git").exists():
         dest.mkdir(parents=True, exist_ok=True)
@@ -45,6 +49,7 @@ def checkout_repo(url: str, dest: Path, commit: str) -> None:
         subprocess.run(["git", "-C", str(dest), "fetch", "--depth", "1", "origin", commit], check=True)
         subprocess.run(["git", "-C", str(dest), "checkout", "--detach", commit], check=True)
 
+
 print("[Runtime 3] Preparing ComfyUI + VideoHelperSuite + H3 Latent Upscaler + Gradio Worker dependencies...")
 checkout_repo("https://github.com/Comfy-Org/ComfyUI.git", COMFY, COMFY_COMMIT)
 vhs_dir = COMFY / "custom_nodes" / "ComfyUI-VideoHelperSuite"
@@ -52,14 +57,25 @@ checkout_repo("https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git", vhs
 upscaler_dir = COMFY / "custom_nodes" / "Comfyui_Minimax_h3_latent_Upscaler"
 checkout_repo("https://github.com/LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler.git", upscaler_dir, UPSCALER_COMMIT)
 
-subprocess.run([
-    sys.executable, "-m", "pip", "install", "-q",
-    "-r", str(COMFY / "requirements.txt"),
-    "-r", str(vhs_dir / "requirements.txt"),
-    "-r", str(Path(__file__).resolve().parents[1] / "worker/requirements.txt"),
-], check=True)
+subprocess.run(
+    [
+        sys.executable,
+        "-m",
+        "pip",
+        "install",
+        "-q",
+        "-r",
+        str(COMFY / "requirements.txt"),
+        "-r",
+        str(vhs_dir / "requirements.txt"),
+        "-r",
+        str(Path(__file__).resolve().parents[1] / "worker/requirements.txt"),
+    ],
+    check=True,
+)
 
-from huggingface_hub import hf_hub_download
+from huggingface_hub import hf_hub_download  # noqa: E402
+
 drive_model_cache = Path(os.environ["MONSTER_DRIVE_ROOT"]) / "cache/h3_models"
 if CACHE_MODELS_ON_DRIVE:
     drive_model_cache.mkdir(parents=True, exist_ok=True)
@@ -113,8 +129,9 @@ if not upscaler_target.exists():
             shutil.copy2(dl_path, upscaler_target)
 
 # Start ComfyUI loopback server on 127.0.0.1:8193
-import requests
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "worker"))
-from pipeline_runner import ensure_comfyui_server_running
+from pipeline_runner import ensure_comfyui_server_running  # noqa: E402
+
 ensure_comfyui_server_running()
 print("[Runtime 3 Ready] ComfyUI MiniMax H3 loopback server is LIVE at http://127.0.0.1:8193")

@@ -1,10 +1,10 @@
 """Stage 3 (A5 + A6) regression & quantitative acceptance tests for Colab scheduler, index, and read-only resume."""
+
 from __future__ import annotations
 
 import importlib.util
 import io
 import json
-import os
 import sys
 import tempfile
 import threading
@@ -53,7 +53,9 @@ class Stage3A5SchedulerAndIndexTests(unittest.TestCase):
             max_gpu_seen = 0
             ran_jobs: list[str] = []
 
-            def fake_reexam(monster_id, rerender_exam=False, auto_shutdown_after=False, *, job_id=None, cancel_ctx=None):
+            def fake_reexam(
+                monster_id, rerender_exam=False, auto_shutdown_after=False, *, job_id=None, cancel_ctx=None
+            ):
                 nonlocal current_gpu, max_gpu_seen
                 with active_lock:
                     current_gpu += 1
@@ -81,15 +83,19 @@ class Stage3A5SchedulerAndIndexTests(unittest.TestCase):
                             time.sleep(0.01)
                     else:
                         time.sleep(0.01)
-                    return json.dumps({"verification_complete": True, "execution_status": "completed", "job_id": job_id})
+                    return json.dumps(
+                        {"verification_complete": True, "execution_status": "completed", "job_id": job_id}
+                    )
                 finally:
                     with active_lock:
                         current_gpu -= 1
 
-            with patch.object(server, "DRIVE_ROOT", drive), \
-                 patch.object(server, "WORK_ROOT", work), \
-                 patch.object(server, "MAX_JOB_QUEUE_SIZE", 8), \
-                 patch.object(server, "_run_reexam_only", side_effect=fake_reexam):
+            with (
+                patch.object(server, "DRIVE_ROOT", drive),
+                patch.object(server, "WORK_ROOT", work),
+                patch.object(server, "MAX_JOB_QUEUE_SIZE", 8),
+                patch.object(server, "_run_reexam_only", side_effect=fake_reexam),
+            ):
                 # 1. Start the first GPU job so the GPU execution slot is actively held.
                 first_sub = json.loads(server.api_submit_job("reexam_only", "wolf_00", json.dumps({"idx": 0})))
                 first_jid = first_sub["job_id"]
@@ -101,7 +107,7 @@ class Stage3A5SchedulerAndIndexTests(unittest.TestCase):
 
                 def _submit_one(i: int):
                     barrier.wait(timeout=3.0)
-                    raw = server.api_submit_job("reexam_only", f"wolf_{i+1:02d}", json.dumps({"idx": i + 1}))
+                    raw = server.api_submit_job("reexam_only", f"wolf_{i + 1:02d}", json.dumps({"idx": i + 1}))
                     responses[i] = json.loads(raw)
 
                 threads = [threading.Thread(target=_submit_one, args=(i,), daemon=True) for i in range(20)]
@@ -179,15 +185,19 @@ class Stage3A5SchedulerAndIndexTests(unittest.TestCase):
             async_started = threading.Event()
             async_release = threading.Event()
 
-            def fake_reexam_async(monster_id, rerender_exam=False, auto_shutdown_after=False, *, job_id=None, cancel_ctx=None):
+            def fake_reexam_async(
+                monster_id, rerender_exam=False, auto_shutdown_after=False, *, job_id=None, cancel_ctx=None
+            ):
                 async_started.set()
                 while not async_release.is_set():
                     time.sleep(0.01)
                 return json.dumps({"verification_complete": True, "execution_status": "completed"})
 
-            with patch.object(server, "DRIVE_ROOT", drive), \
-                 patch.object(server, "WORK_ROOT", work), \
-                 patch.object(server, "MAX_JOB_QUEUE_SIZE", 2):
+            with (
+                patch.object(server, "DRIVE_ROOT", drive),
+                patch.object(server, "WORK_ROOT", work),
+                patch.object(server, "MAX_JOB_QUEUE_SIZE", 2),
+            ):
                 # Hold GPU via async job #1 (using real _run_reexam_only patched only at pipeline_runner? simpler: hold GUARD.lock via async job #1).
                 with patch.object(server, "_run_reexam_only", side_effect=fake_reexam_async):
                     sub1 = json.loads(server.api_submit_job("reexam_only", "wolf_a", "{}"))
@@ -305,8 +315,12 @@ class Stage3A5SchedulerAndIndexTests(unittest.TestCase):
             }
             jobs_map[old_active_jid] = dict(old_active_rec)
             idem_map["train_monster_probe::boss_01::active_buried_k"] = old_active_jid
-            (work / "runtime" / "jobs" / f"{old_active_jid}.json").write_text(json.dumps(old_active_rec), encoding="utf-8")
-            (drive / "runtime" / "jobs" / f"{old_active_jid}.json").write_text(json.dumps(old_active_rec), encoding="utf-8")
+            (work / "runtime" / "jobs" / f"{old_active_jid}.json").write_text(
+                json.dumps(old_active_rec), encoding="utf-8"
+            )
+            (drive / "runtime" / "jobs" / f"{old_active_jid}.json").write_text(
+                json.dumps(old_active_rec), encoding="utf-8"
+            )
 
             # 20 terminal jobs NEWER than the active job (pushing active job well outside top-5!).
             for j in range(20):
@@ -357,10 +371,12 @@ class Stage3A5SchedulerAndIndexTests(unittest.TestCase):
                     jobs_dir_glob_calls += 1
                 return orig_glob(self_path, *args, **kwargs)
 
-            with patch.object(server, "DRIVE_ROOT", drive), \
-                 patch.object(server, "WORK_ROOT", work), \
-                 patch.object(server, "INDEX_COMPACT_THRESHOLD", 6), \
-                 patch.object(Path, "glob", spy_glob):
+            with (
+                patch.object(server, "DRIVE_ROOT", drive),
+                patch.object(server, "WORK_ROOT", work),
+                patch.object(server, "INDEX_COMPACT_THRESHOLD", 6),
+                patch.object(Path, "glob", spy_glob),
+            ):
                 # 1. Heartbeat MUST find old_active_jid even with 20 newer terminal jobs and 10,000 total records!
                 hb = json.loads(server.api_heartbeat())
                 self.assertEqual(hb["active_job_count"], 1)
@@ -370,7 +386,9 @@ class Stage3A5SchedulerAndIndexTests(unittest.TestCase):
 
                 # 2. Normal submit with new idempotency key: ZERO directory scans, incremental delta write (0 full index rewrites)!
                 full_writes_before = server._INDEX_STORE.full_index_write_count
-                sub = json.loads(server.api_submit_job("noop", "boss_01", json.dumps({"idempotency_key": "brand_new_k1", "x": 1})))
+                sub = json.loads(
+                    server.api_submit_job("noop", "boss_01", json.dumps({"idempotency_key": "brand_new_k1", "x": 1}))
+                )
                 new_jid = sub["job_id"]
                 deadline = time.time() + 3.0
                 while time.time() < deadline:
@@ -403,7 +421,9 @@ class Stage3A5SchedulerAndIndexTests(unittest.TestCase):
                 # 4. Trigger threshold compaction (INDEX_COMPACT_THRESHOLD=6) via 2 more noop jobs (3 writes each).
                 compactions_before = server._INDEX_STORE.compaction_count
                 for idx_i in range(2):
-                    s = json.loads(server.api_submit_job("noop", "boss_01", json.dumps({"idempotency_key": f"compact_k_{idx_i}"})))
+                    s = json.loads(
+                        server.api_submit_job("noop", "boss_01", json.dumps({"idempotency_key": f"compact_k_{idx_i}"}))
+                    )
                     jid_c = s["job_id"]
                     dl = time.time() + 3.0
                     while time.time() < dl:
@@ -737,28 +757,32 @@ class Stage3A6ClientIntentAndReadOnlyResumeTests(unittest.TestCase):
                 def predict(self, *args, api_name):
                     nonlocal submit_calls
                     if api_name == "/heartbeat":
-                        return json.dumps({
-                            "protocol_version": 1,
-                            "status": "READY",
-                            "worker_boot_id": "boot_drift_1",
-                            "worker_capabilities": {
-                                "persistent_jobs": True,
-                                "job_progress_query": True,
-                                "strict_scope_intersection": True,
-                                "readonly_job_query": True,
-                            },
-                        })
+                        return json.dumps(
+                            {
+                                "protocol_version": 1,
+                                "status": "READY",
+                                "worker_boot_id": "boot_drift_1",
+                                "worker_capabilities": {
+                                    "persistent_jobs": True,
+                                    "job_progress_query": True,
+                                    "strict_scope_intersection": True,
+                                    "readonly_job_query": True,
+                                },
+                            }
+                        )
                     if api_name == "/poll_job":
                         # Remote job belongs to a DIFFERENT character & DIFFERENT input_fingerprint!
-                        return json.dumps({
-                            "job_id": "mjob_drift_99",
-                            "job_type": "train_monster_probe",
-                            "monster_id": "troll_other",
-                            "status": "completed",
-                            "stage": "awaiting_exam_review",
-                            "input_fingerprint": "sha256:other_fingerprint_999",
-                            "worker_boot_id": "boot_drift_1",
-                        })
+                        return json.dumps(
+                            {
+                                "job_id": "mjob_drift_99",
+                                "job_type": "train_monster_probe",
+                                "monster_id": "troll_other",
+                                "status": "completed",
+                                "stage": "awaiting_exam_review",
+                                "input_fingerprint": "sha256:other_fingerprint_999",
+                                "worker_boot_id": "boot_drift_1",
+                            }
+                        )
                     if api_name == "/submit_job":
                         submit_calls += 1
                     raise AssertionError(f"Unexpected endpoint {api_name}")
@@ -818,24 +842,32 @@ class Stage3A6ClientIntentAndReadOnlyResumeTests(unittest.TestCase):
                 def predict(self, *args, api_name):
                     probe_counts[api_name] = probe_counts.get(api_name, 0) + 1
                     if api_name == "/heartbeat":
-                        caps = {"job_progress_query": True, "persistent_jobs": True, "strict_scope_intersection": True} if boot_state["upgraded"] else {}
-                        return json.dumps({
-                            "protocol_version": 1,
-                            "status": "READY",
-                            "current_job": "IDLE",
-                            "worker_boot_id": boot_state["boot_id"],
-                            "worker_capabilities": caps,
-                        })
+                        caps = (
+                            {"job_progress_query": True, "persistent_jobs": True, "strict_scope_intersection": True}
+                            if boot_state["upgraded"]
+                            else {}
+                        )
+                        return json.dumps(
+                            {
+                                "protocol_version": 1,
+                                "status": "READY",
+                                "current_job": "IDLE",
+                                "worker_boot_id": boot_state["boot_id"],
+                                "worker_capabilities": caps,
+                            }
+                        )
                     if api_name == "/get_progress":
                         if not boot_state["upgraded"]:
                             raise ValueError("Cannot find a function with `api_name`: /get_progress.")
-                        return json.dumps({
-                            "monster_id": "wolf_01",
-                            "job_id": "",
-                            "status": "idle",
-                            "stage": "idle",
-                            "worker_boot_id": boot_state["boot_id"],
-                        })
+                        return json.dumps(
+                            {
+                                "monster_id": "wolf_01",
+                                "job_id": "",
+                                "status": "idle",
+                                "stage": "idle",
+                                "worker_boot_id": boot_state["boot_id"],
+                            }
+                        )
                     if api_name == "/poll_job":
                         if not boot_state["upgraded"]:
                             raise ValueError("Cannot find a function with `api_name`: /poll_job.")
@@ -909,7 +941,7 @@ class Stage3A6ClientIntentAndReadOnlyResumeTests(unittest.TestCase):
                 "train_monster_probe", "wolf_off", {"epochs": 15}
             )
             ledger = self.client_mod._LocalIntentLedger(ledger_p)
-            intent = ledger.record_pre_submit(
+            ledger.record_pre_submit(
                 job_type="train_monster_probe",
                 monster_id="wolf_off",
                 idempotency_key="idem_offline_1",
@@ -920,30 +952,34 @@ class Stage3A6ClientIntentAndReadOnlyResumeTests(unittest.TestCase):
             )
             (drive / "runtime" / "jobs").mkdir(parents=True, exist_ok=True)
             (drive / "runtime" / "jobs" / "mjob_off_1.json").write_text(
-                json.dumps({
-                    "job_id": "mjob_off_1",
-                    "job_type": "train_monster_probe",
-                    "monster_id": "wolf_off",
-                    "attempt": 1,
-                    "seq": 4,
-                    "status": "completed",
-                    "stage": "awaiting_exam_review",
-                    "review_status": "pending",
-                    "idempotency_key": "idem_offline_1",
-                    "worker_boot_id": "boot_off_1",
-                    **fp,
-                    "created_at": "2026-12-31T00:00:00+08:00",
-                    "updated_unix": time.time(),
-                }),
+                json.dumps(
+                    {
+                        "job_id": "mjob_off_1",
+                        "job_type": "train_monster_probe",
+                        "monster_id": "wolf_off",
+                        "attempt": 1,
+                        "seq": 4,
+                        "status": "completed",
+                        "stage": "awaiting_exam_review",
+                        "review_status": "pending",
+                        "idempotency_key": "idem_offline_1",
+                        "worker_boot_id": "boot_off_1",
+                        **fp,
+                        "created_at": "2026-12-31T00:00:00+08:00",
+                        "updated_unix": time.time(),
+                    }
+                ),
                 encoding="utf-8",
             )
             (drive / "runtime" / "jobs_index.json").write_text(
-                json.dumps({
-                    "schema_version": 2,
-                    "jobs": {},
-                    "idempotency": {"train_monster_probe::wolf_off::idem_offline_1": "mjob_off_1"},
-                    "updated_unix": time.time(),
-                }),
+                json.dumps(
+                    {
+                        "schema_version": 2,
+                        "jobs": {},
+                        "idempotency": {"train_monster_probe::wolf_off::idem_offline_1": "mjob_off_1"},
+                        "updated_unix": time.time(),
+                    }
+                ),
                 encoding="utf-8",
             )
 
@@ -959,12 +995,14 @@ class Stage3A6ClientIntentAndReadOnlyResumeTests(unittest.TestCase):
 
                 def predict(self, *args, api_name):
                     if api_name == "/heartbeat":
-                        return json.dumps({
-                            "protocol_version": 1,
-                            "status": "READY",
-                            "worker_boot_id": "boot_off_1",
-                            "worker_capabilities": {"persistent_jobs": True},
-                        })
+                        return json.dumps(
+                            {
+                                "protocol_version": 1,
+                                "status": "READY",
+                                "worker_boot_id": "boot_off_1",
+                                "worker_capabilities": {"persistent_jobs": True},
+                            }
+                        )
                     if api_name == "/poll_job":
                         return json.dumps({"error": "job_not_found"})
                     if api_name == "/get_progress":
@@ -994,18 +1032,31 @@ class Stage3A6ClientIntentAndReadOnlyResumeTests(unittest.TestCase):
                 raise ConnectionError("network unreachable")
 
             buf = io.StringIO()
-            with patch.object(self.client_mod, "_call_with_graded_backoff", side_effect=ConnectionError("network unreachable")), \
-                 redirect_stdout(buf):
-                rc = self.client_mod.main([
-                    "--registry", str(reg_p),
-                    "--output", str(out_dir),
-                    "--intent-ledger", str(ledger_p),
-                    "resume",
-                    "--project-id", "proj_offline",
-                    "--drive-root", str(drive),
-                    "--max-retries", "1",
-                    "--backoff-base", "0.01",
-                ])
+            with (
+                patch.object(
+                    self.client_mod, "_call_with_graded_backoff", side_effect=ConnectionError("network unreachable")
+                ),
+                redirect_stdout(buf),
+            ):
+                rc = self.client_mod.main(
+                    [
+                        "--registry",
+                        str(reg_p),
+                        "--output",
+                        str(out_dir),
+                        "--intent-ledger",
+                        str(ledger_p),
+                        "resume",
+                        "--project-id",
+                        "proj_offline",
+                        "--drive-root",
+                        str(drive),
+                        "--max-retries",
+                        "1",
+                        "--backoff-base",
+                        "0.01",
+                    ]
+                )
             self.assertEqual(rc, 0)
             cli_out = json.loads(buf.getvalue())
             self.assertTrue(cli_out["read_only"])
@@ -1039,12 +1090,14 @@ class Stage3Round1ReviewRegressions(unittest.TestCase):
             reg_p = drive / "runtime" / "endpoint_registry.json"
             reg_p.parent.mkdir(parents=True, exist_ok=True)
             reg_p.write_text(
-                json.dumps({
-                    "worker_boot_id": server.WORKER_BOOT_ID,
-                    "status": "ONLINE",
-                    "last_heartbeat_unix": time.time(),
-                    "lease_expires_unix": time.time() + 300.0,
-                }),
+                json.dumps(
+                    {
+                        "worker_boot_id": server.WORKER_BOOT_ID,
+                        "status": "ONLINE",
+                        "last_heartbeat_unix": time.time(),
+                        "lease_expires_unix": time.time() + 300.0,
+                    }
+                ),
                 encoding="utf-8",
             )
             first_entered = threading.Event()
@@ -1067,10 +1120,12 @@ class Stage3Round1ReviewRegressions(unittest.TestCase):
                 WORK_ROOT=work,
                 reexam_existing_monster=fake_reexam_pipeline,
             )
-            with patch.object(server, "DRIVE_ROOT", drive), \
-                 patch.object(server, "WORK_ROOT", work), \
-                 patch.object(server, "REGISTRY_PATH", reg_p), \
-                 patch.dict(sys.modules, {"pipeline_runner": fake_pr}):
+            with (
+                patch.object(server, "DRIVE_ROOT", drive),
+                patch.object(server, "WORK_ROOT", work),
+                patch.object(server, "REGISTRY_PATH", reg_p),
+                patch.dict(sys.modules, {"pipeline_runner": fake_pr}),
+            ):
                 sub1 = json.loads(server.api_submit_job("reexam_only", "wolf_first", "{}"))
                 self.assertTrue(first_entered.wait(timeout=3.0))
 
@@ -1103,12 +1158,14 @@ class Stage3Round1ReviewRegressions(unittest.TestCase):
 
                     # Foreign unexpired boot takes over endpoint_registry.json!
                     reg_p.write_text(
-                        json.dumps({
-                            "worker_boot_id": "boot_foreign_winner",
-                            "status": "ONLINE",
-                            "last_heartbeat_unix": time.time(),
-                            "lease_expires_unix": time.time() + 600.0,
-                        }),
+                        json.dumps(
+                            {
+                                "worker_boot_id": "boot_foreign_winner",
+                                "status": "ONLINE",
+                                "last_heartbeat_unix": time.time(),
+                                "lease_expires_unix": time.time() + 600.0,
+                            }
+                        ),
                         encoding="utf-8",
                     )
                     hb = json.loads(server.api_heartbeat())
@@ -1116,22 +1173,28 @@ class Stage3Round1ReviewRegressions(unittest.TestCase):
                     self.assertFalse(hb["accepting_jobs"])
 
                     # Snapshot Drive mtimes after takeover to prove 0 Drive writes for queued jobs!
-                    drive_snapshot_before = {
-                        str(p): p.read_bytes() for p in drive.rglob("*") if p.is_file()
-                    }
+                    drive_snapshot_before = {str(p): p.read_bytes() for p in drive.rglob("*") if p.is_file()}
                     release_first.set()
                     t_sync.join(timeout=3.0)
                     time.sleep(0.15)
 
-                    self.assertEqual(pipeline_calls, ["wolf_first"], f"Queued jobs ran after lease loss: {pipeline_calls}")
+                    self.assertEqual(
+                        pipeline_calls, ["wolf_first"], f"Queued jobs ran after lease loss: {pipeline_calls}"
+                    )
                     self.assertIsInstance(sync_exc.get("exc"), server.BootOwnershipLostError)
-                    self.assertEqual(json.loads(server.api_poll_job(sub_async["job_id"]))["failure_code"], "boot_ownership_lost")
+                    self.assertEqual(
+                        json.loads(server.api_poll_job(sub_async["job_id"]))["failure_code"], "boot_ownership_lost"
+                    )
                     # Zero new Drive files written for either queued job!
                     for p in drive.rglob("*"):
                         if p.is_file():
                             self.assertNotIn("wolf_queued_async", str(p))
                             self.assertNotIn("wolf_queued_sync", str(p))
-                            if str(p) in drive_snapshot_before and "wolf_first" not in str(p) and sub1["job_id"] not in str(p):
+                            if (
+                                str(p) in drive_snapshot_before
+                                and "wolf_first" not in str(p)
+                                and sub1["job_id"] not in str(p)
+                            ):
                                 self.assertEqual(p.read_bytes(), drive_snapshot_before[str(p)])
                 finally:
                     release_first.set()
@@ -1146,12 +1209,14 @@ class Stage3Round1ReviewRegressions(unittest.TestCase):
             reg_p = drive / "runtime" / "endpoint_registry.json"
             reg_p.parent.mkdir(parents=True, exist_ok=True)
             reg_p.write_text(
-                json.dumps({
-                    "worker_boot_id": server_bc.WORKER_BOOT_ID,
-                    "status": "ONLINE",
-                    "last_heartbeat_unix": time.time(),
-                    "lease_expires_unix": time.time() + 300.0,
-                }),
+                json.dumps(
+                    {
+                        "worker_boot_id": server_bc.WORKER_BOOT_ID,
+                        "status": "ONLINE",
+                        "last_heartbeat_unix": time.time(),
+                        "lease_expires_unix": time.time() + 300.0,
+                    }
+                ),
                 encoding="utf-8",
             )
             calls_bc: list[str] = []
@@ -1160,26 +1225,32 @@ class Stage3Round1ReviewRegressions(unittest.TestCase):
                 WORK_ROOT=work,
                 reexam_existing_monster=lambda mid, **kw: calls_bc.append(mid) or {"verification_complete": True},
             )
-            with patch.object(server_bc, "DRIVE_ROOT", drive), \
-                 patch.object(server_bc, "WORK_ROOT", work), \
-                 patch.object(server_bc, "REGISTRY_PATH", reg_p), \
-                 patch.dict(sys.modules, {"pipeline_runner": fake_pr_bc}):
+            with (
+                patch.object(server_bc, "DRIVE_ROOT", drive),
+                patch.object(server_bc, "WORK_ROOT", work),
+                patch.object(server_bc, "REGISTRY_PATH", reg_p),
+                patch.dict(sys.modules, {"pipeline_runner": fake_pr_bc}),
+            ):
                 # Timing B: Hold GUARD.lock while async job gets dequeued & waits on GUARD.lock, then take over registry!
                 with server_bc.GUARD.lock:
                     sub_b = json.loads(server_bc.api_submit_job("reexam_only", "wolf_timing_b", "{}"))
                     time.sleep(0.08)
                     reg_p.write_text(
-                        json.dumps({
-                            "worker_boot_id": "boot_takeover_b",
-                            "status": "ONLINE",
-                            "last_heartbeat_unix": time.time(),
-                            "lease_expires_unix": time.time() + 600.0,
-                        }),
+                        json.dumps(
+                            {
+                                "worker_boot_id": "boot_takeover_b",
+                                "status": "ONLINE",
+                                "last_heartbeat_unix": time.time(),
+                                "lease_expires_unix": time.time() + 600.0,
+                            }
+                        ),
                         encoding="utf-8",
                     )
                 time.sleep(0.2)
                 self.assertEqual(calls_bc, [])
-                self.assertEqual(json.loads(server_bc.api_poll_job(sub_b["job_id"]))["failure_code"], "boot_ownership_lost")
+                self.assertEqual(
+                    json.loads(server_bc.api_poll_job(sub_b["job_id"]))["failure_code"], "boot_ownership_lost"
+                )
 
         # Timing C: Ownership taken over DURING start_persist (drive_fenced=True) -> 0 pipeline calls!
         server_c = _fresh_server("r1_p0_01_c")
@@ -1190,12 +1261,14 @@ class Stage3Round1ReviewRegressions(unittest.TestCase):
             reg_p = drive / "runtime" / "endpoint_registry.json"
             reg_p.parent.mkdir(parents=True, exist_ok=True)
             reg_p.write_text(
-                json.dumps({
-                    "worker_boot_id": server_c.WORKER_BOOT_ID,
-                    "status": "ONLINE",
-                    "last_heartbeat_unix": time.time(),
-                    "lease_expires_unix": time.time() + 300.0,
-                }),
+                json.dumps(
+                    {
+                        "worker_boot_id": server_c.WORKER_BOOT_ID,
+                        "status": "ONLINE",
+                        "last_heartbeat_unix": time.time(),
+                        "lease_expires_unix": time.time() + 300.0,
+                    }
+                ),
                 encoding="utf-8",
             )
             calls_c: list[str] = []
@@ -1209,21 +1282,25 @@ class Stage3Round1ReviewRegressions(unittest.TestCase):
             def hijack_on_running(rec, *args, **kwargs):
                 if rec.get("status") == "running":
                     reg_p.write_text(
-                        json.dumps({
-                            "worker_boot_id": "boot_takeover_c",
-                            "status": "ONLINE",
-                            "last_heartbeat_unix": time.time(),
-                            "lease_expires_unix": time.time() + 600.0,
-                        }),
+                        json.dumps(
+                            {
+                                "worker_boot_id": "boot_takeover_c",
+                                "status": "ONLINE",
+                                "last_heartbeat_unix": time.time(),
+                                "lease_expires_unix": time.time() + 600.0,
+                            }
+                        ),
                         encoding="utf-8",
                     )
                 return orig_persist(rec, *args, **kwargs)
 
-            with patch.object(server_c, "DRIVE_ROOT", drive), \
-                 patch.object(server_c, "WORK_ROOT", work), \
-                 patch.object(server_c, "REGISTRY_PATH", reg_p), \
-                 patch.object(server_c, "_persist_job_record", side_effect=hijack_on_running), \
-                 patch.dict(sys.modules, {"pipeline_runner": fake_pr_c}):
+            with (
+                patch.object(server_c, "DRIVE_ROOT", drive),
+                patch.object(server_c, "WORK_ROOT", work),
+                patch.object(server_c, "REGISTRY_PATH", reg_p),
+                patch.object(server_c, "_persist_job_record", side_effect=hijack_on_running),
+                patch.dict(sys.modules, {"pipeline_runner": fake_pr_c}),
+            ):
                 sub_c = json.loads(server_c.api_submit_job("reexam_only", "wolf_timing_c", "{}"))
                 dl = time.time() + 3.0
                 while time.time() < dl:
@@ -1232,7 +1309,9 @@ class Stage3Round1ReviewRegressions(unittest.TestCase):
                         break
                     time.sleep(0.02)
                 self.assertEqual(calls_c, [])
-                self.assertEqual(json.loads(server_c.api_poll_job(sub_c["job_id"]))["failure_code"], "boot_ownership_lost")
+                self.assertEqual(
+                    json.loads(server_c.api_poll_job(sub_c["job_id"]))["failure_code"], "boot_ownership_lost"
+                )
 
     # ------------------------------------------------------------------
     # P0-2: ComfyUI still running holds GPU slot + A6 resume_status sends 0 /interrupt
@@ -1283,15 +1362,32 @@ class Stage3Round1ReviewRegressions(unittest.TestCase):
                 reexam_runs: list[str] = []
                 anim_started = threading.Event()
 
-                def fake_anim_runner(monster_id, actions_csv, bake_glb_on_cloud=True, auto_shutdown_after=False, *, job_id=None, cancel_ctx=None):
+                def fake_anim_runner(
+                    monster_id,
+                    actions_csv,
+                    bake_glb_on_cloud=True,
+                    auto_shutdown_after=False,
+                    *,
+                    job_id=None,
+                    cancel_ctx=None,
+                ):
                     # Register an active ComfyUI prompt for this job, then wait to be cancelled.
                     reg_p = server._comfy_prompt_registry_path(str(job_id), work_root=work)
                     reg_p.parent.mkdir(parents=True, exist_ok=True)
                     reg_p.write_text(
-                        json.dumps({
-                            "job_id": job_id,
-                            "prompts": [{"prompt_id": "pid_busy_1", "client_id": "cid_1", "comfy_url": comfy_url, "status": "submitted"}],
-                        }),
+                        json.dumps(
+                            {
+                                "job_id": job_id,
+                                "prompts": [
+                                    {
+                                        "prompt_id": "pid_busy_1",
+                                        "client_id": "cid_1",
+                                        "comfy_url": comfy_url,
+                                        "status": "submitted",
+                                    }
+                                ],
+                            }
+                        ),
                         encoding="utf-8",
                     )
                     anim_started.set()
@@ -1303,18 +1399,27 @@ class Stage3Round1ReviewRegressions(unittest.TestCase):
                 fake_pr = types.SimpleNamespace(
                     DRIVE_ROOT=drive,
                     WORK_ROOT=work,
-                    reexam_existing_monster=lambda mid, **kw: reexam_runs.append(mid) or {
-                        "verification_complete": True,
-                        "execution_status": "completed",
-                    },
+                    reexam_existing_monster=lambda mid, **kw: (
+                        reexam_runs.append(mid)
+                        or {
+                            "verification_complete": True,
+                            "execution_status": "completed",
+                        }
+                    ),
                 )
 
-                with patch.object(server, "DRIVE_ROOT", drive), \
-                     patch.object(server, "WORK_ROOT", work), \
-                     patch.object(server, "COMFY_URL", comfy_url), \
-                     patch.object(server, "_run_generate_actions_batch", side_effect=fake_anim_runner), \
-                     patch.dict(sys.modules, {"pipeline_runner": fake_pr}):
-                    sub_anim = json.loads(server.api_submit_job("generate_actions_batch", "wolf_anim", json.dumps({"actions_csv": "idle"})))
+                with (
+                    patch.object(server, "DRIVE_ROOT", drive),
+                    patch.object(server, "WORK_ROOT", work),
+                    patch.object(server, "COMFY_URL", comfy_url),
+                    patch.object(server, "_run_generate_actions_batch", side_effect=fake_anim_runner),
+                    patch.dict(sys.modules, {"pipeline_runner": fake_pr}),
+                ):
+                    sub_anim = json.loads(
+                        server.api_submit_job(
+                            "generate_actions_batch", "wolf_anim", json.dumps({"actions_csv": "idle"})
+                        )
+                    )
                     self.assertTrue(anim_started.wait(timeout=3.0))
 
                     # Queue reexam_only AND a 3rd cancellable job behind it!
@@ -1336,7 +1441,9 @@ class Stage3Round1ReviewRegressions(unittest.TestCase):
 
                     # Wait briefly while ComfyUI is STILL running -> queued reexam_only MUST NOT enter pipeline!
                     time.sleep(0.25)
-                    self.assertEqual(reexam_runs, [], "Queued GPU job entered pipeline while ComfyUI prompt was still running!")
+                    self.assertEqual(
+                        reexam_runs, [], "Queued GPU job entered pipeline while ComfyUI prompt was still running!"
+                    )
 
                     # Queued revocation MUST stay responsive while GPU slot is held!
                     rev = json.loads(server.api_cancel_job(sub_cancel_q["job_id"]))
@@ -1408,22 +1515,26 @@ class Stage3Round1ReviewRegressions(unittest.TestCase):
 
                 def predict(self, *args, api_name):
                     if api_name == "/heartbeat":
-                        return json.dumps({
-                            "protocol_version": 1,
-                            "status": "READY",
-                            "worker_boot_id": "boot_sec_1",
-                            "worker_capabilities": {"persistent_jobs": True, "idempotent_submit": True},
-                        })
+                        return json.dumps(
+                            {
+                                "protocol_version": 1,
+                                "status": "READY",
+                                "worker_boot_id": "boot_sec_1",
+                                "worker_capabilities": {"persistent_jobs": True, "idempotent_submit": True},
+                            }
+                        )
                     if api_name == "/submit_job":
                         call_idx["n"] += 1
                         if call_idx["n"] == 1:
                             raise TimeoutError(f"socket failed with {sentinels[3]} and https://u:{sentinels[2]}@host/x")
-                        return json.dumps({
-                            "error": "queue_full",
-                            "http_status": 429,
-                            "status": "rejected",
-                            "detail": f"rejected because {sentinels[3]}",
-                        })
+                        return json.dumps(
+                            {
+                                "error": "queue_full",
+                                "http_status": 429,
+                                "status": "rejected",
+                                "detail": f"rejected because {sentinels[3]}",
+                            }
+                        )
                     raise ValueError(api_name)
 
             cli = self.client_mod.MonsterClient(
@@ -1440,7 +1551,9 @@ class Stage3Round1ReviewRegressions(unittest.TestCase):
                     "wolf_sec",
                     {
                         "custom_meta_json": json.dumps({"note": sentinels[0], "reg": sentinels[1]}),
-                        "endpoint_registry_blob": json.dumps({"token": sentinels[1], "url": f"https://u:{sentinels[2]}@h"}),
+                        "endpoint_registry_blob": json.dumps(
+                            {"token": sentinels[1], "url": f"https://u:{sentinels[2]}@h"}
+                        ),
                     },
                     idempotency_key="idem_sec_1",
                 )
@@ -1480,12 +1593,14 @@ class Stage3Round1ReviewRegressions(unittest.TestCase):
 
                 def predict(self, *args, api_name):
                     if api_name == "/heartbeat":
-                        return json.dumps({
-                            "protocol_version": 1,
-                            "status": "READY",
-                            "worker_boot_id": "boot_p1_1",
-                            "worker_capabilities": {"persistent_jobs": True, "idempotent_submit": True},
-                        })
+                        return json.dumps(
+                            {
+                                "protocol_version": 1,
+                                "status": "READY",
+                                "worker_boot_id": "boot_p1_1",
+                                "worker_capabilities": {"persistent_jobs": True, "idempotent_submit": True},
+                            }
+                        )
                     if api_name == "/submit_job":
                         submit_calls["n"] += 1
                         return json.dumps({"job_id": f"mjob_c_{submit_calls['n']}", "status": "queued"})
@@ -1574,50 +1689,62 @@ class Stage3Round1ReviewRegressions(unittest.TestCase):
                 # Hold GPU lock so we test pure admission/fingerprint semantics cleanly.
                 with server.GUARD.lock:
                     # 1. Long >550-char custom_meta_json differing only in trailing axis X vs Y -> MUST return 409!
-                    s1 = json.loads(server.api_submit_job(
-                        "train_monster_probe",
-                        "wolf_fp",
-                        json.dumps({"idempotency_key": "idem_long_meta", "custom_meta_json": meta_x}),
-                    ))
+                    s1 = json.loads(
+                        server.api_submit_job(
+                            "train_monster_probe",
+                            "wolf_fp",
+                            json.dumps({"idempotency_key": "idem_long_meta", "custom_meta_json": meta_x}),
+                        )
+                    )
                     self.assertEqual(s1["status"], "queued")
 
                     # 2. Omitted defaults vs explicit execution defaults -> MUST deduplicate (NOT 409)!
-                    s1_equiv = json.loads(server.api_submit_job(
-                        "train_monster_probe",
-                        "wolf_fp",
-                        json.dumps({
-                            "idempotency_key": "idem_long_meta",
-                            "custom_meta_json": meta_x,
-                            "num_samples": 5000,
-                            "epochs": 15,
-                            "auto_shutdown_after": False,
-                        }),
-                    ))
+                    s1_equiv = json.loads(
+                        server.api_submit_job(
+                            "train_monster_probe",
+                            "wolf_fp",
+                            json.dumps(
+                                {
+                                    "idempotency_key": "idem_long_meta",
+                                    "custom_meta_json": meta_x,
+                                    "num_samples": 5000,
+                                    "epochs": 15,
+                                    "auto_shutdown_after": False,
+                                }
+                            ),
+                        )
+                    )
                     self.assertTrue(s1_equiv.get("deduplicated"))
                     self.assertEqual(s1_equiv["job_id"], s1["job_id"])
 
                     # Trailing axis X -> Y past 512 chars -> MUST be 409 conflict!
-                    s1_diff = json.loads(server.api_submit_job(
-                        "train_monster_probe",
-                        "wolf_fp",
-                        json.dumps({"idempotency_key": "idem_long_meta", "custom_meta_json": meta_y}),
-                    ))
+                    s1_diff = json.loads(
+                        server.api_submit_job(
+                            "train_monster_probe",
+                            "wolf_fp",
+                            json.dumps({"idempotency_key": "idem_long_meta", "custom_meta_json": meta_y}),
+                        )
+                    )
                     self.assertEqual(s1_diff.get("http_status"), 409)
                     self.assertEqual(s1_diff.get("error"), "idempotency_conflict")
 
                     # 3. Same file path with modified content -> MUST be 409 conflict!
-                    sf1 = json.loads(server.api_submit_job(
-                        "train_monster_probe",
-                        "wolf_fp",
-                        json.dumps({"idempotency_key": "idem_file_v", "custom_blend_file": str(blend_file)}),
-                    ))
+                    sf1 = json.loads(
+                        server.api_submit_job(
+                            "train_monster_probe",
+                            "wolf_fp",
+                            json.dumps({"idempotency_key": "idem_file_v", "custom_blend_file": str(blend_file)}),
+                        )
+                    )
                     self.assertEqual(sf1["status"], "queued")
                     blend_file.write_bytes(b"BLEND_CONTENT_V2_MODIFIED")
-                    sf2 = json.loads(server.api_submit_job(
-                        "train_monster_probe",
-                        "wolf_fp",
-                        json.dumps({"idempotency_key": "idem_file_v", "custom_blend_file": str(blend_file)}),
-                    ))
+                    sf2 = json.loads(
+                        server.api_submit_job(
+                            "train_monster_probe",
+                            "wolf_fp",
+                            json.dumps({"idempotency_key": "idem_file_v", "custom_blend_file": str(blend_file)}),
+                        )
+                    )
                     self.assertEqual(sf2.get("http_status"), 409)
                     self.assertEqual(sf2.get("error"), "idempotency_conflict")
 
@@ -1645,18 +1772,24 @@ class Stage3Round1ReviewRegressions(unittest.TestCase):
                     release_persist.wait(timeout=3.0)
                 return False
 
-            with patch.object(server, "DRIVE_ROOT", drive), \
-                 patch.object(server, "WORK_ROOT", work), \
-                 patch.object(server, "atomic_write_json", side_effect=slow_failing_writer):
+            with (
+                patch.object(server, "DRIVE_ROOT", drive),
+                patch.object(server, "WORK_ROOT", work),
+                patch.object(server, "atomic_write_json", side_effect=slow_failing_writer),
+            ):
                 res1: dict = {}
                 res2: dict = {}
 
                 def _sub1():
-                    res1["data"] = json.loads(server.api_submit_job("noop", "wolf_dw", json.dumps({"idempotency_key": "idem_dw"})))
+                    res1["data"] = json.loads(
+                        server.api_submit_job("noop", "wolf_dw", json.dumps({"idempotency_key": "idem_dw"}))
+                    )
 
                 def _sub2():
                     self.assertTrue(entered_persist.wait(timeout=2.0))
-                    res2["data"] = json.loads(server.api_submit_job("noop", "wolf_dw", json.dumps({"idempotency_key": "idem_dw"})))
+                    res2["data"] = json.loads(
+                        server.api_submit_job("noop", "wolf_dw", json.dumps({"idempotency_key": "idem_dw"}))
+                    )
 
                 t1 = threading.Thread(target=_sub1, daemon=True)
                 t2 = threading.Thread(target=_sub2, daemon=True)
@@ -1702,21 +1835,27 @@ class Stage3Round1ReviewRegressions(unittest.TestCase):
             }
             (drive / "runtime" / "jobs" / "mjob_valid_early.json").write_text(json.dumps(valid_job), encoding="utf-8")
             delta_p = drive / "runtime" / "jobs_index.jsonl"
-            good_line = json.dumps({
-                "op": "upsert",
-                "job_id": "mjob_valid_early",
-                "comp_key": "noop::wolf_j::idem_early_ok",
-                "summary": valid_job,
-                "ts": time.time(),
-            }).encode("utf-8")
+            good_line = json.dumps(
+                {
+                    "op": "upsert",
+                    "job_id": "mjob_valid_early",
+                    "comp_key": "noop::wolf_j::idem_early_ok",
+                    "summary": valid_job,
+                    "ts": time.time(),
+                }
+            ).encode("utf-8")
             # Append truncated JSON + truncated UTF-8 multi-byte Chinese character (first 2 bytes of '中' = b'\xe4\xb8')!
             delta_p.write_bytes(good_line + b"\n" + b'{"op":"upsert","job_id":"half' + b"\n" + b'{"detail":"\xe4\xb8')
 
             with patch.object(server, "DRIVE_ROOT", drive), patch.object(server, "WORK_ROOT", work):
                 # Worker index store reads earlier valid record cleanly!
-                self.assertEqual(server._INDEX_STORE.lookup_idempotency("noop::wolf_j::idem_early_ok"), "mjob_valid_early")
+                self.assertEqual(
+                    server._INDEX_STORE.lookup_idempotency("noop::wolf_j::idem_early_ok"), "mjob_valid_early"
+                )
                 # CLI read-only lookup also recovers earlier valid record!
-                rec_cli, _ = self.client_mod._read_disk_job_by_idempotency("noop", "wolf_j", "idem_early_ok", drive_root=drive)
+                rec_cli, _ = self.client_mod._read_disk_job_by_idempotency(
+                    "noop", "wolf_j", "idem_early_ok", drive_root=drive
+                )
                 self.assertIsNotNone(rec_cli)
                 self.assertEqual(rec_cli["job_id"], "mjob_valid_early")
 
@@ -1755,9 +1894,11 @@ class Stage3Round1ReviewRegressions(unittest.TestCase):
                         return {"path": str(path), "state": "unreadable", "data": None, "error": "EIO"}
                 return orig_read(path)
 
-            with patch.object(server_eio, "DRIVE_ROOT", drive), \
-                 patch.object(server_eio, "WORK_ROOT", work), \
-                 patch.object(server_eio, "read_json_detailed", side_effect=flaky_read):
+            with (
+                patch.object(server_eio, "DRIVE_ROOT", drive),
+                patch.object(server_eio, "WORK_ROOT", work),
+                patch.object(server_eio, "read_json_detailed", side_effect=flaky_read),
+            ):
                 summary = server_eio.reconcile_persisted_state_on_startup()
                 self.assertIn("mjob_drive_only_eio", summary["unverified_read_jobs"])
                 self.assertIsNone(summary["index_rebuilt"])
@@ -1765,12 +1906,20 @@ class Stage3Round1ReviewRegressions(unittest.TestCase):
                 # While EIO persists, manual submit with same key MUST be rejected (NOT create duplicate paid job)!
                 eio_mode["fail_on_second"] = False
                 eio_mode["always_fail"] = True
-                rej_eio = json.loads(server_eio.api_submit_job("noop", "wolf_eio", json.dumps({"idempotency_key": "idem_eio_dup", "x": 1})))
+                rej_eio = json.loads(
+                    server_eio.api_submit_job(
+                        "noop", "wolf_eio", json.dumps({"idempotency_key": "idem_eio_dup", "x": 1})
+                    )
+                )
                 self.assertEqual(rej_eio.get("error"), "idempotency_index_unverified")
 
                 # Once Drive becomes readable again, manual submit with same key rebuilds & deduplicates to original job!
                 eio_mode["always_fail"] = False
-                dup_ok = json.loads(server_eio.api_submit_job("noop", "wolf_eio", json.dumps({"idempotency_key": "idem_eio_dup", "x": 1})))
+                dup_ok = json.loads(
+                    server_eio.api_submit_job(
+                        "noop", "wolf_eio", json.dumps({"idempotency_key": "idem_eio_dup", "x": 1})
+                    )
+                )
                 self.assertTrue(dup_ok.get("deduplicated"))
                 self.assertEqual(dup_ok["job_id"], "mjob_drive_only_eio")
 
@@ -1809,12 +1958,20 @@ class Stage3Round1ReviewRegressions(unittest.TestCase):
 
                 rb_out: dict = {}
                 with patch.object(server_rb, "select_authoritative_job_record", side_effect=pause_after_scan):
-                    t_rb = threading.Thread(target=lambda: rb_out.__setitem__("res", server_rb.rebuild_jobs_index()), daemon=True)
+                    t_rb = threading.Thread(
+                        target=lambda: rb_out.__setitem__("res", server_rb.rebuild_jobs_index()), daemon=True
+                    )
                     t_rb.start()
                     self.assertTrue(scan_done.wait(timeout=2.0))
 
                     # While rebuild is paused right after scanning j1=running, j1 completes!
-                    j1_done = {**j1, "seq": 3, "status": "completed", "overall_pct": 100.0, "updated_unix": time.time() + 1.0}
+                    j1_done = {
+                        **j1,
+                        "seq": 3,
+                        "status": "completed",
+                        "overall_pct": 100.0,
+                        "updated_unix": time.time() + 1.0,
+                    }
                     server_rb.ASYNC_JOBS["mjob_rb_race"] = dict(j1_done)
                     server_rb._persist_job_record(j1_done)
                     allow_phase2.set()
@@ -1845,7 +2002,8 @@ class Stage3Round1ReviewRegressions(unittest.TestCase):
                         hb = json.loads(server.api_heartbeat())
                         if hide_lookup_cap["hide"]:
                             hb["worker_capabilities"] = {
-                                k: v for k, v in (hb.get("worker_capabilities") or {}).items()
+                                k: v
+                                for k, v in (hb.get("worker_capabilities") or {}).items()
                                 if k != "idempotency_readonly_lookup"
                             }
                         return json.dumps(hb)
@@ -1875,7 +2033,11 @@ class Stage3Round1ReviewRegressions(unittest.TestCase):
                 time.sleep(0.08)
                 other_jids: list[str] = []
                 for k in range(1, 12):
-                    sk = json.loads(server.api_submit_job("noop", "wolf_11", json.dumps({"n": k, "idempotency_key": f"idem_other_{k}"})))
+                    sk = json.loads(
+                        server.api_submit_job(
+                            "noop", "wolf_11", json.dumps({"n": k, "idempotency_key": f"idem_other_{k}"})
+                        )
+                    )
                     other_jids.append(sk["job_id"])
                 dl = time.time() + 5.0
                 while time.time() < dl:
@@ -1898,7 +2060,11 @@ class Stage3Round1ReviewRegressions(unittest.TestCase):
                 rep_unmatched = cli_old.resume_status(intent_id=intent_id, sleep_fn=lambda _: None)
                 self.assertEqual(rep_unmatched["recovery_state"], "not_found_unconfirmed")
                 self.assertIsNone(rep_unmatched["binding"]["job_id"])
-                self.assertEqual(rep_unmatched["job_status"], "unknown", "Unmatched intent MUST NOT borrow another job's completed status!")
+                self.assertEqual(
+                    rep_unmatched["job_status"],
+                    "unknown",
+                    "Unmatched intent MUST NOT borrow another job's completed status!",
+                )
                 self.assertIsNone(rep_unmatched["progress"])
                 self.assertIsNotNone(rep_unmatched["worker_summary"])
 
@@ -1928,39 +2094,47 @@ class Stage3Round1ReviewRegressions(unittest.TestCase):
 
                 def predict(self, *args, api_name):
                     if api_name == "/heartbeat":
-                        return json.dumps({
-                            "protocol_version": 1,
-                            "status": "READY",
-                            "worker_boot_id": "boot_p1_6",
-                            "worker_capabilities": {"persistent_jobs": True, "readonly_job_query": True},
-                        })
+                        return json.dumps(
+                            {
+                                "protocol_version": 1,
+                                "status": "READY",
+                                "worker_boot_id": "boot_p1_6",
+                                "worker_capabilities": {"persistent_jobs": True, "readonly_job_query": True},
+                            }
+                        )
                     if api_name == "/poll_job":
                         raw_q = args[0]
                         jid = json.loads(raw_q)["job_id"] if str(raw_q).startswith("{") else str(raw_q)
                         if jid == "mjob_other_10":
-                            return json.dumps({
-                                "job_id": "mjob_other_10",
-                                "job_type": "noop",
-                                "monster_id": "wolf",
-                                "status": "completed",
-                                "stage": "noop",
-                                "idempotency_key": "other10",
-                                **fp,
-                                "worker_boot_id": "boot_p1_6",
-                            })
+                            return json.dumps(
+                                {
+                                    "job_id": "mjob_other_10",
+                                    "job_type": "noop",
+                                    "monster_id": "wolf",
+                                    "status": "completed",
+                                    "stage": "noop",
+                                    "idempotency_key": "other10",
+                                    **fp,
+                                    "worker_boot_id": "boot_p1_6",
+                                }
+                            )
                         if jid == "mjob_alias_ok":
-                            return json.dumps({
-                                "job_id": "mjob_alias_ok",
-                                "job_type": "noop",
-                                "monster_id": "wolf",
-                                "status": "completed",
-                                "stage": "noop",
-                                "idempotency_key": "idem_alias_ok",
-                                **fp,
-                                "worker_boot_id": "boot_p1_6",
-                            })
+                            return json.dumps(
+                                {
+                                    "job_id": "mjob_alias_ok",
+                                    "job_type": "noop",
+                                    "monster_id": "wolf",
+                                    "status": "completed",
+                                    "stage": "noop",
+                                    "idempotency_key": "idem_alias_ok",
+                                    **fp,
+                                    "worker_boot_id": "boot_p1_6",
+                                }
+                            )
                     if api_name == "/get_progress":
-                        return json.dumps({"monster_id": "wolf", "job_id": args[1], "status": "completed", "stage": "noop"})
+                        return json.dumps(
+                            {"monster_id": "wolf", "job_id": args[1], "status": "completed", "stage": "noop"}
+                        )
                     raise ValueError(api_name)
 
             cli = self.client_mod.MonsterClient(
@@ -1986,12 +2160,16 @@ class Stage3Round1ReviewRegressions(unittest.TestCase):
             cli._intent_ledger.record_submit_error(lost_in["intent_id"], TimeoutError("lost"))
             before_text = ledger_p.read_text(encoding="utf-8")
 
-            rep_hijack = cli.resume_status(intent_id=lost_in["intent_id"], job_id="mjob_other_10", sleep_fn=lambda _: None)
+            rep_hijack = cli.resume_status(
+                intent_id=lost_in["intent_id"], job_id="mjob_other_10", sleep_fn=lambda _: None
+            )
             self.assertTrue(rep_hijack["mapping_drift"])
             self.assertEqual(rep_hijack["recovery_state"], "mapping_drift_blocked")
             self.assertIsNone(rep_hijack["binding"]["job_id"])
             self.assertTrue(any("intent_idempotency_key_drift" in d for d in rep_hijack["drift_details"]))
-            self.assertEqual(ledger_p.read_text(encoding="utf-8"), before_text, "Original intent MUST remain untouched!")
+            self.assertEqual(
+                ledger_p.read_text(encoding="utf-8"), before_text, "Original intent MUST remain untouched!"
+            )
 
             # 2. Legitimate workbench character_id="char_alias" mapped to Worker monster_id="wolf" -> NO false drift!
             ok_in = cli._intent_ledger.record_pre_submit(
@@ -2010,26 +2188,31 @@ class Stage3Round1ReviewRegressions(unittest.TestCase):
                 live_boot_id="boot_p1_6",
             )
             rep_alias = cli.resume_status(character_id="char_alias", project_id="proj_alias", sleep_fn=lambda _: None)
-            self.assertFalse(rep_alias["mapping_drift"], f"Valid char_alias->wolf falsely flagged drift: {rep_alias['drift_details']}")
+            self.assertFalse(
+                rep_alias["mapping_drift"],
+                f"Valid char_alias->wolf falsely flagged drift: {rep_alias['drift_details']}",
+            )
             self.assertEqual(rep_alias["recovery_state"], "tracked_terminal")
 
             # 3. Offline query with conflicting monster_id="other" against a "wolf" disk job -> MUST report mapping_drift=True!
             (drive / "runtime" / "jobs").mkdir(parents=True, exist_ok=True)
             (drive / "runtime" / "jobs" / "mjob_alias_ok.json").write_text(
-                json.dumps({
-                    "job_id": "mjob_alias_ok",
-                    "job_type": "noop",
-                    "monster_id": "wolf",
-                    "attempt": 1,
-                    "seq": 3,
-                    "status": "completed",
-                    "stage": "noop",
-                    "idempotency_key": "idem_alias_ok",
-                    **fp,
-                    "worker_boot_id": "boot_p1_6",
-                    "created_at": "2026-12-31T00:00:00+08:00",
-                    "updated_unix": time.time(),
-                }),
+                json.dumps(
+                    {
+                        "job_id": "mjob_alias_ok",
+                        "job_type": "noop",
+                        "monster_id": "wolf",
+                        "attempt": 1,
+                        "seq": 3,
+                        "status": "completed",
+                        "stage": "noop",
+                        "idempotency_key": "idem_alias_ok",
+                        **fp,
+                        "worker_boot_id": "boot_p1_6",
+                        "created_at": "2026-12-31T00:00:00+08:00",
+                        "updated_unix": time.time(),
+                    }
+                ),
                 encoding="utf-8",
             )
 
@@ -2038,7 +2221,10 @@ class Stage3Round1ReviewRegressions(unittest.TestCase):
                     raise ConnectionError("offline")
 
             reg_p = root / "reg.json"
-            reg_p.write_text(json.dumps({"url": "https://worker.gradio.live", "username": "monster", "token": "tok"}), encoding="utf-8")
+            reg_p.write_text(
+                json.dumps({"url": "https://worker.gradio.live", "username": "monster", "token": "tok"}),
+                encoding="utf-8",
+            )
             rep_off_drift = self.client_mod.MonsterClient.resume_from_registry(
                 reg_p,
                 root / "out_off",
@@ -2072,24 +2258,28 @@ class Stage3Round1ReviewRegressions(unittest.TestCase):
 
                 def predict(self, *args, api_name):
                     if api_name == "/heartbeat":
-                        return json.dumps({
-                            "protocol_version": 1,
-                            "status": "READY",
-                            "worker_boot_id": "boot_partial_legacy",
-                            "worker_capabilities": {"job_progress_query": True},
-                        })
+                        return json.dumps(
+                            {
+                                "protocol_version": 1,
+                                "status": "READY",
+                                "worker_boot_id": "boot_partial_legacy",
+                                "worker_capabilities": {"job_progress_query": True},
+                            }
+                        )
                     if api_name == "/poll_job":
                         poll_probes["n"] += 1
                         raise ValueError("Cannot find a function with `api_name`: /poll_job.")
                     if api_name == "/get_progress":
-                        return json.dumps({
-                            "monster_id": "wolf_leg",
-                            "job_id": args[1],
-                            "job_type": "reexam_only",
-                            "status": "running",
-                            "stage": "reexam_inference",
-                            "overall_pct": 50.0,
-                        })
+                        return json.dumps(
+                            {
+                                "monster_id": "wolf_leg",
+                                "job_id": args[1],
+                                "job_type": "reexam_only",
+                                "status": "running",
+                                "stage": "reexam_inference",
+                                "overall_pct": 50.0,
+                            }
+                        )
                     raise ValueError(api_name)
 
             # Part A: In read-only resume_status against a legacy Worker lacking readonly_job_query,
@@ -2103,7 +2293,9 @@ class Stage3Round1ReviewRegressions(unittest.TestCase):
                 capability_cache_path=cap_p,
             )
             cli1.resume_status(monster_id_filter="wolf_leg", job_id="mjob_leg_1", sleep_fn=lambda _: None)
-            self.assertEqual(poll_probes["n"], 0, f"Expected 0 /poll_job probes without readonly_job_query, got {poll_probes['n']}")
+            self.assertEqual(
+                poll_probes["n"], 0, f"Expected 0 /poll_job probes without readonly_job_query, got {poll_probes['n']}"
+            )
 
             cli2 = self.client_mod.MonsterClient(
                 {"url": "https://legacy.gradio.live", "username": "monster", "token": "tok"},
@@ -2120,7 +2312,11 @@ class Stage3Round1ReviewRegressions(unittest.TestCase):
             # Part B: Explicit get_progress (nested _harden_remote_progress_response calling poll_job)
             # probes missing /poll_job at most ONCE on 1st client and strictly 0 extra times on 2nd brand-new client!
             cli1.get_progress("wolf_leg", job_id="mjob_leg_1")
-            self.assertEqual(poll_probes["n"], 1, f"Expected <=1 /poll_job probe on first explicit get_progress, got {poll_probes['n']}")
+            self.assertEqual(
+                poll_probes["n"],
+                1,
+                f"Expected <=1 /poll_job probe on first explicit get_progress, got {poll_probes['n']}",
+            )
 
             cli3 = self.client_mod.MonsterClient(
                 {"url": "https://legacy.gradio.live", "username": "monster", "token": "tok"},
@@ -2131,7 +2327,9 @@ class Stage3Round1ReviewRegressions(unittest.TestCase):
                 capability_cache_path=cap_p,
             )
             cli3.get_progress("wolf_leg", job_id="mjob_leg_1")
-            self.assertEqual(poll_probes["n"], 1, f"Expected 0 extra /poll_job probes on 2nd client, got {poll_probes['n'] - 1}")
+            self.assertEqual(
+                poll_probes["n"], 1, f"Expected 0 extra /poll_job probes on 2nd client, got {poll_probes['n'] - 1}"
+            )
             r3 = cli3.resume_status(monster_id_filter="wolf_leg", job_id="mjob_leg_1", sleep_fn=lambda _: None)
             self.assertTrue(r3["capability_cache_hit"])
             self.assertIn("/poll_job", r3["cached_missing_endpoints"])
@@ -2158,7 +2356,10 @@ class Stage3Round1ReviewRegressions(unittest.TestCase):
 
             # Drive BOTH CLI `resume` and unfiltered CLI `status` through a REAL failing transport (no mocking backoff!)
             reg_p = root / "reg.json"
-            reg_p.write_text(json.dumps({"url": "https://offline.gradio.live", "username": "monster", "token": "tok"}), encoding="utf-8")
+            reg_p.write_text(
+                json.dumps({"url": "https://offline.gradio.live", "username": "monster", "token": "tok"}),
+                encoding="utf-8",
+            )
             connect_attempts = {"n": 0}
 
             class RealFailingGradioClient:
@@ -2174,13 +2375,19 @@ class Stage3Round1ReviewRegressions(unittest.TestCase):
                 # 1. CLI `resume --max-retries 2` -> real 3 attempts (1 + 2 retries), real graded backoff!
                 buf_res = io.StringIO()
                 with redirect_stdout(buf_res):
-                    rc_res = self.client_mod.main([
-                        "--registry", str(reg_p),
-                        "--output", str(root / "cli_out"),
-                        "resume",
-                        "--max-retries", "2",
-                        "--backoff-base", "0.005",
-                    ])
+                    rc_res = self.client_mod.main(
+                        [
+                            "--registry",
+                            str(reg_p),
+                            "--output",
+                            str(root / "cli_out"),
+                            "resume",
+                            "--max-retries",
+                            "2",
+                            "--backoff-base",
+                            "0.005",
+                        ]
+                    )
                 self.assertEqual(rc_res, 0)
                 out_res = json.loads(buf_res.getvalue())
                 self.assertEqual(connect_attempts["n"], 3)
@@ -2193,13 +2400,19 @@ class Stage3Round1ReviewRegressions(unittest.TestCase):
                 connect_attempts["n"] = 0
                 buf_st = io.StringIO()
                 with redirect_stdout(buf_st):
-                    rc_st = self.client_mod.main([
-                        "--registry", str(reg_p),
-                        "--output", str(root / "cli_out"),
-                        "status",
-                        "--max-retries", "1",
-                        "--backoff-base", "0.005",
-                    ])
+                    rc_st = self.client_mod.main(
+                        [
+                            "--registry",
+                            str(reg_p),
+                            "--output",
+                            str(root / "cli_out"),
+                            "status",
+                            "--max-retries",
+                            "1",
+                            "--backoff-base",
+                            "0.005",
+                        ]
+                    )
                 self.assertEqual(rc_st, 0)
                 out_st = json.loads(buf_st.getvalue())
                 self.assertEqual(connect_attempts["n"], 2)
@@ -2250,7 +2463,11 @@ class Stage3Round2ReviewRegressions(unittest.TestCase):
                 if takeover_ev.is_set() and drive.resolve() in p.resolve().parents:
                     post_takeover_drive_writes.append(p.name)
                 ok = orig_write(p, data)
-                if drive.resolve() in p.resolve().parents and p.parent.name == "jobs" and data.get("status") == "running":
+                if (
+                    drive.resolve() in p.resolve().parents
+                    and p.parent.name == "jobs"
+                    and data.get("status") == "running"
+                ):
                     takeover_ev.set()
                     assert resume_ev.wait(timeout=4.0)
                 return ok
@@ -2267,17 +2484,23 @@ class Stage3Round2ReviewRegressions(unittest.TestCase):
                 reexam_existing_monster=lambda mid, **kw: calls.append(mid) or {},
             )
 
-            with patch.object(server, "DRIVE_ROOT", drive), \
-                 patch.object(server, "WORK_ROOT", work), \
-                 patch.object(server, "atomic_write_json", side_effect=barrier_write), \
-                 patch.object(server, "_append_jsonl_line", side_effect=barrier_append), \
-                 patch.dict(sys.modules, {"pipeline_runner": fake_pr}):
+            with (
+                patch.object(server, "DRIVE_ROOT", drive),
+                patch.object(server, "WORK_ROOT", work),
+                patch.object(server, "atomic_write_json", side_effect=barrier_write),
+                patch.object(server, "_append_jsonl_line", side_effect=barrier_append),
+                patch.dict(sys.modules, {"pipeline_runner": fake_pr}),
+            ):
                 sub = json.loads(server.api_submit_job("reexam_only", "wolf_mid", "{}"))
                 self.assertTrue(takeover_ev.wait(timeout=3.0))
                 # External unexpired boot takes over while start_persist is paused right after job file write.
                 orig_write(
                     server._get_registry_path(),
-                    {"status": "ONLINE", "worker_boot_id": "boot_r2_winner", "lease_expires_unix": time.time() + 1000.0},
+                    {
+                        "status": "ONLINE",
+                        "worker_boot_id": "boot_r2_winner",
+                        "lease_expires_unix": time.time() + 1000.0,
+                    },
                 )
                 hb = json.loads(server.api_heartbeat())
                 self.assertFalse(hb["exclusive_boot"])
@@ -2319,12 +2542,14 @@ class Stage3Round2ReviewRegressions(unittest.TestCase):
                 popen_calls.append((mode, bool(server.GUARD.exclusive_boot)))
                 raise RuntimeError("intercepted unexpected Popen after lease loss")
 
-            with patch.object(server, "DRIVE_ROOT", drive), \
-                 patch.object(server, "WORK_ROOT", work), \
-                 patch.object(server.urllib.request, "urlopen", side_effect=delayed_free), \
-                 patch.object(server.subprocess, "Popen", side_effect=intercept_popen), \
-                 patch.object(server, "resolve_bpy_python", return_value="stub_bpy_py"), \
-                 patch.dict(sys.modules, {"torch": None}):
+            with (
+                patch.object(server, "DRIVE_ROOT", drive),
+                patch.object(server, "WORK_ROOT", work),
+                patch.object(server.urllib.request, "urlopen", side_effect=delayed_free),
+                patch.object(server.subprocess, "Popen", side_effect=intercept_popen),
+                patch.object(server, "resolve_bpy_python", return_value="stub_bpy_py"),
+                patch.dict(sys.modules, {"torch": None}),
+            ):
                 sub = json.loads(
                     server.api_submit_job(
                         "train_monster_probe",
@@ -2336,7 +2561,11 @@ class Stage3Round2ReviewRegressions(unittest.TestCase):
                 # External boot takes over & writes authoritative studio_rig_meta.json while old boot blocks in /free.
                 server.atomic_write_json(
                     server._get_registry_path(),
-                    {"status": "ONLINE", "worker_boot_id": "boot_new_train", "lease_expires_unix": time.time() + 1000.0},
+                    {
+                        "status": "ONLINE",
+                        "worker_boot_id": "boot_new_train",
+                        "lease_expires_unix": time.time() + 1000.0,
+                    },
                 )
                 hb = json.loads(server.api_heartbeat())
                 self.assertFalse(hb["exclusive_boot"])
@@ -2402,7 +2631,11 @@ class Stage3Round2ReviewRegressions(unittest.TestCase):
 
                     def pause_async_job_write(path, data):
                         p = Path(path)
-                        if not sync_mode and data.get("cancel_ack") == "cancel_unverified_external_service" and p.parent.name == "jobs":
+                        if (
+                            not sync_mode
+                            and data.get("cancel_ack") == "cancel_unverified_external_service"
+                            and p.parent.name == "jobs"
+                        ):
                             mid_write.set()
                             assert resume_write.wait(timeout=4.0)
                         return orig_write(p, data)
@@ -2413,7 +2646,9 @@ class Stage3Round2ReviewRegressions(unittest.TestCase):
                             assert resume_write.wait(timeout=4.0)
                         return orig_prog(**kw)
 
-                    fake_pr = types.SimpleNamespace(DRIVE_ROOT=drive, WORK_ROOT=work, reexam_existing_monster=fake_reexam)
+                    fake_pr = types.SimpleNamespace(
+                        DRIVE_ROOT=drive, WORK_ROOT=work, reexam_existing_monster=fake_reexam
+                    )
 
                     class InProcessTransport:
                         def __init__(self, *a, **k):
@@ -2422,15 +2657,18 @@ class Stage3Round2ReviewRegressions(unittest.TestCase):
                         def predict(self, *args, api_name):
                             return getattr(server, "api_" + api_name[1:])(*args)
 
-                    with patch.object(server, "DRIVE_ROOT", drive), \
-                         patch.object(server, "WORK_ROOT", work), \
-                         patch.object(server, "_run_managed_subprocess", side_effect=fake_cmd), \
-                         patch.object(server.urllib.request, "urlopen", side_effect=fake_urlopen), \
-                         patch.object(server, "atomic_write_json", side_effect=pause_async_job_write), \
-                         patch.object(server, "write_task_progress", side_effect=pause_sync_progress), \
-                         patch.dict(sys.modules, {"pipeline_runner": fake_pr}):
+                    with (
+                        patch.object(server, "DRIVE_ROOT", drive),
+                        patch.object(server, "WORK_ROOT", work),
+                        patch.object(server, "_run_managed_subprocess", side_effect=fake_cmd),
+                        patch.object(server.urllib.request, "urlopen", side_effect=fake_urlopen),
+                        patch.object(server, "atomic_write_json", side_effect=pause_async_job_write),
+                        patch.object(server, "write_task_progress", side_effect=pause_sync_progress),
+                        patch.dict(sys.modules, {"pipeline_runner": fake_pr}),
+                    ):
                         try:
                             if sync_mode:
+
                                 def _run_sync():
                                     try:
                                         server.api_generate_actions_batch("wolf_sync", "idle:loop")
@@ -2443,7 +2681,9 @@ class Stage3Round2ReviewRegressions(unittest.TestCase):
                                 first_jid = next(iter(server.ASYNC_JOBS))
                             else:
                                 first_jid = json.loads(
-                                    server.api_submit_job("generate_actions_batch", "wolf_async", json.dumps({"actions_csv": "idle:loop"}))
+                                    server.api_submit_job(
+                                        "generate_actions_batch", "wolf_async", json.dumps({"actions_csv": "idle:loop"})
+                                    )
                                 )["job_id"]
                                 self.assertTrue(started.wait(timeout=3.0))
 
@@ -2465,18 +2705,32 @@ class Stage3Round2ReviewRegressions(unittest.TestCase):
                                 res_mid = cli.resume_status(job_id=queued_b["job_id"], sleep_fn=lambda _: None)
                                 self.assertTrue(res_mid["read_only"])
                             else:
-                                json.loads(server.api_poll_job(json.dumps({"mode": "readonly_poll", "job_id": queued_b["job_id"]})))
+                                json.loads(
+                                    server.api_poll_job(
+                                        json.dumps({"mode": "readonly_poll", "job_id": queued_b["job_id"]})
+                                    )
+                                )
                             holds_after = list(server.SCHEDULER._external_gpu_hold_jobs)
-                            self.assertEqual(holds_after, holds_before, "Read-only query MUST NOT clear unverified external GPU hold!")
+                            self.assertEqual(
+                                holds_after,
+                                holds_before,
+                                "Read-only query MUST NOT clear unverified external GPU hold!",
+                            )
 
                             resume_write.set()
                             self.assertTrue(
                                 self._wait_until(
-                                    lambda: server.ASYNC_JOBS[first_jid].get("cancel_ack") == "cancel_unverified_external_service"
+                                    lambda: (
+                                        server.ASYNC_JOBS[first_jid].get("cancel_ack")
+                                        == "cancel_unverified_external_service"
+                                    )
                                 )
                             )
                             # Queued reexam MUST NOT enter pipeline while ComfyUI prompt is still active!
-                            self.assertFalse(second_started.wait(timeout=0.35), "Next GPU job started while ComfyUI prompt still active!")
+                            self.assertFalse(
+                                second_started.wait(timeout=0.35),
+                                "Next GPU job started while ComfyUI prompt still active!",
+                            )
                             hb = json.loads(server.api_heartbeat())
                             self.assertEqual(hb["running_job_count"], 1)
                             # Queued item remains immediately revocable while external hold is active.
@@ -2488,7 +2742,9 @@ class Stage3Round2ReviewRegressions(unittest.TestCase):
                             self.assertTrue(second_started.wait(timeout=3.0))
                             release_second.set()
                             self.assertTrue(
-                                self._wait_until(lambda: server.ASYNC_JOBS[queued_b["job_id"]]["status"] in server.TERMINAL_STATUSES)
+                                self._wait_until(
+                                    lambda: server.ASYNC_JOBS[queued_b["job_id"]]["status"] in server.TERMINAL_STATUSES
+                                )
                             )
                             self.assertEqual(reexam_runs, [("wolf_next", True)])
                         finally:
@@ -2517,10 +2773,12 @@ class Stage3Round2ReviewRegressions(unittest.TestCase):
 
             legacy_caps = {k: v for k, v in server.WORKER_CAPABILITIES.items() if k != "readonly_job_query"}
 
-            with patch.object(server, "DRIVE_ROOT", drive), \
-                 patch.object(server, "WORK_ROOT", work), \
-                 patch.object(server, "WORKER_CAPABILITIES", legacy_caps), \
-                 patch.object(server.urllib.request, "urlopen", side_effect=fake_urlopen):
+            with (
+                patch.object(server, "DRIVE_ROOT", drive),
+                patch.object(server, "WORK_ROOT", work),
+                patch.object(server, "WORKER_CAPABILITIES", legacy_caps),
+                patch.object(server.urllib.request, "urlopen", side_effect=fake_urlopen),
+            ):
                 server.ASYNC_JOBS["mjob_leg_cancel"] = {
                     "job_id": "mjob_leg_cancel",
                     "monster_id": "wolf_leg",
@@ -2556,8 +2814,12 @@ class Stage3Round2ReviewRegressions(unittest.TestCase):
                 rep = cli.resume_status(job_id="mjob_leg_cancel", sleep_fn=lambda _: None)
                 self.assertTrue(rep["read_only"])
                 self.assertEqual(rep["auto_resubmit_count"], 0)
-                self.assertEqual(poll_calls["n"], 0, "resume_status MUST NOT call plain /poll_job without readonly_job_query!")
-                self.assertEqual(comfy_posts, [], "resume_status MUST NOT trigger ComfyUI POST /interrupt on legacy Worker!")
+                self.assertEqual(
+                    poll_calls["n"], 0, "resume_status MUST NOT call plain /poll_job without readonly_job_query!"
+                )
+                self.assertEqual(
+                    comfy_posts, [], "resume_status MUST NOT trigger ComfyUI POST /interrupt on legacy Worker!"
+                )
                 self.assertEqual(server.ASYNC_JOBS["mjob_leg_cancel"]["status"], "cancelling")
 
                 # When neither heartbeat nor /get_progress nor Drive confirms the target job, status stays unknown!
@@ -2567,17 +2829,21 @@ class Stage3Round2ReviewRegressions(unittest.TestCase):
 
                     def predict(self, *args, api_name):
                         if api_name == "/heartbeat":
-                            return json.dumps({
-                                "protocol_version": 1,
-                                "status": "READY",
-                                "worker_boot_id": "boot_bare_legacy",
-                                "worker_capabilities": {"persistent_jobs": True},
-                            })
+                            return json.dumps(
+                                {
+                                    "protocol_version": 1,
+                                    "status": "READY",
+                                    "worker_boot_id": "boot_bare_legacy",
+                                    "worker_capabilities": {"persistent_jobs": True},
+                                }
+                            )
                         if api_name == "/get_progress":
                             raise ValueError("Cannot find a function with `api_name`: /get_progress.")
                         if api_name == "/poll_job":
                             poll_calls["n"] += 1
-                            raise AssertionError("Plain /poll_job must never be called by resume_status on bare legacy Worker!")
+                            raise AssertionError(
+                                "Plain /poll_job must never be called by resume_status on bare legacy Worker!"
+                            )
                         raise ValueError(api_name)
 
                 cli_bare = self.client_mod.MonsterClient(
@@ -2627,7 +2893,11 @@ class Stage3Round2ReviewRegressions(unittest.TestCase):
                     ):
                         orig_write(
                             server._get_registry_path(),
-                            {"status": "ONLINE", "worker_boot_id": "boot_takeover_dl", "lease_expires_unix": time.time() + 1000.0},
+                            {
+                                "status": "ONLINE",
+                                "worker_boot_id": "boot_takeover_dl",
+                                "lease_expires_unix": time.time() + 1000.0,
+                            },
                         )
                         flipped.set()
                     return ok
@@ -2638,13 +2908,17 @@ class Stage3Round2ReviewRegressions(unittest.TestCase):
                     reexam_existing_monster=lambda mid, **kw: calls.append(mid) or {},
                 )
 
-                with patch.object(server, "DRIVE_ROOT", drive), \
-                     patch.object(server, "WORK_ROOT", work), \
-                     patch.object(server, "atomic_write_json", side_effect=flip_after_work_write), \
-                     patch.dict(sys.modules, {"pipeline_runner": fake_pr}):
+                with (
+                    patch.object(server, "DRIVE_ROOT", drive),
+                    patch.object(server, "WORK_ROOT", work),
+                    patch.object(server, "atomic_write_json", side_effect=flip_after_work_write),
+                    patch.dict(sys.modules, {"pipeline_runner": fake_pr}),
+                ):
                     with server.GUARD.lock:
                         th = threading.Thread(
-                            target=lambda: submit_responses.append(json.loads(server.api_submit_job("reexam_only", "first", "{}"))),
+                            target=lambda: submit_responses.append(
+                                json.loads(server.api_submit_job("reexam_only", "first", "{}"))
+                            ),
                             daemon=True,
                         )
                         th.start()
@@ -2786,17 +3060,21 @@ class Stage3Round2ReviewRegressions(unittest.TestCase):
                 reexam_existing_monster=lambda mid, **kw: pipeline_calls.append(mid) or {},
             )
 
-            with patch.object(server, "DRIVE_ROOT", drive), \
-                 patch.object(server, "WORK_ROOT", work), \
-                 patch.object(server, "atomic_write_json", side_effect=barrier_write), \
-                 patch.object(server, "_append_jsonl_line", side_effect=barrier_append), \
-                 patch.object(server, "read_json_detailed", side_effect=barrier_read), \
-                 patch.dict(sys.modules, {"pipeline_runner": fake_pr}):
+            with (
+                patch.object(server, "DRIVE_ROOT", drive),
+                patch.object(server, "WORK_ROOT", work),
+                patch.object(server, "atomic_write_json", side_effect=barrier_write),
+                patch.object(server, "_append_jsonl_line", side_effect=barrier_append),
+                patch.object(server, "read_json_detailed", side_effect=barrier_read),
+                patch.dict(sys.modules, {"pipeline_runner": fake_pr}),
+            ):
                 try:
                     with server.GUARD.lock:
                         a = json.loads(server.api_submit_job("reexam_only", "first", "{}"))
                         self.assertTrue(
-                            self._wait_until(lambda: server.SCHEDULER.queue_state()["gpu_running_job_id"] == a["job_id"])
+                            self._wait_until(
+                                lambda: server.SCHEDULER.queue_state()["gpu_running_job_id"] == a["job_id"]
+                            )
                         )
                         b = json.loads(server.api_submit_job("reexam_only", "second", "{}"))
 
@@ -2808,16 +3086,24 @@ class Stage3Round2ReviewRegressions(unittest.TestCase):
                     self.assertTrue(
                         orig_write(
                             server._get_registry_path(),
-                            {"status": "ONLINE", "worker_boot_id": "boot_r3_new", "lease_expires_unix": time.time() + 1000.0},
+                            {
+                                "status": "ONLINE",
+                                "worker_boot_id": "boot_r3_new",
+                                "lease_expires_unix": time.time() + 1000.0,
+                            },
                         )
                     )
                     takeover_done.set()
 
                     # Concurrent real api_heartbeat triggers _renew_boot_lease -> _mark_boot_ownership_lost -> revoke + local persist!
-                    t_hb = threading.Thread(target=lambda: hb_responses.append(json.loads(server.api_heartbeat())), daemon=True)
+                    t_hb = threading.Thread(
+                        target=lambda: hb_responses.append(json.loads(server.api_heartbeat())), daemon=True
+                    )
                     t_hb.start()
                     self.assertTrue(
-                        self._wait_until(lambda: bool(hb_responses) or stack_top(t_hb) == "_persist_job_record", timeout=3.0)
+                        self._wait_until(
+                            lambda: bool(hb_responses) or stack_top(t_hb) == "_persist_job_record", timeout=3.0
+                        )
                     )
 
                     # Release GPU thread registry read — MUST NOT deadlock on AB-BA (_ORDERED_PERSIST_LOCK <-> _BOOT_LEASE_LOCK)!

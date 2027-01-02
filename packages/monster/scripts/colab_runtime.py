@@ -1,4 +1,5 @@
 """Colab lifecycle entry points. Heavy dependencies are imported only by setup/launch."""
+
 from __future__ import annotations
 
 import html
@@ -17,9 +18,29 @@ from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKER_MODULES = (
-    "studio_camera", "skeleton_postprocess", "reprojection_solver", "reading_pipeline", "reader_v3", "video2rig_pipeline", "video2rig_blender", "v3_verification", "rig_pose", "pose_sampling_v3", "video_timing", "strip_renderer", "blender_runtime", "bone_taxonomy",
-    "pose_finetuning", "pose_features", "pose_visibility", "dinov2_pose_trainer", "pipeline_runner",
-    "studio_bpy_worker", "runtime_metadata", "task_progress", "colab_g4_worker_server",
+    "studio_camera",
+    "skeleton_postprocess",
+    "reprojection_solver",
+    "reading_pipeline",
+    "reader_v3",
+    "video2rig_pipeline",
+    "video2rig_blender",
+    "v3_verification",
+    "rig_pose",
+    "pose_sampling_v3",
+    "video_timing",
+    "strip_renderer",
+    "blender_runtime",
+    "bone_taxonomy",
+    "pose_finetuning",
+    "pose_features",
+    "pose_visibility",
+    "dinov2_pose_trainer",
+    "pipeline_runner",
+    "studio_bpy_worker",
+    "runtime_metadata",
+    "task_progress",
+    "colab_g4_worker_server",
 )
 
 
@@ -48,15 +69,27 @@ def stop_previous_worker():
     old.APP.close()
 
 
-def configure(*, depth_visibility=True, dense_surface=False, mocap_priors=False, enable_2k=False, enable_3view=False, profile="full", cache_models=True,
-              training_mode="partial", unfreeze_last_blocks=8, backbone_lr=1e-4,
-              idle_timeout=0,
-              drive_root="/content/drive/MyDrive/MonsterStudio",
-              work_root="/content/monster-studio"):
+def configure(
+    *,
+    depth_visibility=True,
+    dense_surface=False,
+    mocap_priors=False,
+    enable_2k=False,
+    enable_3view=False,
+    profile="full",
+    cache_models=True,
+    training_mode="partial",
+    unfreeze_last_blocks=8,
+    backbone_lr=1e-4,
+    idle_timeout=0,
+    drive_root="/content/drive/MyDrive/MonsterStudio",
+    work_root="/content/monster-studio",
+):
     if profile not in {"int8", "full"}:
         raise ValueError("H3 profile must be int8 or full")
     sys.path.insert(0, str(ROOT / "worker"))
     from pose_finetuning import TrainingConfig
+
     training = TrainingConfig(mode=training_mode, unfreeze_last_blocks=unfreeze_last_blocks, backbone_lr=backbone_lr)
     stop_previous_worker()
     for name in WORKER_MODULES:
@@ -80,11 +113,11 @@ def configure(*, depth_visibility=True, dense_surface=False, mocap_priors=False,
         "SKINTOKENS_ARCHIVE": "/content/drive/MyDrive/SkinTokens/results",
     }.items():
         os.environ[name] = str(value)
-    for directory in (drive_root, work_root, os.environ["SKINTOKENS_CACHE"],
-                      os.environ["SKINTOKENS_ARCHIVE"]):
+    for directory in (drive_root, work_root, os.environ["SKINTOKENS_CACHE"], os.environ["SKINTOKENS_ARCHIVE"]):
         Path(directory).mkdir(parents=True, exist_ok=True)
     sys.path.insert(0, str(ROOT / "worker"))
     from runtime_metadata import runtime_metadata
+
     print(json.dumps(runtime_metadata(), ensure_ascii=False))
     print("代码从版本目录加载；Drive 中原有模型、训练结果及 src 备份均保留。")
 
@@ -104,8 +137,7 @@ def setup_skintokens():
 
 
 def setup_comfy():
-    subprocess.run([sys.executable, str(ROOT / "scripts/setup-comfy.py")],
-                   env=os.environ.copy(), check=True)
+    subprocess.run([sys.executable, str(ROOT / "scripts/setup-comfy.py")], env=os.environ.copy(), check=True)
 
 
 def launch_worker(port=7865):
@@ -114,16 +146,21 @@ def launch_worker(port=7865):
         sys.modules.pop(name, None)
     importlib.invalidate_caches()
     from colab_g4_worker_server import REGISTRY_PATH, launch_headless_worker
+
     launch_headless_worker(port=port)
     registry_file = Path(REGISTRY_PATH)
     if registry_file.is_file():
         info = json.loads(registry_file.read_text(encoding="utf-8"))
-        pairing = json.dumps({
-            "url": info["url"],
-            "username": info["username"],
-            "token": info["token"],
-            "protocol_version": info.get("protocol_version"),
-        }, ensure_ascii=False, separators=(",", ":"))
+        pairing = json.dumps(
+            {
+                "url": info["url"],
+                "username": info["username"],
+                "token": info["token"],
+                "protocol_version": info.get("protocol_version"),
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
         print(
             "[本机配对] 若本机已挂载 Google Drive 桌面版可直接使用；否则可在本机执行：\n"
             f"npm run monster:call -- connect '{pairing}'",
@@ -133,6 +170,7 @@ def launch_worker(port=7865):
 
 def shutdown():
     from colab_g4_worker_server import GUARD
+
     return GUARD.hard_unassign_colab(reason="notebook_manual_stop_button")
 
 
@@ -267,10 +305,12 @@ def get_progress_data(monster_id: str | None = None, job_id: str | None = None) 
     if requested_jid:
         safe_jid = Path(requested_jid).name
         job_candidates.extend(
-            _read_list([
-                work_root / "runtime" / "jobs" / f"{safe_jid}.json",
-                drive_root / "runtime" / "jobs" / f"{safe_jid}.json",
-            ])
+            _read_list(
+                [
+                    work_root / "runtime" / "jobs" / f"{safe_jid}.json",
+                    drive_root / "runtime" / "jobs" / f"{safe_jid}.json",
+                ]
+            )
         )
 
     probe_mid = requested_mid
@@ -279,17 +319,21 @@ def get_progress_data(monster_id: str | None = None, job_id: str | None = None) 
         if sel["record"]:
             probe_mid = str(sel["record"].get("monster_id") or "").strip() or None
 
-    global_progress_candidates = _read_list([
-        work_root / "runtime" / "current_task_progress.json",
-        drive_root / "runtime" / "current_task_progress.json",
-    ])
+    global_progress_candidates = _read_list(
+        [
+            work_root / "runtime" / "current_task_progress.json",
+            drive_root / "runtime" / "current_task_progress.json",
+        ]
+    )
 
     scoped_progress_candidates: list[dict[str, Any]] = []
     if probe_mid:
-        scoped_progress_candidates = _read_list([
-            work_root / "work" / probe_mid / "task_progress.json",
-            drive_root / "monsters" / probe_mid / "task_progress.json",
-        ])
+        scoped_progress_candidates = _read_list(
+            [
+                work_root / "work" / probe_mid / "task_progress.json",
+                drive_root / "monsters" / probe_mid / "task_progress.json",
+            ]
+        )
     elif not requested_jid and not global_progress_candidates:
         # Fallback only when no global progress file exists at all: scan per-monster task/training files.
         fallback_task_paths: list[Path] = []
@@ -323,18 +367,22 @@ def get_progress_data(monster_id: str | None = None, job_id: str | None = None) 
         for rjid in ref_jids:
             safe_rjid = Path(rjid).name
             job_candidates.extend(
-                _read_list([
-                    work_root / "runtime" / "jobs" / f"{safe_rjid}.json",
-                    drive_root / "runtime" / "jobs" / f"{safe_rjid}.json",
-                ])
+                _read_list(
+                    [
+                        work_root / "runtime" / "jobs" / f"{safe_rjid}.json",
+                        drive_root / "runtime" / "jobs" / f"{safe_rjid}.json",
+                    ]
+                )
             )
 
     train_progress_candidates: list[dict[str, Any]] = []
     if probe_mid:
-        train_progress_candidates = _read_list([
-            work_root / "work" / probe_mid / "training_progress.json",
-            drive_root / "monsters" / probe_mid / "training_progress.json",
-        ])
+        train_progress_candidates = _read_list(
+            [
+                work_root / "work" / probe_mid / "training_progress.json",
+                drive_root / "monsters" / probe_mid / "training_progress.json",
+            ]
+        )
     elif not requested_jid and not global_progress_candidates and not scoped_progress_candidates:
         fallback_train_paths: list[Path] = []
         for parent in (work_root / "work", drive_root / "monsters"):
@@ -447,11 +495,7 @@ def render_progress_html(
         "READY": "Worker 空闲就绪",
         "TERMINATED": "Worker 已释放",
     }.get(worker_state, f"Worker: {worker_state}")
-    idle_policy_text = (
-        "空闲自动释放：已禁用 (0s)"
-        if idle_timeout_sec <= 0
-        else f"空闲自动释放：{idle_timeout_sec}s"
-    )
+    idle_policy_text = "空闲自动释放：已禁用 (0s)" if idle_timeout_sec <= 0 else f"空闲自动释放：{idle_timeout_sec}s"
 
     mock_banner_html = ""
     if mock_banner:
@@ -461,7 +505,9 @@ def render_progress_html(
     if mid_val:
         meta_pills.append(f'<span class="meta-pill"><strong>角色：</strong>{html.escape(mid_val)}</span>')
     if jid_val:
-        meta_pills.append(f'<span class="meta-pill"><strong>任务 ID：</strong><code>{html.escape(jid_val)}</code></span>')
+        meta_pills.append(
+            f'<span class="meta-pill"><strong>任务 ID：</strong><code>{html.escape(jid_val)}</code></span>'
+        )
     if jtype_val:
         meta_pills.append(f'<span class="meta-pill"><strong>类型：</strong>{html.escape(jtype_val)}</span>')
     q_pos = data.get("queue_position")
@@ -473,7 +519,9 @@ def render_progress_html(
             q_txt += f"（队列 {q_depth}/{q_max}）"
         meta_pills.append(f'<span class="meta-pill"><strong>排队位置：</strong>{html.escape(q_txt)}</span>')
     meta_pills.append(f'<span class="meta-pill"><strong>阶段：</strong><code>{html.escape(stage)}</code></span>')
-    meta_pills.append(f'<span class="meta-pill worker-pill">{html.escape(worker_pill_text)} · {html.escape(idle_policy_text)}</span>')
+    meta_pills.append(
+        f'<span class="meta-pill worker-pill">{html.escape(worker_pill_text)} · {html.escape(idle_policy_text)}</span>'
+    )
     meta_strip_html = f'<div class="meta-strip">{"".join(meta_pills)}</div>'
 
     loss_chips = ""
@@ -486,7 +534,9 @@ def render_progress_html(
         for name, key in labels:
             val = losses.get(key)
             val_str = f"{float(val):.5f}" if val is not None else "—"
-            chips_html.append(f'<div class="chip"><span class="k">{html.escape(name)}</span><span class="v">{val_str}</span></div>')
+            chips_html.append(
+                f'<div class="chip"><span class="k">{html.escape(name)}</span><span class="v">{val_str}</span></div>'
+            )
         loss_chips = f'<div class="chips-row">{"".join(chips_html)}</div>'
 
     loss_table_html = ""
@@ -499,7 +549,7 @@ def render_progress_html(
                 v = item.get(k)
                 cols.append(f"{float(v):.5f}" if v is not None else "—")
             rows.append("<tr>" + "".join(f"<td>{html.escape(c)}</td>" for c in cols) + "</tr>")
-        loss_table_html = f'''
+        loss_table_html = f"""
         <div class="table-container">
           <table>
             <thead>
@@ -509,11 +559,13 @@ def render_progress_html(
           </table>
         </div>
         <p class="meta">总 loss 包含可取负值的深度不确定性惩罚；以实际视频考试指标与 3D 轨迹为准。</p>
-        '''
+        """
 
     stale_html = ""
     if status in ("running", "cancelling") and (time.time() - updated_unix > 180):
-        stale_html = '<p class="warning-banner">⚠️ 进度已超过 3 分钟未更新，可能正在执行长时间渲染或等待批次，请检查日志。</p>'
+        stale_html = (
+            '<p class="warning-banner">⚠️ 进度已超过 3 分钟未更新，可能正在执行长时间渲染或等待批次，请检查日志。</p>'
+        )
 
     cancel_html = ""
     if status == "cancelling":
@@ -532,12 +584,16 @@ def render_progress_html(
         fcode = str(data.get("failure_code") or "")
         title = "中断原因（切勿视作成功）：" if interrupted else "失败原因："
         code_tag = f" [{html.escape(fcode)}]" if fcode else ""
-        error_html = f'<div class="error-banner"><strong>{title}{code_tag}</strong><pre>{html.escape(err_msg)}</pre></div>'
+        error_html = (
+            f'<div class="error-banner"><strong>{title}{code_tag}</strong><pre>{html.escape(err_msg)}</pre></div>'
+        )
 
     warnings_html = ""
     if warnings:
         items = "".join(f"<li>{html.escape(str(w))}</li>" for w in warnings)
-        warnings_html = f'<div class="warning-banner"><strong>兼容性与状态提示：</strong><ul class="warn-list">{items}</ul></div>'
+        warnings_html = (
+            f'<div class="warning-banner"><strong>兼容性与状态提示：</strong><ul class="warn-list">{items}</ul></div>'
+        )
 
     refresh_err_html = ""
     if refresh_state and int(refresh_state.get("consecutive_errors") or 0) > 0:
@@ -547,7 +603,7 @@ def render_progress_html(
         last_err_at = str(refresh_state.get("last_error_at") or "")
         refresh_err_html = (
             f'<div class="error-banner"><strong>⚠️ 监控刷新异常（连续失败 {cnt} 次 / 累计 {tot} 次 · {html.escape(last_err_at)}）：</strong>'
-            f'<pre>{html.escape(last_err)}</pre></div>'
+            f"<pre>{html.escape(last_err)}</pre></div>"
         )
 
     diag_html = ""
@@ -561,13 +617,13 @@ def render_progress_html(
     if finished_at:
         timing_bits.append(f"结束 {html.escape(finished_at[:19])}")
 
-    progress_bar_html = f'''
+    progress_bar_html = f"""
     <div class="track"><i style="width:{min(100.0, max(0.0, pct)):.1f}%;background:{bar_bg}"></i></div>
     <div class="progress-meta">
       <span>当前阶段进度：<strong>{pct:.1f}%</strong></span>
       <span>预计剩余 / 状态：<strong style="color:#70d1be">{html.escape(eta_str)}</strong></span>
     </div>
-    '''
+    """
 
     return f'''<div class="monster-progress-root">
 <style>
@@ -810,7 +866,9 @@ def render_progress_html(
 </div>'''
 
 
-def _render_refresh_fallback_html(error_text: str, refresh_state: dict[str, Any], monster_id: str | None, job_id: str | None) -> str:
+def _render_refresh_fallback_html(
+    error_text: str, refresh_state: dict[str, Any], monster_id: str | None, job_id: str | None
+) -> str:
     cnt = int(refresh_state.get("consecutive_errors") or 1)
     tot = int(refresh_state.get("total_errors") or cnt)
     ts = str(refresh_state.get("last_error_at") or datetime.now(ZoneInfo("Asia/Taipei")).strftime("%Y-%m-%d %H:%M:%S"))
@@ -860,6 +918,7 @@ def show_progress(
 
     try:
         from IPython.display import HTML, display
+
         handle = display(HTML(html_content), display_id=True)
         if snapshot_only:
             return handle

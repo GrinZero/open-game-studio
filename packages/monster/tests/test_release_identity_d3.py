@@ -1,4 +1,5 @@
 """D3 release identity regression tests: unified source/archive identity, same-version distinction, tamper, binding & legacy notebook compat."""
+
 from __future__ import annotations
 
 import ast
@@ -45,7 +46,7 @@ def _copy_canonical_package(dst: Path) -> Path:
 
 def _build_legacy_two_arg_archive(archive_path: Path) -> None:
     """Create a synthetic legacy e82dc67-style archive whose install_release accepts only (archive, releases_root)."""
-    legacy_installer = '''
+    legacy_installer = """
 from pathlib import Path
 import shutil, tarfile, tempfile
 
@@ -60,7 +61,7 @@ def install_release(archive, releases_root):
         shutil.rmtree(dest)
     staging.rename(dest)
     return dest / "monster"
-'''
+"""
     files = {
         "monster/scripts/install-release.py": legacy_installer.encode("utf-8"),
         "monster/scripts/colab_runtime.py": (ROOT / "scripts/colab_runtime.py").read_bytes(),

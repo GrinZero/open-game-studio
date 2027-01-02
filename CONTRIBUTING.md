@@ -16,11 +16,16 @@ The development workbench listens on http://127.0.0.1:4310. `npm start` serves t
 ## Required checks
 
 ```sh
+npm run lint
+npm run format:check
 npm run check:docs
 npm run check
 npm test
 npm run build
 npm run check:distribution
+node scripts/ci-smoke.mjs
+npm run monster:lint
+npm run monster:format:check
 npm run monster:check
 npm run monster:package
 ```

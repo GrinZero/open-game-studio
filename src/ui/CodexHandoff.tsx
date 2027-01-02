@@ -1,12 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import {
-  Check,
-  Copy,
-  FileText,
-  Link2,
-  Loader2,
-  RefreshCw,
-} from "lucide-react";
+import { Check, Copy, FileText, Link2, Loader2, RefreshCw } from "lucide-react";
 import {
   call,
   codexReferences,
@@ -46,22 +39,19 @@ export function CodexHandoff({
     setError("");
     setCopied(false);
     setClipboardError(false);
+    const fallbackError = t("codex.handoff.readError");
     call<CodexContext>("selection_context", { projectId, canvasId, nodeIds })
       .then((value) => {
         if (active) setContext(value);
       })
       .catch((error) => {
         if (active)
-          setError(
-            error instanceof Error
-              ? error.message
-              : t("codex.handoff.readError"),
-          );
+          setError(error instanceof Error ? error.message : fallbackError);
       });
     return () => {
       active = false;
     };
-  }, [projectId, canvasId, nodeIds, attempt]);
+  }, [projectId, canvasId, nodeIds, attempt, t]);
   const text = context ? formatCodexContext(context) : "";
   const upstream =
     context?.inputSnapshot.items.filter(

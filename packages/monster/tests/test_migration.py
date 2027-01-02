@@ -7,7 +7,7 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace, ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -97,8 +97,10 @@ class MigrationTests(unittest.TestCase):
                 target.mkdir(parents=True, exist_ok=True)
                 (target / "colab_runtime.py").write_text((ROOT / "scripts/colab_runtime.py").read_text())
 
-            with patch.dict(sys.modules, {"google": google, "google.colab": colab}), \
-                    patch("subprocess.run", side_effect=fake_clone) as run_mock:
+            with (
+                patch.dict(sys.modules, {"google": google, "google.colab": colab}),
+                patch("subprocess.run", side_effect=fake_clone) as run_mock,
+            ):
                 namespace = {"__name__": "__notebook_github_test__"}
                 exec(compile(tree, "colab.ipynb", "exec"), namespace)
             self.assertTrue(run_mock.called)
@@ -113,7 +115,10 @@ class MigrationTests(unittest.TestCase):
                 self.assertIn(b"SkinTokens", tar.extractfile("monster/THIRD_PARTY.md").read())
                 self.assertIn(b"AGPL-3.0-only", tar.extractfile("monster/LICENSING.md").read())
                 self.assertIn(b"VAST-AI-Research", tar.extractfile("monster/licenses/SkinTokens-MIT.txt").read())
-                self.assertEqual(tar.extractfile("monster/skills/monster-workflow/LICENSE.txt").read(), (ROOT / "LICENSE").read_bytes())
+                self.assertEqual(
+                    tar.extractfile("monster/skills/monster-workflow/LICENSE.txt").read(),
+                    (ROOT / "LICENSE").read_bytes(),
+                )
                 self.assertEqual(json.load(tar.extractfile("monster/package.json"))["license"], "AGPL-3.0-only")
             self.assertFalse(any("endpoint_registry" in name or "__pycache__" in name for name in names))
             self.assertIn("monster/contracts/protocol.json", names)
@@ -144,8 +149,9 @@ class MigrationTests(unittest.TestCase):
 
     def test_idle_worker_closes_before_reload(self):
         calls = []
-        old = SimpleNamespace(GUARD=SimpleNamespace(busy=False, stopped=False),
-                              APP=SimpleNamespace(close=lambda: calls.append("closed")))
+        old = SimpleNamespace(
+            GUARD=SimpleNamespace(busy=False, stopped=False), APP=SimpleNamespace(close=lambda: calls.append("closed"))
+        )
         with patch.dict(sys.modules, {"colab_g4_worker_server": old}):
             runtime.stop_previous_worker()
         self.assertTrue(old.GUARD.stopped)
@@ -231,8 +237,10 @@ class MigrationTests(unittest.TestCase):
             "overall_pct": 18.5,
             "eta_str": "约 12 分钟",
             "losses": {"uv": 0.01234, "heatmap": 0.04567, "visibility": 0.00891, "total": 0.17523},
-            "history": [{"epoch": 1, "uv": 0.05, "heatmap": 0.08, "visibility": 0.02, "total": 0.5},
-                        {"epoch": 2, "uv": 0.03, "heatmap": 0.06, "visibility": 0.01, "total": 0.3}],
+            "history": [
+                {"epoch": 1, "uv": 0.05, "heatmap": 0.08, "visibility": 0.02, "total": 0.5},
+                {"epoch": 2, "uv": 0.03, "heatmap": 0.06, "visibility": 0.01, "total": 0.3},
+            ],
             "detail": "第 3 / 15 轮 · 本轮 45 / 313 批次 · 预计剩余：约 12 分钟",
             "gpu": {"display": "Tesla T4 · 显存: 4200 / 15360 MiB · 利用率: 76%"},
             "updated_at": "2026-10-21 17:40:00",
@@ -255,8 +263,10 @@ class MigrationTests(unittest.TestCase):
                 server = load("monster_server", "worker/colab_g4_worker_server.py")
                 # Exercise the trainer's shared helpers without importing NumPy or torch.
                 progress = load("monster_task_progress", "worker/task_progress.py")
-                with patch.object(server, "DRIVE_ROOT", temp_path / "drive"), \
-                     patch.object(server, "WORK_ROOT", temp_path / "work"):
+                with (
+                    patch.object(server, "DRIVE_ROOT", temp_path / "drive"),
+                    patch.object(server, "WORK_ROOT", temp_path / "work"),
+                ):
                     server.write_task_progress(
                         monster_id="swamp_troll",
                         stage="training",
@@ -456,7 +466,11 @@ class MigrationTests(unittest.TestCase):
 
             # 4. Two-branch Euler clamping without post-clamp minimum_swing override
             r_big = tax.euler_xyz_to_matrix_numpy(*np.deg2rad([60.0, -50.0, 70.0]))
-            lim = [np.deg2rad([-25.0, 25.0]).tolist(), np.deg2rad([-20.0, 20.0]).tolist(), np.deg2rad([-30.0, 30.0]).tolist()]
+            lim = [
+                np.deg2rad([-25.0, 25.0]).tolist(),
+                np.deg2rad([-20.0, 20.0]).tolist(),
+                np.deg2rad([-30.0, 30.0]).tolist(),
+            ]
             r_clamped = tax.clamp_local_delta_euler(r_big, lim)
             e_clamped = tax.matrix_to_euler_xyz_numpy(r_clamped)
             self.assertLessEqual(abs(float(np.rad2deg(e_clamped[0]))), 25.0 + 1e-4)
@@ -499,6 +513,7 @@ class MigrationTests(unittest.TestCase):
 
             # 6. Stratified 5,000-sample 4-regime decoupled pose sampler & coupled-curl audit gate
             import random
+
             self.assertEqual(tax.DEFAULT_SYNTH_SAMPLES, 5000)
             rng = random.Random(42)
             samples_500 = []
@@ -557,11 +572,22 @@ class MigrationTests(unittest.TestCase):
             self.assertTrue(b_cov["passed"], msg=f"Boundary audit failed under 3-layer coordination: {b_cov}")
             self.assertGreaterEqual(b_cov["dual_boundary_touch_rate"], 0.95)
             # Verify all 50 poses keep ROOT_C_00_00 yaw front-facing (|ry| <= 22 deg << 90 deg)
-            root_yaws_deg = [abs(tax.math.degrees(s["joints"][next(n for n,b in canon_classified.items() if b["kind"]=="root")][1])) for s in coord_samples]
+            root_yaws_deg = [
+                abs(
+                    tax.math.degrees(
+                        s["joints"][next(n for n, b in canon_classified.items() if b["kind"] == "root")][1]
+                    )
+                )
+                for s in coord_samples
+            ]
             self.assertTrue(all(y <= 22.5 for y in root_yaws_deg), msg=f"Unexpected root yaws: {root_yaws_deg}")
             # Even in non-root regimes, ROOT yaw stays within the studio front window
             non_root_yaws = [
-                abs(tax.math.degrees(s["joints"][next(n for n,b in canon_classified.items() if b["kind"]=="root")][1]))
+                abs(
+                    tax.math.degrees(
+                        s["joints"][next(n for n, b in canon_classified.items() if b["kind"] == "root")][1]
+                    )
+                )
                 for s in coord_samples
                 if s["sampling_regime"] != "full_body_dynamic_root_boundary"
             ]
@@ -572,7 +598,7 @@ class MigrationTests(unittest.TestCase):
 
 class FakeTransport:
     protocol_version = 1
-    orientation_contract = client_module.PROTOCOL['orientation_contract']
+    orientation_contract = client_module.PROTOCOL["orientation_contract"]
 
     def __init__(self, url, **kwargs):
         self.calls = []
@@ -581,7 +607,13 @@ class FakeTransport:
     def predict(self, *args, api_name):
         self.calls.append((api_name, args))
         if api_name == "/heartbeat":
-            return json.dumps({"protocol_version": self.protocol_version, "status": "READY", "orientation_contract": self.orientation_contract})
+            return json.dumps(
+                {
+                    "protocol_version": self.protocol_version,
+                    "status": "READY",
+                    "orientation_contract": self.orientation_contract,
+                }
+            )
         if api_name == "/rig_candidates":
             return ("{}", "downloaded-rig.zip")
         return "{}"
@@ -591,8 +623,9 @@ class ClientTests(unittest.TestCase):
     registry = {"url": "https://example.gradio.live", "username": "monster", "token": "test-only-secret"}
 
     def connect(self, directory, factory=FakeTransport):
-        return client_module.MonsterClient(self.registry, directory, client_factory=factory,
-                                           file_handler=lambda file: {"upload": file})
+        return client_module.MonsterClient(
+            self.registry, directory, client_factory=factory, file_handler=lambda file: {"upload": file}
+        )
 
     def test_authentication_handshake_and_file_upload_contract(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -602,26 +635,31 @@ class ClientTests(unittest.TestCase):
             result = client.rig_candidates("creature_01", source)
             self.assertEqual(result[1], "downloaded-rig.zip")
             self.assertEqual(client._client.options["auth"], ("monster", "test-only-secret"))
-            self.assertEqual(client._client.calls, [
-                ("/heartbeat", ()),
-                ("/heartbeat", ()),
-                ("/rig_candidates", ("creature_01", {"upload": str(source.resolve())}, True)),
-            ])
+            self.assertEqual(
+                client._client.calls,
+                [
+                    ("/heartbeat", ()),
+                    ("/heartbeat", ()),
+                    ("/rig_candidates", ("creature_01", {"upload": str(source.resolve())}, True)),
+                ],
+            )
 
     def test_old_orientation_worker_cannot_upload_or_generate(self):
         class OldOrientationWorker(FakeTransport):
             orientation_contract = None
+
         with tempfile.TemporaryDirectory() as temporary:
             client = self.connect(temporary, OldOrientationWorker)
-            source = Path(temporary) / 'input.glb'
-            source.write_bytes(b'fixture')
-            with self.assertRaisesRegex(ValueError, 'orientation protection'):
-                client.rig_candidates('creature_01', source)
-            self.assertFalse(any(name == '/rig_candidates' for name, _ in client._client.calls))
+            source = Path(temporary) / "input.glb"
+            source.write_bytes(b"fixture")
+            with self.assertRaisesRegex(ValueError, "orientation protection"):
+                client.rig_candidates("creature_01", source)
+            self.assertFalse(any(name == "/rig_candidates" for name, _ in client._client.calls))
 
     def test_legacy_or_incompatible_worker_cannot_submit(self):
         class OldWorker(FakeTransport):
             protocol_version = None
+
         with tempfile.TemporaryDirectory() as temporary:
             with self.assertRaisesRegex(ValueError, "Incompatible"):
                 self.connect(temporary, OldWorker)
@@ -630,8 +668,7 @@ class ClientTests(unittest.TestCase):
         for url in ["http://example.com", "https://u:p@example.com", "https://example.com?token=secret"]:
             with self.subTest(url=url), tempfile.TemporaryDirectory() as temporary:
                 with self.assertRaises(ValueError):
-                    client_module.MonsterClient({**self.registry, "url": url}, temporary,
-                                                client_factory=FakeTransport)
+                    client_module.MonsterClient({**self.registry, "url": url}, temporary, client_factory=FakeTransport)
 
     def test_no_automatic_resubmission_after_unknown_result(self):
         class LostResponse(FakeTransport):
@@ -640,13 +677,15 @@ class ClientTests(unittest.TestCase):
                     self.calls.append((api_name, args))
                     raise TimeoutError("remote result unknown")
                 return super().predict(*args, api_name=api_name)
+
         with tempfile.TemporaryDirectory() as temporary:
             client = self.connect(temporary, LostResponse)
             with self.assertRaises(TimeoutError):
                 client.generate_actions_batch("creature", "idle:loop")
             self.assertEqual(len(client._client.calls), 2)
-            self.assertEqual(client._client.calls[-1],
-                             ("/generate_actions_batch", ("creature", "idle:loop", True, False)))
+            self.assertEqual(
+                client._client.calls[-1], ("/generate_actions_batch", ("creature", "idle:loop", True, False))
+            )
 
     def test_invalid_inputs_never_submit(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -662,7 +701,9 @@ class ClientTests(unittest.TestCase):
     def test_auto_discovery_and_one_line_connect_pairing(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            drive_reg = root / "Library/CloudStorage/GoogleDrive-user/MyDrive/MonsterStudio/runtime/endpoint_registry.json"
+            drive_reg = (
+                root / "Library/CloudStorage/GoogleDrive-user/MyDrive/MonsterStudio/runtime/endpoint_registry.json"
+            )
             drive_reg.parent.mkdir(parents=True, exist_ok=True)
             drive_reg.write_text(json.dumps(self.registry))
             discovered = client_module.discover_registry_path(home=root)
@@ -776,7 +817,7 @@ class ClientTests(unittest.TestCase):
         try:
             pose_features = load("monster_pose_features_3v", "worker/pose_features.py")
             pipeline_runner = load("monster_pipeline_runner_3v", "worker/pipeline_runner.py")
-            bpy_mod = load("monster_bpy_worker_3v", "worker/studio_bpy_worker.py")
+            load("monster_bpy_worker_3v", "worker/studio_bpy_worker.py")
 
             with patch.dict("os.environ", {"MONSTER_ENABLE_2K": "0", "MONSTER_ENABLE_3VIEW": "0"}, clear=False):
                 self.assertFalse(pose_features.three_view_enabled())
@@ -814,6 +855,7 @@ class ClientTests(unittest.TestCase):
     def test_quadruped_articulation_and_root_translation_regression(self):
         import random
         import sys
+
         import numpy as np
 
         sys.path.insert(0, str(ROOT / "worker"))
@@ -911,9 +953,7 @@ class ClientTests(unittest.TestCase):
                     "rest_tail_world": [0.34, 0.22, 0.05],
                 },
             }
-            classified = tax.classify_rig_bones(
-                quad_meta, bbox_min=[-0.6, -1.2, 0.0], bbox_max=[0.6, 1.2, 2.3]
-            )
+            classified = tax.classify_rig_bones(quad_meta, bbox_min=[-0.6, -1.2, 0.0], bbox_max=[0.6, 1.2, 2.3])
             self.assertEqual(classified["bone_3"]["kind"], "tail")
             self.assertEqual(classified["bone_4"]["kind"], "tail")
             self.assertEqual(classified["bone_5"]["kind"], "tail")
@@ -983,12 +1023,15 @@ class ClientTests(unittest.TestCase):
 class MonsterSopExecutionSuiteTests(unittest.TestCase):
     """End-to-end tests for the solidified SOP execution scripts in skills/monster-workflow/scripts/."""
 
-    def _create_minimal_glb(self, path: Path, nodes: list[dict] | None = None, meshes: list[dict] | None = None) -> Path:
+    def _create_minimal_glb(
+        self, path: Path, nodes: list[dict] | None = None, meshes: list[dict] | None = None
+    ) -> Path:
         import struct
 
         gltf = {
             "asset": {"version": "2.0"},
-            "meshes": meshes or [{"name": "BodyMesh", "primitives": [{"attributes": {"POSITION": 0, "TEXCOORD_0": 1}}]}],
+            "meshes": meshes
+            or [{"name": "BodyMesh", "primitives": [{"attributes": {"POSITION": 0, "TEXCOORD_0": 1}}]}],
             "materials": [{"name": "Mat0"}],
             "nodes": nodes
             or [
@@ -1105,7 +1148,9 @@ class MonsterSopExecutionSuiteTests(unittest.TestCase):
                 with patch.object(sop_preflight, "_worker_command", return_value=None):
                     with self.assertRaisesRegex(RuntimeError, "bpy/Blender"):
                         sop_preflight.run_preflight("troll_01", src_glb, project_root=proj_root)
-                report_path = sop_preflight.resolve_scratch_dirs(proj_root, "troll_01")["checks_dir"] / "preflight_report.json"
+                report_path = (
+                    sop_preflight.resolve_scratch_dirs(proj_root, "troll_01")["checks_dir"] / "preflight_report.json"
+                )
                 self.assertFalse(json.loads(report_path.read_text())["passed"])
                 with self.assertRaises(RuntimeError):
                     sop_preflight.sync_u1_to_drive("troll_01", project_root=proj_root, drive_root=drive_root)
@@ -1139,13 +1184,40 @@ class MonsterSopExecutionSuiteTests(unittest.TestCase):
 
                     stage_out = Path(cmd[cmd.index("--out_dir") + 1])
                     raw_bones = {
-                        "bone_0": {"parent": None, "rest_head_world": [0.0, 0.0, 0.50], "rest_tail_world": [0.0, 0.0, 0.65], "rest_length": 0.15},
-                        "bone_1": {"parent": "bone_0", "rest_head_world": [0.0, 0.0, 0.65], "rest_tail_world": [0.0, 0.0, 0.85], "rest_length": 0.20},
-                        "bone_2": {"parent": "bone_1", "rest_head_world": [0.0, 0.0, 0.85], "rest_tail_world": [0.0, -0.08, 1.02], "rest_length": 0.19},
-                        "bone_3": {"parent": "bone_1", "rest_head_world": [0.08, 0.0, 0.80], "rest_tail_world": [0.24, 0.0, 0.68], "rest_length": 0.20},
-                        "bone_4": {"parent": "bone_1", "rest_head_world": [-0.08, 0.0, 0.80], "rest_tail_world": [-0.24, 0.0, 0.68], "rest_length": 0.20},
+                        "bone_0": {
+                            "parent": None,
+                            "rest_head_world": [0.0, 0.0, 0.50],
+                            "rest_tail_world": [0.0, 0.0, 0.65],
+                            "rest_length": 0.15,
+                        },
+                        "bone_1": {
+                            "parent": "bone_0",
+                            "rest_head_world": [0.0, 0.0, 0.65],
+                            "rest_tail_world": [0.0, 0.0, 0.85],
+                            "rest_length": 0.20,
+                        },
+                        "bone_2": {
+                            "parent": "bone_1",
+                            "rest_head_world": [0.0, 0.0, 0.85],
+                            "rest_tail_world": [0.0, -0.08, 1.02],
+                            "rest_length": 0.19,
+                        },
+                        "bone_3": {
+                            "parent": "bone_1",
+                            "rest_head_world": [0.08, 0.0, 0.80],
+                            "rest_tail_world": [0.24, 0.0, 0.68],
+                            "rest_length": 0.20,
+                        },
+                        "bone_4": {
+                            "parent": "bone_1",
+                            "rest_head_world": [-0.08, 0.0, 0.80],
+                            "rest_tail_world": [-0.24, 0.0, 0.68],
+                            "rest_length": 0.20,
+                        },
                     }
-                    classified = sop_preflight.classify_rig_bones(raw_bones, bbox_min=[-0.45, -0.35, 0.0], bbox_max=[0.45, 0.35, 1.15])
+                    classified = sop_preflight.classify_rig_bones(
+                        raw_bones, bbox_min=[-0.45, -0.35, 0.0], bbox_max=[0.45, 0.35, 1.15]
+                    )
                     canonical_bones = {}
                     rename_map = {}
                     for old_n, info in classified.items():
@@ -1154,8 +1226,12 @@ class MonsterSopExecutionSuiteTests(unittest.TestCase):
                         canonical_bones[cn] = {
                             **info,
                             "legacy_name": old_n,
-                            "parent": classified[info["parent"]]["canonical_name"] if info.get("parent") in classified else None,
-                            "children": [classified[c]["canonical_name"] for c in info.get("children", []) if c in classified],
+                            "parent": classified[info["parent"]]["canonical_name"]
+                            if info.get("parent") in classified
+                            else None,
+                            "children": [
+                                classified[c]["canonical_name"] for c in info.get("children", []) if c in classified
+                            ],
                         }
                     ft_issues = {}
                     for cid in range(4):
@@ -1173,7 +1249,9 @@ class MonsterSopExecutionSuiteTests(unittest.TestCase):
                         }
                         (stage_out / f"{ck}_rig_meta.json").write_text(json.dumps(meta))
                         for v in sop_g1_pack.G1_VIEWS:
-                            Image.new("RGB", (640, 640), (28, 34, 46)).save(stage_out / f"cand_{cid}_{v}_octahedral.png")
+                            Image.new("RGB", (640, 640), (28, 34, 46)).save(
+                                stage_out / f"cand_{cid}_{v}_octahedral.png"
+                            )
                         ft_issues[ck] = {
                             "status": "PASS",
                             "max_vertex_displacement_norm": 0.12,
@@ -1189,9 +1267,18 @@ class MonsterSopExecutionSuiteTests(unittest.TestCase):
                         fdir = stage_out / "sync_frames" / sv
                         fdir.mkdir(parents=True, exist_ok=True)
                         for f_i in range(8):
-                            Image.new("RGB", (1280, 720), (20 + f_i * 4, 28, 40)).save(fdir / f"sync_frame_{f_i:04d}.png")
+                            Image.new("RGB", (1280, 720), (20 + f_i * 4, 28, 40)).save(
+                                fdir / f"sync_frame_{f_i:04d}.png"
+                            )
                     (stage_out / "bpy_g1_summary.json").write_text(
-                        json.dumps({"schema_version": 2, "render_engine": "BLENDER_WORKBENCH", "fps": 24, "follow_through_issues": ft_issues})
+                        json.dumps(
+                            {
+                                "schema_version": 2,
+                                "render_engine": "BLENDER_WORKBENCH",
+                                "fps": 24,
+                                "follow_through_issues": ft_issues,
+                            }
+                        )
                     )
 
                 real_subproc_run = sop_g1_pack.subprocess.run
@@ -1201,9 +1288,11 @@ class MonsterSopExecutionSuiteTests(unittest.TestCase):
                         return _fake_g1_worker(cmd, **kw)
                     return real_subproc_run(cmd, *a, **kw)
 
-                with patch.object(sop_g1_pack, "_worker_command", side_effect=lambda args: args), \
-                     patch.object(sop_g1_pack.subprocess, "run", side_effect=_dispatch_run), \
-                     patch.object(sop_g2_pack, "_worker_command", return_value=None):
+                with (
+                    patch.object(sop_g1_pack, "_worker_command", side_effect=lambda args: args),
+                    patch.object(sop_g1_pack.subprocess, "run", side_effect=_dispatch_run),
+                    patch.object(sop_g2_pack, "_worker_command", return_value=None),
+                ):
                     g1_rep = sop_g1_pack.build_g1_review_pack(
                         monster_id="troll_01",
                         archetype="humanoid",
@@ -1217,41 +1306,66 @@ class MonsterSopExecutionSuiteTests(unittest.TestCase):
                 sop_g1_pack.validate_g1_evidence(json.loads(Path(g1_rep["g1_report_json"]).read_text()))
 
                 # Approve G1 via CLI dispatcher
-                rc_g1 = monster_sop.main([
-                    "gate",
-                    "--monster-id", "troll_01",
-                    "--project-root", str(proj_root),
-                    "--drive-root", str(drive_root),
-                    "approve",
-                    "--gate", "G1",
-                    "--candidate-id", "0",
-                    "--rig-meta", g1_rep["candidates"][0]["meta_file"],
-                    "--quote", "选定 candidate_0 通过 G1",
-                ])
+                rc_g1 = monster_sop.main(
+                    [
+                        "gate",
+                        "--monster-id",
+                        "troll_01",
+                        "--project-root",
+                        str(proj_root),
+                        "--drive-root",
+                        str(drive_root),
+                        "approve",
+                        "--gate",
+                        "G1",
+                        "--candidate-id",
+                        "0",
+                        "--rig-meta",
+                        g1_rep["candidates"][0]["meta_file"],
+                        "--quote",
+                        "选定 candidate_0 通过 G1",
+                    ]
+                )
                 self.assertEqual(rc_g1, 0)
 
                 # 2b. Post-G1 Joint Limits Probe & Agent Customizer
-                rc_jl_probe = monster_sop.main([
-                    "joint-limits",
-                    "--monster-id", "troll_01",
-                    "--project-root", str(proj_root),
-                    "--drive-root", str(drive_root),
-                    "probe",
-                    "--archetype", "humanoid",
-                ])
+                rc_jl_probe = monster_sop.main(
+                    [
+                        "joint-limits",
+                        "--monster-id",
+                        "troll_01",
+                        "--project-root",
+                        str(proj_root),
+                        "--drive-root",
+                        str(drive_root),
+                        "probe",
+                        "--archetype",
+                        "humanoid",
+                    ]
+                )
                 self.assertEqual(rc_jl_probe, 0)
-                rc_jl_apply = monster_sop.main([
-                    "joint-limits",
-                    "--monster-id", "troll_01",
-                    "--project-root", str(proj_root),
-                    "--drive-root", str(drive_root),
-                    "apply",
-                    "--set-bone", "Spine1=-28:32,-20:20,-35:35",
-                    "--set-root-pitch", "-24:24",
-                    "--set-root-roll", "-18:18",
-                    "--set-root-yaw", "-180:180",
-                    "--notes", "Agent 定制动作无关完整运动包络",
-                ])
+                rc_jl_apply = monster_sop.main(
+                    [
+                        "joint-limits",
+                        "--monster-id",
+                        "troll_01",
+                        "--project-root",
+                        str(proj_root),
+                        "--drive-root",
+                        str(drive_root),
+                        "apply",
+                        "--set-bone",
+                        "Spine1=-28:32,-20:20,-35:35",
+                        "--set-root-pitch",
+                        "-24:24",
+                        "--set-root-roll",
+                        "-18:18",
+                        "--set-root-yaw",
+                        "-180:180",
+                        "--notes",
+                        "Agent 定制动作无关完整运动包络",
+                    ]
+                )
                 self.assertEqual(rc_jl_apply, 0)
 
                 # 3. Stage 3 G2 50-pose Pack (Boundary Exploration)
@@ -1275,16 +1389,24 @@ class MonsterSopExecutionSuiteTests(unittest.TestCase):
                 self.assertTrue((Path(g2_rep["review_html"]).parent / "pose_records.json").is_file())
 
                 # Approve G2
-                rc_g2 = monster_sop.main([
-                    "gate",
-                    "--monster-id", "troll_01",
-                    "--project-root", str(proj_root),
-                    "--drive-root", str(drive_root),
-                    "approve",
-                    "--gate", "G2",
-                    "--seed", "42",
-                    "--quote", "50 姿势随机分布确认通过 G2",
-                ])
+                rc_g2 = monster_sop.main(
+                    [
+                        "gate",
+                        "--monster-id",
+                        "troll_01",
+                        "--project-root",
+                        str(proj_root),
+                        "--drive-root",
+                        str(drive_root),
+                        "approve",
+                        "--gate",
+                        "G2",
+                        "--seed",
+                        "42",
+                        "--quote",
+                        "50 姿势随机分布确认通过 G2",
+                    ]
+                )
                 self.assertEqual(rc_g2, 0)
 
                 # 4. Stage 4 G3 Exam (verify unlabeled_video never fabricates 3D MPJPE / SO(3))
@@ -1310,16 +1432,24 @@ class MonsterSopExecutionSuiteTests(unittest.TestCase):
                 ckpt_file = drive_root / "monsters/troll_01/dinov2_head.pt"
                 ckpt_file.parent.mkdir(parents=True, exist_ok=True)
                 ckpt_file.write_bytes(b"ckpt_weights_v1")
-                rc_g3 = monster_sop.main([
-                    "gate",
-                    "--monster-id", "troll_01",
-                    "--project-root", str(proj_root),
-                    "--drive-root", str(drive_root),
-                    "approve",
-                    "--gate", "G3",
-                    "--checkpoint", str(ckpt_file),
-                    "--quote", "已有视频考试还原通过 G3",
-                ])
+                rc_g3 = monster_sop.main(
+                    [
+                        "gate",
+                        "--monster-id",
+                        "troll_01",
+                        "--project-root",
+                        str(proj_root),
+                        "--drive-root",
+                        str(drive_root),
+                        "approve",
+                        "--gate",
+                        "G3",
+                        "--checkpoint",
+                        str(ckpt_file),
+                        "--quote",
+                        "已有视频考试还原通过 G3",
+                    ]
+                )
                 self.assertEqual(rc_g3, 0)
 
                 # 5. Stage 5 Delivery: verify epipolar sync failure hard stop & current-batch manifest
@@ -1440,9 +1570,7 @@ class MonsterSopExecutionSuiteTests(unittest.TestCase):
                     "rest_length": 0.21,
                 },
             }
-            classified = tax.classify_rig_bones(
-                raw_bones, bbox_min=[-0.5, -0.4, 0.0], bbox_max=[0.5, 0.4, 1.2]
-            )
+            classified = tax.classify_rig_bones(raw_bones, bbox_min=[-0.5, -0.4, 0.0], bbox_max=[0.5, 0.4, 1.2])
             # 1. Verify stage1_heuristic limits are upgraded to canonical defaults during classify_rig_bones
             self.assertEqual(classified["ROOT_C_00_00"]["limits_source"], "canonical_default")
 
@@ -1468,9 +1596,7 @@ class MonsterSopExecutionSuiteTests(unittest.TestCase):
             }
             profile["bones"]["SPINE_C_00_01"]["source"] = "agent_custom"
             applied = tax.apply_joint_limits_profile(classified, profile)
-            eff_spine = tax.effective_sampling_limits_for_bone(
-                applied["SPINE_C_00_01"], enforce_anatomical_floor=True
-            )
+            eff_spine = tax.effective_sampling_limits_for_bone(applied["SPINE_C_00_01"], enforce_anatomical_floor=True)
             self.assertAlmostEqual(math.degrees(eff_spine[0][0]), -12.0, places=1)
             self.assertAlmostEqual(math.degrees(eff_spine[0][1]), 14.0, places=1)
 
@@ -1599,9 +1725,7 @@ class MonsterSopExecutionSuiteTests(unittest.TestCase):
                         "rest_length": 0.025,
                     },
                 }
-                claw_cls = tax.classify_rig_bones(
-                    claw_raw_bones, bbox_min=[-0.5, -0.4, 0.0], bbox_max=[0.5, 0.4, 1.2]
-                )
+                claw_cls = tax.classify_rig_bones(claw_raw_bones, bbox_min=[-0.5, -0.4, 0.0], bbox_max=[0.5, 0.4, 1.2])
                 self.assertEqual(claw_cls["DIGIT_L_01_00"]["kind"], "digit")
                 claw_prof = tax.probe_rig_joint_limits(
                     claw_cls,
@@ -1611,13 +1735,25 @@ class MonsterSopExecutionSuiteTests(unittest.TestCase):
                     bbox_max=[0.5, 0.4, 1.2],
                 )
                 # Set narrow custom limits on ROOT/SPINE and wide custom limits on DIGIT/HAND
-                claw_prof["bones"]["ROOT_C_00_00"]["limits_deg"] = {"rx": [-8.0, 8.0], "ry": [-8.0, 8.0], "rz": [-8.0, 8.0]}
+                claw_prof["bones"]["ROOT_C_00_00"]["limits_deg"] = {
+                    "rx": [-8.0, 8.0],
+                    "ry": [-8.0, 8.0],
+                    "rz": [-8.0, 8.0],
+                }
                 claw_prof["bones"]["ROOT_C_00_00"]["source"] = "agent_custom"
                 claw_prof["root_motion"]["global_pitch_deg"] = [-8.0, 8.0]
-                claw_prof["bones"]["SPINE_C_00_01"]["limits_deg"] = {"rx": [-10.0, 10.0], "ry": [-8.0, 8.0], "rz": [-8.0, 8.0]}
+                claw_prof["bones"]["SPINE_C_00_01"]["limits_deg"] = {
+                    "rx": [-10.0, 10.0],
+                    "ry": [-8.0, 8.0],
+                    "rz": [-8.0, 8.0],
+                }
                 claw_prof["bones"]["SPINE_C_00_01"]["source"] = "agent_custom"
                 for dn in ("DIGIT_L_01_00", "DIGIT_L_02_00", "DIGIT_L_03_00"):
-                    claw_prof["bones"][dn]["limits_deg"] = {"rx": [-60.0, 45.0], "ry": [-15.0, 15.0], "rz": [-50.0, 50.0]}
+                    claw_prof["bones"][dn]["limits_deg"] = {
+                        "rx": [-60.0, 45.0],
+                        "ry": [-15.0, 15.0],
+                        "rz": [-50.0, 50.0],
+                    }
                     claw_prof["bones"][dn]["source"] = "agent_custom"
                 claw_applied = tax.apply_joint_limits_profile(claw_cls, claw_prof)
                 self.assertTrue(claw_applied["DIGIT_L_01_00"].get("allow_leaf_twist"))
@@ -1662,9 +1798,7 @@ class MonsterSopExecutionSuiteTests(unittest.TestCase):
                 R_rest_d1 = tax._build_default_rest_rot_matrix(v0_d1 / float(tax.np.linalg.norm(v0_d1)))
                 R_init_d1 = R_hand @ (R_rest_h.T @ R_rest_d1)
                 delta_d1 = R_init_d1.T @ R_d1
-                geod_d1_deg = math.degrees(
-                    math.acos(max(-1.0, min(1.0, (float(tax.np.trace(delta_d1)) - 1.0) * 0.5)))
-                )
+                geod_d1_deg = math.degrees(math.acos(max(-1.0, min(1.0, (float(tax.np.trace(delta_d1)) - 1.0) * 0.5))))
                 geod_d1_world_deg = math.degrees(
                     math.acos(max(-1.0, min(1.0, (float(tax.np.trace(R_rest_d1.T @ R_d1)) - 1.0) * 0.5)))
                 )

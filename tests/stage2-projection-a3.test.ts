@@ -77,7 +77,7 @@ test("A3: 大型项目单画布投影与交接上下文响应字节降 ≥ 80%�
       );
     }
     for (let c = 0; c < canvases.length; c++) {
-      const ops: any[] = [];
+      const ops: Array<Record<string, unknown>> = [];
       for (let k = 0; k < 6; k++) {
         const idx = (c * 6 + k) % assetIds.length;
         ops.push({
@@ -136,16 +136,29 @@ test("A3: 大型项目单画布投影与交接上下文响应字节降 ≥ 80%�
     }
 
     // 1. Byte reduction measurement: full snapshot vs single-canvas projection & selection_context
+    type TestAsset = {
+      id: string;
+      name: string;
+      tags: string[];
+      archived?: boolean;
+      revisions: unknown[];
+      versionCount?: number;
+      [key: string]: unknown;
+    };
     const fullSnapshot = dispatch(core, "project_open", {
       projectId: project.id,
-    }) as any;
+    }) as { assets: TestAsset[] };
     const fullBytes = Buffer.byteLength(JSON.stringify(fullSnapshot), "utf8");
 
     const canvasProjection = dispatch(core, "project_open", {
       projectId: project.id,
       sections: ["header", "canvas"],
       canvasId: canvases[0].id,
-    }) as any;
+    }) as {
+      canvases: Array<{ id: string }>;
+      canvasHeaders: unknown[];
+      counts: { runs: number };
+    };
     const projBytes = Buffer.byteLength(
       JSON.stringify(canvasProjection),
       "utf8",
@@ -164,7 +177,7 @@ test("A3: 大型项目单画布投影与交接上下文响应字节降 ≥ 80%�
       projectId: project.id,
       sections: ["tasks"],
       taskSummaryOnly: true,
-    }) as any;
+    }) as { tasks: Array<{ inputSnapshot?: unknown }> };
     assert.equal(taskSummary.tasks.length, 12);
     assert.equal(taskSummary.tasks[0].inputSnapshot, undefined);
 
@@ -175,14 +188,14 @@ test("A3: 大型项目单画布投影与交接上下文响应字节降 ≥ 80%�
       query: "ünicode",
       cursor: 0,
       limit: 5,
-    }) as any;
+    }) as { assets: TestAsset[]; cursor: number | null; total: number };
     const refList = fullSnapshot.assets.filter(
-      (x: any) =>
+      (x) =>
         !x.archived &&
         `${x.name} ${x.tags.join(" ")}`.toLowerCase().includes("ünicode"),
     );
     const expectedSearch = {
-      assets: refList.slice(0, 5).map(({ revisions, ...x }: any) => ({
+      assets: refList.slice(0, 5).map(({ revisions, ...x }) => ({
         ...x,
         versionCount: revisions.length,
       })),
@@ -206,25 +219,35 @@ test("A3: 大型项目单画布投影与交接上下文响应字节降 ≥ 80%�
       query: "herotag",
       cursor: 2,
       limit: 6,
-    }) as any;
+    }) as { assets: TestAsset[]; total: number };
     const refTagList = fullSnapshot.assets.filter(
-      (x: any) =>
+      (x) =>
         !x.archived &&
         `${x.name} ${x.tags.join(" ")}`.toLowerCase().includes("herotag"),
     );
     assert.deepEqual(
-      tagSearch.assets.map((a: any) => [a.id, a.versionCount]),
-      refTagList.slice(2, 8).map((a: any) => [a.id, a.revisions.length]),
+      tagSearch.assets.map((a) => [a.id, a.versionCount]),
+      refTagList.slice(2, 8).map((a) => [a.id, a.revisions.length]),
     );
     assert.equal(tagSearch.total, refTagList.length);
 
     // 3. selection_context: >=80% smaller than full snapshot, zero full-table scans, 100% ID parity, handles mutated file
     sqlLog.length = 0;
+    type SelectionContextResult = {
+      inputSnapshot: {
+        revisionIds: string[];
+        items: Array<{ files: Array<{ sha256: string }> }>;
+      };
+      revisions: Array<{
+        id: string;
+        files: Array<{ relativePath: string; sha256: string }>;
+      }>;
+    };
     const ctx = dispatch(core, "selection_context", {
       projectId: project.id,
       canvasId: canvases[0].id,
       nodeIds: ["c0_n1"],
-    }) as any;
+    }) as SelectionContextResult;
     const ctxBytes = Buffer.byteLength(JSON.stringify(ctx), "utf8");
     const ctxReduction = 1 - ctxBytes / fullBytes;
     assert.ok(
@@ -233,11 +256,14 @@ test("A3: 大型项目单画布投影与交接上下文响应字节降 ≥ 80%�
     );
     assert.deepEqual(ctx.inputSnapshot.revisionIds, [revIds[0], revIds[1]]);
     assert.deepEqual(
-      ctx.revisions.map((r: any) => r.id),
+      ctx.revisions.map((r) => r.id),
       [revIds[0], revIds[1]],
     );
     assert.ok(
-      !sqlLog.some((s) => s === "SELECT data FROM canvases" || s === "SELECT data FROM runs"),
+      !sqlLog.some(
+        (s) =>
+          s === "SELECT data FROM canvases" || s === "SELECT data FROM runs",
+      ),
       "selection_context must not load all canvases or runs",
     );
 
@@ -251,7 +277,7 @@ test("A3: 大型项目单画布投影与交接上下文响应字节降 ≥ 80%�
       projectId: project.id,
       canvasId: canvases[0].id,
       nodeIds: ["c0_n1"],
-    }) as any;
+    }) as SelectionContextResult;
     assert.notEqual(
       ctxAfterEdit.revisions[0].files[0].sha256,
       ctx.revisions[0].files[0].sha256,

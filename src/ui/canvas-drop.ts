@@ -168,7 +168,13 @@ export async function resolveCanvasImages(
     }
     name =
       name
-        .replace(/[\\/\x00-\x1f]/g, " ")
+        .replace(
+          new RegExp(
+            `[\\\\/${String.fromCharCode(0)}-${String.fromCharCode(31)}]`,
+            "g",
+          ),
+          " ",
+        )
         .replace(/^\.+/, "")
         .trim()
         .slice(0, 180) || "图片";

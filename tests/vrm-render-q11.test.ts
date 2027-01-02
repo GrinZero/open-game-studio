@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import * as THREE from "three";
-import { createVrmStage, type VrmStageRuntimeDeps } from "../src/ui/vrm-stage.js";
+import {
+  createVrmStage,
+  type VrmStageRuntimeDeps,
+} from "../src/ui/vrm-stage.js";
 
 function createTestHarness() {
   let clock = 1000;
@@ -200,7 +203,7 @@ function createTestHarness() {
           vrmUpdateDeltas.push(dt);
         },
       };
-      return { scene: root, userData: { vrm: fakeVrm as any } };
+      return { scene: root, userData: { vrm: fakeVrm as unknown as never } };
     },
   };
 
@@ -297,7 +300,11 @@ test("Q11 P1-5：真实 VrmStage 自管单一 RAF——暂停收敛后队列严�
   const beforeResumeDraws = h.stats().renderCalls;
   const ran = h.stepFrame(1000 / 60);
   assert.equal(ran, 1);
-  assert.equal(h.stats().renderCalls - beforeResumeDraws, 1, "恢复后每帧只画 1 次");
+  assert.equal(
+    h.stats().renderCalls - beforeResumeDraws,
+    1,
+    "恢复后每帧只画 1 次",
+  );
 
   // 4. 切后台 30 秒再回前台：隐藏期 RAF=0，恢复首帧重置 previous 防弹簧子步跳变
   h.setVisibility("hidden");
@@ -388,10 +395,26 @@ test("Q11 P1-8：真实 createVrmStage 20 次挂载/卸载零泄漏（且可证�
   const s = h.stats();
   assert.equal(s.rafCount, 0, "20 次挂卸后 RAF 队列必须归零");
   assert.equal(s.activeRenderers, 0, "20 次挂卸后活动 renderer 必须归零");
-  assert.equal(s.activeControlListeners, 0, "20 次挂卸后 controls 监听必须归零");
-  assert.equal(s.docVisibilityListeners, 0, "20 次挂卸后 visibilitychange 监听必须归零");
-  assert.equal(s.activeResizeObservers, 0, "20 次挂卸后 ResizeObserver 必须归零");
-  assert.equal(s.activeIntersectionObservers, 0, "20 次挂卸后 IntersectionObserver 必须归零");
+  assert.equal(
+    s.activeControlListeners,
+    0,
+    "20 次挂卸后 controls 监听必须归零",
+  );
+  assert.equal(
+    s.docVisibilityListeners,
+    0,
+    "20 次挂卸后 visibilitychange 监听必须归零",
+  );
+  assert.equal(
+    s.activeResizeObservers,
+    0,
+    "20 次挂卸后 ResizeObserver 必须归零",
+  );
+  assert.equal(
+    s.activeIntersectionObservers,
+    0,
+    "20 次挂卸后 IntersectionObserver 必须归零",
+  );
   assert.equal(s.rendererDisposeCalls, 21);
   assert.equal(s.contextLossCalls, 21);
 });

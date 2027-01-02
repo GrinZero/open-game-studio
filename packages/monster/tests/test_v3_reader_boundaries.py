@@ -1,9 +1,9 @@
 """Reader camera/crop, visibility, temporal and augmentation acceptance probes."""
 
-from pathlib import Path
 import json
 import sys
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
@@ -11,20 +11,25 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "worker"))
+from dinov2_pose_trainer import MonsterDINOv2PoseProbe
 from reader_v3 import (
-    joints_from_dense_fields,
-    infer_reader_sequence,
+    WINDOW_CONTRACT,
+    ReaderDataset,
+    crop_rgb,
     heatmaps,
-    smear_limbs_gpu,
+    infer_reader_sequence,
     inject_contact_shadow_gpu,
+    joints_from_dense_fields,
+    map_points,
     reader_losses,
+    scaled_window_side,
+    smear_limbs_gpu,
+    temporal_pose_points,
     temporal_training_context,
+    training_window,
 )
-from reader_v3 import ReaderDataset, temporal_pose_points, map_points, crop_rgb
-from reader_v3 import training_window, scaled_window_side, WINDOW_CONTRACT
 from reprojection_solver import RigModel, aligned_rest_rotation
 from studio_camera import Camera
-from dinov2_pose_trainer import MonsterDINOv2PoseProbe
 
 
 def check_native_training_samples(case, dataset):
@@ -57,14 +62,8 @@ def check_native_training_samples(case, dataset):
         uv = np.asarray(item["reader_points"][view]["uv"])
         W, H = data.render_calib["panel_width"], data.render_calib["panel_height"]
         inside = np.isfinite(uv).all(-1) & (uv >= 0).all(-1) & (uv <= [W, H]).all(-1)
-        center = (
-            np.median(uv[inside], axis=0)
-            if inside.sum() >= 3
-            else np.array([W / 2, H / 2])
-        )
-        box = np.r_[
-            center - data.window["side_px"] / 2, center + data.window["side_px"] / 2
-        ]
+        center = np.median(uv[inside], axis=0) if inside.sum() >= 3 else np.array([W / 2, H / 2])
+        box = np.r_[center - data.window["side_px"] / 2, center + data.window["side_px"] / 2]
         # end_pairs use a consistent left-to-right slot ordering in the dataset.
         expected = map_points(uv, box, 1)
         previous = map_points(data.cameras[view].project(worlds[0]), box, 1)
@@ -106,9 +105,7 @@ def check_native_training_samples(case, dataset):
         yy, xx = np.mgrid[:128, :128] / 127
         x = box[0] + xx * (box[2] - box[0])
         y = box[1] + yy * (box[3] - box[1])
-        outside = (
-            (x < -W / 128) | (x > W + W / 128) | (y < -H / 128) | (y > H + H / 128)
-        )
+        outside = (x < -W / 128) | (x > W + W / 128) | (y < -H / 128) | (y > H + H / 128)
         if outside.any():
             padded = True
             case.assertFalse(bool(labels["part"][outside].any()))
@@ -123,13 +120,7 @@ def check_native_training_samples(case, dataset):
         case.assertTrue(bool(context.any()))
         for lag in range(2):
             invisible = labels["previous_valid"][lag] == 0
-            case.assertFalse(
-                bool(
-                    context[0, lag * len(coords) : (lag + 1) * len(coords)][
-                        invisible
-                    ].any()
-                )
-            )
+            case.assertFalse(bool(context[0, lag * len(coords) : (lag + 1) * len(coords)][invisible].any()))
     case.assertTrue(padded, "Native generated crops must exercise real panel padding")
     return data.window
 
@@ -147,10 +138,7 @@ def point_rig():
         "Tail1": ("Root", [0, 0.1, 0.5], [0, 0.4, 0.5], "tail"),
         "Prop_tool": (None, [0, 0.4, 0.5], [0, 0.4, 1], "rigid"),
     }
-    meta = {
-        n: dict(parent=p, rest_head_world=h, rest_tail_world=t, kind=k)
-        for n, (p, h, t, k) in specs.items()
-    }
+    meta = {n: dict(parent=p, rest_head_world=h, rest_tail_world=t, kind=k) for n, (p, h, t, k) in specs.items()}
     for b in meta.values():
         b["rest_rot_mat_world"] = aligned_rest_rotation(
             np.array(b["rest_head_world"]), np.array(b["rest_tail_world"])
@@ -240,29 +228,21 @@ class ReaderBoundaryTests(unittest.TestCase):
                     section = slice(i * 5, (i + 1) * 5)
                     logits[i + 1, :, section] = 20
                     scale = max(np.linalg.norm(rig.t[n] - rig.h[n]), 0.05 * rig.height)
-                    local[i, :, :, section] = (
-                        (X[:, section] - heads[n]) @ rotations[n] / scale
-                    ).transpose(2, 0, 1)
-                result, confidence = joints_from_dense_fields(
-                    logits, local, np.zeros((1, hh, ww)), c, rig, 4.5
-                )
+                    local[i, :, :, section] = ((X[:, section] - heads[n]) @ rotations[n] / scale).transpose(2, 0, 1)
+                result, confidence = joints_from_dense_fields(logits, local, np.zeros((1, hh, ww)), c, rig, 4.5)
                 np.testing.assert_allclose(result, expected, atol=1e-10)
                 self.assertTrue((confidence > 0.99).all())
                 # Background-only output cannot invent rigid transforms or point confidence.
                 logits[:] = -20
                 logits[0] = 20
-                result, confidence = joints_from_dense_fields(
-                    logits, local, np.zeros((1, hh, ww)), c, rig, 4.5
-                )
+                result, confidence = joints_from_dense_fields(logits, local, np.zeros((1, hh, ww)), c, rig, 4.5)
                 self.assertTrue(np.isnan(result).all())
                 self.assertFalse(confidence.any())
 
     def test_non_square_edge_motion_inverse_tta_and_start_context_lags(self):
         class Oracle:
             num_keypoints = 3
-            _decode_logits_dsnt = staticmethod(
-                MonsterDINOv2PoseProbe._decode_logits_dsnt
-            )
+            _decode_logits_dsnt = staticmethod(MonsterDINOv2PoseProbe._decode_logits_dsnt)
 
             def __init__(self):
                 self.contexts = []
@@ -274,9 +254,7 @@ class ReaderBoundaryTests(unittest.TestCase):
                     x * x.new_tensor([0.229, 0.224, 0.225])[None, :, None, None]
                     + x.new_tensor([0.485, 0.456, 0.406])[None, :, None, None]
                 )
-                hm = F.interpolate(
-                    rgb, size=(96, 96), mode="bilinear", align_corners=False
-                )
+                hm = F.interpolate(rgb, size=(96, 96), mode="bilinear", align_corners=False)
                 logits = torch.logit((hm * 0.98 + 0.005).clamp(0.005, 0.995))
                 uv, conf = self._decode_logits_dsnt(logits)
                 return uv, conf, logits, None
@@ -286,13 +264,8 @@ class ReaderBoundaryTests(unittest.TestCase):
             expected = []
             for t in range(5):
                 angle = t * np.pi / 4
-                R = np.array(
-                    [[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]]
-                )
-                points = np.rint(
-                    np.array([[-70, -15], [-18, 22], [60, -8]]) @ R.T
-                    + [80 + t * 40, 80]
-                ).astype(int)
+                R = np.array([[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]])
+                points = np.rint(np.array([[-70, -15], [-18, 22], [60, -8]]) @ R.T + [80 + t * 40, 80]).astype(int)
                 if width < height:
                     points = points[:, ::-1]
                 image = np.zeros((height, width, 3), np.uint8)
@@ -310,23 +283,17 @@ class ReaderBoundaryTests(unittest.TestCase):
                 "panel_width": width,
                 "panel_height": height,
             }
-            uv, confidence, report = infer_reader_sequence(
-                oracle, frames, 0, "cpu", window=window
-            )
+            uv, confidence, report = infer_reader_sequence(oracle, frames, 0, "cpu", window=window)
             valid = np.ones((5, 3), bool)
             valid[2, 1] = False
             np.testing.assert_allclose(uv[valid], np.array(expected)[valid], atol=4)
             self.assertLess(confidence[2, 1], 0.1)
             self.assertEqual(report["tta"], 8)
-            np.testing.assert_allclose(
-                np.diff(np.array(report["windows"])[:, [0, 2]], axis=1), 180, atol=1e-6
-            )
+            np.testing.assert_allclose(np.diff(np.array(report["windows"])[:, [0, 2]], axis=1), 180, atol=1e-6)
             self.assertEqual(report["training_window"], window)
             self.assertEqual(len(oracle.contexts), 40)
             self.assertEqual(report["context_offsets"], [-1, 1])
-            self.assertTrue(
-                all(bool(c[:, :3].any()) and bool(c[:, 3:].any()) for c in oracle.contexts)
-            )
+            self.assertTrue(all(bool(c[:, :3].any()) and bool(c[:, 3:].any()) for c in oracle.contexts))
             boxes = np.array(report["windows"])
             self.assertTrue((boxes[0, :2] < np.array(expected)[0].min(0)).all())
 
@@ -365,9 +332,7 @@ class ReaderBoundaryTests(unittest.TestCase):
                 generator=torch.Generator().manual_seed(1),
                 body_height=torch.tensor([0.5]),
             )
-        self.assertEqual(
-            sampler.call_count, 26
-        )  # 13 RGB samples + 13 corresponding masks.
+        self.assertEqual(sampler.call_count, 26)  # 13 RGB samples + 13 corresponding masks.
         self.assertTrue(torch.equal(output[:, :, :, :8], one[:, :, :, :8]))
         self.assertTrue(torch.equal(image[:, :, 8, 8], torch.ones(B, 3)))
 
@@ -380,9 +345,7 @@ class ReaderBoundaryTests(unittest.TestCase):
 
         class ConstantReader:
             num_keypoints = K
-            _decode_logits_dsnt = staticmethod(
-                MonsterDINOv2PoseProbe._decode_logits_dsnt
-            )
+            _decode_logits_dsnt = staticmethod(MonsterDINOv2PoseProbe._decode_logits_dsnt)
 
             def __init__(self):
                 self.local_calls = 0
@@ -395,11 +358,7 @@ class ReaderBoundaryTests(unittest.TestCase):
                     confidence[0, rig.point_names.index("Finger1_1.L.head")] = 0.5
                     confidence[0, rig.point_names.index("Toe1_1.R.tail")] = 0.49
                     return coords, confidence, None, None
-                logits = torch.logit(
-                    (heatmaps(torch.full((1, K, 2), 0.5), 32) * 0.98 + 0.005).clamp(
-                        0.005, 0.995
-                    )
-                )
+                logits = torch.logit((heatmaps(torch.full((1, K, 2), 0.5), 32) * 0.98 + 0.005).clamp(0.005, 0.995))
                 uv, conf = self._decode_logits_dsnt(logits)
                 return uv, conf, logits, None
 
@@ -409,16 +368,10 @@ class ReaderBoundaryTests(unittest.TestCase):
             [torch.zeros(1, K, 32, 32)],
         )
         image = np.zeros((192, 320, 3), np.uint8)
-        baseline, base_conf, _ = infer_reader_sequence(
-            ConstantReader(), [image], 0, "cpu", first_pass=first
-        )
+        baseline, base_conf, _ = infer_reader_sequence(ConstantReader(), [image], 0, "cpu", first_pass=first)
         model = ConstantReader()
-        result, confidence, _ = infer_reader_sequence(
-            model, [image], 0, "cpu", rig, camera, first_pass=first
-        )
-        self.assertEqual(
-            model.local_calls, 3
-        )  # Hand, foot and wing hand, each at 224px.
+        result, confidence, _ = infer_reader_sequence(model, [image], 0, "cpu", rig, camera, first_pass=first)
+        self.assertEqual(model.local_calls, 3)  # Hand, foot and wing hand, each at 224px.
         expected_changed = []
         for k, (name, owner) in enumerate(zip(rig.point_names, rig.point_bones)):
             inside = owner.startswith(("Finger", "Toe")) or (
@@ -427,17 +380,11 @@ class ReaderBoundaryTests(unittest.TestCase):
             eligible = inside and name not in ("Finger1_1.L.head", "Toe1_1.R.tail")
             if eligible:
                 expected_changed.append(name)
-                self.assertGreater(
-                    np.linalg.norm(result[0, k] - baseline[0, k]), 0.1, name
-                )
+                self.assertGreater(np.linalg.norm(result[0, k] - baseline[0, k]), 0.1, name)
                 self.assertAlmostEqual(float(confidence[0, k]), 0.51, places=6)
             else:
-                np.testing.assert_allclose(
-                    result[0, k], baseline[0, k], atol=1e-6, err_msg=name
-                )
-                self.assertAlmostEqual(
-                    float(confidence[0, k]), float(base_conf[0, k]), places=6
-                )
+                np.testing.assert_allclose(result[0, k], baseline[0, k], atol=1e-6, err_msg=name)
+                self.assertAlmostEqual(float(confidence[0, k]), float(base_conf[0, k]), places=6)
         self.assertIn("Finger1_2.L.tail", expected_changed)
         self.assertIn("WingHand.R.sidea1", expected_changed)
         self.assertIn("Finger2_1.R.tip", expected_changed)
@@ -455,18 +402,12 @@ class ReaderBoundaryTests(unittest.TestCase):
             reader_v3=True,
             num_bones=2,
         )
-        coords = torch.tensor(
-            [[[0.2, 0.3], [0.4, 0.5], [0.6, 0.7], [0.3, 0.7], [0.8, 0.3]]]
-        )
+        coords = torch.tensor([[[0.2, 0.3], [0.4, 0.5], [0.6, 0.7], [0.3, 0.7], [0.8, 0.3]]])
         visible = torch.tensor([[1.0, 0, 1, 1, 1]])
         previous = coords[:, None].repeat(1, 2, 1, 1) + 0.05
         with patch("reader_v3.CONTEXT_SHARE", 1):
-            context = temporal_training_context(
-                coords, visible, True, previous, visible[:, None].repeat(1, 2, 1)
-            )
-        _, _, logits, aux = model(
-            torch.randn(1, 3, 56, 56), torch.tensor([0]), True, context
-        )
+            context = temporal_training_context(coords, visible, True, previous, visible[:, None].repeat(1, 2, 1))
+        _, _, logits, aux = model(torch.randn(1, 3, 56, 56), torch.tensor([0]), True, context)
         logits.retain_grad()
         h, w = logits.shape[-2:]
         labels = {

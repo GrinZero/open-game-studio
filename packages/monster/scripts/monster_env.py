@@ -14,6 +14,7 @@ Resolution order (identical across `run-python.mjs` and `monster_sop.py`):
 Strictly read-only during queries and doctor: ZERO implicit venv creation,
 ZERO implicit `pip install`, ZERO silent cross-checkout fallbacks.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -32,8 +33,16 @@ DEFAULT_PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 COMMAND_DEPENDENCY_MATRIX: dict[str, dict[str, Any]] = {
     "vnext_skin": {"python_modules": ["numpy", "scipy"], "requires_blender": True, "route": "local_vnext"},
     "vnext_solve": {"python_modules": ["torch", "numpy", "scipy"], "requires_blender": False, "route": "local_vnext"},
-    "vnext_retarget": {"python_modules": ["torch", "numpy", "scipy"], "requires_blender": False, "route": "local_vnext"},
-    "vnext_video_recon": {"python_modules": ["torch", "numpy", "scipy", "PIL"], "requires_blender": False, "route": "local_vnext"},
+    "vnext_retarget": {
+        "python_modules": ["torch", "numpy", "scipy"],
+        "requires_blender": False,
+        "route": "local_vnext",
+    },
+    "vnext_video_recon": {
+        "python_modules": ["torch", "numpy", "scipy", "PIL"],
+        "requires_blender": False,
+        "route": "local_vnext",
+    },
     "vnext_bake_glb": {"python_modules": ["numpy"], "requires_blender": True, "route": "local_vnext"},
     "vnext_audit_glb": {"python_modules": ["numpy"], "requires_blender": True, "route": "local_vnext"},
     "legacy_colab_client": {"python_modules": ["gradio_client"], "requires_blender": False, "route": "legacy_colab"},
@@ -81,7 +90,9 @@ def _is_verified_monster_package(root: Path) -> bool:
 
 def _default_registered_runtime_root(home: Path | None = None) -> Path:
     base_home = Path(home).expanduser() if home is not None else Path.home()
-    return base_home / ".local" / "share" / "codex-integrations" / "game-studio-local" / "runtime" / "packages" / "monster"
+    return (
+        base_home / ".local" / "share" / "codex-integrations" / "game-studio-local" / "runtime" / "packages" / "monster"
+    )
 
 
 def resolve_python_environment(
@@ -113,15 +124,21 @@ def resolve_python_environment(
         which_ok = bool(which_hit and _is_executable_file(Path(which_hit)))
         exists = exp_ok or which_ok
         # Preserve symlink path (e.g. .venv/bin/python) instead of .resolve() to system python!
-        resolved_exe = _preserve_venv_entry_path(exp_path) if exp_ok else (str(which_hit) if which_ok else _preserve_venv_entry_path(exp_path))
-        candidates_checked.append({
-            "source": "explicit_env",
-            "requested": explicit_py,
-            "path": resolved_exe,
-            "exists": exists,
-            "is_dir": exp_path.is_dir(),
-            "selected": True,
-        })
+        resolved_exe = (
+            _preserve_venv_entry_path(exp_path)
+            if exp_ok
+            else (str(which_hit) if which_ok else _preserve_venv_entry_path(exp_path))
+        )
+        candidates_checked.append(
+            {
+                "source": "explicit_env",
+                "requested": explicit_py,
+                "path": resolved_exe,
+                "exists": exists,
+                "is_dir": exp_path.is_dir(),
+                "selected": True,
+            }
+        )
         if exists:
             return {
                 "executable": resolved_exe,
@@ -157,13 +174,15 @@ def resolve_python_environment(
         pkg_ok = _is_verified_monster_package(ep_root)
         ep_exec = _is_executable_file(ep_py)
         verified = pkg_ok and ep_exec
-        candidates_checked.append({
-            "source": "explicit_package_venv",
-            "path": _preserve_venv_entry_path(ep_py),
-            "package_verified": pkg_ok,
-            "exists": ep_exec,
-            "selected": verified,
-        })
+        candidates_checked.append(
+            {
+                "source": "explicit_package_venv",
+                "path": _preserve_venv_entry_path(ep_py),
+                "package_verified": pkg_ok,
+                "exists": ep_exec,
+                "selected": verified,
+            }
+        )
         if verified:
             return {
                 "executable": _preserve_venv_entry_path(ep_py),
@@ -179,12 +198,14 @@ def resolve_python_environment(
     # 2. Current package environment (<package_root>/.venv)
     pkg_venv_py = pkg_root / rel_py
     pkg_exists = _is_executable_file(pkg_venv_py)
-    candidates_checked.append({
-        "source": "package_venv",
-        "path": _preserve_venv_entry_path(pkg_venv_py),
-        "exists": pkg_exists,
-        "selected": pkg_exists,
-    })
+    candidates_checked.append(
+        {
+            "source": "package_venv",
+            "path": _preserve_venv_entry_path(pkg_venv_py),
+            "exists": pkg_exists,
+            "selected": pkg_exists,
+        }
+    )
     if pkg_exists:
         return {
             "executable": _preserve_venv_entry_path(pkg_venv_py),
@@ -200,21 +221,21 @@ def resolve_python_environment(
     # 3. Verified registered runtime environment (NO silent cross-checkout search!)
     reg_override = str(environ.get("MONSTER_REGISTERED_RUNTIME_ROOT") or "").strip()
     reg_root = (
-        _expand_path(reg_override, home_path).resolve()
-        if reg_override
-        else _default_registered_runtime_root(home_path)
+        _expand_path(reg_override, home_path).resolve() if reg_override else _default_registered_runtime_root(home_path)
     )
     reg_py = reg_root / rel_py
     reg_pkg_ok = _is_verified_monster_package(reg_root)
     reg_exec = _is_executable_file(reg_py)
     reg_ok = reg_pkg_ok and reg_exec
-    candidates_checked.append({
-        "source": "registered_runtime_venv",
-        "path": _preserve_venv_entry_path(reg_py),
-        "package_verified": reg_pkg_ok,
-        "exists": reg_exec,
-        "selected": reg_ok,
-    })
+    candidates_checked.append(
+        {
+            "source": "registered_runtime_venv",
+            "path": _preserve_venv_entry_path(reg_py),
+            "package_verified": reg_pkg_ok,
+            "exists": reg_exec,
+            "selected": reg_ok,
+        }
+    )
     if reg_ok:
         return {
             "executable": _preserve_venv_entry_path(reg_py),
@@ -229,12 +250,14 @@ def resolve_python_environment(
 
     # 4. System python3 fallback (read-only; never creates venv or installs packages!)
     sys_py = shutil.which("python3") or sys.executable or "python3"
-    candidates_checked.append({
-        "source": "system_python",
-        "path": sys_py,
-        "exists": True,
-        "selected": True,
-    })
+    candidates_checked.append(
+        {
+            "source": "system_python",
+            "path": sys_py,
+            "exists": True,
+            "selected": True,
+        }
+    )
     return {
         "executable": sys_py,
         "requested": None,
@@ -269,9 +292,7 @@ def resolve_venv_site_packages(
 
     reg_override = str(environ.get("MONSTER_REGISTERED_RUNTIME_ROOT") or "").strip()
     reg_root = (
-        _expand_path(reg_override, home_path).resolve()
-        if reg_override
-        else _default_registered_runtime_root(home_path)
+        _expand_path(reg_override, home_path).resolve() if reg_override else _default_registered_runtime_root(home_path)
     )
     if _is_verified_monster_package(reg_root):
         candidate_roots.append(reg_root)
@@ -312,6 +333,7 @@ def ensure_resolved_site_packages(
         try:
             import numpy  # noqa: F401
             import scipy  # noqa: F401
+
             return []
         except ImportError:
             pass
@@ -354,7 +376,14 @@ def resolve_blender_environment(
         if exists and selected_exe is None:
             selected_exe = str(Path(cand)) if Path(cand).is_file() else str(shutil.which(cand))
             selected_source = src
-        checked.append({"source": src, "path": cand, "exists": exists, "selected": selected_exe is not None and selected_source == src})
+        checked.append(
+            {
+                "source": src,
+                "path": cand,
+                "exists": exists,
+                "selected": selected_exe is not None and selected_source == src,
+            }
+        )
 
     version_str: str | None = None
     if selected_exe:
@@ -438,7 +467,9 @@ def run_doctor(
     cpu_missing = [m for m in cpu_required if not (mods.get(m) or {}).get("installed")]
     solver_missing = [m for m in vnext_solver_required if not (mods.get(m) or {}).get("installed")]
     cloud_missing = [m for m in cloud_client_mods if not (mods.get(m) or {}).get("installed")]
-    cpu_installed = {m: (mods.get(m) or {}).get("version") for m in [*cpu_required, "torch"] if (mods.get(m) or {}).get("installed")}
+    cpu_installed = {
+        m: (mods.get(m) or {}).get("version") for m in [*cpu_required, "torch"] if (mods.get(m) or {}).get("installed")
+    }
 
     by_command: dict[str, dict[str, Any]] = {}
     for cmd_name, spec in COMMAND_DEPENDENCY_MATRIX.items():
@@ -464,50 +495,58 @@ def run_doctor(
     recommended_actions: list[str] = []
 
     if not py_info["valid"] or probe.get("probe_error"):
-        issues.append({
-            "scope": "python",
-            "severity": "error",
-            "message": f"Python 解释器无效或探测失败: {probe.get('probe_error') or py_info['executable']}",
-        })
+        issues.append(
+            {
+                "scope": "python",
+                "severity": "error",
+                "message": f"Python 解释器无效或探测失败: {probe.get('probe_error') or py_info['executable']}",
+            }
+        )
         if py_info["source"] == "explicit_env_invalid":
             recommended_actions.append(
                 "修正环境变量 MONSTER_PYTHON 指向真实存在的 Python 可执行文件，或取消设置 MONSTER_PYTHON 以使用当前包/系统环境"
             )
     if cpu_missing:
-        issues.append({
-            "scope": "cpu_deps",
-            "severity": "error",
-            "missing": cpu_missing,
-            "message": f"缺少本地 Monster 基础 CPU 依赖: {', '.join(cpu_missing)}",
-        })
-        recommended_actions.append(
-            "使用显式 MONSTER_PYTHON 指向已配置环境，或在 packages/monster/.venv 中安装本地依赖"
+        issues.append(
+            {
+                "scope": "cpu_deps",
+                "severity": "error",
+                "missing": cpu_missing,
+                "message": f"缺少本地 Monster 基础 CPU 依赖: {', '.join(cpu_missing)}",
+            }
         )
+        recommended_actions.append("使用显式 MONSTER_PYTHON 指向已配置环境，或在 packages/monster/.venv 中安装本地依赖")
     if solver_missing:
-        issues.append({
-            "scope": "vnext_solver_deps",
-            "severity": "error",
-            "missing": solver_missing,
-            "message": f"默认本地 vNext 动作求解 (vnext solve/retarget/video-recon) 缺少必需依赖: {', '.join(solver_missing)}",
-        })
+        issues.append(
+            {
+                "scope": "vnext_solver_deps",
+                "severity": "error",
+                "missing": solver_missing,
+                "message": f"默认本地 vNext 动作求解 (vnext solve/retarget/video-recon) 缺少必需依赖: {', '.join(solver_missing)}",
+            }
+        )
         if "torch" in solver_missing:
             recommended_actions.append(
                 "如需运行默认 vNext `solve`/`retarget`/`video-recon`，请在所选 Python 环境中安装 PyTorch (torch)"
             )
     if not blender_info["ok"]:
-        issues.append({
-            "scope": "blender",
-            "severity": "warning",
-            "message": "未检测到本地 Blender（运行 vNext skin/bake-glb/audit-glb 需要 Blender 或 MONSTER_BLENDER）",
-        })
+        issues.append(
+            {
+                "scope": "blender",
+                "severity": "warning",
+                "message": "未检测到本地 Blender（运行 vNext skin/bake-glb/audit-glb 需要 Blender 或 MONSTER_BLENDER）",
+            }
+        )
         recommended_actions.append("安装 Blender 并确保在 PATH 中，或设置环境变量 MONSTER_BLENDER=/path/to/blender")
     if cloud_missing:
-        issues.append({
-            "scope": "cloud_client_deps",
-            "severity": "info",
-            "missing": cloud_missing,
-            "message": f"按需云端 Colab 客户端依赖未安装 ({', '.join(cloud_missing)})；默认本地 vNext 路线不受影响。",
-        })
+        issues.append(
+            {
+                "scope": "cloud_client_deps",
+                "severity": "info",
+                "missing": cloud_missing,
+                "message": f"按需云端 Colab 客户端依赖未安装 ({', '.join(cloud_missing)})；默认本地 vNext 路线不受影响。",
+            }
+        )
         recommended_actions.append(
             "仅在需要使用传统 Colab 云端客户端时显式执行：node packages/monster/scripts/run-python.mjs --prepare-client-env"
         )
@@ -542,7 +581,9 @@ def run_doctor(
             "ok": len(cloud_missing) == 0 and py_info["valid"] and probe.get("probe_error") is None,
             "required_for": "legacy_colab_client",
             "missing": cloud_missing,
-            "installed": {m: (mods.get(m) or {}).get("version") for m in cloud_client_mods if (mods.get(m) or {}).get("installed")},
+            "installed": {
+                m: (mods.get(m) or {}).get("version") for m in cloud_client_mods if (mods.get(m) or {}).get("installed")
+            },
             "prepare_command": "node packages/monster/scripts/run-python.mjs --prepare-client-env",
         },
         "commands": by_command,
@@ -561,7 +602,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Monster unified environment resolver & read-only doctor (D1)")
     parser.add_argument("--json", action="store_true", default=True, help="Output machine-readable JSON (default)")
     parser.add_argument("--package-root", default=None, help="Optional package root override")
-    parser.add_argument("--command", default=None, choices=sorted(COMMAND_DEPENDENCY_MATRIX.keys()), help="Optional subcommand dependency filter")
+    parser.add_argument(
+        "--command",
+        default=None,
+        choices=sorted(COMMAND_DEPENDENCY_MATRIX.keys()),
+        help="Optional subcommand dependency filter",
+    )
     args = parser.parse_args(argv)
     report = run_doctor(package_root=args.package_root, command=args.command)
     print(json.dumps(report, indent=2, ensure_ascii=False))

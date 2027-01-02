@@ -1,12 +1,12 @@
 """Start-pose and collision requirements that identity-only fixtures cannot exercise."""
 
-from copy import deepcopy
-from pathlib import Path
-import sys
 import os
-import tempfile
 import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
+
 import numpy as np
 from scipy.spatial.transform import Rotation
 
@@ -73,12 +73,7 @@ class StartPoseTests(unittest.TestCase):
                 parent_rest = np.eye(4)
                 parent_rest[:3, :3] = rig.R[parent]
                 parent_rest[:3, 3] = rig.h[parent]
-                posed = (
-                    transforms[parent]
-                    @ np.linalg.inv(parent_rest)
-                    @ rest
-                    @ meta[n]["pose_basis"]
-                )
+                posed = transforms[parent] @ np.linalg.inv(parent_rest) @ rest @ meta[n]["pose_basis"]
             else:
                 posed = rest @ meta[n]["pose_basis"]
             transforms[n] = posed
@@ -128,9 +123,7 @@ class StartPoseTests(unittest.TestCase):
         target, _, rotations = rig.fk(params)
         recovered = rig.read_start(target)
         np.testing.assert_allclose(rig.fk(recovered)[0], target, atol=1e-12)
-        np.testing.assert_allclose(
-            rig.fk(recovered)[2]["Prop_tool"], rotations["Prop_tool"], atol=1e-12
-        )
+        np.testing.assert_allclose(rig.fk(recovered)[2]["Prop_tool"], rotations["Prop_tool"], atol=1e-12)
 
     def test_bone_midpoint_penetration_has_analytic_guard_jacobian(self):
         meta = posed_rig()
@@ -155,10 +148,7 @@ class StartPoseTests(unittest.TestCase):
 
         numeric = np.stack(
             [
-                (
-                    evaluate(params + np.eye(rig.size)[i] * epsilon)
-                    - evaluate(params - np.eye(rig.size)[i] * epsilon)
-                )
+                (evaluate(params + np.eye(rig.size)[i] * epsilon) - evaluate(params - np.eye(rig.size)[i] * epsilon))
                 / (2 * epsilon)
                 for i in range(rig.size)
             ],
@@ -169,8 +159,8 @@ class StartPoseTests(unittest.TestCase):
 
 class MirrorOverlapTests(unittest.TestCase):
     def test_overlap_counts_unmatched_and_out_of_grid_reflections(self):
-        from skeleton_postprocess import Shell
         from scipy.ndimage import distance_transform_edt
+        from skeleton_postprocess import Shell
 
         solid = np.zeros((5, 5, 5), bool)
         solid[1, 2, 2] = True
@@ -231,24 +221,12 @@ class MirrorOverlapTests(unittest.TestCase):
             ((0.2, -0.2, 0.06), (0.2, 0.6, 0.12)),
         ):
             corner = (
-                np.array(
-                    [
-                        [x, y, z]
-                        for x in (-0.5, 0.5)
-                        for y in (-0.5, 0.5)
-                        for z in (-0.5, 0.5)
-                    ]
-                )
-                * size
-                + center
+                np.array([[x, y, z] for x in (-0.5, 0.5) for y in (-0.5, 0.5) for z in (-0.5, 0.5)]) * size + center
             )
             faces.extend(tris + len(vertices))
             vertices.extend(corner)
         for angle, expected in ((0, "-Y"), (90, "+X"), (180, "+Y"), (270, "-X")):
-            rotated = (
-                np.asarray(vertices)
-                @ Rotation.from_euler("z", angle, degrees=True).as_matrix().T
-            )
+            rotated = np.asarray(vertices) @ Rotation.from_euler("z", angle, degrees=True).as_matrix().T
             result = find_facing(rotated, triangles=np.asarray(faces))
             self.assertEqual(result["forward"], expected)
             # A one-percent voxel grid quantizes triangle edges; the Plan's

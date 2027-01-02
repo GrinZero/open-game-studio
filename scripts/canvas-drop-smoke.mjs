@@ -25,7 +25,7 @@ export async function verifyCanvasDrop({
   };
   const send = async (files, data = {}) =>
     area.evaluate(
-      (element, { files, data, point, png }) => {
+      (element, { files, data, png }) => {
         const areaRect = element.getBoundingClientRect();
         const localPoint = {
           x: Math.trunc(areaRect.left + areaRect.width * 0.45),
@@ -198,8 +198,9 @@ export async function verifyCanvasDrop({
       .locator(`.react-flow__node[data-id="${node.id}"] img`)
       .first();
     await expect
-      .poll(() =>
-        image.evaluate((image) => image.complete && image.naturalWidth > 0),
+      .poll(
+        () =>
+          image.evaluate((image) => image.complete && image.naturalWidth > 0),
         {
           timeout: 15000,
           message: `restored image preview is decoded for node ${node.id}`,

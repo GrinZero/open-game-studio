@@ -91,7 +91,10 @@ test("en and zh-CN dictionaries have identical key sets and non-empty values", (
     for (const key of enKeys as TranslationKey[]) {
       const val = dictionaries[locale][key];
       assert.equal(typeof val, "string");
-      assert.ok(val.trim().length > 0, `Empty translation for ${locale}:${key}`);
+      assert.ok(
+        val.trim().length > 0,
+        `Empty translation for ${locale}:${key}`,
+      );
     }
   }
 });

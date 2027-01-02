@@ -226,7 +226,10 @@ test("Q8 P1-6：Workspace.tsx 已用 useCallback 固定 onNote 回调，模拟�
   let reusedNodes = 0;
   let reusedData = 0;
   for (let i = 0; i < N; i++) {
-    assert.deepEqual(afterSelectStable[i].measured, { width: 220, height: 180 });
+    assert.deepEqual(afterSelectStable[i].measured, {
+      width: 220,
+      height: 180,
+    });
     if (afterSelectStable[i] === initial[i]) reusedNodes++;
     if (afterSelectStable[i].data === initial[i].data) reusedData++;
   }

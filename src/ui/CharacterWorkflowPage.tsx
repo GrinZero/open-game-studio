@@ -22,7 +22,6 @@ import {
   Layers,
   Box,
   Image as ImageIcon,
-  Sliders,
   ShieldCheck,
   GitBranch,
   Copy,
@@ -30,7 +29,6 @@ import {
   ChevronRight,
   Cpu,
   Eye,
-  Ruler,
   Bone,
   PackageCheck,
 } from "lucide-react";
@@ -44,7 +42,6 @@ import {
   CHARACTER_WHOLE_NODE_POSITIONS,
   MONSTER_ARCHETYPE_LABELS,
   MONSTER_VNEXT_NODE_POSITIONS,
-  MULTIVIEW_SLOT_META,
   TEXTURE_GROUP_IDS,
   TEXTURE_GROUP_LABELS,
   getWorkflowTemplate,
@@ -54,7 +51,6 @@ import {
   type CharacterTemplateId,
   type MonsterArchetype,
   type MultiviewSlotKey,
-  type TextureGroupId,
 } from "../shared/character-dag";
 import {
   call,
@@ -117,13 +113,7 @@ function RevisionModelViewer({
     );
   }
   return (
-    <ModelPreview
-      src={url}
-      name={name}
-      interactive
-      detailed
-      onRetry={retry}
-    />
+    <ModelPreview src={url} name={name} interactive detailed onRetry={retry} />
   );
 }
 
@@ -466,19 +456,35 @@ export function CharacterWorkflowPage({
       ? launchedNode.stageGroup
       : template.defaultStage;
 
+  const stageSyncRef = useRef({
+    run,
+    activeStage,
+    stageTabs,
+    defaultStage: template.defaultStage,
+    defaultNodeKey: template.defaultNodeKey,
+  });
+  stageSyncRef.current = {
+    run,
+    activeStage,
+    stageTabs,
+    defaultStage: template.defaultStage,
+    defaultNodeKey: template.defaultNodeKey,
+  };
+
   useEffect(() => {
-    if (!run) return;
+    const current = stageSyncRef.current;
+    if (!current.run) return;
     const hit = launchNodeKey
-      ? run.dag?.find((node) => node.key === launchNodeKey)
+      ? current.run.dag?.find((node) => node.key === launchNodeKey)
       : undefined;
     if (hit) {
       setActiveStage(hit.stageGroup);
       setSelectedNodeKey(hit.key);
       return;
     }
-    if (!stageTabs.some((tab) => tab.key === activeStage)) {
-      setActiveStage(template.defaultStage);
-      setSelectedNodeKey(template.defaultNodeKey);
+    if (!current.stageTabs.some((tab) => tab.key === current.activeStage)) {
+      setActiveStage(current.defaultStage);
+      setSelectedNodeKey(current.defaultNodeKey);
     }
   }, [run?.id, templateId, launchNodeKey]);
 
@@ -560,7 +566,7 @@ export function CharacterWorkflowPage({
       .catch(() => setLocalCharakuru([]));
   }, []);
 
-  const dagNodes = run?.dag || [];
+  const dagNodes = useMemo(() => run?.dag || [], [run?.dag]);
   const state = run?.dagState;
   const selectedDagNode =
     dagNodes.find((n) => n.key === selectedNodeKey) || dagNodes[0];
@@ -954,7 +960,11 @@ export function CharacterWorkflowPage({
             {isMonster && (
               <span className="char-badge branch">
                 Monster vNext ·{" "}
-                {MONSTER_ARCHETYPE_LABELS[state?.monster?.archetype || "quadruped"]}
+                {
+                  MONSTER_ARCHETYPE_LABELS[
+                    state?.monster?.archetype || "quadruped"
+                  ]
+                }
               </span>
             )}
             {run?.branchFrom && (
@@ -1286,8 +1296,7 @@ export function CharacterWorkflowPage({
                   4 阶段 · 8 节点 · 2 道 3D 人工门禁：模型与拓扑契约 →
                   骨架净化与 0.9s 流形测地扩散 → <strong>Gate 1</strong> →
                   双轨动作（3D 重定向 ∥ Zero-Train 视频重建）→ PyTorch
-                  可微时空联合求解 → 10 项硬门禁审计 → <strong>Gate 2</strong>
-                  。
+                  可微时空联合求解 → 10 项硬门禁审计 → <strong>Gate 2</strong>。
                 </p>
               </div>
             </div>
@@ -1772,7 +1781,8 @@ export function CharacterWorkflowPage({
                 <div>
                   <h2>阶段 1 · 静态怪物模型导入与拓扑契约 (Topology Spec)</h2>
                   <p>
-                    导入静态怪物 .glb 模型并锁定生物原型、正朝向与肢体拓扑契约，为下游骨架净化与流形测地蒙皮提供统一基准。
+                    导入静态怪物 .glb
+                    模型并锁定生物原型、正朝向与肢体拓扑契约，为下游骨架净化与流形测地蒙皮提供统一基准。
                   </p>
                 </div>
                 <div className="char-workbench-controls">
@@ -1976,7 +1986,9 @@ export function CharacterWorkflowPage({
                   : null,
               ]
                 .filter((x): x is { id: string; label: string } => Boolean(x))
-                .filter((x, i, arr) => arr.findIndex((y) => y.id === x.id) === i);
+                .filter(
+                  (x, i, arr) => arr.findIndex((y) => y.id === x.id) === i,
+                );
               const activePreview =
                 (monsterPreviewRevId && isGlbRev(monsterPreviewRevId)
                   ? monsterPreviewRevId
@@ -2007,8 +2019,7 @@ export function CharacterWorkflowPage({
                         }
                         onClick={() => openNodeTask("monster_rig_skinning")}
                       >
-                        <Bone size={14} />
-                        与 Codex 执行骨架净化与测地蒙皮
+                        <Bone size={14} />与 Codex 执行骨架净化与测地蒙皮
                       </button>
                       {state.monster?.rigRevisionId && (
                         <button
@@ -2242,7 +2253,10 @@ export function CharacterWorkflowPage({
                   ? { id: state.monster!.rigRevisionId!, label: "绑定骨架 GLB" }
                   : null,
                 isGlbRev(state.monster?.sourceModelRevisionId)
-                  ? { id: state.monster!.sourceModelRevisionId!, label: "静态源模型 GLB" }
+                  ? {
+                      id: state.monster!.sourceModelRevisionId!,
+                      label: "静态源模型 GLB",
+                    }
                   : null,
               ].filter((x): x is { id: string; label: string } => Boolean(x));
               const activePreview =
@@ -2256,10 +2270,13 @@ export function CharacterWorkflowPage({
                 <div className="char-workbench-panel">
                   <div className="char-workbench-head">
                     <div>
-                      <h2>阶段 3 · 双轨并行动作制作与 PyTorch 可微时空联合求解</h2>
+                      <h2>
+                        阶段 3 · 双轨并行动作制作与 PyTorch 可微时空联合求解
+                      </h2>
                       <p>
                         轨道 A（3D 动作库跨形态重定向）与轨道 B（Zero-Train
-                        单/双视角视频 3D 重建）并行执行，汇聚到可微时空联合求解消除穿模、穿地与循环跳帧。
+                        单/双视角视频 3D
+                        重建）并行执行，汇聚到可微时空联合求解消除穿模、穿地与循环跳帧。
                       </p>
                     </div>
                     <div className="char-workbench-controls">
@@ -2457,7 +2474,10 @@ export function CharacterWorkflowPage({
                         </div>
                       ) : (
                         <p className="panel-hint">
-                          {nodeGuidance(run, "monster_spatiotemporal_solve").reason}
+                          {
+                            nodeGuidance(run, "monster_spatiotemporal_solve")
+                              .reason
+                          }
                         </p>
                       )}
                       {state.monster?.solvedMotionRevisionId && (
@@ -2507,12 +2527,12 @@ export function CharacterWorkflowPage({
                   <div className="char-workbench-head">
                     <div>
                       <h2>
-                        阶段 4 · 纯净 GLB 烘焙、10 项生产硬门禁与 Gate 2 入库放行
+                        阶段 4 · 纯净 GLB 烘焙、10 项生产硬门禁与 Gate 2
+                        入库放行
                       </h2>
                       <p>
                         0 子骨平移/缩放轨纯净烘焙 + 独立重导入 10
-                        项硬门禁自动校验；在 3D
-                        视口播放验收最终动作并放行入库。
+                        项硬门禁自动校验；在 3D 视口播放验收最终动作并放行入库。
                       </p>
                     </div>
                     <div className="char-workbench-controls">
@@ -2525,8 +2545,7 @@ export function CharacterWorkflowPage({
                         }
                         onClick={() => openNodeTask("monster_10gate_audit")}
                       >
-                        <ShieldCheck size={14} />
-                        与 Codex 运行 10 项硬门禁审计
+                        <ShieldCheck size={14} />与 Codex 运行 10 项硬门禁审计
                       </button>
                       {state.monster?.bakedGlbRevisionId && (
                         <button

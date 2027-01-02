@@ -17,6 +17,7 @@ if str(WORKER_DIR) not in sys.path:
     sys.path.insert(0, str(WORKER_DIR))
 
 from bone_taxonomy import compute_stratified_motion_metrics  # noqa: E402
+
 from evals.solvers.latest_solver import SolverExecutionResult  # noqa: E402
 
 
@@ -138,9 +139,7 @@ def _estimate_primary_lag_frames(
 ) -> float:
     """Estimates phase lag (in frames) between predicted and GT vertical Z trajectories on primary limb bones."""
     limb_indices = [
-        2 * i + 1
-        for i, b in enumerate(bone_names)
-        if classified_bones[b].get("kind") in ("limb", "head", "spine")
+        2 * i + 1 for i, b in enumerate(bone_names) if classified_bones[b].get("kind") in ("limb", "head", "spine")
     ]
     if not limb_indices or pred_pts.shape[0] < (2 * max_lag + 5):
         return 0.0
@@ -209,7 +208,9 @@ def evaluate_golden_frames(
         # Root step from previous frame (detect sudden 180-deg flip)
         root_step_deg = 0.0
         if f_idx > 0:
-            R_prev = np.asarray(solver_res.stage4_frames[f_idx - 1]["bones"][root_name]["rot_mat_world"], dtype=np.float64)
+            R_prev = np.asarray(
+                solver_res.stage4_frames[f_idx - 1]["bones"][root_name]["rot_mat_world"], dtype=np.float64
+            )
             tr_step = float(np.clip((np.trace(R_prev.T @ R_p_root) - 1.0) * 0.5, -1.0, 1.0))
             root_step_deg = math.degrees(math.acos(tr_step))
 
@@ -526,12 +527,28 @@ def diagnose_single_frame(
         k_head, k_tail = 2 * i, 2 * i + 1
         # Stage 1 raw UV error (mean of head & tail across front & side)
         uv_f_err_raw = 0.5 * (
-            float(np.linalg.norm(solver_res.stage1_raw_obs["uv_front"][frame_idx, k_head] - gt_tensors["uv_front"][frame_idx, k_head]))
-            + float(np.linalg.norm(solver_res.stage1_raw_obs["uv_front"][frame_idx, k_tail] - gt_tensors["uv_front"][frame_idx, k_tail]))
+            float(
+                np.linalg.norm(
+                    solver_res.stage1_raw_obs["uv_front"][frame_idx, k_head] - gt_tensors["uv_front"][frame_idx, k_head]
+                )
+            )
+            + float(
+                np.linalg.norm(
+                    solver_res.stage1_raw_obs["uv_front"][frame_idx, k_tail] - gt_tensors["uv_front"][frame_idx, k_tail]
+                )
+            )
         )
         uv_s_err_raw = 0.5 * (
-            float(np.linalg.norm(solver_res.stage1_raw_obs["uv_side"][frame_idx, k_head] - gt_tensors["uv_side"][frame_idx, k_head]))
-            + float(np.linalg.norm(solver_res.stage1_raw_obs["uv_side"][frame_idx, k_tail] - gt_tensors["uv_side"][frame_idx, k_tail]))
+            float(
+                np.linalg.norm(
+                    solver_res.stage1_raw_obs["uv_side"][frame_idx, k_head] - gt_tensors["uv_side"][frame_idx, k_head]
+                )
+            )
+            + float(
+                np.linalg.norm(
+                    solver_res.stage1_raw_obs["uv_side"][frame_idx, k_tail] - gt_tensors["uv_side"][frame_idx, k_tail]
+                )
+            )
         )
         # Stage 2 epipolar mismatch & Hampel replacement
         epi_dv = 0.5 * (
@@ -578,9 +595,7 @@ def diagnose_single_frame(
         )
         R_p = np.asarray(pr_bmap[b]["rot_mat_world"], dtype=np.float64)
         R_g = np.asarray(gt_bmap[b]["rot_mat_world"], dtype=np.float64)
-        stage4_rot_deg = math.degrees(
-            math.acos(float(np.clip((np.trace(R_g.T @ R_p) - 1.0) * 0.5, -1.0, 1.0)))
-        )
+        stage4_rot_deg = math.degrees(math.acos(float(np.clip((np.trace(R_g.T @ R_p) - 1.0) * 0.5, -1.0, 1.0))))
 
         bone_traces.append(
             {
@@ -608,7 +623,9 @@ def diagnose_single_frame(
         "frame": frame_idx,
         "time_s": round(frame_idx / 24.0, 4),
         "root_trace": root_trace,
-        "primary_mean_stage3_dir_deg": round(float(np.mean([x["stage3_triangulated_dir_deg"] for x in primary_traces])), 3),
+        "primary_mean_stage3_dir_deg": round(
+            float(np.mean([x["stage3_triangulated_dir_deg"] for x in primary_traces])), 3
+        ),
         "primary_mean_stage4_dir_deg": round(float(np.mean([x["stage4_fk_dir_deg"] for x in primary_traces])), 3),
         "primary_mean_stage4_rot_deg": round(float(np.mean([x["stage4_fk_rot_deg"] for x in primary_traces])), 3),
         "worst_primary_bones": worst_primary,

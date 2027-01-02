@@ -13,7 +13,7 @@
 ## 所有更新必须热更新
 
 - 每次修改完成后，必须将更新同步到用户正在使用的工作台，并验证生效，才能向用户报告完成。不能只修改源码或生成构建产物。
-- 代码更新须完成相应构建与必要检查，并同步到实际运行目录。当前本地运行目录为 `/Users/bugyaluwang/.local/share/codex-integrations/game-studio-local/runtime`；操作前核实当前服务配置。
+- 代码更新须完成相应构建与必要检查，并同步到实际运行目录。当前本地运行目录默认为 `~/.local/share/codex-integrations/game-studio-local/runtime`；操作前核实当前服务配置。
 - 界面更新必须同步 HTTP 与 MCP 内嵌工作台的构建产物，刷新或重新打开用户正在使用的工作台，确认当前界面显示新版本。
 - 必须区分聊天侧栏、新开的验证页面与用户实际正在看的主窗口工作台。新页面已更新不能证明旧页面已刷新；无法刷新实际页面时，明确告知用户，不能声称已完成热更新。
 - 服务端更新必须使正在运行的服务加载新代码；优先热重载，必要时执行最小范围的服务重启。更新过程中保留项目登记库、项目文件和用户数据。
@@ -25,6 +25,8 @@
 
 - 为与 `.github/workflows/core-ci.yml` 及 `.github/workflows/documentation.yml` 保持一致，推送前可在本地依次执行以下验证命令（`npm run build` 已包含 `scripts/check-distribution.mjs`）：
   ```sh
+  npm run lint
+  npm run format:check
   npm run check
   npm run check:docs
   npm run build
@@ -44,3 +46,24 @@
   npm run monster:check
   ```
 - `packages/monster/requirements-ci.txt` 仅用于 CI 与本地纯 CPU 回归验证；Colab GPU worker 依赖仍维护在 `packages/monster/worker/requirements.txt`。
+
+## CI 本地验证命令
+
+提交变更前，按需运行与 `.github/workflows/core-ci.yml` 和 `.github/workflows/monster.yml` 对齐的严格本地检查：
+
+```sh
+npm run lint
+npm run format:check
+npm run check
+npm run check:docs
+npm run build
+npm run check:distribution
+npm test
+node scripts/ci-smoke.mjs
+npm run monster:lint
+npm run monster:format:check
+npm run monster:check
+```
+
+- Python Ruff 检查也可直接执行 `ruff check packages/monster` 与 `ruff format --check packages/monster`（使用 `packages/monster/pyproject.toml` 配置）。
+- 运行 `npm ci` 会通过 `prepare` 自动安装 Husky pre-commit 钩子，提交时由 `lint-staged` 对暂存文件执行严格检查。

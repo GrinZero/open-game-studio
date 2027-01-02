@@ -1,8 +1,9 @@
 """Reproducible partial DINOv2 adaptation and checkpoint compatibility helpers."""
-from dataclasses import asdict, dataclass, fields
+
 import math
 import os
 import random
+from dataclasses import asdict, dataclass, fields
 
 
 @dataclass(frozen=True)
@@ -34,7 +35,11 @@ class TrainingConfig:
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
                 raise ValueError(f"{name} must be finite and positive")
-        if isinstance(self.validation_fraction, bool) or not isinstance(self.validation_fraction, (int, float)) or not 0 < self.validation_fraction < 1:
+        if (
+            isinstance(self.validation_fraction, bool)
+            or not isinstance(self.validation_fraction, (int, float))
+            or not 0 < self.validation_fraction < 1
+        ):
             raise ValueError("validation_fraction must be between zero and one")
 
     @classmethod
@@ -70,8 +75,10 @@ def split_pose_indices(num_poses, num_views, validation_fraction, seed):
     poses = list(range(num_poses))
     random.Random(seed).shuffle(poses)
     count = min(num_poses - 1, max(1, round(num_poses * validation_fraction)))
+
     def panels(items):
         return [pose * num_views + view for pose in sorted(items) for view in range(num_views)]
+
     return panels(poses[count:]), panels(poses[:count])
 
 
@@ -89,18 +96,22 @@ def configure_backbone(backbone, config):
         norm = getattr(backbone, "layernorm", norm)
     if not blocks or config.unfreeze_last_blocks > len(blocks):
         raise ValueError("unfreeze_last_blocks exceeds the backbone block count")
-    selected = blocks[-config.unfreeze_last_blocks:]
+    selected = blocks[-config.unfreeze_last_blocks :]
     if config.gradient_checkpointing:
         from torch.utils.checkpoint import checkpoint
+
         for block in selected:
             if getattr(block, "_monster_checkpointed", False):
                 continue
             original_forward = block.forward
+
             def forward(*args, _original=original_forward, _block=block, **kwargs):
                 import torch
+
                 if _block.training and torch.is_grad_enabled():
                     return checkpoint(_original, *args, use_reentrant=False, **kwargs)
                 return _original(*args, **kwargs)
+
             block.forward = forward
             block._monster_checkpointed = True
     if norm is not None:

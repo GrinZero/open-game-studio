@@ -50,10 +50,39 @@ _PROP_MESH_RE = re.compile(
     re.IGNORECASE,
 )
 _CORE_KEEP_PREFIXES = (
-    "Root", "Hips", "Pelvis", "Spine", "Chest", "Neck", "Head", "Jaw", "Tail",
-    "Shoulder", "Scapula", "Arm", "UpperArm", "LowerArm", "Forearm", "Hand", "Front",
-    "UpperLeg", "Thigh", "LowerLeg", "Shin", "Foot", "HindPaw", "Toe", "Toes", "Hind",
-    "Wing", "Coxa", "Femur", "Tibia", "Tarsus", "Ear", "Finger",
+    "Root",
+    "Hips",
+    "Pelvis",
+    "Spine",
+    "Chest",
+    "Neck",
+    "Head",
+    "Jaw",
+    "Tail",
+    "Shoulder",
+    "Scapula",
+    "Arm",
+    "UpperArm",
+    "LowerArm",
+    "Forearm",
+    "Hand",
+    "Front",
+    "UpperLeg",
+    "Thigh",
+    "LowerLeg",
+    "Shin",
+    "Foot",
+    "HindPaw",
+    "Toe",
+    "Toes",
+    "Hind",
+    "Wing",
+    "Coxa",
+    "Femur",
+    "Tibia",
+    "Tarsus",
+    "Ear",
+    "Finger",
     *_PROP_BONE_PREFIXES,
 )
 
@@ -98,9 +127,7 @@ def is_prop_mesh_object(obj: Any) -> bool:
     return total_w > 1e-6 and (prop_w / total_w) >= 0.90
 
 
-def point_to_segment_dist_and_t(
-    pts: np.ndarray, a: np.ndarray, b: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
+def point_to_segment_dist_and_t(pts: np.ndarray, a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Vectorized Euclidean distance from points [N, 3] to line segment a -> b."""
     ab = b - a
     ab2 = float(np.dot(ab, ab))
@@ -158,7 +185,12 @@ def continuous_top_k_projection(
         if tie_break_dists is not None:
             order = sorted(
                 range(W_pos.shape[1]),
-                key=lambda j: (0 if abs(W_pos[r, j] - rm) < 1e-5 else 1, -round(float(W_pos[r, j]), 5), float(tie_break_dists[r, j]), j),
+                key=lambda j: (
+                    0 if abs(W_pos[r, j] - rm) < 1e-5 else 1,
+                    -round(float(W_pos[r, j]), 5),
+                    float(tie_break_dists[r, j]),
+                    j,
+                ),
             )
         else:
             order = sorted(
@@ -457,7 +489,7 @@ def _compute_component_seed_meta(
             nz_c = np.flatnonzero(valid_c)
             if len(nz_c) > 0:
                 d_v = _point_to_segment_dist(pts_c[nz_c], b_heads[bi], b_tails[bi])
-                logits_v = -((d_v - md_c[nz_c]) / sig_c[nz_c]) ** 2
+                logits_v = -(((d_v - md_c[nz_c]) / sig_c[nz_c]) ** 2)
                 ec[nz_c, bi] = np.exp(np.clip(logits_v, -50.0, 0.0))
         exp_denom[vs:ve] = np.maximum(ec.sum(axis=1), 1e-12)
     del exp_chunk
@@ -739,7 +771,7 @@ def _fill_seed_rhs_block(
         nz_rows = np.flatnonzero(valid_col)
         if len(nz_rows) > 0:
             d_v = _point_to_segment_dist(c_verts[nz_rows], b_heads[bi], b_tails[bi])
-            logits_v = -((d_v - min_d[nz_rows]) / sigma[nz_rows]) ** 2
+            logits_v = -(((d_v - min_d[nz_rows]) / sigma[nz_rows]) ** 2)
             col_out[nz_rows] = np.exp(np.clip(logits_v, -50.0, 0.0)) / exp_denom[nz_rows]
 
 
@@ -1398,7 +1430,11 @@ def solve_intrinsic_geodesic_weights_compact(
                         if np.any(valid_c)
                         else np.zeros(n_b, dtype=np.float64)
                     )
-                    if not used_colamd_final and (float(alpha) != 0.0 or polish_alpha > 0.0) and _has_dominant_bones_near_tie(col_sums, M):
+                    if (
+                        not used_colamd_final
+                        and (float(alpha) != 0.0 or polish_alpha > 0.0)
+                        and _has_dominant_bones_near_tie(col_sums, M)
+                    ):
                         min_d_r, nearest_b_r, sigma_r, exp_denom_r, v_side_r = _compute_component_seed_meta(
                             c_verts, b_heads, b_tails, bone_hop, b_sides, l_sign, H, isolate_lr_midline
                         )
@@ -1422,7 +1458,9 @@ def solve_intrinsic_geodesic_weights_compact(
                             )
                             return True
 
-                        lu_c1 = _factorize_geodesic_system_colamd(M, L_loc, float(alpha)) if float(alpha) != 0.0 else None
+                        lu_c1 = (
+                            _factorize_geodesic_system_colamd(M, L_loc, float(alpha)) if float(alpha) != 0.0 else None
+                        )
                         if lu_c1 is not None:
                             factorizations_total += 1
                             colamd_fallback_stages += 1
@@ -1636,8 +1674,6 @@ def build_rig_semantics(
         "bones": {},
     }
     mw = arm_obj.matrix_world
-    l_xs = [float((mw @ b.tail_local).x) for b in arm_obj.data.bones if b.name.endswith(".L")]
-    l_sign = 1.0 if (not l_xs or float(np.median(l_xs)) >= 0.0) else -1.0
 
     for b in arm_obj.data.bones:
         name = b.name
@@ -1663,7 +1699,22 @@ def build_rig_semantics(
             role = "wing"
         elif name.startswith(("Shoulder", "Scapula", "Arm", "UpperArm", "LowerArm", "Forearm", "Hand", "Front")):
             role = "front_limb"
-        elif name.startswith(("UpperLeg", "Thigh", "LowerLeg", "Shin", "Foot", "HindPaw", "Toe", "Hind", "Coxa", "Femur", "Tibia", "Tarsus")):
+        elif name.startswith(
+            (
+                "UpperLeg",
+                "Thigh",
+                "LowerLeg",
+                "Shin",
+                "Foot",
+                "HindPaw",
+                "Toe",
+                "Hind",
+                "Coxa",
+                "Femur",
+                "Tibia",
+                "Tarsus",
+            )
+        ):
             role = "hind_limb"
         elif name.startswith("Ear"):
             role = "ear"
@@ -1765,11 +1816,13 @@ def _reconstruct_quadruped_front_limbs_if_needed(
 
     for side, sgn, qk in sides_to_fix:
         tip_cluster = verts[clusters[qk]["vert_indices"]]
-        paw_pt = np.array([
-            float(tip_cluster[:, 0].mean()),
-            float(tip_cluster[:, 1].mean()),
-            float(tip_cluster[:, 2].min()) + 0.015 * H,
-        ])
+        paw_pt = np.array(
+            [
+                float(tip_cluster[:, 0].mean()),
+                float(tip_cluster[:, 1].mean()),
+                float(tip_cluster[:, 2].min()) + 0.015 * H,
+            ]
+        )
         x_min_abs = max(0.28 * abs(paw_pt[0]), 0.12)
         side_mask = (
             (verts[:, 0] * sgn > x_min_abs)
@@ -1842,7 +1895,12 @@ def purify_skeleton_by_topology_spec(
 
     body_verts = []
     for m in mesh_objs:
-        if m.type == "MESH" and not m.name.startswith("glTF_") and not is_prop_mesh_object(m) and len(m.data.vertices) > 0:
+        if (
+            m.type == "MESH"
+            and not m.name.startswith("glTF_")
+            and not is_prop_mesh_object(m)
+            and len(m.data.vertices) > 0
+        ):
             body_verts.append(np.array([list(m.matrix_world @ v.co) for v in m.data.vertices], dtype=np.float64))
     verts = np.vstack(body_verts) if body_verts else np.zeros((0, 3), dtype=np.float64)
     z_floor = float(verts[:, 2].min()) if len(verts) else 0.0
@@ -1937,12 +1995,14 @@ def purify_skeleton_by_topology_spec(
                     target_w = local_pts.mean(axis=0)
                     target_w[2] = max(float(target_w[2]), z_floor + 0.022)
                     setattr(eb, attr, amw_inv @ Vector(target_w.tolist()))
-                    snapped.append({
-                        "bone": eb.name,
-                        "end": attr,
-                        "from_z_mm": round((pt_w[2] - z_floor) * 1000.0, 1),
-                        "to_z_mm": round((target_w[2] - z_floor) * 1000.0, 1),
-                    })
+                    snapped.append(
+                        {
+                            "bone": eb.name,
+                            "end": attr,
+                            "from_z_mm": round((pt_w[2] - z_floor) * 1000.0, 1),
+                            "to_z_mm": round((target_w[2] - z_floor) * 1000.0, 1),
+                        }
+                    )
         for eb in ebones:
             if is_prop_bone_name(eb.name):
                 continue
@@ -1955,7 +2015,11 @@ def purify_skeleton_by_topology_spec(
         for eb in ebones:
             if eb.name.endswith(".L") and not is_prop_bone_name(eb.name):
                 # Do not drag a healthy side onto a single-side reconstructed limb
-                if reconstructed_sides and len(reconstructed_sides) == 1 and eb.name.startswith(("Arm.", "LowerArm.", "Hand.", "Shoulder.")):
+                if (
+                    reconstructed_sides
+                    and len(reconstructed_sides) == 1
+                    and eb.name.startswith(("Arm.", "LowerArm.", "Hand.", "Shoulder."))
+                ):
                     continue
                 rb = ebones.get(eb.name[:-2] + ".R")
                 if rb is None or is_prop_bone_name(rb.name):
@@ -2060,10 +2124,16 @@ def _preserve_or_lock_prop_mesh_weights(prop_obj: Any, arm_obj: Any, *, preserve
         amw = arm_obj.matrix_world
         pts = np.array([list(prop_obj.matrix_world @ v.co) for v in prop_obj.data.vertices], dtype=np.float64)
         c = pts.mean(axis=0)
-        cand_bones = [b for b in arm_obj.data.bones if is_prop_bone_name(b.name)] or [b for b in arm_obj.data.bones if b.name != "Root"]
+        cand_bones = [b for b in arm_obj.data.bones if is_prop_bone_name(b.name)] or [
+            b for b in arm_obj.data.bones if b.name != "Root"
+        ]
         best_b = min(
             cand_bones,
-            key=lambda b: float(point_to_segment_dist_and_t(c[None, :], np.array(amw @ b.head_local), np.array(amw @ b.tail_local))[0][0]),
+            key=lambda b: float(
+                point_to_segment_dist_and_t(c[None, :], np.array(amw @ b.head_local), np.array(amw @ b.tail_local))[0][
+                    0
+                ]
+            ),
         )
         prop_obj.vertex_groups.clear()
         vg = prop_obj.vertex_groups.new(name=best_b.name)
@@ -2090,7 +2160,8 @@ def bind_geodesic_vnext_in_blender(
 ) -> dict[str, Any]:
     """Apply intrinsic geodesic skinning to body meshes while preserving rigid bindings on prop/weapon meshes."""
     char_meshes = [
-        o for o in meshes
+        o
+        for o in meshes
         if o.type == "MESH"
         and not o.name.startswith("glTF_")
         and not is_prop_mesh_object(o)
@@ -2098,7 +2169,8 @@ def bind_geodesic_vnext_in_blender(
         and len(o.data.vertices) > 0
     ]
     prop_meshes = [
-        o for o in meshes
+        o
+        for o in meshes
         if o.type == "MESH"
         and not o.name.startswith("glTF_")
         and is_prop_mesh_object(o)
@@ -2106,13 +2178,16 @@ def bind_geodesic_vnext_in_blender(
         and len(o.data.vertices) > 0
     ]
     if not char_meshes:
-        return {"method": "geodesic_vnext", "skinning_mode": "geodesic_vnext", "weighted_fraction": 0.0, "direct_coverage": 0.0, "total_vertices": 0}
+        return {
+            "method": "geodesic_vnext",
+            "skinning_mode": "geodesic_vnext",
+            "weighted_fraction": 0.0,
+            "direct_coverage": 0.0,
+            "total_vertices": 0,
+        }
 
     amw = arm_obj.matrix_world
-    deform_bones = [
-        b for b in arm_obj.data.bones
-        if b.name != "Root" and not is_prop_bone_name(b.name)
-    ]
+    deform_bones = [b for b in arm_obj.data.bones if b.name != "Root" and not is_prop_bone_name(b.name)]
     if not deform_bones:
         deform_bones = list(arm_obj.data.bones)
     bone_names = [b.name for b in deform_bones]
@@ -2184,7 +2259,9 @@ def bind_geodesic_vnext_in_blender(
 
     prop_bindings = {}
     for pobj in prop_meshes:
-        prop_bindings[pobj.name] = _preserve_or_lock_prop_mesh_weights(pobj, arm_obj, preserve_volume_dqs=preserve_volume_dqs)
+        prop_bindings[pobj.name] = _preserve_or_lock_prop_mesh_weights(
+            pobj, arm_obj, preserve_volume_dqs=preserve_volume_dqs
+        )
     report["preserved_prop_meshes"] = prop_bindings
     return report
 
@@ -2271,7 +2348,9 @@ def extract_per_bone_convex_hull_rig_data(
     y_mid = 0.5 * (float(verts_w[:, 1].min()) + float(verts_w[:, 1].max()))
 
     if semantics is None:
-        semantics = build_rig_semantics(arm_obj, archetype=archetype, body_z_floor=z_floor, body_height=H, body_y_mid=y_mid)
+        semantics = build_rig_semantics(
+            arm_obj, archetype=archetype, body_z_floor=z_floor, body_height=H, body_y_mid=y_mid
+        )
 
     radii = np.full(len(ordered), 0.04 * H, dtype=np.float32)
     for bi in range(len(ordered)):
@@ -2310,7 +2389,13 @@ def extract_per_bone_convex_hull_rig_data(
     l_sign = 1.0 if (not l_xs or float(np.median(l_xs)) >= 0.0) else -1.0
     fwd_sign = infer_forward_y_sign(b_names, heads_arr.astype(np.float64), forward_axis=forward_axis)
     clusters = detect_ground_clusters_by_quadrant(
-        verts_w, archetype=archetype, l_sign=l_sign, max_z_ratio=0.05, z_floor=z_floor, body_y_mid=y_mid, forward_y_sign=fwd_sign
+        verts_w,
+        archetype=archetype,
+        l_sign=l_sign,
+        max_z_ratio=0.05,
+        z_floor=z_floor,
+        body_y_mid=y_mid,
+        forward_y_sign=fwd_sign,
     )
 
     contact_pads: dict[str, Any] = {}
@@ -2322,7 +2407,11 @@ def extract_per_bone_convex_hull_rig_data(
         if (rest_min_z - z_floor) > 0.05 * H:
             continue
         dom_vals = dom_bone[ids]
-        valid_dom = [int(d) for d in dom_vals if 0 < d < len(b_names) and not is_prop_bone_name(b_names[int(d)]) and int(d) not in used_pad_bones]
+        valid_dom = [
+            int(d)
+            for d in dom_vals
+            if 0 < d < len(b_names) and not is_prop_bone_name(b_names[int(d)]) and int(d) not in used_pad_bones
+        ]
         if valid_dom:
             counts: dict[int, int] = {}
             for d in valid_dom:
@@ -2336,12 +2425,18 @@ def extract_per_bone_convex_hull_rig_data(
             )
         else:
             c = pts.mean(axis=0).astype(np.float64)
-            limb_cands = [i for i in range(1, len(b_names)) if not is_prop_bone_name(b_names[i]) and i not in used_pad_bones]
+            limb_cands = [
+                i for i in range(1, len(b_names)) if not is_prop_bone_name(b_names[i]) and i not in used_pad_bones
+            ]
             if not limb_cands:
                 continue
             best_bi = min(
                 limb_cands,
-                key=lambda bi: float(point_to_segment_dist_and_t(c[None, :], heads_arr[bi].astype(np.float64), tails_arr[bi].astype(np.float64))[0][0]),
+                key=lambda bi: float(
+                    point_to_segment_dist_and_t(
+                        c[None, :], heads_arr[bi].astype(np.float64), tails_arr[bi].astype(np.float64)
+                    )[0][0]
+                ),
             )
 
         used_pad_bones.add(best_bi)
@@ -2377,30 +2472,43 @@ def extract_per_bone_convex_hull_rig_data(
         role = str(bsem.get("role", "other"))
         roles.append(role)
         if role == "root":
-            swing_max[i] = 3.14; twist_lim[i] = [-3.14, 3.14]
+            swing_max[i] = 3.14
+            twist_lim[i] = [-3.14, 3.14]
         elif role == "prop":
-            swing_max[i] = 0.25; twist_lim[i] = [-0.20, 0.20]
+            swing_max[i] = 0.25
+            twist_lim[i] = [-0.20, 0.20]
         elif role == "pelvis":
-            swing_max[i] = 0.65; twist_lim[i] = [-0.45, 0.45]
+            swing_max[i] = 0.65
+            twist_lim[i] = [-0.45, 0.45]
         elif role == "spine":
-            swing_max[i] = 0.45; twist_lim[i] = [-0.35, 0.35]
+            swing_max[i] = 0.45
+            twist_lim[i] = [-0.35, 0.35]
         elif role == "neck":
-            swing_max[i] = 0.42; twist_lim[i] = [-0.35, 0.35]
+            swing_max[i] = 0.42
+            twist_lim[i] = [-0.35, 0.35]
         elif role == "head":
-            swing_max[i] = 0.60; twist_lim[i] = [-0.50, 0.50]
+            swing_max[i] = 0.60
+            twist_lim[i] = [-0.50, 0.50]
         elif role == "tail":
-            swing_max[i] = 0.55; twist_lim[i] = [-0.30, 0.30]
+            swing_max[i] = 0.55
+            twist_lim[i] = [-0.30, 0.30]
         elif bsem.get("is_hinge", False):
-            swing_max[i] = 1.45; twist_lim[i] = [-0.15, 0.15]; is_hinge[i] = 1
+            swing_max[i] = 1.45
+            twist_lim[i] = [-0.15, 0.15]
+            is_hinge[i] = 1
         elif role in ("front_limb", "hind_limb", "wing"):
             if bn.startswith(("Shoulder", "Scapula", "WingShoulder")):
-                swing_max[i] = 0.45; twist_lim[i] = [-0.25, 0.25]
+                swing_max[i] = 0.45
+                twist_lim[i] = [-0.25, 0.25]
             elif bsem.get("is_contact_ee", False):
-                swing_max[i] = 0.85; twist_lim[i] = [-0.20, 0.20]
+                swing_max[i] = 0.85
+                twist_lim[i] = [-0.20, 0.20]
             else:
-                swing_max[i] = 1.15; twist_lim[i] = [-0.45, 0.45]
+                swing_max[i] = 1.15
+                twist_lim[i] = [-0.45, 0.45]
         else:
-            swing_max[i] = 0.50; twist_lim[i] = [-0.25, 0.25]
+            swing_max[i] = 0.50
+            twist_lim[i] = [-0.25, 0.25]
 
     n_b = len(ordered)
     hop = np.full((n_b, n_b), 99, dtype=np.int32)
@@ -2488,8 +2596,8 @@ def audit_rig_deformation_gate(
 ) -> dict[str, Any]:
     """Automated Gate-1 multi-pose stress audit across ALL body meshes + prop rigid drift check."""
     import bpy
-    from mathutils import Euler, Vector
     from bone_taxonomy import classify_rig_bones, synthesize_archetype_pose_eulers
+    from mathutils import Euler, Vector
 
     body_objs = [mesh_obj]
     if extra_body_meshes:
@@ -2511,14 +2619,20 @@ def audit_rig_deformation_gate(
         for b in arm_obj.data.bones
     }
     classified = classify_rig_bones(bones_meta)
-    synth_arch = "quadruped" if archetype in ("quadruped", "manylegs") else ("humanoid" if archetype == "biped" else archetype)
+    synth_arch = (
+        "quadruped" if archetype in ("quadruped", "manylegs") else ("humanoid" if archetype == "biped" else archetype)
+    )
 
     mesh_rest = []
     for m in body_objs:
         rv = np.array([list(m.matrix_world @ v.co) for v in m.data.vertices], dtype=np.float64)
         m.data.calc_loop_triangles()
         tris = np.array([[t.vertices[0], t.vertices[1], t.vertices[2]] for t in m.data.loop_triangles], dtype=np.int64)
-        edges = np.vstack([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]]) if len(tris) else np.zeros((0, 2), dtype=np.int64)
+        edges = (
+            np.vstack([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]])
+            if len(tris)
+            else np.zeros((0, 2), dtype=np.int64)
+        )
         rlen = np.linalg.norm(rv[edges[:, 0]] - rv[edges[:, 1]], axis=1) if len(edges) else np.zeros(0)
         ve = rlen > 1e-6
         mesh_rest.append((m, edges, rlen, ve))
@@ -2599,7 +2713,11 @@ def audit_rig_deformation_gate(
     b_tails = np.array([list(arm_obj.matrix_world @ b.tail_local) for b in arm_obj.data.bones], dtype=np.float64)
     rem_dupes = detect_duplicate_and_zero_length_bones(b_names, b_heads, b_tails, eps=1e-4, protect_props=True)
 
-    req_quads = {"L", "R"} if archetype == "biped" else ({"FL", "FR", "HL", "HR"} if archetype in ("quadruped", "manylegs") else set())
+    req_quads = (
+        {"L", "R"}
+        if archetype == "biped"
+        else ({"FL", "FR", "HL", "HR"} if archetype in ("quadruped", "manylegs") else set())
+    )
     present_quads = set(contact_pad_quadrants.values()) if contact_pad_quadrants is not None else set()
     missing_quads = sorted(req_quads - present_quads) if (contact_pad_quadrants is not None and req_quads) else []
     prop_ok = max_prop_drift_mm <= max_prop_drift_limit_mm

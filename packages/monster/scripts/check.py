@@ -1,4 +1,5 @@
 """CPU-only migration checks, plus optional PyTorch CPU tests; never connect to a GPU runtime."""
+
 import ast
 import json
 import subprocess
@@ -31,11 +32,18 @@ functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
 protocol = json.loads((ROOT / "contracts/protocol.json").read_text())
 for endpoint, arguments in protocol["endpoints"].items():
     assert [a.arg for a in functions["api_" + endpoint].args.args] == arguments, endpoint
-registered = {keyword.value.value for node in ast.walk(tree) if isinstance(node, ast.Call)
-              for keyword in node.keywords if keyword.arg == "api_name"}
+registered = {
+    keyword.value.value
+    for node in ast.walk(tree)
+    if isinstance(node, ast.Call)
+    for keyword in node.keywords
+    if keyword.arg == "api_name"
+}
 assert registered == set(protocol["endpoints"]), "Protocol must describe the exposed Gradio endpoints"
 
-result = subprocess.run([sys.executable, "-X", "faulthandler", "-m", "unittest", "discover", "-s", str(ROOT / "tests"), "-v"], cwd=ROOT)
+result = subprocess.run(
+    [sys.executable, "-X", "faulthandler", "-m", "unittest", "discover", "-s", str(ROOT / "tests"), "-v"], cwd=ROOT
+)
 if result.returncode:
     raise SystemExit(result.returncode)
 
@@ -50,6 +58,4 @@ if formal_gate_res.returncode:
     raise SystemExit(formal_gate_res.returncode)
 formal_report = json.loads(formal_gate_res.stdout)
 assert formal_report.get("passed") is True, "Formal verification gate must pass"
-print(
-    "Monster syntax, Notebook, API contract, CPU-only migration checks, and Formal Verification Gate (P1-P4) passed."
-)
+print("Monster syntax, Notebook, API contract, CPU-only migration checks, and Formal Verification Gate (P1-P4) passed.")

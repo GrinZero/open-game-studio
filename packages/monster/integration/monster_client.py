@@ -1,4 +1,5 @@
 """Backend/CLI client for the existing Monster Gradio API. No automatic resubmission."""
+
 from __future__ import annotations
 
 import argparse
@@ -92,7 +93,11 @@ def parse_pairing_payload(raw):
 
 
 def save_registry(payload, destination=DEFAULT_REGISTRY, *, output_dir=None, **client_kwargs):
-    data = parse_pairing_payload(payload) if isinstance(payload, str) else {**payload, "username": payload.get("username") or "monster"}
+    data = (
+        parse_pairing_payload(payload)
+        if isinstance(payload, str)
+        else {**payload, "username": payload.get("username") or "monster"}
+    )
     client = MonsterClient(data, output_dir or (REPO_ROOT / "var/monster/downloads"), **client_kwargs)
     target = Path(destination).expanduser().resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -219,60 +224,66 @@ class _CachedMissingEndpointError(_MissingEndpointError):
     """Raised without making any network call when an endpoint is already cached missing for this boot."""
 
 
-ALLOWED_INTENT_STATUSES = frozenset({
-    "pending_submit",
-    "submitted",
-    "response_lost",
-    "conflict",
-    "rejected",
-    "observed_terminal",
-})
-ALLOWED_SUBMIT_ERROR_CODES = frozenset({
-    "transport_timeout",
-    "connection_error",
-    "missing_endpoint",
-    "idempotency_conflict",
-    "queue_full",
-    "worker_shutting_down",
-    "worker_non_exclusive_read_only",
-    "worker_ownership_unverified",
-    "idempotency_index_unverified",
-    "persistence_failed",
-    "rejected",
-    "transport_error",
-    "unknown_error",
-})
-ALLOWED_INTENT_FIELDS = frozenset({
-    "intent_id",
-    "status",
-    "job_type",
-    "monster_id",
-    "project_id",
-    "character_id",
-    "run_id",
-    "node_id",
-    "attempt_id",
-    "job_id",
-    "worker_boot_id",
-    "expected_boot_id",
-    "conflict_existing_job_id",
-    "idempotency_key",
-    "payload_digest",
-    "input_fingerprint",
-    "protocol_version",
-    "task_version",
-    "registry_ref",
-    "created_at",
-    "created_unix",
-    "updated_at",
-    "updated_unix",
-    "last_observed_status",
-    "last_observed_stage",
-    "last_observed_review_status",
-    "last_observed_unix",
-    "submit_error_type",
-    "submit_error_code",
-})
+ALLOWED_INTENT_STATUSES = frozenset(
+    {
+        "pending_submit",
+        "submitted",
+        "response_lost",
+        "conflict",
+        "rejected",
+        "observed_terminal",
+    }
+)
+ALLOWED_SUBMIT_ERROR_CODES = frozenset(
+    {
+        "transport_timeout",
+        "connection_error",
+        "missing_endpoint",
+        "idempotency_conflict",
+        "queue_full",
+        "worker_shutting_down",
+        "worker_non_exclusive_read_only",
+        "worker_ownership_unverified",
+        "idempotency_index_unverified",
+        "persistence_failed",
+        "rejected",
+        "transport_error",
+        "unknown_error",
+    }
+)
+ALLOWED_INTENT_FIELDS = frozenset(
+    {
+        "intent_id",
+        "status",
+        "job_type",
+        "monster_id",
+        "project_id",
+        "character_id",
+        "run_id",
+        "node_id",
+        "attempt_id",
+        "job_id",
+        "worker_boot_id",
+        "expected_boot_id",
+        "conflict_existing_job_id",
+        "idempotency_key",
+        "payload_digest",
+        "input_fingerprint",
+        "protocol_version",
+        "task_version",
+        "registry_ref",
+        "created_at",
+        "created_unix",
+        "updated_at",
+        "updated_unix",
+        "last_observed_status",
+        "last_observed_stage",
+        "last_observed_review_status",
+        "last_observed_unix",
+        "submit_error_type",
+        "submit_error_code",
+    }
+)
 
 
 def _classify_exception_error_code(exc: BaseException) -> tuple[str, str]:
@@ -453,7 +464,9 @@ class _WorkerCapabilityCache:
         tp = _load_shared_task_progress()
         entries = data.get("entries") or {}
         if len(entries) > self.MAX_ENTRIES:
-            ordered = sorted(entries.items(), key=lambda kv: float((kv[1] or {}).get("updated_unix") or 0.0), reverse=True)
+            ordered = sorted(
+                entries.items(), key=lambda kv: float((kv[1] or {}).get("updated_unix") or 0.0), reverse=True
+            )
             data["entries"] = dict(ordered[: self.MAX_ENTRIES])
         data["updated_unix"] = time.time()
         ok = bool(tp.atomic_write_json(self.path, data))
@@ -588,35 +601,37 @@ class _LocalIntentLedger:
         tp = _load_shared_task_progress()
         now = time.time()
         intent_id = f"intent_{secrets.token_hex(6)}"
-        entry = _sanitize_intent_entry({
-            "intent_id": intent_id,
-            "status": "pending_submit",
-            "job_type": str(job_type).strip(),
-            "monster_id": str(monster_id).strip(),
-            "project_id": str(project_id).strip() if project_id else None,
-            "character_id": str(character_id or monster_id).strip(),
-            "run_id": str(run_id).strip() if run_id else None,
-            "node_id": str(node_id).strip() if node_id else None,
-            "attempt_id": str(attempt_id).strip() if attempt_id else None,
-            "job_id": None,
-            "worker_boot_id": str(expected_boot_id or "").strip(),
-            "expected_boot_id": str(expected_boot_id or "").strip(),
-            "idempotency_key": str(idempotency_key).strip(),
-            "payload_digest": fingerprint["payload_digest"],
-            "input_fingerprint": fingerprint["input_fingerprint"],
-            "protocol_version": fingerprint["protocol_version"],
-            "task_version": fingerprint["task_version"],
-            "registry_ref": dict(registry_ref),
-            "created_at": tp.now_taipei_iso(),
-            "created_unix": now,
-            "updated_at": tp.now_taipei_iso(),
-            "updated_unix": now,
-            "last_observed_status": None,
-            "last_observed_stage": None,
-            "last_observed_unix": None,
-            "submit_error_type": None,
-            "submit_error_code": None,
-        })
+        entry = _sanitize_intent_entry(
+            {
+                "intent_id": intent_id,
+                "status": "pending_submit",
+                "job_type": str(job_type).strip(),
+                "monster_id": str(monster_id).strip(),
+                "project_id": str(project_id).strip() if project_id else None,
+                "character_id": str(character_id or monster_id).strip(),
+                "run_id": str(run_id).strip() if run_id else None,
+                "node_id": str(node_id).strip() if node_id else None,
+                "attempt_id": str(attempt_id).strip() if attempt_id else None,
+                "job_id": None,
+                "worker_boot_id": str(expected_boot_id or "").strip(),
+                "expected_boot_id": str(expected_boot_id or "").strip(),
+                "idempotency_key": str(idempotency_key).strip(),
+                "payload_digest": fingerprint["payload_digest"],
+                "input_fingerprint": fingerprint["input_fingerprint"],
+                "protocol_version": fingerprint["protocol_version"],
+                "task_version": fingerprint["task_version"],
+                "registry_ref": dict(registry_ref),
+                "created_at": tp.now_taipei_iso(),
+                "created_unix": now,
+                "updated_at": tp.now_taipei_iso(),
+                "updated_unix": now,
+                "last_observed_status": None,
+                "last_observed_stage": None,
+                "last_observed_unix": None,
+                "submit_error_type": None,
+                "submit_error_code": None,
+            }
+        )
         try:
             with _interprocess_file_lock(self.path):
                 data = self._load_strict_unlocked()
@@ -778,7 +793,10 @@ class _LocalIntentLedger:
                 continue
             if project_id and str(entry.get("project_id") or "").strip() != str(project_id).strip():
                 continue
-            if character_id and str(entry.get("character_id") or entry.get("monster_id") or "").strip() != str(character_id).strip():
+            if (
+                character_id
+                and str(entry.get("character_id") or entry.get("monster_id") or "").strip() != str(character_id).strip()
+            ):
                 continue
             if monster_id and str(entry.get("monster_id") or "").strip() != str(monster_id).strip():
                 continue
@@ -813,21 +831,27 @@ def _read_disk_job_by_idempotency(
             idem_map = data.get("idempotency") or {}
             if isinstance(idem_map, dict) and comp in idem_map:
                 matched_jid = str(idem_map[comp]).strip()
-                evidence.append({"source": "local_or_drive_index", "ok": True, "path": str(idx_p), "job_id": matched_jid})
+                evidence.append(
+                    {"source": "local_or_drive_index", "ok": True, "path": str(idx_p), "job_id": matched_jid}
+                )
                 break
         delta_p = root / "runtime" / "jobs_index.jsonl"
         valid_evts, had_corrupt, existed = tp.iter_valid_jsonl_records(delta_p)
         if existed and had_corrupt:
-            evidence.append({
-                "source": "local_or_drive_index_delta",
-                "ok": True,
-                "path": str(delta_p),
-                "warning": "truncated_or_corrupt_tail_skipped",
-            })
+            evidence.append(
+                {
+                    "source": "local_or_drive_index_delta",
+                    "ok": True,
+                    "path": str(delta_p),
+                    "warning": "truncated_or_corrupt_tail_skipped",
+                }
+            )
         for evt in reversed(valid_evts):
             if evt.get("comp_key") == comp and evt.get("job_id"):
                 matched_jid = str(evt["job_id"]).strip()
-                evidence.append({"source": "local_or_drive_index_delta", "ok": True, "path": str(delta_p), "job_id": matched_jid})
+                evidence.append(
+                    {"source": "local_or_drive_index_delta", "ok": True, "path": str(delta_p), "job_id": matched_jid}
+                )
                 break
         if matched_jid:
             break
@@ -844,7 +868,9 @@ def _read_disk_job_by_idempotency(
     sel = tp.select_authoritative_job_record(cands, job_id=matched_jid)
     rec = sel.get("record")
     if isinstance(rec, dict):
-        evidence.append({"source": "local_or_drive_job_file", "ok": True, "job_id": matched_jid, "status": rec.get("status")})
+        evidence.append(
+            {"source": "local_or_drive_job_file", "ok": True, "job_id": matched_jid, "status": rec.get("status")}
+        )
         return rec, evidence
     return None, evidence
 
@@ -960,7 +986,14 @@ def _read_disk_job_by_id(
     sel = tp.select_authoritative_job_record(cands, job_id=str(job_id).strip())
     rec = sel.get("record")
     if isinstance(rec, dict):
-        evidence.append({"source": "local_or_drive_job_file", "ok": True, "job_id": str(job_id).strip(), "status": rec.get("status")})
+        evidence.append(
+            {
+                "source": "local_or_drive_job_file",
+                "ok": True,
+                "job_id": str(job_id).strip(),
+                "status": rec.get("status"),
+            }
+        )
         return rec, evidence
     return None, evidence
 
@@ -978,8 +1011,14 @@ class MonsterClient:
         registry_path_hint=None,
     ):
         url = urlsplit(registry.get("url", ""))
-        if (url.scheme not in {"http", "https"} or not url.hostname
-                or url.username or url.password or url.query or url.fragment):
+        if (
+            url.scheme not in {"http", "https"}
+            or not url.hostname
+            or url.username
+            or url.password
+            or url.query
+            or url.fragment
+        ):
             raise ValueError("Invalid Worker URL")
         if url.scheme == "http" and url.hostname not in {"127.0.0.1", "localhost", "::1"}:
             raise ValueError("Remote Worker connections require HTTPS")
@@ -987,6 +1026,7 @@ class MonsterClient:
             raise ValueError("Worker username and token are required")
         if client_factory is None:
             from gradio_client import Client, handle_file
+
             client_factory, file_handler = Client, handle_file
         self.output_dir = Path(output_dir).resolve()
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -1002,8 +1042,10 @@ class MonsterClient:
         self._intent_ledger = _LocalIntentLedger(ledger_p)
         self._capability_cache = _WorkerCapabilityCache(cap_p)
         self._client = client_factory(
-            registry["url"], auth=(registry["username"], registry["token"]),
-            download_files=str(self.output_dir), verbose=False,
+            registry["url"],
+            auth=(registry["username"], registry["token"]),
+            download_files=str(self.output_dir),
+            verbose=False,
         )
         self._missing_endpoints_by_boot: dict[str, set[str]] = {}
         self._last_heartbeat: dict[str, Any] = {}
@@ -1100,28 +1142,46 @@ class MonsterClient:
         identity = monster_id(identity)
         status = self.heartbeat()
         if status.get("orientation_contract") != PROTOCOL["orientation_contract"]:
-            raise ValueError("Worker lacks reviewed orientation protection; upgrade the Worker release before rig generation")
+            raise ValueError(
+                "Worker lacks reviewed orientation protection; upgrade the Worker release before rig generation"
+            )
         uploaded = self._upload(input_glb, ".glb") if input_glb else None
         return self._client.predict(
-            identity, uploaded, run_auto_audit,
+            identity,
+            uploaded,
+            run_auto_audit,
             api_name="/rig_candidates",
         )
 
-    def train_monster_probe(self, identity, *, custom_blend=None, custom_meta_json=None,
-                            num_samples=5000, epochs=15, auto_shutdown_after=False):
+    def train_monster_probe(
+        self,
+        identity,
+        *,
+        custom_blend=None,
+        custom_meta_json=None,
+        num_samples=5000,
+        epochs=15,
+        auto_shutdown_after=False,
+    ):
         identity = monster_id(identity)
         if type(num_samples) is not int or num_samples <= 0 or type(epochs) is not int or epochs <= 0:
             raise ValueError("num_samples and epochs must be positive integers")
         return self._client.predict(
-            identity, self._upload(custom_blend, ".blend") if custom_blend else None,
-            custom_meta_json, num_samples, epochs, auto_shutdown_after,
+            identity,
+            self._upload(custom_blend, ".blend") if custom_blend else None,
+            custom_meta_json,
+            num_samples,
+            epochs,
+            auto_shutdown_after,
             api_name="/train_monster_probe",
         )
 
     def reexam_only(self, identity, *, rerender_exam=False, auto_shutdown_after=False):
         identity = monster_id(identity)
         return self._client.predict(
-            identity, bool(rerender_exam), bool(auto_shutdown_after),
+            identity,
+            bool(rerender_exam),
+            bool(auto_shutdown_after),
             api_name="/reexam_only",
         )
 
@@ -1130,8 +1190,9 @@ class MonsterClient:
         if not isinstance(actions, str) or not actions.strip():
             raise ValueError("At least one action is required")
         # Keep the runtime alive until callers have downloaded and adopted the bundle.
-        return self._client.predict(identity, actions, bool(bake_glb_on_cloud), bool(auto_shutdown_after),
-                                    api_name="/generate_actions_batch")
+        return self._client.predict(
+            identity, actions, bool(bake_glb_on_cloud), bool(auto_shutdown_after), api_name="/generate_actions_batch"
+        )
 
     def shutdown(
         self,
@@ -1173,9 +1234,13 @@ class MonsterClient:
             if hb.get("status") == "BUSY":
                 blockers.append(f"远端 Worker 正在执行任务 ({hb.get('current_job')})，禁止直接关机。")
             if hb.get("active_job") or int(hb.get("active_job_count") or 0) > 0:
-                blockers.append(f"远端 Worker 仍有活动作业 (active_job_count={hb.get('active_job_count')})，禁止直接关机。")
+                blockers.append(
+                    f"远端 Worker 仍有活动作业 (active_job_count={hb.get('active_job_count')})，禁止直接关机。"
+                )
             if int(hb.get("queued_job_count") or 0) > 0:
-                blockers.append(f"远端 Worker 仍有排队任务 (queued_job_count={hb.get('queued_job_count')})，禁止直接关机。")
+                blockers.append(
+                    f"远端 Worker 仍有排队任务 (queued_job_count={hb.get('queued_job_count')})，禁止直接关机。"
+                )
             live_boot = str(hb.get("worker_boot_id") or "").strip()
             if expected_boot_id and live_boot and str(expected_boot_id).strip() != live_boot:
                 blockers.append(f"Worker boot_id 不匹配（期望 {expected_boot_id}，实际 {live_boot}），拒绝关机。")
@@ -1191,7 +1256,9 @@ class MonsterClient:
                 except FileNotFoundError:
                     continue
                 except Exception as exc:
-                    blockers.append(f"读取会话租约文件失败 ({lp}): {type(exc).__name__}: {exc}，无法确认无其他会话，拒绝关机。")
+                    blockers.append(
+                        f"读取会话租约文件失败 ({lp}): {type(exc).__name__}: {exc}，无法确认无其他会话，拒绝关机。"
+                    )
                     continue
                 try:
                     ldata = json.loads(raw_lease)
@@ -1209,7 +1276,9 @@ class MonsterClient:
                     if ttl > 0 and upd > 0 and (now - upd) > ttl:
                         continue
                     if str(sinfo.get("status") or "").upper() in ("ACTIVE", "QUEUED", "SHUTDOWN_UNVERIFIED"):
-                        blockers.append(f"发现其他活跃会话租约 {sid_k} (monster={sinfo.get('monster_id')})，禁止直接关机。")
+                        blockers.append(
+                            f"发现其他活跃会话租约 {sid_k} (monster={sinfo.get('monster_id')})，禁止直接关机。"
+                        )
             if blockers:
                 return {
                     "allowed": False,
@@ -1221,7 +1290,9 @@ class MonsterClient:
                 }
 
         wire_reason = reason
-        if self.has_capability("verified_shutdown") and not (isinstance(reason, str) and reason.strip().startswith("{")):
+        if self.has_capability("verified_shutdown") and not (
+            isinstance(reason, str) and reason.strip().startswith("{")
+        ):
             wire_reason = json.dumps(
                 {
                     "reason": str(reason),
@@ -1236,7 +1307,9 @@ class MonsterClient:
         raw = self._client.predict(wire_reason, api_name="/shutdown")
         parsed = json.loads(raw) if isinstance(raw, str) else raw
         if isinstance(parsed, dict):
-            parsed.setdefault("termination_state", "terminating" if parsed.get("status") == "TERMINATING" else "unverified")
+            parsed.setdefault(
+                "termination_state", "terminating" if parsed.get("status") == "TERMINATING" else "unverified"
+            )
             parsed.setdefault("verified_terminated", False)
             return parsed
         return raw
@@ -1278,7 +1351,9 @@ class MonsterClient:
                 raise ValueError("payload must decode to a JSON object")
         else:
             payload_obj = dict(payload or {})
-        eff_idem = str(idempotency_key or payload_obj.get("idempotency_key") or payload_obj.get("request_id") or "").strip()
+        eff_idem = str(
+            idempotency_key or payload_obj.get("idempotency_key") or payload_obj.get("request_id") or ""
+        ).strip()
         if not eff_idem:
             eff_idem = f"idem_{secrets.token_hex(8)}"
         payload_obj["idempotency_key"] = eff_idem
@@ -1354,7 +1429,11 @@ class MonsterClient:
             ) from exc
         result = json.loads(raw) if isinstance(raw, str) else raw
         warnings: list[str] = []
-        if isinstance(result, dict) and result.get("error") == "job_not_found" and not self.has_capability("persistent_jobs"):
+        if (
+            isinstance(result, dict)
+            and result.get("error") == "job_not_found"
+            and not self.has_capability("persistent_jobs")
+        ):
             warnings.append(
                 "旧版 Worker 仅在内存中保存作业状态，Worker 重启或重载后记录会丢失；请先检查 Google Drive 产物，切勿在未核实前重提任务。"
             )
@@ -1474,7 +1553,11 @@ class MonsterClient:
                     else:
                         try:
                             polled = self.poll_job_readonly(resp_jid) if read_only else self.poll_job(resp_jid)
-                            if isinstance(polled, dict) and polled.get("job_id") == resp_jid and not polled.get("error"):
+                            if (
+                                isinstance(polled, dict)
+                                and polled.get("job_id") == resp_jid
+                                and not polled.get("error")
+                            ):
                                 auth_job = polled
                         except Exception:
                             auth_job = None
@@ -1521,8 +1604,10 @@ class MonsterClient:
                         warns.append(
                             f"旧版 Worker 进度端点提前上报 {status!r}，但权威作业仍为 {auth_st!r}，已按权威作业修正。"
                         )
-                elif stage == "stage3_dinov2_done" and status == "completed" and (
-                    jtype == "train_monster_probe" or not jtype
+                elif (
+                    stage == "stage3_dinov2_done"
+                    and status == "completed"
+                    and (jtype == "train_monster_probe" or not jtype)
                 ):
                     out["status"] = "running"
                     out["job_status"] = "running"
@@ -1531,7 +1616,9 @@ class MonsterClient:
                     )
 
                 out["job_status"] = str(out.get("status") or "idle")
-                out["stage_pct"] = float(out.get("stage_pct") if out.get("stage_pct") is not None else out.get("overall_pct") or 0.0)
+                out["stage_pct"] = float(
+                    out.get("stage_pct") if out.get("stage_pct") is not None else out.get("overall_pct") or 0.0
+                )
                 out["review_status"] = tp._derive_review_status(
                     jtype,
                     stage,
@@ -1623,7 +1710,9 @@ class MonsterClient:
                 for rjid in ref_jids:
                     safe_rjid = Path(rjid).name
                     job_cands.extend(
-                        _read_existing([p / "runtime" / "jobs" / f"{safe_rjid}.json" for p in (wrk, drv) if p is not None])
+                        _read_existing(
+                            [p / "runtime" / "jobs" / f"{safe_rjid}.json" for p in (wrk, drv) if p is not None]
+                        )
                     )
 
             worker_info = {
@@ -1719,21 +1808,25 @@ class MonsterClient:
                 intent = self._intent_ledger.find_latest(job_id=req_jid)
 
         if intent is not None:
-            evidence_sources.append({
-                "source": "intent_ledger",
-                "ok": True,
-                "intent_id": intent.get("intent_id"),
-                "status": intent.get("status"),
-                "job_id": intent.get("job_id"),
-                "idempotency_key": intent.get("idempotency_key"),
-                "input_fingerprint": intent.get("input_fingerprint"),
-            })
+            evidence_sources.append(
+                {
+                    "source": "intent_ledger",
+                    "ok": True,
+                    "intent_id": intent.get("intent_id"),
+                    "status": intent.get("status"),
+                    "job_id": intent.get("job_id"),
+                    "idempotency_key": intent.get("idempotency_key"),
+                    "input_fingerprint": intent.get("input_fingerprint"),
+                }
+            )
         else:
-            evidence_sources.append({
-                "source": "intent_ledger",
-                "ok": False,
-                "detail": "未在本地意图账本中找到匹配记录。",
-            })
+            evidence_sources.append(
+                {
+                    "source": "intent_ledger",
+                    "ok": False,
+                    "detail": "未在本地意图账本中找到匹配记录。",
+                }
+            )
 
         target_jid = req_jid or (str(intent.get("job_id") or "").strip() if intent else "")
         # Distinguish workbench character_id from Worker monster_id: NEVER overwrite monster_id with alias character_id!
@@ -1746,7 +1839,9 @@ class MonsterClient:
         target_idem = req_idem or (str(intent.get("idempotency_key") or "").strip() if intent else "")
         target_fp = str(intent.get("input_fingerprint") or "").strip() if intent else ""
         target_digest = str(intent.get("payload_digest") or "").strip() if intent else ""
-        expected_boot = str((intent or {}).get("worker_boot_id") or (intent or {}).get("expected_boot_id") or "").strip()
+        expected_boot = str(
+            (intent or {}).get("worker_boot_id") or (intent or {}).get("expected_boot_id") or ""
+        ).strip()
 
         # Check pre-existing capability cache state BEFORE probing so callers can observe cache hits!
         pre_boot_key = self.boot_cache_key
@@ -1765,14 +1860,16 @@ class MonsterClient:
             )
             total_attempts += hb_retry["attempts"]
             all_backoff_delays.extend(hb_retry["backoff_delays_sec"])
-            evidence_sources.append({
-                "source": "worker_heartbeat",
-                "ok": True,
-                "worker_status": hb.get("status"),
-                "worker_boot_id": hb.get("worker_boot_id"),
-                "active_job_count": hb.get("active_job_count"),
-                "queued_job_count": hb.get("queued_job_count"),
-            })
+            evidence_sources.append(
+                {
+                    "source": "worker_heartbeat",
+                    "ok": True,
+                    "worker_status": hb.get("status"),
+                    "worker_boot_id": hb.get("worker_boot_id"),
+                    "active_job_count": hb.get("active_job_count"),
+                    "queued_job_count": hb.get("queued_job_count"),
+                }
+            )
         except Exception as exc:
             worker_reachable = False
             rs = getattr(exc, "_retry_summary", None)
@@ -1815,13 +1912,15 @@ class MonsterClient:
                 return None
             if not self.has_capability("readonly_job_query"):
                 # P0-2: NEVER fall back to side-effecting plain /poll_job on legacy Workers lacking readonly_job_query!
-                evidence_sources.append({
-                    "source": "worker_poll_job_readonly",
-                    "ok": False,
-                    "skipped_unsupported_readonly": True,
-                    "job_id": jid_to_poll,
-                    "detail": "远端 Worker 缺少 readonly_job_query 能力，已拒绝回退到带取消复核副作用的普通 /poll_job。",
-                })
+                evidence_sources.append(
+                    {
+                        "source": "worker_poll_job_readonly",
+                        "ok": False,
+                        "skipped_unsupported_readonly": True,
+                        "job_id": jid_to_poll,
+                        "detail": "远端 Worker 缺少 readonly_job_query 能力，已拒绝回退到带取消复核副作用的普通 /poll_job。",
+                    }
+                )
                 msg = (
                     "远端 Worker 缺少 readonly_job_query 能力：只读恢复已跳过普通 /poll_job"
                     "（避免触发 ComfyUI /interrupt 或改写 cancelling 状态），仅采集安全只读证据；无法确认将保留 unknown。"
@@ -1831,12 +1930,14 @@ class MonsterClient:
                 return None
             if "/poll_job" in self._hydrate_missing_endpoints_for_boot(self.boot_cache_key):
                 legacy_missing_endpoint = True
-                evidence_sources.append({
-                    "source": "worker_poll_job",
-                    "ok": False,
-                    "skipped_cached_missing": True,
-                    "detail": "按 boot 能力缓存跳过已知缺失的 /poll_job 端点（0 试错请求）。",
-                })
+                evidence_sources.append(
+                    {
+                        "source": "worker_poll_job",
+                        "ok": False,
+                        "skipped_cached_missing": True,
+                        "detail": "按 boot 能力缓存跳过已知缺失的 /poll_job 端点（0 试错请求）。",
+                    }
+                )
                 return None
             try:
                 polled, p_retry = _call_with_graded_backoff(
@@ -1853,20 +1954,24 @@ class MonsterClient:
                     and polled.get("job_id")
                     and polled.get("status")
                 ):
-                    evidence_sources.append({
-                        "source": "worker_poll_job_readonly",
-                        "ok": True,
-                        "job_id": jid_to_poll,
-                        "status": polled.get("status"),
-                        "stage": polled.get("stage"),
-                    })
+                    evidence_sources.append(
+                        {
+                            "source": "worker_poll_job_readonly",
+                            "ok": True,
+                            "job_id": jid_to_poll,
+                            "status": polled.get("status"),
+                            "stage": polled.get("stage"),
+                        }
+                    )
                     return polled
-                evidence_sources.append({
-                    "source": "worker_poll_job_readonly",
-                    "ok": False,
-                    "job_id": jid_to_poll,
-                    "error": polled.get("error") if isinstance(polled, dict) else "unexpected_response",
-                })
+                evidence_sources.append(
+                    {
+                        "source": "worker_poll_job_readonly",
+                        "ok": False,
+                        "job_id": jid_to_poll,
+                        "error": polled.get("error") if isinstance(polled, dict) else "unexpected_response",
+                    }
+                )
                 return None
             except _ReadOnlyPollUnsupportedError:
                 return None
@@ -1879,7 +1984,9 @@ class MonsterClient:
                 raise
             except Exception as exc:
                 warnings.append(f"只读轮询原作业 {jid_to_poll} 失败：{type(exc).__name__}")
-                evidence_sources.append({"source": "worker_poll_job", "ok": False, "job_id": jid_to_poll, "error_type": type(exc).__name__})
+                evidence_sources.append(
+                    {"source": "worker_poll_job", "ok": False, "job_id": jid_to_poll, "error_type": type(exc).__name__}
+                )
                 return None
 
         # Priority A: Query authoritative status by original job_id first (strictly side-effect-free readonly_poll!).
@@ -1897,13 +2004,15 @@ class MonsterClient:
                 for cand in hb_candidates:
                     if str(cand.get("job_id") or "").strip() == target_jid and cand.get("status"):
                         auth_job = dict(cand)
-                        evidence_sources.append({
-                            "source": "worker_heartbeat_readonly_match",
-                            "ok": True,
-                            "job_id": target_jid,
-                            "status": cand.get("status"),
-                            "stage": cand.get("stage"),
-                        })
+                        evidence_sources.append(
+                            {
+                                "source": "worker_heartbeat_readonly_match",
+                                "ok": True,
+                                "job_id": target_jid,
+                                "status": cand.get("status"),
+                                "stage": cand.get("stage"),
+                            }
+                        )
                         break
 
         # Priority B: Response-lost recovery — O(1) composite idempotency lookup first (P1-5), NEVER capped by recent 10!
@@ -1924,12 +2033,14 @@ class MonsterClient:
                         if isinstance(found_ro, dict) and found_ro.get("job_id"):
                             auth_job = found_ro
                             recovered_jid = str(found_ro["job_id"]).strip()
-                            evidence_sources.append({
-                                "source": "worker_idempotency_readonly_lookup",
-                                "ok": True,
-                                "job_id": recovered_jid,
-                                "idempotency_key": target_idem,
-                            })
+                            evidence_sources.append(
+                                {
+                                    "source": "worker_idempotency_readonly_lookup",
+                                    "ok": True,
+                                    "job_id": recovered_jid,
+                                    "idempotency_key": target_idem,
+                                }
+                            )
                     except _MissingEndpointError:
                         legacy_missing_endpoint = True
                     except Exception as exc:
@@ -1947,12 +2058,14 @@ class MonsterClient:
                 for cand in hb_candidates:
                     if _matches_idem_summary(cand):
                         recovered_jid = str(cand["job_id"]).strip()
-                        evidence_sources.append({
-                            "source": "worker_heartbeat_idempotency_match",
-                            "ok": True,
-                            "job_id": recovered_jid,
-                            "idempotency_key": target_idem,
-                        })
+                        evidence_sources.append(
+                            {
+                                "source": "worker_heartbeat_idempotency_match",
+                                "ok": True,
+                                "job_id": recovered_jid,
+                                "idempotency_key": target_idem,
+                            }
+                        )
                         break
 
             # B3: Local/Drive index lookup (including derived drive_root_hint from local registry!).
@@ -1970,7 +2083,11 @@ class MonsterClient:
                     auth_job = disk_rec
 
             # B4: /get_progress recent_jobs fallback (keep worker_summary separate; NEVER fill target status if unmatched!).
-            if recovered_jid is None and worker_reachable and "/get_progress" not in self._hydrate_missing_endpoints_for_boot(self.boot_cache_key):
+            if (
+                recovered_jid is None
+                and worker_reachable
+                and "/get_progress" not in self._hydrate_missing_endpoints_for_boot(self.boot_cache_key)
+            ):
                 try:
                     prog_probe, pr_retry = _call_with_graded_backoff(
                         lambda: self.get_progress(target_mid or None, drive_root=drv, work_root=wrk, read_only=True),
@@ -1993,12 +2110,14 @@ class MonsterClient:
                         for cand in list(prog_probe.get("recent_jobs") or []):
                             if _matches_idem_summary(cand):
                                 recovered_jid = str(cand["job_id"]).strip()
-                                evidence_sources.append({
-                                    "source": "worker_get_progress_idempotency_match",
-                                    "ok": True,
-                                    "job_id": recovered_jid,
-                                    "idempotency_key": target_idem,
-                                })
+                                evidence_sources.append(
+                                    {
+                                        "source": "worker_get_progress_idempotency_match",
+                                        "ok": True,
+                                        "job_id": recovered_jid,
+                                        "idempotency_key": target_idem,
+                                    }
+                                )
                                 break
                 except Exception as exc:
                     warnings.append(f"通过 /get_progress 核实丢失响应的幂等键失败：{type(exc).__name__}")
@@ -2076,7 +2195,11 @@ class MonsterClient:
                     if progress_snap.get("legacy_worker_fallback"):
                         legacy_missing_endpoint = True
                     # Guard against unrelated progress leaking into a targeted job!
-                    if target_jid and progress_snap.get("job_id") and str(progress_snap.get("job_id")).strip() != target_jid:
+                    if (
+                        target_jid
+                        and progress_snap.get("job_id")
+                        and str(progress_snap.get("job_id")).strip() != target_jid
+                    ):
                         worker_summary = {
                             "monster_id": progress_snap.get("monster_id"),
                             "latest_job_id": progress_snap.get("job_id"),
@@ -2085,19 +2208,25 @@ class MonsterClient:
                         }
                         progress_snap = None
                     else:
-                        evidence_sources.append({
-                            "source": "worker_get_progress" if not progress_snap.get("legacy_worker_fallback") else "legacy_heartbeat_fallback",
-                            "ok": True,
-                            "status": progress_snap.get("status"),
-                            "stage": progress_snap.get("stage"),
-                            "legacy_worker_fallback": bool(progress_snap.get("legacy_worker_fallback", False)),
-                        })
+                        evidence_sources.append(
+                            {
+                                "source": "worker_get_progress"
+                                if not progress_snap.get("legacy_worker_fallback")
+                                else "legacy_heartbeat_fallback",
+                                "ok": True,
+                                "status": progress_snap.get("status"),
+                                "stage": progress_snap.get("stage"),
+                                "legacy_worker_fallback": bool(progress_snap.get("legacy_worker_fallback", False)),
+                            }
+                        )
                         for w in list(progress_snap.get("capability_warnings") or []):
                             if w not in warnings:
                                 warnings.append(w)
             except Exception as exc:
                 warnings.append(f"读取进度快照失败：{type(exc).__name__}")
-                evidence_sources.append({"source": "worker_get_progress", "ok": False, "error_type": type(exc).__name__})
+                evidence_sources.append(
+                    {"source": "worker_get_progress", "ok": False, "error_type": type(exc).__name__}
+                )
 
         # P1-5 & P0-2: NEVER fill target job_status from an unrelated job or unverified fallback!
         if auth_job is not None:
@@ -2125,31 +2254,47 @@ class MonsterClient:
 
         if mapping_drift:
             recovery_state = "mapping_drift_blocked"
-            next_steps.append("映射漂移阻断：请核对本地意图账本、角色目录与远端作业记录的 monster_id/job_type/idempotency_key/input_fingerprint，禁止自动重跑或覆盖。")
+            next_steps.append(
+                "映射漂移阻断：请核对本地意图账本、角色目录与远端作业记录的 monster_id/job_type/idempotency_key/input_fingerprint，禁止自动重跑或覆盖。"
+            )
         elif not worker_reachable:
             recovery_state = "worker_unreachable"
-            next_steps.append("远端 Worker 不可达：请检查 Colab 运行时状态与 Google Drive 产物，确认离线原因后再手动决定下一步，切勿盲目重提。")
+            next_steps.append(
+                "远端 Worker 不可达：请检查 Colab 运行时状态与 Google Drive 产物，确认离线原因后再手动决定下一步，切勿盲目重提。"
+            )
         elif legacy_missing_endpoint and auth_job is None:
             recovery_state = "legacy_worker_degraded"
-            next_steps.append("旧版 Worker 缺少 /get_progress 或 /poll_job 端点（已按 boot 缓存能力位，后续查询 0 试错）：请核实 Drive 产物并在空闲时重跑 Cell 1 + Cell 4 升级 Worker。")
-        elif boot_mismatch and (interrupted or auth_job is None or job_status in ("failed", "not_found", "unknown", "")):
+            next_steps.append(
+                "旧版 Worker 缺少 /get_progress 或 /poll_job 端点（已按 boot 缓存能力位，后续查询 0 试错）：请核实 Drive 产物并在空闲时重跑 Cell 1 + Cell 4 升级 Worker。"
+            )
+        elif boot_mismatch and (
+            interrupted or auth_job is None or job_status in ("failed", "not_found", "unknown", "")
+        ):
             recovery_state = "boot_changed_or_stale"
-            next_steps.append("Worker 已重启更换 boot：原任务未在当前实例运行（或已标记中断），请先只读核实 Drive 产物再由人工决定是否发起新提交。")
+            next_steps.append(
+                "Worker 已重启更换 boot：原任务未在当前实例运行（或已标记中断），请先只读核实 Drive 产物再由人工决定是否发起新提交。"
+            )
         elif recovered_via_idempotency and auth_job is not None:
             recovery_state = "recovered_after_response_loss"
             next_steps.append(f"已凭本地意图与幂等键只读找回原作业 {target_jid}（status={job_status}），无需重新提交。")
         elif auth_job is not None and job_status in tp.ACTIVE_STATUSES:
             recovery_state = "tracked_active"
-            next_steps.append(f"原作业 {target_jid} 仍处于活动状态 ({job_status}/{job_stage})，请继续只读轮询或按需执行 cancel，切勿重复提交。")
+            next_steps.append(
+                f"原作业 {target_jid} 仍处于活动状态 ({job_status}/{job_stage})，请继续只读轮询或按需执行 cancel，切勿重复提交。"
+            )
         elif auth_job is not None and job_status in tp.TERMINAL_STATUSES:
             recovery_state = "tracked_terminal"
             if review_status == "pending":
-                next_steps.append(f"作业 {target_jid} 已终态 ({job_status}) 且等待人工审核 (review_status=pending)，请先完成人工审核门禁再推进下游。")
+                next_steps.append(
+                    f"作业 {target_jid} 已终态 ({job_status}) 且等待人工审核 (review_status=pending)，请先完成人工审核门禁再推进下游。"
+                )
             else:
                 next_steps.append(f"作业 {target_jid} 已处于权威终态 ({job_status}/{job_stage})，可直接检查产物。")
         elif intent is not None and (intent.get("status") == "response_lost" or target_jid):
             recovery_state = "not_found_unconfirmed"
-            next_steps.append("未在 Worker 或本地/Drive 索引中确认该意图对应的作业记录（目标状态保持 unknown，未混用同角色其他任务状态）：请人工核查 Colab 日志与 Drive 后再决定，系统已禁止自动重提。")
+            next_steps.append(
+                "未在 Worker 或本地/Drive 索引中确认该意图对应的作业记录（目标状态保持 unknown，未混用同角色其他任务状态）：请人工核查 Colab 日志与 Drive 后再决定，系统已禁止自动重提。"
+            )
         else:
             recovery_state = "no_recorded_intent"
             next_steps.append("本地意图账本无匹配记录；以上为当前 Worker 只读实时摘要。")
@@ -2180,15 +2325,24 @@ class MonsterClient:
             "monster_id": target_mid or ((auth_job or {}).get("monster_id") if not mapping_drift else None) or None,
             "run_id": req_run or (intent or {}).get("run_id"),
             "node_id": req_node or (intent or {}).get("node_id"),
-            "attempt_id": (intent or {}).get("attempt_id") or (
-                str(auth_job["attempt"]) if (not mapping_drift and isinstance(auth_job, dict) and auth_job.get("attempt") is not None) else None
+            "attempt_id": (intent or {}).get("attempt_id")
+            or (
+                str(auth_job["attempt"])
+                if (not mapping_drift and isinstance(auth_job, dict) and auth_job.get("attempt") is not None)
+                else None
             ),
             "job_id": safe_bound_jid,
             "worker_boot_id": (recorded_job_boot if not mapping_drift else "") or live_boot or expected_boot or None,
             "intent_id": (intent or {}).get("intent_id"),
-            "idempotency_key": target_idem or ((auth_job or {}).get("idempotency_key") if not mapping_drift else None) or None,
-            "input_fingerprint": target_fp or ((auth_job or {}).get("input_fingerprint") if not mapping_drift else None) or None,
-            "payload_digest": target_digest or ((auth_job or {}).get("payload_digest") if not mapping_drift else None) or None,
+            "idempotency_key": target_idem
+            or ((auth_job or {}).get("idempotency_key") if not mapping_drift else None)
+            or None,
+            "input_fingerprint": target_fp
+            or ((auth_job or {}).get("input_fingerprint") if not mapping_drift else None)
+            or None,
+            "payload_digest": target_digest
+            or ((auth_job or {}).get("payload_digest") if not mapping_drift else None)
+            or None,
         }
 
         if worker_summary is None and hb is not None:
@@ -2473,15 +2627,17 @@ def _build_offline_resume_report(
         {"source": "worker_connection", "ok": False, "error_type": error_type},
     ]
     if intent is not None:
-        evidence_sources.append({
-            "source": "intent_ledger",
-            "ok": True,
-            "intent_id": intent.get("intent_id"),
-            "status": intent.get("status"),
-            "job_id": intent.get("job_id"),
-            "idempotency_key": intent.get("idempotency_key"),
-            "input_fingerprint": intent.get("input_fingerprint"),
-        })
+        evidence_sources.append(
+            {
+                "source": "intent_ledger",
+                "ok": True,
+                "intent_id": intent.get("intent_id"),
+                "status": intent.get("status"),
+                "job_id": intent.get("job_id"),
+                "idempotency_key": intent.get("idempotency_key"),
+                "input_fingerprint": intent.get("input_fingerprint"),
+            }
+        )
     target_jid = str(req_jid or (intent or {}).get("job_id") or "").strip()
     target_mid = req_mid or str((intent or {}).get("monster_id") or "").strip() or (req_cid if intent is None else "")
     target_jtype = str((intent or {}).get("job_type") or "").strip()
@@ -2550,11 +2706,14 @@ def _build_offline_resume_report(
             "node_id": req_node or (intent or {}).get("node_id"),
             "attempt_id": (intent or {}).get("attempt_id"),
             "job_id": safe_bound_jid,
-            "worker_boot_id": ((disk_job or {}).get("worker_boot_id") if not mapping_drift else None) or (intent or {}).get("worker_boot_id"),
+            "worker_boot_id": ((disk_job or {}).get("worker_boot_id") if not mapping_drift else None)
+            or (intent or {}).get("worker_boot_id"),
             "intent_id": (intent or {}).get("intent_id"),
             "idempotency_key": target_idem or None,
-            "input_fingerprint": (intent or {}).get("input_fingerprint") or ((disk_job or {}).get("input_fingerprint") if not mapping_drift else None),
-            "payload_digest": (intent or {}).get("payload_digest") or ((disk_job or {}).get("payload_digest") if not mapping_drift else None),
+            "input_fingerprint": (intent or {}).get("input_fingerprint")
+            or ((disk_job or {}).get("input_fingerprint") if not mapping_drift else None),
+            "payload_digest": (intent or {}).get("payload_digest")
+            or ((disk_job or {}).get("payload_digest") if not mapping_drift else None),
         },
         "intent": intent,
         "authoritative_job": disk_job,
@@ -2654,13 +2813,17 @@ def _evaluate_direct_shutdown_dry_run(
 
 def main(argv: list[str] | None = None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--registry", default=None, help="Optional endpoint_registry.json path (auto-discovered by default)")
+    parser.add_argument(
+        "--registry", default=None, help="Optional endpoint_registry.json path (auto-discovered by default)"
+    )
     parser.add_argument("--output", default=str(REPO_ROOT / "var/monster/downloads"))
     parser.add_argument("--intent-ledger", default=None, help="Optional local sanitized intent ledger JSON path")
     sub = parser.add_subparsers(dest="operation", required=True)
     connect = sub.add_parser("connect", help="Save and verify Colab Worker connection JSON or file")
     connect.add_argument("payload", help="Pairing JSON string or path to endpoint_registry.json")
-    status_p = sub.add_parser("status", help="Read-only Worker status & optional intent/job recovery summary (zero resubmission)")
+    status_p = sub.add_parser(
+        "status", help="Read-only Worker status & optional intent/job recovery summary (zero resubmission)"
+    )
     status_p.add_argument("--project-id", default=None)
     status_p.add_argument("--character-id", default=None)
     status_p.add_argument("--monster-id", default=None)
@@ -2673,7 +2836,9 @@ def main(argv: list[str] | None = None):
     status_p.add_argument("--work-root", default=None)
     status_p.add_argument("--max-retries", type=int, default=2)
     status_p.add_argument("--backoff-base", type=float, default=0.05)
-    resume_p = sub.add_parser("resume", help="Explicit read-only disconnect recovery aggregator (zero auto resubmission)")
+    resume_p = sub.add_parser(
+        "resume", help="Explicit read-only disconnect recovery aggregator (zero auto resubmission)"
+    )
     resume_p.add_argument("--project-id", default=None)
     resume_p.add_argument("--character-id", default=None)
     resume_p.add_argument("--monster-id", default=None)
@@ -2706,7 +2871,9 @@ def main(argv: list[str] | None = None):
     animate.add_argument("--no-cloud-bake", action="store_true")
     shut_p = sub.add_parser("shutdown", help="Safe verified shutdown of Colab Worker")
     shut_p.add_argument("--monster-id", default=None, help="Optional monster_id to run full SOP stage-gated shutdown")
-    shut_p.add_argument("--reason", default="local_scheduler_explicit_shutdown", help="Shutdown reason or SOP release gate")
+    shut_p.add_argument(
+        "--reason", default="local_scheduler_explicit_shutdown", help="Shutdown reason or SOP release gate"
+    )
     shut_p.add_argument("--session-id", default=None)
     shut_p.add_argument("--drive-root", default=None)
     shut_p.add_argument("--project-root", default=None)
@@ -2716,7 +2883,9 @@ def main(argv: list[str] | None = None):
     submit.add_argument("job_type")
     submit.add_argument("monster_id")
     submit.add_argument("--payload", default="{}", help="JSON payload string for the job")
-    submit.add_argument("--idempotency-key", default=None, help="Optional idempotency key to prevent duplicate execution")
+    submit.add_argument(
+        "--idempotency-key", default=None, help="Optional idempotency key to prevent duplicate execution"
+    )
     submit.add_argument("--project-id", default=None, help="Optional project_id binding for disconnect recovery")
     submit.add_argument("--character-id", default=None, help="Optional character_id binding (defaults to monster_id)")
     submit.add_argument("--run-id", default=None, help="Optional DAG run_id binding")
@@ -2763,6 +2932,7 @@ def main(argv: list[str] | None = None):
             if sop_dir not in sys.path:
                 sys.path.insert(0, sop_dir)
             import sop_colab_guard
+
             result = sop_colab_guard.execute_safe_shutdown(
                 norm_mid,
                 norm_reason,
@@ -2819,7 +2989,16 @@ def main(argv: list[str] | None = None):
     if args.operation == "status":
         has_filters = any(
             getattr(args, f, None)
-            for f in ("project_id", "character_id", "monster_id", "run_id", "node_id", "job_id", "intent_id", "idempotency_key")
+            for f in (
+                "project_id",
+                "character_id",
+                "monster_id",
+                "run_id",
+                "node_id",
+                "job_id",
+                "intent_id",
+                "idempotency_key",
+            )
         )
         if has_filters:
             result = MonsterClient.resume_from_registry(
@@ -2867,9 +3046,7 @@ def main(argv: list[str] | None = None):
     elif args.operation == "reexam":
         result = client.reexam_only(args.monster_id, rerender_exam=args.rerender)
     elif args.operation == "animate":
-        result = client.generate_actions_batch(
-            args.monster_id, args.actions, bake_glb_on_cloud=not args.no_cloud_bake
-        )
+        result = client.generate_actions_batch(args.monster_id, args.actions, bake_glb_on_cloud=not args.no_cloud_bake)
     elif args.operation == "submit":
         result = client.submit_job(
             args.job_type,

@@ -30,19 +30,20 @@ test("request() returns readable HTTP error instead of SyntaxError on non-JSON 5
     globalThis.fetch = (async () =>
       new Response(
         "<html><head><title>502 Bad Gateway</title></head><body><h1>502 Bad Gateway</h1><p>nginx</p></body></html>",
-        { status: 502, statusText: "Bad Gateway", headers: { "Content-Type": "text/html" } },
+        {
+          status: 502,
+          statusText: "Bad Gateway",
+          headers: { "Content-Type": "text/html" },
+        },
       )) as typeof fetch;
 
-    await assert.rejects(
-      request("/api/projects"),
-      (error: unknown) => {
-        assert.ok(error instanceof Error);
-        assert.notEqual(error.name, "SyntaxError");
-        assert.match(error.message, /502/);
-        assert.match(error.message, /Bad Gateway/);
-        return true;
-      },
-    );
+    await assert.rejects(request("/api/projects"), (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.notEqual(error.name, "SyntaxError");
+      assert.match(error.message, /502/);
+      assert.match(error.message, /Bad Gateway/);
+      return true;
+    });
 
     // 2. Plain text 500 error
     globalThis.fetch = (async () =>
@@ -51,16 +52,13 @@ test("request() returns readable HTTP error instead of SyntaxError on non-JSON 5
         statusText: "Internal Server Error",
       })) as typeof fetch;
 
-    await assert.rejects(
-      request("/api/projects"),
-      (error: unknown) => {
-        assert.ok(error instanceof Error);
-        assert.notEqual(error.name, "SyntaxError");
-        assert.match(error.message, /500/);
-        assert.match(error.message, /upstream service timeout/);
-        return true;
-      },
-    );
+    await assert.rejects(request("/api/projects"), (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.notEqual(error.name, "SyntaxError");
+      assert.match(error.message, /500/);
+      assert.match(error.message, /upstream service timeout/);
+      return true;
+    });
 
     // 3. JSON error payload preserves server error message
     globalThis.fetch = (async () =>
@@ -85,15 +83,12 @@ test("request() returns readable HTTP error instead of SyntaxError on non-JSON 5
         headers: { "Content-Type": "text/html" },
       })) as typeof fetch;
 
-    await assert.rejects(
-      request("/api/projects"),
-      (error: unknown) => {
-        assert.ok(error instanceof Error);
-        assert.notEqual(error.name, "SyntaxError");
-        assert.match(error.message, /响应格式无效|Invalid response format/);
-        return true;
-      },
-    );
+    await assert.rejects(request("/api/projects"), (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.notEqual(error.name, "SyntaxError");
+      assert.match(error.message, /响应格式无效|Invalid response format/);
+      return true;
+    });
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -101,7 +96,10 @@ test("request() returns readable HTTP error instead of SyntaxError on non-JSON 5
 
 test("formatAssetRetryUrl and AssetFileCache support browser cache-busting and embedded retry", async () => {
   assert.equal(formatAssetRetryUrl("", 0), "");
-  assert.equal(formatAssetRetryUrl("/api/projects/p1/files/r1/0", 0), "/api/projects/p1/files/r1/0");
+  assert.equal(
+    formatAssetRetryUrl("/api/projects/p1/files/r1/0", 0),
+    "/api/projects/p1/files/r1/0",
+  );
   assert.equal(
     formatAssetRetryUrl("/api/projects/p1/files/r1/0", 1),
     "/api/projects/p1/files/r1/0?retry=1",
@@ -161,7 +159,10 @@ test("PreviewState renders accessible loading, empty, and retryable error states
   assert.match(errorHtml, /role="alert"/);
   assert.match(errorHtml, /无法加载 3D 模型/);
   assert.match(errorHtml, /请求失败 502/);
-  assert.match(errorHtml, /<button[^>]*type="button"[^>]*>.*(重试|Retry).*<\/button>/);
+  assert.match(
+    errorHtml,
+    /<button[^>]*type="button"[^>]*>.*(重试|Retry).*<\/button>/,
+  );
 });
 
 test("fetchPreviewText handles empty (0-byte), ready, and non-2xx document responses", async () => {
@@ -172,14 +173,18 @@ test("fetchPreviewText handles empty (0-byte), ready, and non-2xx document respo
 
   const readyRes = await fetchPreviewText("/api/doc/ok", {
     maxLength: 5,
-    fetchImpl: (async () => new Response("hello world", { status: 200 })) as typeof fetch,
+    fetchImpl: (async () =>
+      new Response("hello world", { status: 200 })) as typeof fetch,
   });
   assert.deepEqual(readyRes, { status: "ready", text: "hello" });
 
   await assert.rejects(
     fetchPreviewText("/api/doc/missing", {
       fetchImpl: (async () =>
-        new Response("Not Found", { status: 404, statusText: "Not Found" })) as typeof fetch,
+        new Response("Not Found", {
+          status: 404,
+          statusText: "Not Found",
+        })) as typeof fetch,
     }),
     (error: unknown) => {
       assert.ok(error instanceof Error);
@@ -281,7 +286,7 @@ test("createVrmStage handles webglcontextlost and webglcontextrestored and clean
         },
         update() {},
       };
-      return { scene: root, userData: { vrm: fakeVrm as any } };
+      return { scene: root, userData: { vrm: fakeVrm as unknown as never } };
     },
   };
 
@@ -323,7 +328,11 @@ test("createVrmStage handles webglcontextlost and webglcontextrestored and clean
 
   const rendersWhileLostBefore = renderCalls;
   stepFrame();
-  assert.equal(renderCalls, rendersWhileLostBefore, "should skip WebGL render while context is lost");
+  assert.equal(
+    renderCalls,
+    rendersWhileLostBefore,
+    "should skip WebGL render while context is lost",
+  );
 
   // Simulate webglcontextrestored
   for (const fn of canvasListeners.get("webglcontextrestored") || []) {
@@ -331,7 +340,10 @@ test("createVrmStage handles webglcontextlost and webglcontextrestored and clean
   }
   assert.equal(statuses[statuses.length - 1]?.phase, "ready");
   stepFrame();
-  assert.ok(renderCalls > rendersWhileLostBefore, "should resume rendering after context restore");
+  assert.ok(
+    renderCalls > rendersWhileLostBefore,
+    "should resume rendering after context restore",
+  );
 
   // Dispose removes both listeners before forceContextLoss
   stage.dispose();
@@ -426,7 +438,11 @@ test("createProjectLiveSyncController enables bounded fallback polling on SSE er
   assert.equal(statuses[statuses.length - 1], "live");
   clock += 10_000;
   await controller.tick();
-  assert.equal(versionRequests.length, 0, "healthy SSE should not poll change-version");
+  assert.equal(
+    versionRequests.length,
+    0,
+    "healthy SSE should not poll change-version",
+  );
 
   // SSE drops -> reconnecting, fallback polling runs with 5s visible cap
   serverVersion = "v2";
@@ -458,7 +474,11 @@ test("createProjectLiveSyncController enables bounded fallback polling on SSE er
   visibilityState = "hidden";
   clock += 10_000;
   await controller.tick();
-  assert.equal(versionRequests.length, 2, "hidden tab should not poll before 15s");
+  assert.equal(
+    versionRequests.length,
+    2,
+    "hidden tab should not poll before 15s",
+  );
   clock += 5000;
   await controller.tick();
   assert.equal(versionRequests.length, 3, "hidden tab should poll at 15s");
@@ -468,7 +488,11 @@ test("createProjectLiveSyncController enables bounded fallback polling on SSE er
   createdSources[0].readyState = 2;
   clock += 5000;
   await controller.tick();
-  assert.equal(createdSources.length, 2, "closed EventSource should be recreated on retry");
+  assert.equal(
+    createdSources.length,
+    2,
+    "closed EventSource should be recreated on retry",
+  );
   assert.equal(createdSources[0].closed, true);
 
   // Manual reconnect recreates EventSource and triggers checkVersion(true) + flush

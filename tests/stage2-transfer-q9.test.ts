@@ -158,7 +158,7 @@ test("Q9: 传输中途外部原位修改、同尺寸原子替换与符号链接�
           offset: first1.next,
           transferId: first1.transferId,
         }),
-      (err: any) =>
+      (err: unknown) =>
         err instanceof StudioError &&
         err.status === 409 &&
         err.code === "TRANSFER_SOURCE_CHANGED",
@@ -183,7 +183,7 @@ test("Q9: 传输中途外部原位修改、同尺寸原子替换与符号链接�
           offset: first2.next,
           transferId: first2.transferId,
         }),
-      (err: any) =>
+      (err: unknown) =>
         err instanceof StudioError &&
         err.status === 409 &&
         err.code === "TRANSFER_SOURCE_CHANGED",
@@ -209,7 +209,7 @@ test("Q9: 传输中途外部原位修改、同尺寸原子替换与符号链接�
           offset: first3.next,
           transferId: first3.transferId,
         }),
-      (err: any) =>
+      (err: unknown) =>
         err instanceof StudioError &&
         err.status === 409 &&
         err.code === "TRANSFER_SOURCE_CHANGED",
@@ -254,7 +254,7 @@ test("Q9: 显式取消释放、句柄总量上限与空闲/TTL 过期自动清�
           offset: first.next,
           transferId: first.transferId,
         }),
-      (err: any) =>
+      (err: unknown) =>
         err instanceof StudioError &&
         err.status === 410 &&
         err.code === "TRANSFER_HANDLE_EXPIRED",
@@ -304,7 +304,7 @@ test("Q9: 显式取消释放、句柄总量上限与空闲/TTL 过期自动清�
           metadata: verified.metadata,
           failFn,
         }),
-      (err: any) =>
+      (err: unknown) =>
         err instanceof StudioError &&
         err.status === 429 &&
         err.code === "TRANSFER_HANDLE_LIMIT",
@@ -322,7 +322,7 @@ test("Q9: 显式取消释放、句柄总量上限与空闲/TTL 过期自动清�
           offset: 0,
           failFn,
         }),
-      (err: any) =>
+      (err: unknown) =>
         err instanceof StudioError &&
         err.status === 410 &&
         err.code === "TRANSFER_HANDLE_EXPIRED",

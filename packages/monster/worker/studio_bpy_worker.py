@@ -31,41 +31,28 @@ import random
 import shutil
 import sys
 from pathlib import Path
-_dependency_dir=os.environ.get('MONSTER_BLENDER_DEPS')
+from typing import Any
+
+_dependency_dir = os.environ.get("MONSTER_BLENDER_DEPS")
 if _dependency_dir:
     sys.path.append(_dependency_dir)
 else:
-    _local_deps=Path(__file__).resolve().parents[1]/'.venv'/'lib'/f'python{sys.version_info.major}.{sys.version_info.minor}'/'site-packages'
-    if _local_deps.is_dir(): sys.path.append(str(_local_deps))
-from pose_features import (
-    bone_motion_blur_speed_factor,
-    compute_mesh_edge_stretch_metric,
-    dejitter_velocity_gated,
-    export_npz_labels_enabled,
-    features_enabled,
-    fold_digits_enabled,
-    keypoint_mode,
-    dense_surface_enabled,
-    dense_grid_shape,
-    lbs_deform_vertices_numpy,
-    pipeline_feature_flags,
-    rasterize_ortho_dense_rest_map_numpy,
-    rig_contract_v3_enabled,
-    visibility_mode,
-    DATASET_SCHEMA,
-    dataset_signature,
-    studio_resolution,
-    idle_split_filename,
-    three_view_enabled,
-    studio_view_order,
-)
-from bone_taxonomy import (
+    _local_deps = (
+        Path(__file__).resolve().parents[1]
+        / ".venv"
+        / "lib"
+        / f"python{sys.version_info.major}.{sys.version_info.minor}"
+        / "site-packages"
+    )
+    if _local_deps.is_dir():
+        sys.path.append(str(_local_deps))
+
+from bone_taxonomy import (  # noqa: E402
     ARCHETYPE_SPECS,
     BONE_TAXONOMY_SCHEMA,
     DEFAULT_SYNTH_SAMPLES,
     G1_SYNC_VIEWS,
     G1_VIEWS,
-    JOINT_LIMITS_SCHEMA,
     apply_joint_limits_profile,
     audit_boundary_exploration_coverage,
     audit_pose_dataset_coverage,
@@ -73,12 +60,10 @@ from bone_taxonomy import (
     canonicalize_rig_bone_names_in_blender,
     clamp_local_delta_euler,
     classify_rig_bones,
-    compute_stratified_motion_metrics,
     effective_sampling_limits_for_bone,
     probe_rig_joint_limits,
     reconstruct_frames_with_kind_solvers,
     resolve_joint_limits_profile_from_paths,
-    sample_boundary_exploration_pose_euler_dict,
     sample_root_translation_offset,
     sample_stratified_pose_euler_dict,
     select_g2_boundary_regime,
@@ -87,12 +72,31 @@ from bone_taxonomy import (
     synthesize_archetype_pose_eulers,
     validate_canonical_rig_bone_names,
 )
-from pathlib import Path
-from typing import Any
+from pose_features import (  # noqa: E402
+    DATASET_SCHEMA,
+    bone_motion_blur_speed_factor,
+    compute_mesh_edge_stretch_metric,
+    dataset_signature,
+    dense_grid_shape,
+    dense_surface_enabled,
+    export_npz_labels_enabled,
+    features_enabled,
+    fold_digits_enabled,
+    idle_split_filename,
+    keypoint_mode,
+    lbs_deform_vertices_numpy,
+    pipeline_feature_flags,
+    rasterize_ortho_dense_rest_map_numpy,
+    rig_contract_v3_enabled,
+    studio_resolution,
+    studio_view_order,
+    three_view_enabled,
+    visibility_mode,
+)
 
 os.environ.setdefault("PYOPENGL_PLATFORM", "egl")
 
-import numpy as np
+import numpy as np  # noqa: E402
 
 try:
     import bpy
@@ -117,6 +121,7 @@ def require_bpy() -> None:
 # ==============================================================================
 # 0. Pre-Stage 1: Automatic Input Mesh Sanitizer & Orientation Normalizer
 # ==============================================================================
+
 
 def clear_scene() -> None:
     """Resets the Blender scene to a clean empty state."""
@@ -165,6 +170,7 @@ def sanitize_input_mesh_for_skintokens(
     bpy.ops.object.mode_set(mode="OBJECT")
 
     from skeleton_postprocess import find_facing
+
     mesh_obj.data.calc_loop_triangles()
     verts = np.array([[v.co.x, v.co.y, v.co.z] for v in mesh_obj.data.vertices], dtype=np.float64)
     tris = np.array(
@@ -218,6 +224,7 @@ def sanitize_input_mesh_for_skintokens(
 # 1. Stage 1: Candidate Geometric Audit, Air-Chord Repair & Bone Classifier
 # ==============================================================================
 
+
 def ensure_mesh_has_visible_material(mesh_obj: Any) -> None:
     """Assigns a high-contrast studio clay PBR material if the imported mesh lacks materials."""
     if mesh_obj.data.materials and any(m is not None for m in mesh_obj.data.materials):
@@ -236,7 +243,8 @@ def load_glb_and_find_rig(glb_path: str, fps: float | None = None) -> tuple[Any,
     clear_scene()
     if fps is not None:
         from video_timing import set_scene_fps
-        set_scene_fps(bpy.context.scene,fps)
+
+        set_scene_fps(bpy.context.scene, fps)
     bpy.ops.import_scene.gltf(filepath=str(glb_path))
     mesh_objs = [o for o in bpy.data.objects if o.type == "MESH"]
     arm_objs = [o for o in bpy.data.objects if o.type == "ARMATURE"]
@@ -429,10 +437,7 @@ def merge_child_weights_and_prune(mesh_obj: Any, arm_obj: Any, bones_to_remove: 
         p_name = bone.parent.name
         if b_name in mesh_obj.vertex_groups:
             vg_child = mesh_obj.vertex_groups[b_name]
-            vg_parent = (
-                mesh_obj.vertex_groups.get(p_name)
-                or mesh_obj.vertex_groups.new(name=p_name)
-            )
+            vg_parent = mesh_obj.vertex_groups.get(p_name) or mesh_obj.vertex_groups.new(name=p_name)
             child_idx = vg_child.index
             for v in mesh_obj.data.vertices:
                 for g in v.groups:
@@ -472,7 +477,11 @@ def classify_anonymous_bones_and_assign_limits(
     if prune_digits is None:
         prune_digits = os.environ.get("MONSTER_PRUNE_DIGITS", "0").strip().lower() in ("1", "true", "on")
     if canonicalize_names is None:
-        canonicalize_names = os.environ.get("MONSTER_CANONICALIZE_BONE_NAMES", "1").strip().lower() in ("1", "true", "on")
+        canonicalize_names = os.environ.get("MONSTER_CANONICALIZE_BONE_NAMES", "1").strip().lower() in (
+            "1",
+            "true",
+            "on",
+        )
 
     # Step A: Optionally detect dense distal finger/toe clusters to fold into the hand/foot bone
     finger_bones: list[str] = []
@@ -636,6 +645,7 @@ def render_candidates_contact_sheet(reports: list[dict[str, Any]], out_jpg_path:
 # 2. Shared-Scale Dual-Orthographic Camera Rig & Closed-Form Projection Math
 # ==============================================================================
 
+
 def configure_blender_gpu_rendering(scene: Any, samples: int | None = None) -> dict[str, Any]:
     """Default to EEVEE 8 spp; opt-in Cycles retains GPU OIDN and persistent data.
 
@@ -796,7 +806,8 @@ def setup_dual_orthographic_studio(
         cdata = bpy.data.cameras.new(name=name)
         lens = float(os.environ.get("MONSTER_CAMERA_LENS", "0"))
         cdata.type = "PERSP" if lens > 0 else "ORTHO"
-        if lens > 0: cdata.lens = lens
+        if lens > 0:
+            cdata.lens = lens
         cdata.sensor_fit = "VERTICAL"
         cdata.ortho_scale = ortho_scale
         cdata.clip_start = 0.05
@@ -826,17 +837,21 @@ def setup_dual_orthographic_studio(
         if use_3view
         else None
     )
-    if os.environ.get('MONSTER_STUDIO_LAYOUT') == 'stacked':
-        if cam_right is not None: raise ValueError('stacked layout requires two cameras')
-        cam_front.location = (float(center[0]+dist), float(center[1]), float(center[2]))
-        cam_front.rotation_euler = (math.pi/2, 0, math.pi/2)
-        cam_side.location = (float(center[0]), float(center[1]), float(center[2]+dist))
-        cam_side.rotation_euler = (0, 0, math.pi/2)
-        view_order = ['side','top']
+    if os.environ.get("MONSTER_STUDIO_LAYOUT") == "stacked":
+        if cam_right is not None:
+            raise ValueError("stacked layout requires two cameras")
+        cam_front.location = (float(center[0] + dist), float(center[1]), float(center[2]))
+        cam_front.rotation_euler = (math.pi / 2, 0, math.pi / 2)
+        cam_side.location = (float(center[0]), float(center[1]), float(center[2] + dist))
+        cam_side.rotation_euler = (0, 0, math.pi / 2)
+        view_order = ["side", "top"]
     bpy.context.view_layer.update()
     from studio_camera import Camera
-    named_cameras = dict(zip(view_order, [cam_side,cam_front,cam_right] if cam_right is not None else [cam_front,cam_side]))
-    camera_payload = {name: Camera.from_blender(obj,panel_w,panel_h).as_dict() for name,obj in named_cameras.items()}
+
+    named_cameras = dict(
+        zip(view_order, [cam_side, cam_front, cam_right] if cam_right is not None else [cam_front, cam_side])
+    )
+    camera_payload = {name: Camera.from_blender(obj, panel_w, panel_h).as_dict() for name, obj in named_cameras.items()}
 
     return {
         "cam_front": cam_front,
@@ -848,31 +863,34 @@ def setup_dual_orthographic_studio(
             "ortho_scale": round(ortho_scale, 5),
             "panel_width": panel_w,
             "panel_height": panel_h,
-            "composite_width": panel_w if os.environ.get('MONSTER_STUDIO_LAYOUT')=='stacked' else panel_w*num_views,
-            "composite_height": panel_h*num_views if os.environ.get('MONSTER_STUDIO_LAYOUT')=='stacked' else panel_h,
+            "composite_width": panel_w if os.environ.get("MONSTER_STUDIO_LAYOUT") == "stacked" else panel_w * num_views,
+            "composite_height": panel_h * num_views
+            if os.environ.get("MONSTER_STUDIO_LAYOUT") == "stacked"
+            else panel_h,
             "num_views": num_views,
             "view_order": view_order,
             "render_config": render_config,
             "cameras": camera_payload,
-            "layout": os.environ.get('MONSTER_STUDIO_LAYOUT','horizontal'),
+            "layout": os.environ.get("MONSTER_STUDIO_LAYOUT", "horizontal"),
         },
     }
 
 
-def project_3d_to_dual_ortho_pixels(
-    pt_world: Any, calib: dict[str, Any]
-) -> tuple[list[float], list[float]]:
+def project_3d_to_dual_ortho_pixels(pt_world: Any, calib: dict[str, Any]) -> tuple[list[float], list[float]]:
     """Closed-form projection from 3D world coordinates (X, Y, Z) to Front and Side view pixels."""
     if hasattr(pt_world, "x"):
         px, py, pz = float(pt_world.x), float(pt_world.y), float(pt_world.z)
     else:
         px, py, pz = float(pt_world[0]), float(pt_world[1]), float(pt_world[2])
 
-    if calib.get('cameras'):
+    if calib.get("cameras"):
         from studio_camera import cameras_from_calibration
-        cams=cameras_from_calibration(calib); views=calib['view_order']
-        front=cams.get('front',cams[views[0]]); side=cams.get('side',cams[views[1]])
-        return front.project([px,py,pz]).tolist(),side.project([px,py,pz]).tolist()
+
+        cams = cameras_from_calibration(calib)
+        views = calib["view_order"]
+        front = cams.get("front", cams[views[0]])
+        side = cams.get("side", cams[views[1]])
+        return front.project([px, py, pz]).tolist(), side.project([px, py, pz]).tolist()
     cx, cy, cz = calib["center"]
     S = float(calib["ortho_scale"])
     W = float(calib["panel_width"])
@@ -896,10 +914,11 @@ def project_3d_to_right_ortho_pixels(pt_world: Any, calib: dict[str, Any]) -> li
     else:
         _, py, pz = float(pt_world[0]), float(pt_world[1]), float(pt_world[2])
 
-    if calib.get('cameras'):
+    if calib.get("cameras"):
         from studio_camera import cameras_from_calibration
-        point=[float(x) for x in pt_world]
-        return cameras_from_calibration(calib)['right'].project(point).tolist()
+
+        point = [float(x) for x in pt_world]
+        return cameras_from_calibration(calib)["right"].project(point).tolist()
     _, cy, cz = calib["center"]
     S = float(calib["ortho_scale"])
     W = float(calib["panel_width"])
@@ -998,11 +1017,13 @@ def render_split_screen_frame(
             comp.save(out_png_path)
             return
 
-        stacked=os.environ.get('MONSTER_STUDIO_LAYOUT')=='stacked'
-        comp = Image.new('RGB',(im_f.width,im_f.height*2) if stacked else (im_f.width+im_s.width,im_f.height))
-        comp.paste(im_f,(0,0)); comp.paste(im_s,(0,im_f.height) if stacked else (im_f.width,0))
+        stacked = os.environ.get("MONSTER_STUDIO_LAYOUT") == "stacked"
+        comp = Image.new("RGB", (im_f.width, im_f.height * 2) if stacked else (im_f.width + im_s.width, im_f.height))
+        comp.paste(im_f, (0, 0))
+        comp.paste(im_s, (0, im_f.height) if stacked else (im_f.width, 0))
         comp.save(out_png_path)
     except ImportError:
+
         def _load_rgba_array(img_path: Path) -> tuple[np.ndarray, int, int]:
             loaded = bpy.data.images.load(str(img_path), check_existing=False)
             w, h = int(loaded.size[0]), int(loaded.size[1])
@@ -1022,10 +1043,11 @@ def render_split_screen_frame(
             merged = np.concatenate([arr_s, arr_f, arr_r], axis=1)
             total_w = ws + wf + wr
         else:
-            stacked=os.environ.get('MONSTER_STUDIO_LAYOUT')=='stacked'
+            stacked = os.environ.get("MONSTER_STUDIO_LAYOUT") == "stacked"
             merged = np.concatenate([arr_f, arr_s], axis=0 if stacked else 1)
-            total_w = wf if stacked else wf+ws
-            if stacked: hf*=2
+            total_w = wf if stacked else wf + ws
+            if stacked:
+                hf *= 2
         out_img = bpy.data.images.new("Studio_Split_Frame", width=total_w, height=hf, alpha=True)
         out_img.pixels.foreach_set(merged.ravel())
         out_img.filepath_raw = str(out_png_path)
@@ -1038,44 +1060,50 @@ def render_split_screen_frame(
 # 3. Stage 2 (5,000 Stratified Poses + 50% Motion Blur + Coverage Audit) & Stage 4 (96-Frame Exam)
 # ==============================================================================
 
+
 def keyframe_pose_shutter(arm_obj, bones_meta, pose, rng, *, reader_v3=False, events=None, report=None):
     """Center labels stay exact; only fitted joints receive shutter motion."""
     events, report = events or {}, report or {}
     use_speed_prior = False
-    fitted = set(report.get('fitted_bones', ()))
-    roots = set(report.get('motion_roots', ()))
+    fitted = set(report.get("fitted_bones", ()))
+    roots = set(report.get("motion_roots", ()))
     for name, rot in pose.items():
         pb = arm_obj.pose.bones[name]
         info = bones_meta[name]
         limits = effective_sampling_limits_for_bone(info, enforce_anatomical_floor=True)
         speed = (
-            0.55 * bone_motion_blur_speed_factor(
-                str(info.get('kind', 'limb')), str(info.get('sub_role', '')),
-                int(info.get('chain_index', 0)),
-            ) if use_speed_prior else 1.0
+            0.55
+            * bone_motion_blur_speed_factor(
+                str(info.get("kind", "limb")),
+                str(info.get("sub_role", "")),
+                int(info.get("chain_index", 0)),
+            )
+            if use_speed_prior
+            else 1.0
         )
-        if reader_v3 and info.get('kind') in ('limb', 'wing') and events.get('strike'):
+        if reader_v3 and info.get("kind") in ("limb", "wing") and events.get("strike"):
             speed *= 2.5
-        if reader_v3 and name in roots and not name.startswith('Prop_'):
+        if reader_v3 and name in roots and not name.startswith("Prop_"):
             limits = [[-math.pi, math.pi]] * 3
-            if events.get('lunge'):
+            if events.get("lunge"):
                 speed *= 2.5
         delta = [rng.uniform(-0.5, 0.5) * speed for _ in range(3)]
-        fixed = bool(info.get('fixed_local') or info.get('kind') == 'rigid')
+        fixed = bool(info.get("fixed_local") or info.get("kind") == "rigid")
         frozen = fixed or (reader_v3 and name not in fitted)
-        if not pb.children and not info.get('allow_leaf_twist', False):
+        if not pb.children and not info.get("allow_leaf_twist", False):
             delta[1] = 0.0
         if fixed:
             delta = [0.0, 0.0, 0.0]
         for frame, sign in ((0, -1), (1, 0), (2, 1)):
             # A frozen saved basis is not a zero-angle joint. Neither random
             # shutter offsets nor limit clipping may alter it, including p0.
-            angles = rot if reader_v3 and (frozen or sign == 0) else [
-                float(np.clip(rot[i] + sign * delta[i], limits[i][0], limits[i][1]))
-                for i in range(3)
-            ]
-            pb.rotation_euler = Euler(angles, 'XYZ')
-            pb.keyframe_insert(data_path='rotation_euler', frame=frame)
+            angles = (
+                rot
+                if reader_v3 and (frozen or sign == 0)
+                else [float(np.clip(rot[i] + sign * delta[i], limits[i][0], limits[i][1])) for i in range(3)]
+            )
+            pb.rotation_euler = Euler(angles, "XYZ")
+            pb.keyframe_insert(data_path="rotation_euler", frame=frame)
     bpy.context.scene.frame_set(1)
 
 
@@ -1096,44 +1124,64 @@ def sample_in_limit_pose(
     """Use the same video2rig start-pose distribution for v3 G2 and training.
     Legacy rigs retain their existing sampler.
     """
-    v3 = any(b.get('anatomical_role') for b in bones_meta.values()) and all('.' in n or n in ('Root','Hips','Head','Jaw') or n.startswith(('Spine','Neck','Tail','Flex','Ear','Limb','Rigid','Prop_')) for n in bones_meta)
+    v3 = any(b.get("anatomical_role") for b in bones_meta.values()) and all(
+        "." in n
+        or n in ("Root", "Hips", "Head", "Jaw")
+        or n.startswith(("Spine", "Neck", "Tail", "Flex", "Ear", "Limb", "Rigid", "Prop_"))
+        for n in bones_meta
+    )
     if not v3:
         sampled_raw, _regime = sample_stratified_pose_euler_dict(
-            bones_meta, rng, sample_idx=sample_idx,
+            bones_meta,
+            rng,
+            sample_idx=sample_idx,
             joint_limits_profile=joint_limits_profile,
             boundary_exploration=boundary_exploration,
         )
-    v3_translation=None; prop_translations={}
-    v3_report={} if sampling_report is None else sampling_report
+    v3_translation = None
+    prop_translations = {}
+    v3_report = {} if sampling_report is None else sampling_report
     if v3:
-        from reprojection_solver import sample_v3_pose, RigModel
-        from pose_sampling_v3 import sample_start_pose, sampling_events as choose_events, POSE_POLICY
+        from pose_sampling_v3 import POSE_POLICY, sample_start_pose
+        from pose_sampling_v3 import sampling_events as choose_events
+        from reprojection_solver import RigModel, sample_v3_pose
+
         fitted = RigModel(bones_meta, skin=sampling_skin)
         sampled_raw, calm = sample_start_pose(fitted, rng)
-        events = choose_events(rng, calm=calm, motion_blur=bool((sampling_events or {}).get('motion_blur')))
+        events = choose_events(rng, calm=calm, motion_blur=bool((sampling_events or {}).get("motion_blur")))
         if sampling_events is not None:
             events.update(sampling_events)
-        sampled_raw,v3_translation,prop_translations=sample_v3_pose(bones_meta,sampled_raw,rng,
-            skin=sampling_skin,cameras=sampling_cameras,events=events,diagnostics=v3_report)
-        v3_report.update(sampling_policy=POSE_POLICY, calm=calm,
-            sampling_regime='video2rig_calm' if calm else 'video2rig_active',
-            sampling_purpose='g2_preview' if boundary_exploration else 'training')
+        sampled_raw, v3_translation, prop_translations = sample_v3_pose(
+            bones_meta,
+            sampled_raw,
+            rng,
+            skin=sampling_skin,
+            cameras=sampling_cameras,
+            events=events,
+            diagnostics=v3_report,
+        )
+        v3_report.update(
+            sampling_policy=POSE_POLICY,
+            calm=calm,
+            sampling_regime="video2rig_calm" if calm else "video2rig_active",
+            sampling_purpose="g2_preview" if boundary_exploration else "training",
+        )
         # The solver already resolved frozen ancestor bases and promoted world
         # roots. Apply its complete local pose without resetting those offsets.
         for b_name, raw in sampled_raw.items():
             pb = arm_obj.pose.bones.get(b_name)
             if pb is not None:
-                pb.rotation_mode = 'XYZ'
-                pb.rotation_euler = Euler(raw, 'XYZ')
-                pb.location = v3_report['local_translations'].get(b_name, (0., 0., 0.))
+                pb.rotation_mode = "XYZ"
+                pb.rotation_euler = Euler(raw, "XYZ")
+                pb.location = v3_report["local_translations"].get(b_name, (0.0, 0.0, 0.0))
         bpy.context.view_layer.update()
         return sampled_raw
-    for b_name,raw in sampled_raw.items():
-        pb=arm_obj.pose.bones.get(b_name)
+    for b_name, raw in sampled_raw.items():
+        pb = arm_obj.pose.bones.get(b_name)
         if pb is not None:
-            pb.rotation_mode='XYZ'
-            pb.rotation_euler=Euler(raw,'XYZ')
-            pb.location=(0.,0.,0.)
+            pb.rotation_mode = "XYZ"
+            pb.rotation_euler = Euler(raw, "XYZ")
+            pb.location = (0.0, 0.0, 0.0)
     bpy.context.view_layer.update()
     sampled_eulers: dict[str, list[float]] = {}
     for b_name, raw in sampled_raw.items():
@@ -1141,21 +1189,31 @@ def sample_in_limit_pose(
         if not pbone:
             continue
         rot = list(raw)
-        if not pbone.children and pbone.parent is not None and not b_name.startswith('Prop_') and not bool(bones_meta.get(b_name, {}).get("allow_leaf_twist", False)):
+        if (
+            not pbone.children
+            and pbone.parent is not None
+            and not b_name.startswith("Prop_")
+            and not bool(bones_meta.get(b_name, {}).get("allow_leaf_twist", False))
+        ):
             rot[1] = 0.0
         pbone.rotation_mode = "XYZ"
         pbone.rotation_euler = Euler(rot, "XYZ")
-        motion_roots=set(v3_report.get('motion_roots',()))
+        motion_roots = set(v3_report.get("motion_roots", ()))
         if pbone.parent is None or b_name in motion_roots:
             if v3_translation is not None:
-                xyz=prop_translations.get(b_name,v3_translation) if b_name in motion_roots else (0.,0.,0.)
+                xyz = prop_translations.get(b_name, v3_translation) if b_name in motion_roots else (0.0, 0.0, 0.0)
                 if pbone.parent is not None:
-                    parent=pbone.parent
-                    basis=(arm_obj.matrix_world @ parent.matrix @ parent.bone.matrix_local.inverted() @ pbone.bone.matrix_local).to_3x3()
-                    pbone.location=basis.inverted() @ Vector(xyz)
+                    parent = pbone.parent
+                    basis = (
+                        arm_obj.matrix_world
+                        @ parent.matrix
+                        @ parent.bone.matrix_local.inverted()
+                        @ pbone.bone.matrix_local
+                    ).to_3x3()
+                    pbone.location = basis.inverted() @ Vector(xyz)
                 else:
-                    delta_arm=arm_obj.matrix_world.to_3x3().inverted() @ Vector(xyz)
-                    pbone.location=pbone.bone.matrix_local.to_3x3().inverted() @ delta_arm
+                    delta_arm = arm_obj.matrix_world.to_3x3().inverted() @ Vector(xyz)
+                    pbone.location = pbone.bone.matrix_local.to_3x3().inverted() @ delta_arm
             elif sample_root_location:
                 dx, dy, dz = sample_root_translation_offset(
                     bones_meta=bones_meta,
@@ -1190,12 +1248,12 @@ def _extract_rig_lbs_skinning_in_rest(
         if getattr(mod, "type", None) == "ARMATURE" and hasattr(mod, "use_deform_preserve_volume"):
             mod.use_deform_preserve_volume = False
 
-    start_basis={pb.name:np.array(pb.matrix_basis).tolist() for pb in arm_obj.pose.bones}
-    start_matrices=np.array([np.array(arm_obj.matrix_world@arm_obj.pose.bones[n].matrix) for n in bone_names])
-    evaluated=mesh_obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
-    evaluated_mesh=evaluated.to_mesh()
+    start_basis = {pb.name: np.array(pb.matrix_basis).tolist() for pb in arm_obj.pose.bones}
+    start_matrices = np.array([np.array(arm_obj.matrix_world @ arm_obj.pose.bones[n].matrix) for n in bone_names])
+    evaluated = mesh_obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    evaluated_mesh = evaluated.to_mesh()
     try:
-        posed_source=np.array([list(evaluated.matrix_world@v.co) for v in evaluated_mesh.vertices])
+        posed_source = np.array([list(evaluated.matrix_world @ v.co) for v in evaluated_mesh.vertices])
     finally:
         evaluated.to_mesh_clear()
     for pbone in arm_obj.pose.bones:
@@ -1259,9 +1317,7 @@ def _extract_rig_lbs_skinning_in_rest(
             skin_indices[v_idx, k_i] = int(b_idx)
             skin_weights[v_idx, k_i] = float(w_val / w_sum)
 
-    lbs_rest = lbs_deform_vertices_numpy(
-        rest_verts, skin_indices, skin_weights, rest_heads, rest_R, rest_heads, rest_R
-    )
+    lbs_rest = lbs_deform_vertices_numpy(rest_verts, skin_indices, skin_weights, rest_heads, rest_R, rest_heads, rest_R)
     rest_identity_err = float(np.max(np.linalg.norm(lbs_rest - rest_verts, axis=-1))) if V > 0 else 0.0
     if calib is not None:
         calib["lbs_skinning_gate"] = {
@@ -1291,14 +1347,14 @@ def extract_rig_lbs_skinning_and_verify_gate(mesh_obj, arm_obj, bone_names, cali
     All meshes in a split character must be evaluated at the same saved p0. Each
     extraction restores matrix_basis and rotation modes even if validation fails.
     """
-    pose={pb.name:(pb.rotation_mode,pb.matrix_basis.copy()) for pb in arm_obj.pose.bones}
+    pose = {pb.name: (pb.rotation_mode, pb.matrix_basis.copy()) for pb in arm_obj.pose.bones}
     try:
-        return _extract_rig_lbs_skinning_in_rest(mesh_obj,arm_obj,bone_names,calib)
+        return _extract_rig_lbs_skinning_in_rest(mesh_obj, arm_obj, bone_names, calib)
     finally:
         for pb in arm_obj.pose.bones:
-            mode,basis=pose[pb.name]
-            pb.rotation_mode=mode
-            pb.matrix_basis=basis
+            mode, basis = pose[pb.name]
+            pb.rotation_mode = mode
+            pb.matrix_basis = basis
         bpy.context.view_layer.update()
 
 
@@ -1330,18 +1386,22 @@ def _resolve_joint_limits_profile(
 
 def extract_complete_rig_skinning(mesh_objs: list[Any], arm_obj: Any, bone_names: list[str]) -> dict[str, Any]:
     """Measure every bound part, including separate rigid shells and soles."""
-    parts = [o for o in mesh_objs if any(
-        getattr(m, "type", None) == "ARMATURE" and getattr(m, "object", None) == arm_obj
-        for m in getattr(o, "modifiers", [])
-    )]
+    parts = [
+        o
+        for o in mesh_objs
+        if any(
+            getattr(m, "type", None) == "ARMATURE" and getattr(m, "object", None) == arm_obj
+            for m in getattr(o, "modifiers", [])
+        )
+    ]
     if not parts:
         raise ValueError("Joint-limit probing requires actual meshes bound to the selected armature")
     extracted = [extract_rig_lbs_skinning_and_verify_gate(o, arm_obj, bone_names) for o in parts]
     merged = dict(extracted[0])
-    merged["triangles"] = np.concatenate([
-        part["triangles"] + sum(len(p["rest_verts"]) for p in extracted[:i])
-        for i, part in enumerate(extracted)
-    ], axis=0)
+    merged["triangles"] = np.concatenate(
+        [part["triangles"] + sum(len(p["rest_verts"]) for p in extracted[:i]) for i, part in enumerate(extracted)],
+        axis=0,
+    )
     for key in ("rest_verts", "rest_coords", "start_verts", "skin_indices", "skin_weights"):
         merged[key] = np.concatenate([part[key] for part in extracted], axis=0)
     merged["measured_mesh_names"] = [o.name for o in parts]
@@ -1386,10 +1446,22 @@ def sop_probe_joint_limits(
     target_limits.parent.mkdir(parents=True, exist_ok=True)
     if rig_skinning is not None:
         import hashlib
+
         skin_path = target_limits.with_name(target_limits.stem + "_rig_skinning.npz")
-        arrays = {key: rig_skinning[key] for key in (
-            "rest_verts", "start_verts", "start_matrices_world", "skin_indices",
-            "skin_weights", "triangles", "rest_heads", "rest_R") if key in rig_skinning}
+        arrays = {
+            key: rig_skinning[key]
+            for key in (
+                "rest_verts",
+                "start_verts",
+                "start_matrices_world",
+                "skin_indices",
+                "skin_weights",
+                "triangles",
+                "rest_heads",
+                "rest_R",
+            )
+            if key in rig_skinning
+        }
         np.savez_compressed(skin_path, bone_names=np.asarray(rig_skinning["bone_names"]), **arrays)
         profile["rig_skinning"] = {
             "path": str(skin_path),
@@ -1433,24 +1505,25 @@ def generate_stage2_synthetic_dataset(
     )
     meta["calibration"] = calib
     from studio_camera import export_cameras
-    camera_names=dict(zip(calib['view_order'],[cam_s,cam_f,cam_r] if cam_r is not None else [cam_f,cam_s]))
+
+    camera_names = dict(zip(calib["view_order"], [cam_s, cam_f, cam_r] if cam_r is not None else [cam_f, cam_s]))
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
-    export_cameras(out_path/'cameras.json',camera_names,calib['panel_width'],calib['panel_height'])
+    export_cameras(out_path / "cameras.json", camera_names, calib["panel_width"], calib["panel_height"])
     img_dir = out_path / "images"
     img_dir.mkdir(parents=True, exist_ok=True)
 
-    reader_v3 = rig_contract_v3_enabled() and meta.get('reader_contract') == 'monster-reader-v3'
+    reader_v3 = rig_contract_v3_enabled() and meta.get("reader_contract") == "monster-reader-v3"
     if reader_v3:
         # The source's saved p0 is the generator's first frame, not the bind pose.
         for pbone in arm_obj.pose.bones:
-            basis=meta['bones'].get(pbone.name,{}).get('pose_basis')
+            basis = meta["bones"].get(pbone.name, {}).get("pose_basis")
             if basis is not None:
-                pbone.matrix_basis=Matrix(basis)
+                pbone.matrix_basis = Matrix(basis)
     else:
         for pbone in arm_obj.pose.bones:
-            pbone.rotation_mode = 'XYZ'
-            pbone.rotation_euler = (0.,0.,0.)
+            pbone.rotation_mode = "XYZ"
+            pbone.rotation_euler = (0.0, 0.0, 0.0)
     bpy.context.view_layer.update()
     idle_name = idle_split_filename(
         calib["composite_width"],
@@ -1459,13 +1532,19 @@ def generate_stage2_synthetic_dataset(
     )
     render_split_screen_frame(cam_f, cam_s, out_path / idle_name, out_path, cam_right=cam_r)
 
-    reader_v3 = rig_contract_v3_enabled() and meta.get('reader_contract') == 'monster-reader-v3'
+    reader_v3 = rig_contract_v3_enabled() and meta.get("reader_contract") == "monster-reader-v3"
     video_calib = dict(calib)
     if reader_v3 and not boundary_exploration:
-        studio = setup_dual_orthographic_studio(meta['bbox_min'],meta['bbox_max'],panel_w=896,panel_h=896)
-        cam_f,cam_s,cam_r,calib = studio['cam_front'],studio['cam_side'],studio.get('cam_right'),studio['calibration']
+        studio = setup_dual_orthographic_studio(meta["bbox_min"], meta["bbox_max"], panel_w=896, panel_h=896)
+        cam_f, cam_s, cam_r, calib = (
+            studio["cam_front"],
+            studio["cam_side"],
+            studio.get("cam_right"),
+            studio["calibration"],
+        )
     enhanced = features_enabled()
-    if reader_v3 and not enhanced: raise ValueError('V3 Reader requires depth/visibility labels enabled')
+    if reader_v3 and not enhanced:
+        raise ValueError("V3 Reader requires depth/visibility labels enabled")
     dense_enabled = bool(enhanced and (reader_v3 or dense_surface_enabled()) and mesh_obj is not None)
     rig_skinning: dict[str, Any] | None = None
     dense_dir = out_path / "dense"
@@ -1473,11 +1552,13 @@ def generate_stage2_synthetic_dataset(
     sorted_bones_for_skin = sorted(meta["bones"])
     if enhanced:
         from pose_visibility import SurfaceVisibilitySampler, randomize_studio_lighting
-        calib["depth_scale"] = max(1e-4, float(np.max(np.array(meta["bbox_max"])-np.array(meta["bbox_min"]))))
+
+        calib["depth_scale"] = max(1e-4, float(np.max(np.array(meta["bbox_max"]) - np.array(meta["bbox_min"]))))
         calib["depth_reference"] = "fixed_studio_center"
         calib["camera_contract"] = (
-            "monster-calibrated-camera-v1" if reader_v3 else
-            "left_minus_x_front_plus_y_right_plus_x_orthographic"
+            "monster-calibrated-camera-v1"
+            if reader_v3
+            else "left_minus_x_front_plus_y_right_plus_x_orthographic"
             if cam_r is not None
             else "front_plus_y_side_minus_x_orthographic"
         )
@@ -1490,28 +1571,29 @@ def generate_stage2_synthetic_dataset(
         if dense_enabled and mesh_obj is not None:
             dense_dir.mkdir(parents=True, exist_ok=True)
             rig_skinning = extract_complete_rig_skinning(mesh_objs, arm_obj, sorted_bones_for_skin)
-            rig_skinning['rest_lengths'] = np.array([meta['bones'][n]['rest_length'] for n in sorted_bones_for_skin])
-            rig_skinning['height'] = float(meta['bbox_max'][2]-meta['bbox_min'][2])
+            rig_skinning["rest_lengths"] = np.array([meta["bones"][n]["rest_length"] for n in sorted_bones_for_skin])
+            rig_skinning["height"] = float(meta["bbox_max"][2] - meta["bbox_min"][2])
             np.savez_compressed(
                 out_path / "rig_skinning.npz",
                 bone_names=np.asarray(rig_skinning["bone_names"]),
                 rest_verts=rig_skinning["rest_verts"],
                 start_verts=rig_skinning["start_verts"],
                 start_matrices_world=rig_skinning["start_matrices_world"],
-                start_pose_basis=np.array([rig_skinning['pose_basis'][name] for name in sorted_bones_for_skin]),
+                start_pose_basis=np.array([rig_skinning["pose_basis"][name] for name in sorted_bones_for_skin]),
                 skin_indices=rig_skinning["skin_indices"],
                 skin_weights=rig_skinning["skin_weights"],
                 triangles=rig_skinning["triangles"],
                 rest_heads=rig_skinning["rest_heads"],
                 rest_R=rig_skinning["rest_R"],
-                rest_lengths=rig_skinning['rest_lengths'],height=rig_skinning['height'],
+                rest_lengths=rig_skinning["rest_lengths"],
+                height=rig_skinning["height"],
             )
         meta["calibration"] = calib
         (out_path / "studio_rig_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
         visibility = SurfaceVisibilitySampler(arm_obj, sorted(meta["bones"]), calib["depth_scale"])
     signature = dataset_signature(blend_path, meta_path, num_samples, seed)
     rng = random.Random(seed)
-    light_rng = random.Random(seed+10000)
+    light_rng = random.Random(seed + 10000)
     scene = bpy.context.scene
     if enhanced:
         scene.render.motion_blur_position = "CENTER"
@@ -1524,20 +1606,31 @@ def generate_stage2_synthetic_dataset(
         bones_meta = apply_joint_limits_profile(bones_meta, joint_limits_profile)
     bone_names = list(bones_meta.keys())
     records = []
-    from video2rig_blender import attach_reader_points,StripRenderer
-    from reprojection_solver import surface_keypoints
     from reader_v3 import rasterize_dense_fields
+    from reprojection_solver import surface_keypoints
     from studio_camera import Camera
+    from video2rig_blender import StripRenderer, attach_reader_points
+
     extra_points = (
         surface_keypoints(bones_meta, sorted_bones_for_skin, rig_skinning)
         if (reader_v3 and keypoint_mode() == "video2rig")
         else []
     )
-    camera_objects = dict(zip(calib['view_order'],[cam_s,cam_f,cam_r] if cam_r is not None else [cam_f,cam_s]))
-    sampling_cameras=[Camera.from_blender(camera,calib['panel_width'],calib['panel_height']) for camera in camera_objects.values()]
+    camera_objects = dict(zip(calib["view_order"], [cam_s, cam_f, cam_r] if cam_r is not None else [cam_f, cam_s]))
+    sampling_cameras = [
+        Camera.from_blender(camera, calib["panel_width"], calib["panel_height"]) for camera in camera_objects.values()
+    ]
     from strip_renderer import strip_settings
-    strip = StripRenderer(camera_objects, out_path, layout=calib.get('layout', 'horizontal')) if not boundary_exploration and all(c.data.type=='ORTHO' for c in camera_objects.values()) and strip_settings()['enabled'] else None
+
+    strip = (
+        StripRenderer(camera_objects, out_path, layout=calib.get("layout", "horizontal"))
+        if not boundary_exploration
+        and all(c.data.type == "ORTHO" for c in camera_objects.values())
+        and strip_settings()["enabled"]
+        else None
+    )
     from pose_mesh_guard import PoseMeshGuard
+
     mesh_guard = PoseMeshGuard(mesh_objs, arm_obj, rig_skinning) if boundary_exploration and reader_v3 else None
     rejected_draws = []
     for idx in range(num_samples):
@@ -1551,10 +1644,10 @@ def generate_stage2_synthetic_dataset(
             if boundary_exploration
             else select_pose_sampling_regime(idx, rng)
         )
-        from pose_sampling_v3 import sampling_events as choose_v3_events
-        sample_events={"motion_blur": use_blur} if reader_v3 else None
+
+        sample_events = {"motion_blur": use_blur} if reader_v3 else None
         for draw_attempt in range(128):
-            sample_report={}
+            sample_report = {}
             pose_f1 = sample_in_limit_pose(
                 arm_obj,
                 bones_meta,
@@ -1571,10 +1664,17 @@ def generate_stage2_synthetic_dataset(
             pose_metrics = mesh_guard.evaluate() if mesh_guard is not None else None
             if pose_metrics is None or pose_metrics["passed"]:
                 break
-            rejected_draws.append({"sample_index": idx, "attempt": draw_attempt,
-                                   "seed": seed, "reason": "mesh_acceptance", "metrics": pose_metrics})
+            rejected_draws.append(
+                {
+                    "sample_index": idx,
+                    "attempt": draw_attempt,
+                    "seed": seed,
+                    "reason": "mesh_acceptance",
+                    "metrics": pose_metrics,
+                }
+            )
         else:
-            raise RuntimeError(f"G2 mesh acceptance exhausted 128 deterministic redraws for pose {idx+1}")
+            raise RuntimeError(f"G2 mesh acceptance exhausted 128 deterministic redraws for pose {idx + 1}")
         if reader_v3:
             regime = sample_report["sampling_regime"]
             sample_events = sample_report["events"]
@@ -1582,8 +1682,13 @@ def generate_stage2_synthetic_dataset(
             # Symmetric shutter samples around the labeled pose at frame 1.
             # Put keyframes on both sides; labels always refer to the center pose.
             keyframe_pose_shutter(
-                arm_obj, bones_meta, pose_f1, rng,
-                reader_v3=reader_v3, events=sample_events, report=sample_report,
+                arm_obj,
+                bones_meta,
+                pose_f1,
+                rng,
+                reader_v3=reader_v3,
+                events=sample_events,
+                report=sample_report,
             )
             scene.render.use_motion_blur = True
             sampled_shutter = light_rng.uniform(0.35, 0.9)
@@ -1602,10 +1707,7 @@ def generate_stage2_synthetic_dataset(
                     delta = [rng.uniform(-0.35, 0.35) for _ in range(3)]
                     if not pb.children and not bool(info.get("allow_leaf_twist", False)):
                         delta[1] = 0.0
-                    rot2 = [
-                        float(np.clip(pose_f1[b_name][i] + delta[i], lims[i][0], lims[i][1]))
-                        for i in range(3)
-                    ]
+                    rot2 = [float(np.clip(pose_f1[b_name][i] + delta[i], lims[i][0], lims[i][1])) for i in range(3)]
                     pb.rotation_euler = Euler(rot2, "XYZ")
                 pb.keyframe_insert(data_path="rotation_euler", frame=2)
             scene.frame_set(1)
@@ -1620,8 +1722,10 @@ def generate_stage2_synthetic_dataset(
         if enhanced:
             visibility.update()
         img_name = f"pose_{idx:05d}.jpg"
-        if strip is not None: strip.enqueue(img_dir / img_name)
-        else: render_split_screen_frame(cam_f, cam_s, img_dir / img_name, out_path, cam_right=cam_r)
+        if strip is not None:
+            strip.enqueue(img_dir / img_name)
+        else:
+            render_split_screen_frame(cam_f, cam_s, img_dir / img_name, out_path, cam_right=cam_r)
 
         joints_gt = {}
         mw = arm_obj.matrix_world
@@ -1658,16 +1762,19 @@ def generate_stage2_synthetic_dataset(
             "label_frame": 1,
             "shutter": float(scene.render.motion_blur_shutter) if use_blur else 0.0,
             "lighting": lighting,
-            "v3_sampling":sample_report if reader_v3 else None,
+            "v3_sampling": sample_report if reader_v3 else None,
         }
         reader_pts_3d = None
         reader_owners = None
         if reader_v3:
-            reader_pts_3d, reader_owners = attach_reader_points(record_item,arm_obj,sorted_bones_for_skin,extra_points,camera_objects,visibility,calib)
-            from video2rig_blender import _evaluated_vertices_world
+            reader_pts_3d, reader_owners = attach_reader_points(
+                record_item, arm_obj, sorted_bones_for_skin, extra_points, camera_objects, visibility, calib
+            )
             from reader_v3 import creature_crop_box
+            from video2rig_blender import _evaluated_vertices_world
+
             surface = np.concatenate([_evaluated_vertices_world(obj) for obj in mesh_objs if not obj.hide_render])
-            record_item['creature_crops'] = {
+            record_item["creature_crops"] = {
                 view: creature_crop_box(camera.project(surface)).tolist()
                 for view, camera in zip(camera_objects, sampling_cameras)
             }
@@ -1692,15 +1799,23 @@ def generate_stage2_synthetic_dataset(
             dense_payload: dict[str, np.ndarray] = {}
             dense_views_to_render = ["front", "side"] + (["right"] if cam_r is not None else [])
             vis_mode = visibility_mode()
-            for v_key in (list(camera_objects) if reader_v3 else dense_views_to_render):
+            for v_key in list(camera_objects) if reader_v3 else dense_views_to_render:
                 if reader_v3:
-                    v_cam = Camera.from_blender(camera_objects[v_key],calib['panel_width'],calib['panel_height'])
-                    fields=rasterize_dense_fields(posed_verts,rig_skinning,v_cam)
-                    for key,value in fields.items(): dense_payload[f'{v_key}_{key}']=value
+                    v_cam = Camera.from_blender(camera_objects[v_key], calib["panel_width"], calib["panel_height"])
+                    fields = rasterize_dense_fields(posed_verts, rig_skinning, v_cam)
+                    for key, value in fields.items():
+                        dense_payload[f"{v_key}_{key}"] = value
                     if reader_pts_3d is not None and reader_owners is not None and vis_mode in ("zbuffer", "hybrid"):
                         from reader_v3 import compute_zbuffer_visibility
+
                         zb_vis = compute_zbuffer_visibility(
-                            posed_verts, rig_skinning, v_cam, reader_pts_3d, reader_owners, bones_meta, bone_names=sorted_bones_for_skin
+                            posed_verts,
+                            rig_skinning,
+                            v_cam,
+                            reader_pts_3d,
+                            reader_owners,
+                            bones_meta,
+                            bone_names=sorted_bones_for_skin,
                         )
                         record_item["reader_points"][v_key]["zbuffer_visible"] = [bool(x > 0.5) for x in zb_vis]
                         if vis_mode == "zbuffer":
@@ -1724,55 +1839,83 @@ def generate_stage2_synthetic_dataset(
             record_item["metrics"] = pose_metrics
         records.append(record_item)
 
-    if strip is not None: strip.flush()
+    if strip is not None:
+        strip.flush()
     # Preserve the exact rendered sampling evidence even if a later audit fails.
     (out_path / "sampling_records.json").write_text(
-        json.dumps({"signature": signature, "seed": seed, "bones": bones_meta,
-                    "samples": records, "rejection_redraw_log": rejected_draws}, ensure_ascii=False), encoding="utf-8")
+        json.dumps(
+            {
+                "signature": signature,
+                "seed": seed,
+                "bones": bones_meta,
+                "samples": records,
+                "rejection_redraw_log": rejected_draws,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
     from pose_sampling_v3 import sampling_audit_inputs
+
     audit_records, audit_meta = sampling_audit_inputs(records, bones_meta)
     coverage_audit = audit_pose_dataset_coverage(
         audit_records, audit_meta, enforce_anatomical_floor=not boundary_exploration
     )
     if boundary_exploration:
         coverage_audit["boundary_exploration_audit"] = audit_boundary_exploration_coverage(
-            audit_records, audit_meta,
-            joint_limits_profile=None if reader_v3 else joint_limits_profile
+            audit_records, audit_meta, joint_limits_profile=None if reader_v3 else joint_limits_profile
         )
     if resolved_limits_path is not None:
         coverage_audit["joint_limits_path"] = str(resolved_limits_path)
     with open(out_path / "pose_coverage_audit.json", "w", encoding="utf-8") as f:
         json.dump(coverage_audit, f, indent=2, ensure_ascii=False)
     if not coverage_audit.get("passed", False):
-        raise RuntimeError(
-            f"[Stage 2 Pose Coverage Audit Gate Failed] {coverage_audit.get('failures')}"
-        )
+        raise RuntimeError(f"[Stage 2 Pose Coverage Audit Gate Failed] {coverage_audit.get('failures')}")
 
-    kp_names = [n+'.'+e for n in sorted_bones_for_skin for e in ('head','tail')]+[p['name'] for p in extra_points]
+    kp_names = [n + "." + e for n in sorted_bones_for_skin for e in ("head", "tail")] + [
+        p["name"] for p in extra_points
+    ]
     if reader_v3 and export_npz_labels_enabled():
         from reader_v3 import export_video2rig_npz_labels
+
         export_video2rig_npz_labels(
             out_path, records, bones_meta, sorted_bones_for_skin, extra_points, calib, keypoint_names=kp_names
         )
     with open(out_path / "keypoints_gt.json", "w", encoding="utf-8") as f:
-        json.dump({"schema": DATASET_SCHEMA if enhanced else "monster-pose-legacy-v1",
-                   "signature": signature, "depth_visibility_enabled": enhanced,
-                   "render_pipeline": strip.stats if strip is not None else {"mode": "individual", "render_calls": num_samples * len(camera_objects)},
-                   "dense_surface_enabled": dense_enabled,
-                   "bone_names": sorted(bone_names), "visibility_method": "skin_weight_surface_proxy_v1" if enhanced else None,
-                   "joint_limits_schema": joint_limits_profile.get("schema") if isinstance(joint_limits_profile, dict) else None,
-                   "joint_limits_profile": joint_limits_profile,
-                   "coverage_audit": coverage_audit,
-                   "calibration": video_calib if reader_v3 else calib, "samples": records,
-                   "rejection_redraw_log": rejected_draws,
-                   "training_calibration": calib, "reader_contract": 'monster-reader-v3' if reader_v3 else None,
-                   "start_pose_contract": "monster-start-pose-v1" if reader_v3 else None,
-                   "context_geometry_contract": "monster-context-pose-v1" if reader_v3 else None,
-                   "sampling_contract": "monster-calibrated-sampling-v2" if reader_v3 else None,
-                   "bones": bones_meta if reader_v3 else None,
-                   "idle_reference": idle_name, "extra_points": extra_points,
-                   "pipeline_feature_flags": pipeline_feature_flags(),
-                   "keypoint_names": kp_names}, f, indent=2, ensure_ascii=False)
+        json.dump(
+            {
+                "schema": DATASET_SCHEMA if enhanced else "monster-pose-legacy-v1",
+                "signature": signature,
+                "depth_visibility_enabled": enhanced,
+                "render_pipeline": strip.stats
+                if strip is not None
+                else {"mode": "individual", "render_calls": num_samples * len(camera_objects)},
+                "dense_surface_enabled": dense_enabled,
+                "bone_names": sorted(bone_names),
+                "visibility_method": "skin_weight_surface_proxy_v1" if enhanced else None,
+                "joint_limits_schema": joint_limits_profile.get("schema")
+                if isinstance(joint_limits_profile, dict)
+                else None,
+                "joint_limits_profile": joint_limits_profile,
+                "coverage_audit": coverage_audit,
+                "calibration": video_calib if reader_v3 else calib,
+                "samples": records,
+                "rejection_redraw_log": rejected_draws,
+                "training_calibration": calib,
+                "reader_contract": "monster-reader-v3" if reader_v3 else None,
+                "start_pose_contract": "monster-start-pose-v1" if reader_v3 else None,
+                "context_geometry_contract": "monster-context-pose-v1" if reader_v3 else None,
+                "sampling_contract": "monster-calibrated-sampling-v2" if reader_v3 else None,
+                "bones": bones_meta if reader_v3 else None,
+                "idle_reference": idle_name,
+                "extra_points": extra_points,
+                "pipeline_feature_flags": pipeline_feature_flags(),
+                "keypoint_names": kp_names,
+            },
+            f,
+            indent=2,
+            ensure_ascii=False,
+        )
 
 
 def synthesize_stage4_exam_sequence(
@@ -1789,9 +1932,7 @@ def synthesize_stage4_exam_sequence(
     bpy.ops.wm.open_mainfile(filepath=str(blend_path))
     with open(meta_path, "r", encoding="utf-8") as f:
         meta = json.load(f)
-    joint_limits_profile, _ = _resolve_joint_limits_profile(
-        meta, meta_path=meta_path, limits_path=limits_path
-    )
+    joint_limits_profile, _ = _resolve_joint_limits_profile(meta, meta_path=meta_path, limits_path=limits_path)
 
     arm_obj = [o for o in bpy.data.objects if o.type == "ARMATURE"][0]
     saved_calib = meta.get("calibration", {})
@@ -1813,8 +1954,15 @@ def synthesize_stage4_exam_sequence(
     rng = random.Random(seed)
     bones_meta = meta["bones"]
     from studio_camera import cameras_from_calibration
-    exam_cameras=list(cameras_from_calibration(calib).values())
-    exam_skin=extract_complete_rig_skinning([obj for obj in bpy.context.scene.objects if obj.type=='MESH'],arm_obj,sorted(bones_meta)) if meta.get('reader_contract')=='monster-reader-v3' else None
+
+    exam_cameras = list(cameras_from_calibration(calib).values())
+    exam_skin = (
+        extract_complete_rig_skinning(
+            [obj for obj in bpy.context.scene.objects if obj.type == "MESH"], arm_obj, sorted(bones_meta)
+        )
+        if meta.get("reader_contract") == "monster-reader-v3"
+        else None
+    )
     arm_obj.animation_data_clear()
     arm_obj.animation_data_create()
 
@@ -1832,7 +1980,9 @@ def synthesize_stage4_exam_sequence(
         )
         for pbone in arm_obj.pose.bones:
             pbone.keyframe_insert(data_path="rotation_euler", frame=f_idx)
-            if (pbone.parent is None and joint_limits_profile is not None) or meta.get('reader_contract')=='monster-reader-v3':
+            if (pbone.parent is None and joint_limits_profile is not None) or meta.get(
+                "reader_contract"
+            ) == "monster-reader-v3":
                 pbone.keyframe_insert(data_path="location", frame=f_idx)
 
     if arm_obj.animation_data and arm_obj.animation_data.action:
@@ -1892,6 +2042,7 @@ def synthesize_stage4_exam_sequence(
 # ==============================================================================
 # 4. Stage 6: Bounded Local-Euler + Multi-Child Observability IK & Savitzky-Golay Baker
 # ==============================================================================
+
 
 def euler_xyz_to_matrix_numpy(rx: float, ry: float, rz: float) -> np.ndarray:
     """Computes Blender's extrinsic `'XYZ'` PoseBone local rotation matrix `Rz(rz) @ Ry(ry) @ Rx(rx)`."""
@@ -1994,11 +2145,7 @@ def compute_swing_and_child_plane_twist_matrix(
         [[0.0, -v[2], v[1]], [v[2], 0.0, -v[0]], [-v[1], v[0], 0.0]],
         dtype=np.float64,
     )
-    R_twist = (
-        np.eye(3, dtype=np.float64)
-        + math.sin(twist_angle) * Kv
-        + (1.0 - math.cos(twist_angle)) * (Kv @ Kv)
-    )
+    R_twist = np.eye(3, dtype=np.float64) + math.sin(twist_angle) * Kv + (1.0 - math.cos(twist_angle)) * (Kv @ Kv)
     return R_twist @ R_swing
 
 
@@ -2049,7 +2196,11 @@ def solve_bounded_bone_rotation_matrix(
 
     p_name = info.get("parent")
     corr = float(info.get("chain_corr", 0.0))
-    ry_prior = float(np.clip(corr * curr_ry_map.get(p_name, 0.0), ry_lo, ry_hi)) if (corr > 0.0 and p_name in curr_ry_map) else 0.0
+    ry_prior = (
+        float(np.clip(corr * curr_ry_map.get(p_name, 0.0), ry_lo, ry_hi))
+        if (corr > 0.0 and p_name in curr_ry_map)
+        else 0.0
+    )
     if b_name in prev_ry_map:
         ry_prior = 0.55 * prev_ry_map[b_name] + 0.45 * ry_prior
 
@@ -2092,7 +2243,7 @@ def solve_bounded_bone_rotation_matrix(
                             float(np.clip(np.dot(p_c / nc, p_t / nt), -1.0, 1.0)),
                         )
                         w_lever = min(12.0, (nc / 0.06) ** 2)
-                        cost += w_lever * (ang_diff ** 2)
+                        cost += w_lever * (ang_diff**2)
 
             # B) Child shaft anatomical limit & hinge-plane constraint
             vec_c = t_c - h_c
@@ -2115,11 +2266,11 @@ def solve_bounded_bone_rotation_matrix(
                     cxc = math.cos(rxc)
                     rzc = math.atan2(-cxc * float(d_c_loc[0]), cxc * float(d_c_loc[1]))
                     pen_z = max(0.0, float(c_lims[2][0]) - rzc) + max(0.0, rzc - float(c_lims[2][1]))
-                    hinge_pull = 0.25 * (rzc ** 2) if c_rz_span <= math.radians(15.0) else 0.0
-                    pen = (pen_x ** 2) + 8.0 * (pen_z ** 2) + hinge_pull
+                    hinge_pull = 0.25 * (rzc**2) if c_rz_span <= math.radians(15.0) else 0.0
+                    pen = (pen_x**2) + 8.0 * (pen_z**2) + hinge_pull
                     if pen < c_best_pen:
                         c_best_pen = pen
-                cost += (sin_perp ** 2) * c_best_pen * 6.0
+                cost += (sin_perp**2) * c_best_pen * 6.0
 
         if cost < best_cost:
             best_cost = cost
@@ -2221,10 +2372,11 @@ def bake_3d_joints_to_animated_glb(
     bpy.ops.wm.open_mainfile(filepath=str(blend_path))
     with open(joints_3d_json, "r", encoding="utf-8") as f:
         traj_data = json.load(f)
-    from video_timing import VideoTiming,set_scene_fps
-    timing=VideoTiming.from_trajectory(traj_data,24 if fps is None else fps)
-    if fps is not None and not math.isclose(float(fps),timing.fps,rel_tol=1e-9):
-        raise ValueError('Explicit bake FPS differs from trajectory FPS')
+    from video_timing import VideoTiming, set_scene_fps
+
+    timing = VideoTiming.from_trajectory(traj_data, 24 if fps is None else fps)
+    if fps is not None and not math.isclose(float(fps), timing.fps, rel_tol=1e-9):
+        raise ValueError("Explicit bake FPS differs from trajectory FPS")
 
     bones_meta: dict[str, Any] = {}
     if meta_path and Path(meta_path).exists():
@@ -2241,16 +2393,14 @@ def bake_3d_joints_to_animated_glb(
     frames_list = traj_data["frames"]
     total_frames = len(frames_list)
     scene = bpy.context.scene
-    set_scene_fps(scene,timing.fps)
+    set_scene_fps(scene, timing.fps)
     scene.frame_start = 0
-    scene.frame_end = max(0, math.ceil(max((float(f.get("frame",i)) for i,f in enumerate(frames_list)), default=0)))
+    scene.frame_end = max(0, math.ceil(max((float(f.get("frame", i)) for i, f in enumerate(frames_list)), default=0)))
 
     arm_obj = [o for o in bpy.data.objects if o.type == "ARMATURE"][0]
     mesh_objs = [o for o in bpy.data.objects if o.type == "MESH"]
     if not bones_meta and mesh_objs:
-        _, auto_meta = classify_anonymous_bones_and_assign_limits(
-            mesh_objs[0], arm_obj, canonicalize_names=False
-        )
+        _, auto_meta = classify_anonymous_bones_and_assign_limits(mesh_objs[0], arm_obj, canonicalize_names=False)
         bones_meta = auto_meta.get("bones", {})
 
     arm_obj.animation_data_clear()
@@ -2305,17 +2455,23 @@ def bake_3d_joints_to_animated_glb(
 
     first_frame_bones = frames_list[0].get("bones", {}) if frames_list else {}
     any_precomputed_rot = any(
-        isinstance(b_info, dict) and "rot_mat_world" in b_info
-        for b_info in first_frame_bones.values()
+        isinstance(b_info, dict) and "rot_mat_world" in b_info for b_info in first_frame_bones.values()
     )
-    if traj_data.get('reader_contract')=='monster-reader-v3':
+    if traj_data.get("reader_contract") == "monster-reader-v3":
         for frame in frames_list:
             for pb in topo_bones:
-                observed=frame.get('bones',{}).get(pb.name,{})
-                rotation=np.asarray(observed.get('rot_mat_world',[]),float)
-                head=np.asarray(observed.get('head_3d',[]),float)
-                if rotation.shape!=(3,3) or head.shape!=(3,) or not np.isfinite(rotation).all() or not np.isfinite(head).all() or not np.allclose(rotation.T@rotation,np.eye(3),atol=1e-4) or np.linalg.det(rotation)<.999:
-                    raise ValueError(f'V3 bake requires a finite world pose for {pb.name} in every frame')
+                observed = frame.get("bones", {}).get(pb.name, {})
+                rotation = np.asarray(observed.get("rot_mat_world", []), float)
+                head = np.asarray(observed.get("head_3d", []), float)
+                if (
+                    rotation.shape != (3, 3)
+                    or head.shape != (3,)
+                    or not np.isfinite(rotation).all()
+                    or not np.isfinite(head).all()
+                    or not np.allclose(rotation.T @ rotation, np.eye(3), atol=1e-4)
+                    or np.linalg.det(rotation) < 0.999
+                ):
+                    raise ValueError(f"V3 bake requires a finite world pose for {pb.name} in every frame")
     if total_frames > 0 and not any_precomputed_rot:
         sorted_bnames = sorted(bones_meta.keys())
         num_b = len(sorted_bnames)
@@ -2363,16 +2519,21 @@ def bake_3d_joints_to_animated_glb(
                 continue
             if "rot_mat_world" in b_dict[b_name]:
                 R_pre = np.array(b_dict[b_name]["rot_mat_world"], dtype=np.float64)
-                if joint_limits_profile is not None and b_name in bones_meta and not (traj_data.get("reader_contract") == "monster-reader-v3" and (p_name is None or bones_meta[b_name].get('kind')=='root')):
+                if (
+                    joint_limits_profile is not None
+                    and b_name in bones_meta
+                    and not (
+                        traj_data.get("reader_contract") == "monster-reader-v3"
+                        and (p_name is None or bones_meta[b_name].get("kind") == "root")
+                    )
+                ):
                     b_info = bones_meta[b_name]
                     if b_info.get("kind") == "rigid" or bool(b_info.get("fixed_local", False)):
                         R_pre = R_init
                         if traj_data.get("reader_contract") == "monster-reader-v3":
                             # Zero fitted DOF fixes a bone at its saved local
                             # basis, which need not be the identity bind pose.
-                            R_pre = R_init @ np.asarray(
-                                b_info.get("pose_basis", np.eye(4)), dtype=float
-                            )[:3, :3]
+                            R_pre = R_init @ np.asarray(b_info.get("pose_basis", np.eye(4)), dtype=float)[:3, :3]
                     elif "limits_rad" in b_info:
                         delta_pre = clamp_local_delta_euler(R_init.T @ R_pre, b_info["limits_rad"])
                         R_pre = R_init @ delta_pre
@@ -2402,15 +2563,13 @@ def bake_3d_joints_to_animated_glb(
             b_name = pb.name
             depth = int(bones_meta.get(b_name, {}).get("depth", 1))
             passes = 1 if depth >= 2 else 0
-            solved_world_R[b_name] = smooth_rotation_matrices_savgol(
-                solved_world_R[b_name], gaussian_passes=passes
-            )
+            solved_world_R[b_name] = smooth_rotation_matrices_savgol(solved_world_R[b_name], gaussian_passes=passes)
 
     # Step 3: Bake smoothed world rotation matrices into Blender PoseBones
     prev_quats: dict[str, Any] = {}
     for f_idx, frame_item in enumerate(frames_list):
-        bake_frame=float(frame_item.get("frame",f_idx))
-        scene.frame_set(math.floor(bake_frame),subframe=bake_frame%1)
+        bake_frame = float(frame_item.get("frame", f_idx))
+        scene.frame_set(math.floor(bake_frame), subframe=bake_frame % 1)
         b_dict = frame_item["bones"]
 
         for pb in topo_bones:
@@ -2425,21 +2584,22 @@ def bake_3d_joints_to_animated_glb(
             if b_name not in b_dict:
                 continue
             head_gt = Vector(b_dict[b_name]["head_3d"])
-            if traj_data.get('reader_contract')=='monster-reader-v3':
-                target=Matrix.Identity(4)
-                rotation=solved_world_R[b_name][f_idx]
+            if traj_data.get("reader_contract") == "monster-reader-v3":
+                target = Matrix.Identity(4)
+                rotation = solved_world_R[b_name][f_idx]
                 for row in range(3):
-                    for col in range(3):target[row][col]=float(rotation[row,col])
-                target.translation=head_gt
-                pbone.matrix=mw_inv@target
+                    for col in range(3):
+                        target[row][col] = float(rotation[row, col])
+                target.translation = head_gt
+                pbone.matrix = mw_inv @ target
                 bpy.context.view_layer.update()
-                quat=pbone.rotation_quaternion.copy()
-                if b_name in prev_quats and quat.dot(prev_quats[b_name])<0:
-                    quat=-quat
-                    pbone.rotation_quaternion=quat
-                prev_quats[b_name]=quat.copy()
-                pbone.keyframe_insert(data_path='location',frame=bake_frame)
-                pbone.keyframe_insert(data_path='rotation_quaternion',frame=bake_frame)
+                quat = pbone.rotation_quaternion.copy()
+                if b_name in prev_quats and quat.dot(prev_quats[b_name]) < 0:
+                    quat = -quat
+                    pbone.rotation_quaternion = quat
+                prev_quats[b_name] = quat.copy()
+                pbone.keyframe_insert(data_path="location", frame=bake_frame)
+                pbone.keyframe_insert(data_path="rotation_quaternion", frame=bake_frame)
                 continue
             if pbone.parent is None:
                 delta_arm = mw_inv @ head_gt - pbone.bone.head_local
@@ -2486,8 +2646,9 @@ def verify_exam_glb_roundtrip(
     with open(exam_gt_json_path, "r", encoding="utf-8") as f:
         gt_data = json.load(f)
     from video_timing import VideoTiming
-    fps=VideoTiming.from_trajectory(gt_data).fps if gt_data.get('reader_contract')=='monster-reader-v3' else None
-    _, arm_obj = load_glb_and_find_rig(baked_glb_path,fps=fps)
+
+    fps = VideoTiming.from_trajectory(gt_data).fps if gt_data.get("reader_contract") == "monster-reader-v3" else None
+    _, arm_obj = load_glb_and_find_rig(baked_glb_path, fps=fps)
 
     dir_errors: dict[str, list[float]] = {}
     full_rot_errors: dict[str, list[float]] = {}
@@ -2498,7 +2659,7 @@ def verify_exam_glb_roundtrip(
 
     for f_item in gt_data["frames"]:
         f_idx = float(f_item["frame"])
-        bpy.context.scene.frame_set(math.floor(f_idx),subframe=f_idx%1)
+        bpy.context.scene.frame_set(math.floor(f_idx), subframe=f_idx % 1)
         bpy.context.view_layer.update()
         for b_name, b_gt in f_item["bones"].items():
             pb = arm_obj.pose.bones.get(b_name)
@@ -2610,16 +2771,8 @@ def _sanitize_preflight_meshes(meshes: list[Any]) -> list[dict[str, Any]]:
                 finally:
                     bm_probe.free()
 
-                degen_faces = [
-                    bm.faces[idx]
-                    for idx in sorted(probe_degen)
-                    if idx < len(bm.faces)
-                ]
-                dup_faces = [
-                    bm.faces[idx]
-                    for idx in sorted(probe_dup - probe_degen)
-                    if idx < len(bm.faces)
-                ]
+                degen_faces = [bm.faces[idx] for idx in sorted(probe_degen) if idx < len(bm.faces)]
+                dup_faces = [bm.faces[idx] for idx in sorted(probe_dup - probe_degen) if idx < len(bm.faces)]
                 for face in bm.faces:
                     if face.calc_area() <= 1e-12 and face not in degen_faces and face not in dup_faces:
                         degen_faces.append(face)
@@ -2655,18 +2808,20 @@ def _sanitize_preflight_meshes(meshes: list[Any]) -> list[dict[str, Any]]:
             if modified:
                 bm.to_mesh(obj.data)
                 obj.data.update()
-            summaries.append({
-                "name": obj.name,
-                "modified": modified,
-                "initial_vertices": initial_verts,
-                "initial_faces": initial_faces,
-                "final_vertices": len(bm.verts),
-                "final_faces": len(bm.faces),
-                "removed_degenerate_faces": removed_degenerate_faces,
-                "removed_duplicate_faces": removed_duplicate_faces,
-                "removed_wire_edges": removed_wire_edges,
-                "removed_loose_vertices": removed_loose_vertices,
-            })
+            summaries.append(
+                {
+                    "name": obj.name,
+                    "modified": modified,
+                    "initial_vertices": initial_verts,
+                    "initial_faces": initial_faces,
+                    "final_vertices": len(bm.verts),
+                    "final_faces": len(bm.faces),
+                    "removed_degenerate_faces": removed_degenerate_faces,
+                    "removed_duplicate_faces": removed_duplicate_faces,
+                    "removed_wire_edges": removed_wire_edges,
+                    "removed_loose_vertices": removed_loose_vertices,
+                }
+            )
         finally:
             bm.free()
     bpy.context.view_layer.update()
@@ -2712,23 +2867,28 @@ def _preflight_mesh_metrics(meshes: list[Any]) -> list[dict[str, Any]]:
             boundary_edges = sum(e.is_boundary for e in bm.edges)
             non_manifold_junctions = sum(len(e.link_faces) > 2 for e in bm.edges)
             inconsistent_winding_edges = sum(e.is_manifold and not e.is_contiguous for e in bm.edges)
-            results.append({
-                "name": obj.name, "vertices": len(bm.verts), "raw_gltf_vertices": raw_vertices,
-                "topology_position_weld_tolerance": 1e-7, "faces": len(bm.faces),
-                "connected_components": components,
-                "boundary_edges": boundary_edges,
-                "non_manifold_junctions": non_manifold_junctions,
-                "inconsistent_winding_edges": inconsistent_winding_edges,
-                "raw_non_manifold_junctions": raw_non_manifold_edges,
-                "raw_inconsistent_winding_edges": raw_inconsistent_edges,
-                "requires_watertight_shell_fallback": bool(
-                    boundary_edges > 0 or non_manifold_junctions > 0 or inconsistent_winding_edges > 0
-                ),
-                "loose_vertices": sum(not v.link_edges for v in bm.verts),
-                "wire_edges": sum(e.is_wire for e in bm.edges),
-                "degenerate_faces": sum(f.calc_area() <= 1e-12 for f in bm.faces),
-                "duplicate_faces": duplicate_faces,
-            })
+            results.append(
+                {
+                    "name": obj.name,
+                    "vertices": len(bm.verts),
+                    "raw_gltf_vertices": raw_vertices,
+                    "topology_position_weld_tolerance": 1e-7,
+                    "faces": len(bm.faces),
+                    "connected_components": components,
+                    "boundary_edges": boundary_edges,
+                    "non_manifold_junctions": non_manifold_junctions,
+                    "inconsistent_winding_edges": inconsistent_winding_edges,
+                    "raw_non_manifold_junctions": raw_non_manifold_edges,
+                    "raw_inconsistent_winding_edges": raw_inconsistent_edges,
+                    "requires_watertight_shell_fallback": bool(
+                        boundary_edges > 0 or non_manifold_junctions > 0 or inconsistent_winding_edges > 0
+                    ),
+                    "loose_vertices": sum(not v.link_edges for v in bm.verts),
+                    "wire_edges": sum(e.is_wire for e in bm.edges),
+                    "degenerate_faces": sum(f.calc_area() <= 1e-12 for f in bm.faces),
+                    "duplicate_faces": duplicate_faces,
+                }
+            )
         finally:
             bm.free()
     return results
@@ -2895,11 +3055,7 @@ def _export_and_render_watertight_shell(
             for obj, _ in orig_hide:
                 obj.hide_render = bool(show_shell)
             shell_obj.hide_render = not bool(show_shell)
-            scene.display.shading.color_type = (
-                "OBJECT"
-                if show_shell
-                else ("TEXTURE" if has_textures else "MATERIAL")
-            )
+            scene.display.shading.color_type = "OBJECT" if show_shell else ("TEXTURE" if has_textures else "MATERIAL")
             bpy.context.view_layer.update()
             data = bpy.data.cameras.new("PreflightShell_" + name)
             data.type, data.ortho_scale = "ORTHO", scale
@@ -2956,16 +3112,27 @@ def _export_and_render_watertight_shell(
 
 def _preflight_scene_meshes() -> list[Any]:
     # glTF imports hidden bone display meshes into the scene. They are not model geometry.
-    shapes = {pb.custom_shape for arm in bpy.context.scene.objects if arm.type == "ARMATURE"
-              for pb in arm.pose.bones if pb.custom_shape is not None}
-    return [obj for obj in bpy.context.scene.objects if obj.type == "MESH"
-            and obj not in shapes and not obj.hide_render]
+    shapes = {
+        pb.custom_shape
+        for arm in bpy.context.scene.objects
+        if arm.type == "ARMATURE"
+        for pb in arm.pose.bones
+        if pb.custom_shape is not None
+    }
+    return [
+        obj for obj in bpy.context.scene.objects if obj.type == "MESH" and obj not in shapes and not obj.hide_render
+    ]
 
 
 def sop_preflight_check(
-    input_glb: str, out_dir: str, monster_id: str = "monster", *,
-    out_glb: str | None = None, out_report: str | None = None,
-    yaw_deg: float = 0.0, canonicalize_existing_rig: bool = True,
+    input_glb: str,
+    out_dir: str,
+    monster_id: str = "monster",
+    *,
+    out_glb: str | None = None,
+    out_report: str | None = None,
+    yaw_deg: float = 0.0,
+    canonicalize_existing_rig: bool = True,
 ) -> dict[str, Any]:
     """Export, reimport, measure and render the actual prepared input before U1."""
     require_bpy()
@@ -2983,12 +3150,25 @@ def sop_preflight_check(
     # A complete, packed source backup precedes normalization and any bone renaming.
     bpy.ops.file.pack_all()
     bpy.ops.wm.save_as_mainfile(filepath=str(out_p / "decorations_backup.blend"), compress=False)
-    decorations = [o.name for o in meshes if any(k in o.name.lower() for k in ("armor", "cape", "cloak", "pendant", "horn", "ornament", "weapon", "hair", "skirt", "ribbon"))]
-    manifest = {"monster_id": monster_id, "source_model": str(input_glb),
-                "backup": "decorations_backup.blend", "detached_decorations": [],
-                "review_candidates": decorations,
-                "note": "No semantic parts removed automatically; inspect candidates against the complete backup."}
-    (out_p / "decoration_manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+    decorations = [
+        o.name
+        for o in meshes
+        if any(
+            k in o.name.lower()
+            for k in ("armor", "cape", "cloak", "pendant", "horn", "ornament", "weapon", "hair", "skirt", "ribbon")
+        )
+    ]
+    manifest = {
+        "monster_id": monster_id,
+        "source_model": str(input_glb),
+        "backup": "decorations_backup.blend",
+        "detached_decorations": [],
+        "review_candidates": decorations,
+        "note": "No semantic parts removed automatically; inspect candidates against the complete backup.",
+    }
+    (out_p / "decoration_manifest.json").write_text(
+        json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
     yaw = Matrix.Rotation(math.radians(yaw_deg), 4, "Z")
     roots = [o for o in bpy.context.scene.objects if o.parent is None]
     for root in roots:
@@ -3012,16 +3192,26 @@ def sop_preflight_check(
     sanitization = _sanitize_preflight_meshes(meshes)
     rig_meta = {}
     for arm in arms:
-        _, meta = classify_anonymous_bones_and_assign_limits(meshes[0], arm, prune_digits=False, canonicalize_names=False)
+        _, meta = classify_anonymous_bones_and_assign_limits(
+            meshes[0], arm, prune_digits=False, canonicalize_names=False
+        )
         if canonicalize_existing_rig:
             rename = canonicalize_rig_bone_names_in_blender(arm, meshes, meta["bones"])
             meta["canonical_rename_map"] = rename
-            meta["bones"] = {rename.get(k, k): {**v, "legacy_name": k,
-                "parent": rename.get(v.get("parent"), v.get("parent")),
-                "children": [rename.get(c, c) for c in v.get("children", [])]} for k, v in meta["bones"].items()}
+            meta["bones"] = {
+                rename.get(k, k): {
+                    **v,
+                    "legacy_name": k,
+                    "parent": rename.get(v.get("parent"), v.get("parent")),
+                    "children": [rename.get(c, c) for c in v.get("children", [])],
+                }
+                for k, v in meta["bones"].items()
+            }
         rig_meta[arm.name] = meta
     if arms:
-        (out_p / "studio_rig_meta.json").write_text(json.dumps({"schema_version": 2, "armatures": rig_meta}, indent=2), encoding="utf-8")
+        (out_p / "studio_rig_meta.json").write_text(
+            json.dumps({"schema_version": 2, "armatures": rig_meta}, indent=2), encoding="utf-8"
+        )
     bmin_before, bmax_before = _preflight_bounds(meshes)
     export_path.parent.mkdir(parents=True, exist_ok=True)
     bpy.ops.object.select_all(action="DESELECT")
@@ -3031,7 +3221,9 @@ def sop_preflight_check(
         while parent is not None:
             parent.select_set(True)
             parent = parent.parent
-    bpy.ops.export_scene.gltf(filepath=str(export_path), export_format="GLB", export_animations=True, use_selection=True)
+    bpy.ops.export_scene.gltf(
+        filepath=str(export_path), export_format="GLB", export_animations=True, use_selection=True
+    )
     # All checks and views below concern the exported input, not just the source scene.
     clear_scene()
     bpy.ops.import_scene.gltf(filepath=str(export_path))
@@ -3058,13 +3250,16 @@ def sop_preflight_check(
             while parent is not None:
                 parent.select_set(True)
                 parent = parent.parent
-        bpy.ops.export_scene.gltf(filepath=str(export_path), export_format="GLB", export_animations=True, use_selection=True)
+        bpy.ops.export_scene.gltf(
+            filepath=str(export_path), export_format="GLB", export_animations=True, use_selection=True
+        )
         clear_scene()
         bpy.ops.import_scene.gltf(filepath=str(export_path))
         bpy.context.view_layer.update()
         meshes = _preflight_scene_meshes()
         arms = [o for o in bpy.context.scene.objects if o.type == "ARMATURE"]
     from video2rig_blender import export_shell
+
     bmin, bmax = _preflight_bounds(meshes)
     shell_path = out_p / "shell.npz"
     shell_glb_path = out_p / "watertight_shell.glb"
@@ -3089,13 +3284,13 @@ def sop_preflight_check(
             "surface_voxels": surface_voxels,
             "solid_voxels": solid_voxels,
             "watertight_ready": bool(
-                surface_voxels > 0
-                and solid_voxels > 0
-                and shell_render_info["shell_mesh_faces"] > 0
+                surface_voxels > 0 and solid_voxels > 0 and shell_render_info["shell_mesh_faces"] > 0
             ),
         }
     else:
-        np.savez_compressed(shell_path, thin=np.zeros((1, 1, 1), dtype=np.uint8), solid=np.zeros((1, 1, 1), dtype=np.uint8))
+        np.savez_compressed(
+            shell_path, thin=np.zeros((1, 1, 1), dtype=np.uint8), solid=np.zeros((1, 1, 1), dtype=np.uint8)
+        )
         watertight_shell_info = {
             "path": str(shell_path),
             "mesh_glb_path": None,
@@ -3110,7 +3305,11 @@ def sop_preflight_check(
         }
     metrics = _preflight_mesh_metrics(meshes)
     bone_names = [b.name for arm in arms for b in arm.data.bones]
-    validation = validate_canonical_rig_bone_names(bone_names) if arms else {"valid": True, "total_bones": 0, "non_canonical_bones": [], "status": "not_applicable"}
+    validation = (
+        validate_canonical_rig_bone_names(bone_names)
+        if arms
+        else {"valid": True, "total_bones": 0, "non_canonical_bones": [], "status": "not_applicable"}
+    )
     clean_geometry_ok = all(
         m["faces"] > 0
         and not any(
@@ -3125,44 +3324,58 @@ def sop_preflight_check(
         for m in metrics
     )
     strict_surface_manifold = all(
-        not any(m[k] for k in ("non_manifold_junctions", "inconsistent_winding_edges"))
-        for m in metrics
+        not any(m[k] for k in ("non_manifold_junctions", "inconsistent_winding_edges")) for m in metrics
     )
     watertight_shell_fallback_active = bool(
-        any(
-            m["boundary_edges"]
-            or m["non_manifold_junctions"]
-            or m["inconsistent_winding_edges"]
-            for m in metrics
-        )
+        any(m["boundary_edges"] or m["non_manifold_junctions"] or m["inconsistent_winding_edges"] for m in metrics)
     )
-    geometry_ok = bool(
-        clean_geometry_ok
-        and (strict_surface_manifold or watertight_shell_info["watertight_ready"])
-    )
+    geometry_ok = bool(clean_geometry_ok and (strict_surface_manifold or watertight_shell_info["watertight_ready"]))
     tolerance = max(float(max(bmax - bmin)) * 1e-5, 1e-5)
-    roundtrip_ok = bool(np.allclose(bmin, bmin_before, atol=tolerance, rtol=0) and np.allclose(bmax, bmax_before, atol=tolerance, rtol=0))
+    roundtrip_ok = bool(
+        np.allclose(bmin, bmin_before, atol=tolerance, rtol=0)
+        and np.allclose(bmax, bmax_before, atol=tolerance, rtol=0)
+    )
     origin_ok = bool(abs(bmin[2]) <= tolerance and np.all(np.abs((bmin[:2] + bmax[:2]) * 0.5) <= tolerance))
     _render_preflight_views(bmin, bmax, out_p / "preflight_front_side.png")
-    checks = {"origin_and_transforms_ok": origin_ok, "glb_roundtrip_verified": roundtrip_ok,
-              "topology_independence_checked": True, "mesh_quality_checked": True, "mesh_quality_ok": geometry_ok,
-              "strict_surface_manifold": strict_surface_manifold,
-              "watertight_shell_ready": watertight_shell_info["watertight_ready"],
-              "watertight_shell_rendered": bool(watertight_shell_info.get("preview_image_path")),
-              "watertight_shell_checked": False,
-              "watertight_shell_fallback_active": watertight_shell_fallback_active,
-              "front_side_rendered": True, "front_side_occlusion_checked": False,
-              "pose_orientation_checked": False, "side_limb_occlusion_ratio": None,
-              "bone_naming_validation": validation}
-    report = {"schema_version": 2, "monster_id": monster_id, "mesh_count": len(meshes), "armature_count": len(arms),
-              "bone_names": bone_names, "bbox_min": bmin.tolist(), "bbox_max": bmax.tolist(),
-              "mesh_sanitization": sanitization, "watertight_shell": watertight_shell_info,
-              "mesh_metrics": metrics, "checks": checks, "bone_naming_validation": validation,
-              "automatic_ready": geometry_ok and roundtrip_ok and origin_ok and validation["valid"],
-              "visual_review_required": True, "human_in_the_loop_required": True,
-              "render_engine": "BLENDER_WORKBENCH",
-              "limitations": ["Boundary edges and multi-sheet junctions are backed by the automatic watertight voxel shell (shell.npz / watertight_shell.glb) and 100^3 outer-shell Bone Heat fallback; show preflight_front_side.png and preflight_watertight_shell.png to the user for Human-in-the-Loop confirmation before U1 upload.",
-                              "Pose, anatomical occlusion, welded decorations, watertight shell integrity and internal faces require visual inspection and user confirmation; no limb occlusion ratio was inferred."]}
+    checks = {
+        "origin_and_transforms_ok": origin_ok,
+        "glb_roundtrip_verified": roundtrip_ok,
+        "topology_independence_checked": True,
+        "mesh_quality_checked": True,
+        "mesh_quality_ok": geometry_ok,
+        "strict_surface_manifold": strict_surface_manifold,
+        "watertight_shell_ready": watertight_shell_info["watertight_ready"],
+        "watertight_shell_rendered": bool(watertight_shell_info.get("preview_image_path")),
+        "watertight_shell_checked": False,
+        "watertight_shell_fallback_active": watertight_shell_fallback_active,
+        "front_side_rendered": True,
+        "front_side_occlusion_checked": False,
+        "pose_orientation_checked": False,
+        "side_limb_occlusion_ratio": None,
+        "bone_naming_validation": validation,
+    }
+    report = {
+        "schema_version": 2,
+        "monster_id": monster_id,
+        "mesh_count": len(meshes),
+        "armature_count": len(arms),
+        "bone_names": bone_names,
+        "bbox_min": bmin.tolist(),
+        "bbox_max": bmax.tolist(),
+        "mesh_sanitization": sanitization,
+        "watertight_shell": watertight_shell_info,
+        "mesh_metrics": metrics,
+        "checks": checks,
+        "bone_naming_validation": validation,
+        "automatic_ready": geometry_ok and roundtrip_ok and origin_ok and validation["valid"],
+        "visual_review_required": True,
+        "human_in_the_loop_required": True,
+        "render_engine": "BLENDER_WORKBENCH",
+        "limitations": [
+            "Boundary edges and multi-sheet junctions are backed by the automatic watertight voxel shell (shell.npz / watertight_shell.glb) and 100^3 outer-shell Bone Heat fallback; show preflight_front_side.png and preflight_watertight_shell.png to the user for Human-in-the-Loop confirmation before U1 upload.",
+            "Pose, anatomical occlusion, welded decorations, watertight shell integrity and internal faces require visual inspection and user confirmation; no limb occlusion ratio was inferred.",
+        ],
+    }
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
     return report
@@ -3219,7 +3432,9 @@ def _evaluate_candidate_rig_geometry(
     """Evaluates a candidate rig across all its scene meshes without destroying independent sub-meshes."""
     bpy.context.view_layer.update()
     depsgraph = bpy.context.evaluated_depsgraph_get()
-    bvhs = [(m, m.matrix_world.inverted(), BVHTree.FromObject(m, depsgraph)) for m in mesh_objs if len(m.data.polygons) > 0]
+    bvhs = [
+        (m, m.matrix_world.inverted(), BVHTree.FromObject(m, depsgraph)) for m in mesh_objs if len(m.data.polygons) > 0
+    ]
     mw_arm = arm_obj.matrix_world
 
     verts_w = [m.matrix_world @ v.co for m in mesh_objs for v in m.data.vertices]
@@ -3357,17 +3572,37 @@ def _classify_and_canonicalize_candidate_rig(
                     info[key] = prepared[key]
     bone_meta = classify_rig_bones(raw_bones, bbox_min, bbox_max)
     if prepared_bones is not None:
-        for name,info in bone_meta.items():
-            for key in ('hinge','jaw_hinge','axis_roles','axis_role_source','limits_rad','fixed_local','weapon','paired_arc_fractions','pose_basis','frozen_start_channels_rad'):
-                if key in prepared_bones.get(name,{}): info[key]=prepared_bones[name][key]
-            if info.get('hinge'): info['limits_source']='geometry_hinge'
-            elif info.get('jaw_hinge'): info['limits_source']='geometry_jaw_hinge'
-            if info.get('canonical_name','').startswith(('Hand','Foot','FrontPaw','HindPaw','WingHand','Head')) and not info.get('fixed_local'):
-                info['allow_leaf_twist']=True
-                info['limits_rad'][1]=[-math.pi,math.pi]
-                info['limits_source']='v3_observable_twist'
-            if info.get('parent') is None:
-                info.update(rotation_parameterization='axis_angle',limits_rad=[[-math.pi,math.pi]]*3,limits_source='v3_global_so3')
+        for name, info in bone_meta.items():
+            for key in (
+                "hinge",
+                "jaw_hinge",
+                "axis_roles",
+                "axis_role_source",
+                "limits_rad",
+                "fixed_local",
+                "weapon",
+                "paired_arc_fractions",
+                "pose_basis",
+                "frozen_start_channels_rad",
+            ):
+                if key in prepared_bones.get(name, {}):
+                    info[key] = prepared_bones[name][key]
+            if info.get("hinge"):
+                info["limits_source"] = "geometry_hinge"
+            elif info.get("jaw_hinge"):
+                info["limits_source"] = "geometry_jaw_hinge"
+            if info.get("canonical_name", "").startswith(
+                ("Hand", "Foot", "FrontPaw", "HindPaw", "WingHand", "Head")
+            ) and not info.get("fixed_local"):
+                info["allow_leaf_twist"] = True
+                info["limits_rad"][1] = [-math.pi, math.pi]
+                info["limits_source"] = "v3_observable_twist"
+            if info.get("parent") is None:
+                info.update(
+                    rotation_parameterization="axis_angle",
+                    limits_rad=[[-math.pi, math.pi]] * 3,
+                    limits_source="v3_global_so3",
+                )
     rename_map = canonicalize_rig_bone_names_in_blender(arm_obj, mesh_objs, bone_meta)
     remapped_meta: dict[str, Any] = {}
     for old_name, info in bone_meta.items():
@@ -3857,7 +4092,9 @@ def _call_prepare_candidate(
     skinning_mode: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     import inspect
+
     from video2rig_blender import prepare_candidate
+
     sig = inspect.signature(prepare_candidate)
     kwargs: dict[str, Any] = {"fold_digits": fold_digits}
     if "skinning_mode" in sig.parameters:
@@ -3887,6 +4124,7 @@ def audit_and_prune_candidates(
     meshes = [o for o in bpy.context.scene.objects if o.type == "MESH"]
     if rig_contract_v3_enabled():
         from video2rig_blender import ensure_prop_bones
+
         ensure_prop_bones(meshes, arm_obj)
         mw_arm = arm_obj.matrix_world
         raw_bones = {}
@@ -3900,7 +4138,12 @@ def audit_and_prune_candidates(
                 "children": [c.name for c in b.children],
             }
         prepared, geometry_report = _call_prepare_candidate(
-            meshes, arm_obj, Path(meta_path).parent, raw_bones, fold_digits=fold_digits_enabled(), skinning_mode=skinning_mode
+            meshes,
+            arm_obj,
+            Path(meta_path).parent,
+            raw_bones,
+            fold_digits=fold_digits_enabled(),
+            skinning_mode=skinning_mode,
         )
         rig_meta = _classify_and_canonicalize_candidate_rig(meshes, arm_obj, audit_report=best, prepared_bones=prepared)
         rig_meta.update(reader_contract="monster-reader-v3", skeleton_postprocess=geometry_report)
@@ -3974,6 +4217,7 @@ def sop_prepare_g1_candidates(
         audit_rep = _evaluate_candidate_rig_geometry(mesh_objs, arm_obj, str(c_path))
         if rig_contract_v3_enabled():
             from video2rig_blender import ensure_prop_bones
+
             ensure_prop_bones(mesh_objs, arm_obj)
             mw_arm = arm_obj.matrix_world
             raw_bones = {}
@@ -3987,14 +4231,23 @@ def sop_prepare_g1_candidates(
                     "children": [c.name for c in b.children],
                 }
             prepared, geometry_report = _call_prepare_candidate(
-                mesh_objs, arm_obj, out_p / cid, raw_bones, fold_digits=fold_digits_enabled(), skinning_mode=skinning_mode
+                mesh_objs,
+                arm_obj,
+                out_p / cid,
+                raw_bones,
+                fold_digits=fold_digits_enabled(),
+                skinning_mode=skinning_mode,
             )
-            rig_meta = _classify_and_canonicalize_candidate_rig(mesh_objs, arm_obj, audit_report=audit_rep, prepared_bones=prepared)
+            rig_meta = _classify_and_canonicalize_candidate_rig(
+                mesh_objs, arm_obj, audit_report=audit_rep, prepared_bones=prepared
+            )
             (out_p / cid / "skeleton_postprocess.json").write_text(json.dumps(geometry_report, indent=2) + "\n")
             rig_meta["skeleton_postprocess"] = geometry_report
             rig_meta["reader_contract"] = "monster-reader-v3"
         else:
-            rig_meta = _classify_and_canonicalize_candidate_rig(mesh_objs, arm_obj, audit_report=audit_rep, prepared_bones=None)
+            rig_meta = _classify_and_canonicalize_candidate_rig(
+                mesh_objs, arm_obj, audit_report=audit_rep, prepared_bones=None
+            )
         rig_meta["pipeline_feature_flags"] = pipeline_feature_flags()
         if skinning_mode:
             rig_meta["skinning_mode"] = skinning_mode
@@ -4188,7 +4441,7 @@ def sop_prepare_g1_candidates(
                     tmp_p,
                     tag=f"{cid}_{view_name}_f{f_idx:04d}",
                 )
-                panel_rgba[panel_h - 12 : panel_h - 4, 8 : 56, :3] = badge_rgb
+                panel_rgba[panel_h - 12 : panel_h - 4, 8:56, :3] = badge_rgb
                 panel_cache[(view_name, f_idx)][idx] = (np.clip(panel_rgba, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
 
         # Restore rest pose
@@ -4298,60 +4551,87 @@ def sop_prepare_g1_candidates(
     return summary
 
 
-def sop_verify_delivery_glb(glb_path: str, is_loop: bool = False, out_report: str | None = None, joints_json: str | None = None) -> dict[str, Any]:
+def sop_verify_delivery_glb(
+    glb_path: str, is_loop: bool = False, out_report: str | None = None, joints_json: str | None = None
+) -> dict[str, Any]:
     """Read the delivered file in Blender, including actual animation endpoints/predicted poses."""
     require_bpy()
     trajectory = json.loads(Path(joints_json).read_text()) if joints_json else None
     clear_scene()
     if trajectory:
         from video_timing import VideoTiming, set_scene_fps
+
         set_scene_fps(bpy.context.scene, VideoTiming.from_trajectory(trajectory).fps)
     bpy.ops.import_scene.gltf(filepath=str(glb_path))
     bpy.context.view_layer.update()
-    arms = [o for o in bpy.data.objects if o.type == 'ARMATURE']
-    report = {'glb_path':str(glb_path), 'valid':False, 'is_loop':bool(is_loop)}
+    arms = [o for o in bpy.data.objects if o.type == "ARMATURE"]
+    report = {"glb_path": str(glb_path), "valid": False, "is_loop": bool(is_loop)}
     if not arms:
-        report['reason'] = 'no_armature'
+        report["reason"] = "no_armature"
     else:
         arm = arms[0]
         data = arm.animation_data
-        actions = [data.action] if data and data.action else [strip.action for track in (data.nla_tracks if data else []) for strip in track.strips if strip.action]
-        skinned = any(m.type == 'ARMATURE' and m.object == arm for obj in bpy.data.objects if obj.type == 'MESH' for m in obj.modifiers)
-        naming = validate_canonical_rig_bone_names({b.name:{} for b in arm.data.bones})
-        if (not actions and (trajectory is not None or is_loop)) or not skinned or not naming['valid']:
-            report['reason'] = 'missing_animation_or_skin_or_canonical_bones'
+        actions = (
+            [data.action]
+            if data and data.action
+            else [strip.action for track in (data.nla_tracks if data else []) for strip in track.strips if strip.action]
+        )
+        skinned = any(
+            m.type == "ARMATURE" and m.object == arm
+            for obj in bpy.data.objects
+            if obj.type == "MESH"
+            for m in obj.modifiers
+        )
+        naming = validate_canonical_rig_bone_names({b.name: {} for b in arm.data.bones})
+        if (not actions and (trajectory is not None or is_loop)) or not skinned or not naming["valid"]:
+            report["reason"] = "missing_animation_or_skin_or_canonical_bones"
         else:
             first = min(float(a.frame_range[0]) for a in actions) if actions else 0.0
             last = max(float(a.frame_range[1]) for a in actions) if actions else 0.0
             scene = bpy.context.scene
+
             def snapshot(frame):
                 scene.frame_set(math.floor(frame), subframe=frame % 1)
                 bpy.context.view_layer.update()
-                return {pb.name: np.asarray(arm.matrix_world @ pb.matrix,dtype=float) for pb in arm.pose.bones}
-            a,b = snapshot(first),snapshot(last)
-            jump = max(float(np.linalg.norm(a[n][:3,3]-b[n][:3,3])) for n in a)
-            angle = max(math.degrees(math.acos(float(np.clip((np.trace(a[n][:3,:3].T @ b[n][:3,:3])-1)/2,-1,1)))) for n in a)
+                return {pb.name: np.asarray(arm.matrix_world @ pb.matrix, dtype=float) for pb in arm.pose.bones}
+
+            a, b = snapshot(first), snapshot(last)
+            jump = max(float(np.linalg.norm(a[n][:3, 3] - b[n][:3, 3])) for n in a)
+            angle = max(
+                math.degrees(math.acos(float(np.clip((np.trace(a[n][:3, :3].T @ b[n][:3, :3]) - 1) / 2, -1, 1))))
+                for n in a
+            )
             head_error = rotation_error = 0.0
             checked = 0
             errors = []
-            for frame in (trajectory or {}).get('frames',[]):
-                actual = snapshot(float(frame['frame']))
-                for name,expected in frame['bones'].items():
+            for frame in (trajectory or {}).get("frames", []):
+                actual = snapshot(float(frame["frame"]))
+                for name, expected in frame["bones"].items():
                     if name not in actual:
-                        errors.append('missing_bone:'+name)
+                        errors.append("missing_bone:" + name)
                         continue
-                    head_error = max(head_error,float(np.linalg.norm(actual[name][:3,3]-expected['head_3d'])))
-                    rotation_error = max(rotation_error,float(np.linalg.norm(actual[name][:3,:3]-expected['rot_mat_world'])))
+                    head_error = max(head_error, float(np.linalg.norm(actual[name][:3, 3] - expected["head_3d"])))
+                    rotation_error = max(
+                        rotation_error, float(np.linalg.norm(actual[name][:3, :3] - expected["rot_mat_world"]))
+                    )
                 checked += 1
             if head_error > 2e-4 or rotation_error > 1e-3:
-                errors.append('delivered_animation_differs_from_trajectory')
-            report.update(valid=not errors, reason=errors or None, frame_start=first,frame_end=last,
-                max_joint_seam_jump=jump,max_joint_seam_rotation_deg=angle,
-                seam_passed=(jump<=.12 and angle<=18) if is_loop else True,
-                trajectory_frames_checked=checked,pose_max_head_error=head_error,pose_max_rotation_error=rotation_error)
+                errors.append("delivered_animation_differs_from_trajectory")
+            report.update(
+                valid=not errors,
+                reason=errors or None,
+                frame_start=first,
+                frame_end=last,
+                max_joint_seam_jump=jump,
+                max_joint_seam_rotation_deg=angle,
+                seam_passed=(jump <= 0.12 and angle <= 18) if is_loop else True,
+                trajectory_frames_checked=checked,
+                pose_max_head_error=head_error,
+                pose_max_rotation_error=rotation_error,
+            )
     if out_report:
-        Path(out_report).parent.mkdir(parents=True,exist_ok=True)
-        Path(out_report).write_text(json.dumps(report,indent=2,ensure_ascii=False)+'\n')
+        Path(out_report).parent.mkdir(parents=True, exist_ok=True)
+        Path(out_report).write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
     return report
 
 
@@ -4390,8 +4670,12 @@ def main() -> None:
     parser.add_argument("--blend_path", help="Path to rigged_pruned.blend")
     parser.add_argument("--meta_path", help="Path to studio_rig_meta.json")
     parser.add_argument("--limits_path", help="Path to joint_limits.json (monster-joint-limits-v1)")
-    parser.add_argument("--fold-digits", action="store_true", help="Explicitly fold short digit branches; default keeps fingers/toes")
-    parser.add_argument("--lens", type=float, help="Pinhole focal length in millimeters; zero uses orthographic cameras")
+    parser.add_argument(
+        "--fold-digits", action="store_true", help="Explicitly fold short digit branches; default keeps fingers/toes"
+    )
+    parser.add_argument(
+        "--lens", type=float, help="Pinhole focal length in millimeters; zero uses orthographic cameras"
+    )
     parser.add_argument("--video_path", help="Independent source video for actual v3 GLB readback review")
     parser.add_argument("--out_dir", help="Output directory for renders / metadata")
     parser.add_argument("--joints_json", help="Input 3D joint trajectory JSON for Stage 6 IK baking")
@@ -4417,24 +4701,38 @@ def main() -> None:
     args = parser.parse_args(raw_argv)
 
     skinning_mode = args.skinning_mode or os.environ.get("MONSTER_SKINNING_MODE", "bone_heat")
-    if args.fold_digits: os.environ["MONSTER_FOLD_DIGITS"]="1"
+    if args.fold_digits:
+        os.environ["MONSTER_FOLD_DIGITS"] = "1"
     if args.lens is not None:
-        if args.lens<0: raise ValueError('--lens must be nonnegative')
-        os.environ['MONSTER_CAMERA_LENS']=str(args.lens)
-    if args.mode == 'export_cameras':
+        if args.lens < 0:
+            raise ValueError("--lens must be nonnegative")
+        os.environ["MONSTER_CAMERA_LENS"] = str(args.lens)
+    if args.mode == "export_cameras":
         bpy.ops.wm.open_mainfile(filepath=str(args.blend_path))
         from studio_camera import export_cameras
-        scene=bpy.context.scene
-        export_cameras(args.out_report or str(Path(args.blend_path).with_name('cameras.json')),
-            {o.name:o for o in scene.objects if o.type=='CAMERA'},scene.render.resolution_x,scene.render.resolution_y)
+
+        scene = bpy.context.scene
+        export_cameras(
+            args.out_report or str(Path(args.blend_path).with_name("cameras.json")),
+            {o.name: o for o in scene.objects if o.type == "CAMERA"},
+            scene.render.resolution_x,
+            scene.render.resolution_y,
+        )
     elif args.mode == "sanitize_input":
-        sanitize_input_mesh_for_skintokens(args.input_glb, args.out_glb, yaw_deg=args.yaw_deg,
-            orientation_contract_path=args.orientation_contract)
+        sanitize_input_mesh_for_skintokens(
+            args.input_glb, args.out_glb, yaw_deg=args.yaw_deg, orientation_contract_path=args.orientation_contract
+        )
 
     elif args.mode == "preflight_check":
-        sop_preflight_check(args.input_glb, args.out_dir, monster_id=args.monster_id,
-                            out_glb=args.out_glb, out_report=args.out_report, yaw_deg=args.yaw_deg,
-                            canonicalize_existing_rig=bool(args.canonicalize_existing_rig))
+        sop_preflight_check(
+            args.input_glb,
+            args.out_dir,
+            monster_id=args.monster_id,
+            out_glb=args.out_glb,
+            out_report=args.out_report,
+            yaw_deg=args.yaw_deg,
+            canonicalize_existing_rig=bool(args.canonicalize_existing_rig),
+        )
 
     elif args.mode == "prepare_g1_candidates":
         sop_prepare_g1_candidates(
@@ -4447,9 +4745,10 @@ def main() -> None:
             skinning_mode=skinning_mode,
         )
 
-    elif args.mode == 'render_v3_review':
+    elif args.mode == "render_v3_review":
         from video2rig_blender import render_v3_review
-        render_v3_review(args.blend_path,args.meta_path,args.joints_json,args.video_path,args.out_dir)
+
+        render_v3_review(args.blend_path, args.meta_path, args.joints_json, args.video_path, args.out_dir)
 
     elif args.mode == "normalize_candidate_frames":
         # Pass-through: preserves candidate GLBs directly without rigid mutation
@@ -4516,7 +4815,9 @@ def main() -> None:
         verify_exam_glb_roundtrip(args.out_glb or args.input_glb, args.exam_gt_json, args.out_report)
 
     elif args.mode == "verify_delivery_glb":
-        sop_verify_delivery_glb(args.glb_path or args.out_glb or args.input_glb, bool(args.is_loop), args.out_report, args.joints_json)
+        sop_verify_delivery_glb(
+            args.glb_path or args.out_glb or args.input_glb, bool(args.is_loop), args.out_report, args.joints_json
+        )
 
 
 if __name__ == "__main__":

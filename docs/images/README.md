@@ -12,10 +12,10 @@
 
 ## File integrity
 
-| File | SHA256 |
-| --- | --- |
-| [banner.svg](banner.svg) | `19908cec8b80232c019912fb4ed85c1e30084d9e35f33857ceb56b1b0a9760bd` |
-| [projects.png](projects.png) | `9ce644119f86e8b9166f3836b4782ad737ee1e824a0b7a8df72a4f78bcefed0b` |
-| [canvas.png](canvas.png) | `f9cab9567cbb78d4b3e0b059fe271f9071b48b5f536f9db44b5276681272ba0c` |
-| [badges.svg](badges.svg) | `ba70c6f24cd6f761ea5e3b21c934b2b9bb67603d45043ed21d8412e93ec4145f` |
+| File                                   | SHA256                                                             |
+| -------------------------------------- | ------------------------------------------------------------------ |
+| [banner.svg](banner.svg)               | `19908cec8b80232c019912fb4ed85c1e30084d9e35f33857ceb56b1b0a9760bd` |
+| [projects.png](projects.png)           | `9ce644119f86e8b9166f3836b4782ad737ee1e824a0b7a8df72a4f78bcefed0b` |
+| [canvas.png](canvas.png)               | `f9cab9567cbb78d4b3e0b059fe271f9071b48b5f536f9db44b5276681272ba0c` |
+| [badges.svg](badges.svg)               | `ba70c6f24cd6f761ea5e3b21c934b2b9bb67603d45043ed21d8412e93ec4145f` |
 | [open-in-colab.svg](open-in-colab.svg) | `2c0b95a95dd249a60f7c8ef6134d3d821845af6a24e6dea58bc45b5d95b5e681` |

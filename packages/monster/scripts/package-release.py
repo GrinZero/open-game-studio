@@ -1,4 +1,5 @@
 """Create a Colab deployment bundle, without caches, credentials or outputs."""
+
 from __future__ import annotations
 
 import argparse
@@ -22,18 +23,20 @@ SOURCE_DIRS = {
 }
 
 
-EXCLUDED_RUNTIME_SEGMENTS = frozenset({
-    ".venv",
-    ".blender-venv",
-    "__pycache__",
-    "var",
-    ".game-studio",
-    "endpoint_registry.json",
-    "runtime-update.json",
-    "scratch",
-    "node_modules",
-    ".DS_Store",
-})
+EXCLUDED_RUNTIME_SEGMENTS = frozenset(
+    {
+        ".venv",
+        ".blender-venv",
+        "__pycache__",
+        "var",
+        ".game-studio",
+        "endpoint_registry.json",
+        "runtime-update.json",
+        "scratch",
+        "node_modules",
+        ".DS_Store",
+    }
+)
 
 
 def _is_excluded_part(part: str) -> bool:
@@ -68,10 +71,7 @@ def source_files(root=ROOT):
 
 
 def compute_contents_digest(contents: dict[str, bytes]) -> tuple[str, dict[str, str]]:
-    file_hashes = {
-        name: hashlib.sha256(data).hexdigest()
-        for name, data in sorted(contents.items())
-    }
+    file_hashes = {name: hashlib.sha256(data).hexdigest() for name, data in sorted(contents.items())}
     outer = hashlib.sha256()
     for name in sorted(file_hashes):
         outer.update(f"{name}\0{file_hashes[name]}\n".encode("utf-8"))

@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import ast
 import copy
-import inspect
 import math
 import sys
 import unittest
@@ -22,6 +21,7 @@ if str(WORKER_DIR) not in sys.path:
 def _has_torch() -> bool:
     try:
         import torch  # noqa: F401
+
         return True
     except ImportError:
         return False
@@ -32,6 +32,7 @@ def _has_cv2_and_torch() -> bool:
         import cv2  # noqa: F401
         import numpy  # noqa: F401
         import torch  # noqa: F401
+
         return True
     except ImportError:
         return False
@@ -357,7 +358,13 @@ class Stage4B4SyntaxAndContractTests(unittest.TestCase):
     def test_target_modules_parse_cleanly_and_preserve_cli_signatures(self):
         expected_defs = {
             "vnext_motion_solver.py": {
-                "DifferentiableRig": ("fk", "lbs_transform", "contact_pad_world_points", "global_floor_guard_points", "eval_contact_pads_and_floor_guard"),
+                "DifferentiableRig": (
+                    "fk",
+                    "lbs_transform",
+                    "contact_pad_world_points",
+                    "global_floor_guard_points",
+                    "eval_contact_pads_and_floor_guard",
+                ),
                 "functions": (
                     "solve_spatiotemporal_trajectory",
                     "compute_motion_metrics",
@@ -409,7 +416,15 @@ class Stage4B4SyntaxAndContractTests(unittest.TestCase):
 
         pos, kw = _arg_names("vnext_motion_solver.py", "solve_spatiotemporal_trajectory")
         self.assertEqual(pos, ["rig", "obs_root_pos", "obs_joint_omega", "contact_weights"])
-        for req_kw in ("is_loop", "root_motion_stride", "n_harmonics", "n_adam_steps", "n_lbfgs_steps", "obs_joint_positions", "weights"):
+        for req_kw in (
+            "is_loop",
+            "root_motion_stride",
+            "n_harmonics",
+            "n_adam_steps",
+            "n_lbfgs_steps",
+            "obs_joint_positions",
+            "weights",
+        ):
             self.assertIn(req_kw, kw)
 
         pos, kw = _arg_names("vnext_retargeting.py", "retarget_normalized_clip_to_rig")
@@ -419,7 +434,15 @@ class Stage4B4SyntaxAndContractTests(unittest.TestCase):
 
         pos, kw = _arg_names("vnext_zero_train_video.py", "solve_zero_train_video_to_motion")
         self.assertEqual(pos, ["rig", "proxy_mesh_npz", "view_specs"])
-        for req_kw in ("stage1_adam_steps", "stage2_adam_steps", "lbfgs_steps", "rerasterize_stride", "lbs_chunk_size", "lbs_memory_budget_mb", "out_motion_npz"):
+        for req_kw in (
+            "stage1_adam_steps",
+            "stage2_adam_steps",
+            "lbfgs_steps",
+            "rerasterize_stride",
+            "lbs_chunk_size",
+            "lbs_memory_budget_mb",
+            "out_motion_npz",
+        ):
             self.assertIn(req_kw, kw)
 
 
@@ -451,7 +474,9 @@ class Stage4B4LayeredFkAndVectorizationTests(unittest.TestCase):
                 torch.manual_seed(7)
                 T = 24
                 rp = torch.randn((T, 3), dtype=torch.float32, requires_grad=True)
-                jo = (torch.randn((T, rig_layered.n_bones, 3), dtype=torch.float32) * 0.35).detach().requires_grad_(True)
+                jo = (
+                    (torch.randn((T, rig_layered.n_bones, 3), dtype=torch.float32) * 0.35).detach().requires_grad_(True)
+                )
                 w_r = torch.randn((T, rig_layered.n_bones, 3, 3))
                 w_t = torch.randn((T, rig_layered.n_bones, 3))
                 w_tl = torch.randn((T, rig_layered.n_bones, 3))
@@ -564,7 +589,6 @@ class Stage4B4LayeredFkAndVectorizationTests(unittest.TestCase):
                         self.assertTrue(torch.isfinite(g_new[1]).all())
 
     def test_fixed_step_solver_equivalence_loop_once_inplace_rootmotion(self):
-        import torch
         import vnext_motion_solver as vms
         import vnext_retargeting as vret
 
@@ -586,16 +610,30 @@ class Stage4B4LayeredFkAndVectorizationTests(unittest.TestCase):
         for name, r_in, o_in, c_in, is_loop, stride in cases:
             with self.subTest(case=name):
                 rp_s, jo_s, _, loss_s = vms.solve_spatiotemporal_trajectory(
-                    rig_serial, r_in, o_in, c_in,
-                    is_loop=is_loop, root_motion_stride=stride,
-                    n_harmonics=5, n_adam_steps=20, n_lbfgs_steps=0,
-                    adaptive_budget=False, spectral_warmup=False,
+                    rig_serial,
+                    r_in,
+                    o_in,
+                    c_in,
+                    is_loop=is_loop,
+                    root_motion_stride=stride,
+                    n_harmonics=5,
+                    n_adam_steps=20,
+                    n_lbfgs_steps=0,
+                    adaptive_budget=False,
+                    spectral_warmup=False,
                 )
                 rp_l, jo_l, _, loss_l = vms.solve_spatiotemporal_trajectory(
-                    rig_layered, r_in, o_in, c_in,
-                    is_loop=is_loop, root_motion_stride=stride,
-                    n_harmonics=5, n_adam_steps=20, n_lbfgs_steps=0,
-                    adaptive_budget=False, spectral_warmup=False,
+                    rig_layered,
+                    r_in,
+                    o_in,
+                    c_in,
+                    is_loop=is_loop,
+                    root_motion_stride=stride,
+                    n_harmonics=5,
+                    n_adam_steps=20,
+                    n_lbfgs_steps=0,
+                    adaptive_budget=False,
+                    spectral_warmup=False,
                 )
                 self.assertLess((rp_s - rp_l).abs().max().item(), 2e-4)
                 self.assertLess((jo_s - jo_l).abs().max().item(), 5e-4)
@@ -611,12 +649,22 @@ class Stage4B4LayeredFkAndVectorizationTests(unittest.TestCase):
         clip = vret.create_generic_canine_gallop_clip(T=20, fps=24.0)
 
         rp_s, jo_s, _, _, m_s = vret.retarget_normalized_clip_to_rig(
-            rig_s, clip, n_harmonics=4, n_adam_steps=20, n_lbfgs_steps=0,
-            adaptive_budget=False, spectral_warmup=False,
+            rig_s,
+            clip,
+            n_harmonics=4,
+            n_adam_steps=20,
+            n_lbfgs_steps=0,
+            adaptive_budget=False,
+            spectral_warmup=False,
         )
         rp_l, jo_l, _, _, m_l = vret.retarget_normalized_clip_to_rig(
-            rig_l, clip, n_harmonics=4, n_adam_steps=20, n_lbfgs_steps=0,
-            adaptive_budget=False, spectral_warmup=False,
+            rig_l,
+            clip,
+            n_harmonics=4,
+            n_adam_steps=20,
+            n_lbfgs_steps=0,
+            adaptive_budget=False,
+            spectral_warmup=False,
         )
         self.assertLess((rp_s - rp_l).abs().max().item(), 2e-4)
         self.assertLess((jo_s - jo_l).abs().max().item(), 5e-4)
@@ -626,7 +674,6 @@ class Stage4B4LayeredFkAndVectorizationTests(unittest.TestCase):
     @unittest.skipUnless(_has_cv2_and_torch(), "cv2/torch not installed")
     def test_track_b_fixed_step_equivalence_serial_vs_layered(self):
         import numpy as np
-        import torch
         import vnext_motion_solver as vms
         import vnext_zero_train_video as vz
 
@@ -653,7 +700,9 @@ class Stage4B4LayeredFkAndVectorizationTests(unittest.TestCase):
             im[mask0 > 0] = (60, 90, 140)
             frames.append(im)
         proxy = {"u_verts": u_verts, "u_tris": u_tris, "u_bidx": u_bidx, "u_bw": u_bw}
-        vspecs = [{"camera": {"K": K.tolist(), "R_cw": R_cw.tolist(), "t_cw": t_cw.tolist(), "fps": 24.0}, "frames": frames}]
+        vspecs = [
+            {"camera": {"K": K.tolist(), "R_cw": R_cw.tolist(), "t_cw": t_cw.tolist(), "fps": 24.0}, "frames": frames}
+        ]
 
         rp_s, jo_s, rep_s = vz.solve_zero_train_video_to_motion(
             rig_s, proxy, vspecs, stage1_adam_steps=10, stage2_adam_steps=6, lbfgs_steps=0, adaptive_budget=False
@@ -679,10 +728,18 @@ class Stage4B4AdaptiveBudgetAndCacheTests(unittest.TestCase):
 
         diag: dict[str, Any] = {}
         rp, jo, _, _ = vms.solve_spatiotemporal_trajectory(
-            rig, r_p, o_p, c_p,
-            is_loop=True, root_motion_stride=s_p,
-            n_harmonics=7, n_adam_steps=260, n_lbfgs_steps=45,
-            adaptive_budget=True, spectral_warmup=True, diagnostics_out=diag,
+            rig,
+            r_p,
+            o_p,
+            c_p,
+            is_loop=True,
+            root_motion_stride=s_p,
+            n_harmonics=7,
+            n_adam_steps=260,
+            n_lbfgs_steps=45,
+            adaptive_budget=True,
+            spectral_warmup=True,
+            diagnostics_out=diag,
         )
         self.assertTrue(diag["spectral_warmup_used"])
         self.assertIsNotNone(diag["spectral_promoted_step"])
@@ -695,7 +752,6 @@ class Stage4B4AdaptiveBudgetAndCacheTests(unittest.TestCase):
         self.assertLessEqual(metrics["max_anat_limit_viol_deg"], 0.5)
 
     def test_unconvergent_counterexample_unconditionally_falls_back_to_full_budget(self):
-        import torch
         import vnext_motion_solver as vms
         import vnext_retargeting as vret
 
@@ -713,10 +769,17 @@ class Stage4B4AdaptiveBudgetAndCacheTests(unittest.TestCase):
         }
         diag_solver: dict[str, Any] = {}
         vms.solve_spatiotemporal_trajectory(
-            rig, r_p, o_p, c_p,
-            is_loop=True, root_motion_stride=s_p,
-            n_harmonics=6, n_adam_steps=80, n_lbfgs_steps=15,
-            adaptive_budget=True, spectral_warmup=True,
+            rig,
+            r_p,
+            o_p,
+            c_p,
+            is_loop=True,
+            root_motion_stride=s_p,
+            n_harmonics=6,
+            n_adam_steps=80,
+            n_lbfgs_steps=15,
+            adaptive_budget=True,
+            spectral_warmup=True,
             physics_gate_thresholds=impossible_gate,
             diagnostics_out=diag_solver,
         )
@@ -731,11 +794,18 @@ class Stage4B4AdaptiveBudgetAndCacheTests(unittest.TestCase):
         dirty_r[:, 2] = -0.35
         diag_dirty: dict[str, Any] = {}
         vms.solve_spatiotemporal_trajectory(
-            rig, dirty_r, o_p, c_p,
-            is_loop=True, root_motion_stride=s_p,
-            n_harmonics=5, n_adam_steps=70, n_lbfgs_steps=0,
+            rig,
+            dirty_r,
+            o_p,
+            c_p,
+            is_loop=True,
+            root_motion_stride=s_p,
+            n_harmonics=5,
+            n_adam_steps=70,
+            n_lbfgs_steps=0,
             weights={"floor": 0.0, "stance_z": 0.0},
-            adaptive_budget=True, spectral_warmup=True,
+            adaptive_budget=True,
+            spectral_warmup=True,
             diagnostics_out=diag_dirty,
         )
         self.assertEqual(diag_dirty["adam_steps_executed"], 70)
@@ -747,8 +817,13 @@ class Stage4B4AdaptiveBudgetAndCacheTests(unittest.TestCase):
         # Counterexample 3: Retargeting with impossible gate MUST also run full budget
         clip = vret.create_generic_canine_gallop_clip(T=20, fps=24.0)
         _, _, _, _, m_ret = vret.retarget_normalized_clip_to_rig(
-            rig, clip, n_harmonics=5, n_adam_steps=70, n_lbfgs_steps=15,
-            adaptive_budget=True, spectral_warmup=True,
+            rig,
+            clip,
+            n_harmonics=5,
+            n_adam_steps=70,
+            n_lbfgs_steps=15,
+            adaptive_budget=True,
+            spectral_warmup=True,
             physics_gate_thresholds=impossible_gate,
         )
         sb = m_ret["solver_budget"]
@@ -784,7 +859,9 @@ class Stage4B4AdaptiveBudgetAndCacheTests(unittest.TestCase):
             im[mask0 > 0] = (60, 90, 140)
             frames.append(im)
         proxy = {"u_verts": u_verts, "u_tris": u_tris, "u_bidx": u_bidx, "u_bw": u_bw}
-        vspecs = [{"camera": {"K": K.tolist(), "R_cw": R_cw.tolist(), "t_cw": t_cw.tolist(), "fps": 24.0}, "frames": frames}]
+        vspecs = [
+            {"camera": {"K": K.tolist(), "R_cw": R_cw.tolist(), "t_cw": t_cw.tolist(), "fps": 24.0}, "frames": frames}
+        ]
 
         impossible_gate = {
             "max_floor_pen_mm": -1.0,
@@ -792,8 +869,12 @@ class Stage4B4AdaptiveBudgetAndCacheTests(unittest.TestCase):
             "max_anat_limit_viol_deg": -1.0,
         }
         _, _, rep = vz.solve_zero_train_video_to_motion(
-            rig, proxy, vspecs,
-            stage1_adam_steps=50, stage2_adam_steps=50, lbfgs_steps=15,
+            rig,
+            proxy,
+            vspecs,
+            stage1_adam_steps=50,
+            stage2_adam_steps=50,
+            lbfgs_steps=15,
             adaptive_budget=True,
             physics_gate_thresholds=impossible_gate,
         )
@@ -808,6 +889,7 @@ class Stage4B4AdaptiveBudgetAndCacheTests(unittest.TestCase):
 
     def test_warm_start_cache_strict_4d_fingerprint_no_false_reuse(self):
         import copy as _copy
+
         import torch
         import vnext_motion_solver as vms
         import vnext_retargeting as vret
@@ -834,10 +916,18 @@ class Stage4B4AdaptiveBudgetAndCacheTests(unittest.TestCase):
         r_d[:, 2] = -0.35
         d_unqual: dict[str, Any] = {}
         vms.solve_spatiotemporal_trajectory(
-            rig_dirty, r_d, o_d, c_d, is_loop=True, root_motion_stride=s_d,
-            n_harmonics=5, n_adam_steps=3, n_lbfgs_steps=0,
+            rig_dirty,
+            r_d,
+            o_d,
+            c_d,
+            is_loop=True,
+            root_motion_stride=s_d,
+            n_harmonics=5,
+            n_adam_steps=3,
+            n_lbfgs_steps=0,
             weights={"floor": 0.0, "stance_z": 0.0},
-            warm_start_cache=cache, diagnostics_out=d_unqual,
+            warm_start_cache=cache,
+            diagnostics_out=d_unqual,
         )
         self.assertFalse(d_unqual["physics_evidence"]["passed"])
         self.assertFalse(d_unqual["cache_stored"])
@@ -846,9 +936,17 @@ class Stage4B4AdaptiveBudgetAndCacheTests(unittest.TestCase):
         # 1. Cold passing run populates cache
         d0: dict[str, Any] = {}
         vms.solve_spatiotemporal_trajectory(
-            rig, r_p, o_p, c_p, is_loop=True, root_motion_stride=None,
-            n_harmonics=5, n_adam_steps=10, n_lbfgs_steps=0,
-            warm_start_cache=cache, diagnostics_out=d0,
+            rig,
+            r_p,
+            o_p,
+            c_p,
+            is_loop=True,
+            root_motion_stride=None,
+            n_harmonics=5,
+            n_adam_steps=10,
+            n_lbfgs_steps=0,
+            warm_start_cache=cache,
+            diagnostics_out=d0,
         )
         self.assertFalse(d0["cache_hit"])
         self.assertTrue(d0["physics_evidence"]["passed"])
@@ -871,9 +969,17 @@ class Stage4B4AdaptiveBudgetAndCacheTests(unittest.TestCase):
         # 3. Exact identical call MUST hit cache (and not be poisoned by step 2)
         d1: dict[str, Any] = {}
         rp1, _, _, _ = vms.solve_spatiotemporal_trajectory(
-            rig, r_p, o_p, c_p, is_loop=True, root_motion_stride=None,
-            n_harmonics=5, n_adam_steps=10, n_lbfgs_steps=0,
-            warm_start_cache=cache, diagnostics_out=d1,
+            rig,
+            r_p,
+            o_p,
+            c_p,
+            is_loop=True,
+            root_motion_stride=None,
+            n_harmonics=5,
+            n_adam_steps=10,
+            n_lbfgs_steps=0,
+            warm_start_cache=cache,
+            diagnostics_out=d1,
         )
         self.assertTrue(d1["cache_hit"])
         self.assertEqual(d1["cache_key"], key0)
@@ -884,9 +990,17 @@ class Stage4B4AdaptiveBudgetAndCacheTests(unittest.TestCase):
         rig_mut.z_floor += 0.05
         d_same_z: dict[str, Any] = {}
         vms.solve_spatiotemporal_trajectory(
-            rig_mut, r_p, o_p, c_p, is_loop=True, root_motion_stride=None,
-            n_harmonics=5, n_adam_steps=10, n_lbfgs_steps=0,
-            warm_start_cache=cache, diagnostics_out=d_same_z,
+            rig_mut,
+            r_p,
+            o_p,
+            c_p,
+            is_loop=True,
+            root_motion_stride=None,
+            n_harmonics=5,
+            n_adam_steps=10,
+            n_lbfgs_steps=0,
+            warm_start_cache=cache,
+            diagnostics_out=d_same_z,
         )
         self.assertFalse(d_same_z["cache_hit"])
         self.assertNotEqual(d_same_z["cache_key"][0], key0[0])
@@ -895,9 +1009,17 @@ class Stage4B4AdaptiveBudgetAndCacheTests(unittest.TestCase):
         rig_mut2.swing_max[2] = 0.01
         d_same_sw: dict[str, Any] = {}
         vms.solve_spatiotemporal_trajectory(
-            rig_mut2, r_p, o_p, c_p, is_loop=True, root_motion_stride=None,
-            n_harmonics=5, n_adam_steps=10, n_lbfgs_steps=0,
-            warm_start_cache=cache, diagnostics_out=d_same_sw,
+            rig_mut2,
+            r_p,
+            o_p,
+            c_p,
+            is_loop=True,
+            root_motion_stride=None,
+            n_harmonics=5,
+            n_adam_steps=10,
+            n_lbfgs_steps=0,
+            warm_start_cache=cache,
+            diagnostics_out=d_same_sw,
         )
         self.assertFalse(d_same_sw["cache_hit"])
         self.assertNotEqual(d_same_sw["cache_key"][0], key0[0])
@@ -907,18 +1029,34 @@ class Stage4B4AdaptiveBudgetAndCacheTests(unittest.TestCase):
         r_mod[0, 2] += 1e-3
         d_in: dict[str, Any] = {}
         vms.solve_spatiotemporal_trajectory(
-            rig, r_mod, o_p, c_p, is_loop=True, root_motion_stride=None,
-            n_harmonics=5, n_adam_steps=10, n_lbfgs_steps=0,
-            warm_start_cache=cache, diagnostics_out=d_in,
+            rig,
+            r_mod,
+            o_p,
+            c_p,
+            is_loop=True,
+            root_motion_stride=None,
+            n_harmonics=5,
+            n_adam_steps=10,
+            n_lbfgs_steps=0,
+            warm_start_cache=cache,
+            diagnostics_out=d_in,
         )
         self.assertFalse(d_in["cache_hit"])
 
         d_con: dict[str, Any] = {}
         vms.solve_spatiotemporal_trajectory(
-            rig, r_p, o_p, c_p, is_loop=True, root_motion_stride=None,
-            n_harmonics=5, n_adam_steps=10, n_lbfgs_steps=0,
+            rig,
+            r_p,
+            o_p,
+            c_p,
+            is_loop=True,
+            root_motion_stride=None,
+            n_harmonics=5,
+            n_adam_steps=10,
+            n_lbfgs_steps=0,
             weights={"floor": 3100.0},
-            warm_start_cache=cache, diagnostics_out=d_con,
+            warm_start_cache=cache,
+            diagnostics_out=d_con,
         )
         self.assertFalse(d_con["cache_hit"])
 
@@ -931,7 +1069,9 @@ class Stage4B4AdaptiveBudgetAndCacheTests(unittest.TestCase):
             ("fps", dict(fps=60.0)),
         ]:
             di: dict[str, Any] = {}
-            base_kw: dict[str, Any] = dict(is_loop=True, root_motion_stride=None, n_harmonics=5, n_adam_steps=10, n_lbfgs_steps=0)
+            base_kw: dict[str, Any] = dict(
+                is_loop=True, root_motion_stride=None, n_harmonics=5, n_adam_steps=10, n_lbfgs_steps=0
+            )
             base_kw.update(kw)
             vms.solve_spatiotemporal_trajectory(
                 rig, r_p, o_p, c_p, warm_start_cache=cache, diagnostics_out=di, **base_kw
@@ -941,9 +1081,17 @@ class Stage4B4AdaptiveBudgetAndCacheTests(unittest.TestCase):
         rig_lay = vms.DifferentiableRig(d6, pads6, device="cpu", fk_mode="layered")
         d_fk: dict[str, Any] = {}
         vms.solve_spatiotemporal_trajectory(
-            rig_lay, r_p, o_p, c_p, is_loop=True, root_motion_stride=None,
-            n_harmonics=5, n_adam_steps=10, n_lbfgs_steps=0,
-            warm_start_cache=cache, diagnostics_out=d_fk,
+            rig_lay,
+            r_p,
+            o_p,
+            c_p,
+            is_loop=True,
+            root_motion_stride=None,
+            n_harmonics=5,
+            n_adam_steps=10,
+            n_lbfgs_steps=0,
+            warm_start_cache=cache,
+            diagnostics_out=d_fk,
         )
         self.assertFalse(d_fk["cache_hit"])
 
@@ -1017,7 +1165,15 @@ class Stage4B4AdaptiveBudgetAndCacheTests(unittest.TestCase):
             opt.step()
             sched.step()
         z1, z2, z3 = snaps
-        cond = (z2.abs() <= 0.006) & (z3.abs() <= 0.006) & (z2 > -0.0015) & (z3 > -0.0015) & (z < -0.00151) & (z2.abs() < z1.abs()) & (z3.abs() < z2.abs())
+        cond = (
+            (z2.abs() <= 0.006)
+            & (z3.abs() <= 0.006)
+            & (z2 > -0.0015)
+            & (z3 > -0.0015)
+            & (z < -0.00151)
+            & (z2.abs() < z1.abs())
+            & (z3.abs() < z2.abs())
+        )
         cands = torch.linspace(0.00001, 0.2, 20000)[cond]
         self.assertGreater(len(cands), 0)
 
@@ -1028,9 +1184,16 @@ class Stage4B4AdaptiveBudgetAndCacheTests(unittest.TestCase):
             c = torch.ones((T, 4), dtype=torch.float32)
             diag: dict[str, Any] = {}
             vms.solve_spatiotemporal_trajectory(
-                rig, x, y, c, is_loop=False, n_adam_steps=N, n_lbfgs_steps=0,
+                rig,
+                x,
+                y,
+                c,
+                is_loop=False,
+                n_adam_steps=N,
+                n_lbfgs_steps=0,
                 weights={"floor": 0.0, "obs_pos": 0.0, "stance_z": 1.0},
-                adaptive_budget=True, diagnostics_out=diag,
+                adaptive_budget=True,
+                diagnostics_out=diag,
             )
             # Hard invariant: never early_stopped with failing physics_evidence!
             if diag["adam_early_stopped"]:
@@ -1041,7 +1204,10 @@ class Stage4B4AdaptiveBudgetAndCacheTests(unittest.TestCase):
         import vnext_motion_solver as vms
 
         T = 32
-        off = {k: 0.0 for k in "obs_pos obs_rot smooth_vel smooth_acc smooth_jerk spectral_k4 floor stance_z foot_slip torso_z self_col anat hinge_off".split()}
+        off = {
+            k: 0.0
+            for k in "obs_pos obs_rot smooth_vel smooth_acc smooth_jerk spectral_k4 floor stance_z foot_slip torso_z self_col anat hinge_off".split()
+        }
         for tag in ("clean", "hover4", "rare", "zero", "fps60", "rotation"):
             with self.subTest(gate_case=tag):
                 d = _build_pure_chain_rig_dict(6)
@@ -1056,7 +1222,11 @@ class Stage4B4AdaptiveBudgetAndCacheTests(unittest.TestCase):
                     if tag == "rare" and i == 0:
                         z = 0.04
                         c[1:, 0] = 0.0
-                    pads[q] = {"bone_idx": 0, "pad_local": [[0.0, 0.0, z - float(d["rest_local"][0, 2, 3])]], "quadrant": q}
+                    pads[q] = {
+                        "bone_idx": 0,
+                        "pad_local": [[0.0, 0.0, z - float(d["rest_local"][0, 2, 3])]],
+                        "quadrant": q,
+                    }
                 if tag == "zero":
                     c.zero_()
                 if tag == "fps60":
@@ -1064,14 +1234,23 @@ class Stage4B4AdaptiveBudgetAndCacheTests(unittest.TestCase):
                 if tag == "rotation":
                     t = torch.arange(T, dtype=torch.float32) + 0.5
                     for k in range(1, 9):
-                        y[:, 5, 0] += 0.37 * (1.0 + 0.015 * (k ** 4)) * torch.sin(t * k * 2.0 * math.pi / T) / k
+                        y[:, 5, 0] += 0.37 * (1.0 + 0.015 * (k**4)) * torch.sin(t * k * 2.0 * math.pi / T) / k
                 is_loop = tag == "rotation"
                 rig = vms.DifferentiableRig(d, pads, device="cpu")
                 diag: dict[str, Any] = {}
                 vms.solve_spatiotemporal_trajectory(
-                    rig, x, y, c, is_loop=is_loop, n_harmonics=8, n_adam_steps=80, n_lbfgs_steps=0,
-                    weights=off, fps=60.0 if tag == "fps60" else 24.0,
-                    adaptive_budget=True, diagnostics_out=diag,
+                    rig,
+                    x,
+                    y,
+                    c,
+                    is_loop=is_loop,
+                    n_harmonics=8,
+                    n_adam_steps=80,
+                    n_lbfgs_steps=0,
+                    weights=off,
+                    fps=60.0 if tag == "fps60" else 24.0,
+                    adaptive_budget=True,
+                    diagnostics_out=diag,
                 )
                 if tag == "clean":
                     self.assertTrue(diag["adam_early_stopped"])
@@ -1093,8 +1272,13 @@ class Stage4B4AdaptiveBudgetAndCacheTests(unittest.TestCase):
                 inputs = list(vret.build_procedural_quadruped_trot(rig, T=20))
                 inputs[idx] = inputs[idx].detach().requires_grad_(True)
                 rp, jo, _, loss = vms.solve_spatiotemporal_trajectory(
-                    rig, inputs[0], inputs[1], inputs[2],
-                    root_motion_stride=inputs[3], n_adam_steps=3, n_lbfgs_steps=0,
+                    rig,
+                    inputs[0],
+                    inputs[1],
+                    inputs[2],
+                    root_motion_stride=inputs[3],
+                    n_adam_steps=3,
+                    n_lbfgs_steps=0,
                 )
                 self.assertTrue(math.isfinite(loss))
                 self.assertEqual(tuple(rp.shape), (20, 3))
@@ -1115,15 +1299,42 @@ class Stage4B4AdaptiveBudgetAndCacheTests(unittest.TestCase):
         x[:, 2] = 0.15 * (1.0 - torch.cos(t * math.pi * 2.0 * 5.0))
         y = torch.zeros((T, 6, 3), dtype=torch.float32)
         y[:, 5, 0] = 0.45 * torch.sin(2.0 * math.pi * 5.0 * t)
-        w_hard = {"smooth_vel": 0.0, "smooth_acc": 0.0, "smooth_jerk": 0.0, "spectral_k4": 0.0, "obs_rot": 1000.0, "obs_pos": 50.0}
+        w_hard = {
+            "smooth_vel": 0.0,
+            "smooth_acc": 0.0,
+            "smooth_jerk": 0.0,
+            "spectral_k4": 0.0,
+            "obs_rot": 1000.0,
+            "obs_pos": 50.0,
+        }
         d_no, d_yes = {}, {}
         _, b_no, _, l_no = vms.solve_spatiotemporal_trajectory(
-            rig6, x, y, is_loop=True, n_adam_steps=100, n_lbfgs_steps=0, n_harmonics=5,
-            root_motion_stride=stride, weights=w_hard, adaptive_budget=True, spectral_warmup=False, diagnostics_out=d_no,
+            rig6,
+            x,
+            y,
+            is_loop=True,
+            n_adam_steps=100,
+            n_lbfgs_steps=0,
+            n_harmonics=5,
+            root_motion_stride=stride,
+            weights=w_hard,
+            adaptive_budget=True,
+            spectral_warmup=False,
+            diagnostics_out=d_no,
         )
         _, b_yes, _, l_yes = vms.solve_spatiotemporal_trajectory(
-            rig6, x, y, is_loop=True, n_adam_steps=100, n_lbfgs_steps=0, n_harmonics=5,
-            root_motion_stride=stride, weights=w_hard, adaptive_budget=True, spectral_warmup=True, diagnostics_out=d_yes,
+            rig6,
+            x,
+            y,
+            is_loop=True,
+            n_adam_steps=100,
+            n_lbfgs_steps=0,
+            n_harmonics=5,
+            root_motion_stride=stride,
+            weights=w_hard,
+            adaptive_budget=True,
+            spectral_warmup=True,
+            diagnostics_out=d_yes,
         )
         self.assertFalse(d_yes["spectral_warmup_used"])
         self.assertAlmostEqual(l_no, l_yes, places=4)
@@ -1148,8 +1359,13 @@ class Stage4B4AdaptiveBudgetAndCacheTests(unittest.TestCase):
         torch.optim.Adam.step = _spy_step  # type: ignore[method-assign]
         try:
             _, _, _, _, m_ret = vret.retarget_normalized_clip_to_rig(
-                rig32, clip, n_harmonics=6, n_adam_steps=100, n_lbfgs_steps=0,
-                adaptive_budget=True, spectral_warmup=True,
+                rig32,
+                clip,
+                n_harmonics=6,
+                n_adam_steps=100,
+                n_lbfgs_steps=0,
+                adaptive_budget=True,
+                spectral_warmup=True,
             )
         finally:
             torch.optim.Adam.step = orig_step  # type: ignore[method-assign]
@@ -1191,7 +1407,9 @@ class Stage4B4AdaptiveBudgetAndCacheTests(unittest.TestCase):
                 gt_jo[:, 2, 2] = 0.12 * torch.sin(torch.linspace(0.0, 1.5, T_len))
             with torch.no_grad():
                 gwR, gwt, _ = rig_obj.fk(gt_rp, gt_jo)
-                gv = rig_obj.lbs_transform(gwR, gwt, torch.tensor(u_verts), torch.tensor(u_bidx), torch.tensor(u_bw)).numpy()
+                gv = rig_obj.lbs_transform(
+                    gwR, gwt, torch.tensor(u_verts), torch.tensor(u_bidx), torch.tensor(u_bw)
+                ).numpy()
             frames = []
             for t_i in range(T_len):
                 mask, _, _, _, _ = vz.rasterize_visibility_zbuf(gv[t_i], u_tris, K, R_cw, t_cw, W, H)
@@ -1199,7 +1417,12 @@ class Stage4B4AdaptiveBudgetAndCacheTests(unittest.TestCase):
                 im[mask > 0] = (55, 90, 145)
                 frames.append(im)
             proxy = {"u_verts": u_verts, "u_tris": u_tris, "u_bidx": u_bidx, "u_bw": u_bw}
-            specs = [{"camera": {"K": K.tolist(), "R_cw": R_cw.tolist(), "t_cw": t_cw.tolist(), "fps": 24.0}, "frames": frames}]
+            specs = [
+                {
+                    "camera": {"K": K.tolist(), "R_cw": R_cw.tolist(), "t_cw": t_cw.tolist(), "fps": 24.0},
+                    "frames": frames,
+                }
+            ]
             return proxy, specs
 
         orig_prep = vz.prepare_view_bundle
@@ -1224,8 +1447,12 @@ class Stage4B4AdaptiveBudgetAndCacheTests(unittest.TestCase):
                     rig = vms.DifferentiableRig(rd, pads, device="cpu")
                     proxy, specs = _make_vid(rig, T_len=12, moving=(mode != "static"))
                     _, _, rep = vz.solve_zero_train_video_to_motion(
-                        rig, proxy, specs * (2 if mode == "flow" else 1),
-                        stage1_adam_steps=50, stage2_adam_steps=50, lbfgs_steps=20,
+                        rig,
+                        proxy,
+                        specs * (2 if mode == "flow" else 1),
+                        stage1_adam_steps=50,
+                        stage2_adam_steps=50,
+                        lbfgs_steps=20,
                         adaptive_budget=True,
                     )
                 finally:
@@ -1316,8 +1543,15 @@ class Stage4B4AdaptiveBudgetAndCacheTests(unittest.TestCase):
         # Explicit adaptive_budget=True engages early convergence on clean stationary clip
         diag_adapt: dict[str, Any] = {}
         vms.solve_spatiotemporal_trajectory(
-            rig, x, y, c, is_loop=False, n_adam_steps=80, n_lbfgs_steps=0,
-            adaptive_budget=True, diagnostics_out=diag_adapt,
+            rig,
+            x,
+            y,
+            c,
+            is_loop=False,
+            n_adam_steps=80,
+            n_lbfgs_steps=0,
+            adaptive_budget=True,
+            diagnostics_out=diag_adapt,
         )
         self.assertEqual(diag_adapt["execution_mode"], "adaptive")
         self.assertTrue(diag_adapt["adaptive_budget"])
@@ -1352,8 +1586,16 @@ class Stage4B4AdaptiveBudgetAndCacheTests(unittest.TestCase):
         rig = vms.DifferentiableRig(d, pads, device="cpu")
         d_orig: dict[str, Any] = {}
         _, _, _, loss_orig = vms.solve_spatiotemporal_trajectory(
-            rig, x, y, c, is_loop=False, n_adam_steps=80, n_lbfgs_steps=0,
-            adaptive_budget=True, warm_start_cache=cache, diagnostics_out=d_orig,
+            rig,
+            x,
+            y,
+            c,
+            is_loop=False,
+            n_adam_steps=80,
+            n_lbfgs_steps=0,
+            adaptive_budget=True,
+            warm_start_cache=cache,
+            diagnostics_out=d_orig,
         )
         self.assertTrue(d_orig["physics_evidence"]["passed"])
         self.assertTrue(d_orig["cache_stored"])
@@ -1364,11 +1606,21 @@ class Stage4B4AdaptiveBudgetAndCacheTests(unittest.TestCase):
         rig.contact_pads_lbs[0]["pad_local"][0, 2] -= 0.04
         d_mut: dict[str, Any] = {}
         rp_mut, jo_mut, _, loss_mut = vms.solve_spatiotemporal_trajectory(
-            rig, x, y, c, is_loop=False, n_adam_steps=80, n_lbfgs_steps=0,
-            adaptive_budget=True, warm_start_cache=cache, diagnostics_out=d_mut,
+            rig,
+            x,
+            y,
+            c,
+            is_loop=False,
+            n_adam_steps=80,
+            n_lbfgs_steps=0,
+            adaptive_budget=True,
+            warm_start_cache=cache,
+            diagnostics_out=d_mut,
         )
         wR_m, wt_m, _ = rig.fk(rp_mut, jo_mut)
-        actual_pen_mm = max(0.0, -float((wR_m[:, 0] @ rig.contact_pads_lbs[0]["pad_local"][0] + wt_m[:, 0])[:, 2].min().item()) * 1000.0)
+        actual_pen_mm = max(
+            0.0, -float((wR_m[:, 0] @ rig.contact_pads_lbs[0]["pad_local"][0] + wt_m[:, 0])[:, 2].min().item()) * 1000.0
+        )
         self.assertNotEqual(d_mut["cache_key"][0], d_orig["cache_key"][0])
         self.assertFalse(d_mut["cache_hit"])
         self.assertFalse(d_mut["physics_evidence"]["passed"])
@@ -1383,14 +1635,24 @@ class Stage4B4AdaptiveBudgetAndCacheTests(unittest.TestCase):
         self.assertEqual(rig_fresh.rig_fingerprint(), rig.rig_fingerprint())
         d_fresh: dict[str, Any] = {}
         rp_fresh, jo_fresh, _, loss_fresh = vms.solve_spatiotemporal_trajectory(
-            rig_fresh, x, y, c, is_loop=False, n_adam_steps=80, n_lbfgs_steps=0,
-            adaptive_budget=True, warm_start_cache=cache, diagnostics_out=d_fresh,
+            rig_fresh,
+            x,
+            y,
+            c,
+            is_loop=False,
+            n_adam_steps=80,
+            n_lbfgs_steps=0,
+            adaptive_budget=True,
+            warm_start_cache=cache,
+            diagnostics_out=d_fresh,
         )
         self.assertFalse(d_fresh["cache_hit"])
         self.assertEqual(d_mut["cache_stored"], d_fresh["cache_stored"])
         self.assertEqual(d_mut["adam_steps_executed"], d_fresh["adam_steps_executed"])
         self.assertEqual(d_mut["physics_evidence"]["passed"], d_fresh["physics_evidence"]["passed"])
-        self.assertAlmostEqual(d_mut["physics_evidence"]["max_floor_pen_mm"], d_fresh["physics_evidence"]["max_floor_pen_mm"], places=3)
+        self.assertAlmostEqual(
+            d_mut["physics_evidence"]["max_floor_pen_mm"], d_fresh["physics_evidence"]["max_floor_pen_mm"], places=3
+        )
         self.assertAlmostEqual(loss_mut, loss_fresh, places=5)
         self.assertLess((rp_mut - rp_fresh).abs().max().item(), 1e-5)
         self.assertLess((jo_mut - jo_fresh).abs().max().item(), 1e-5)
@@ -1440,14 +1702,22 @@ class Stage4B4AdaptiveBudgetAndCacheTests(unittest.TestCase):
                 d_case["archetype"] = np.array([arch])
                 pads_case = {q: dict(base_pad, quadrant=q) for q in qs}
                 rig = vms.DifferentiableRig(d_case, pads_case, device="cpu")
-                cw = c_full[:, :len(qs)].clone() if qs else None
+                cw = c_full[:, : len(qs)].clone() if qs else None
                 if drop_r and cw is not None:
                     cw[:, 1] = 0.0
                 cache = vms.TrajectoryWarmStartCache(4)
                 diag: dict[str, Any] = {}
                 rp, jo, _, _ = vms.solve_spatiotemporal_trajectory(
-                    rig, x, y, cw, is_loop=False, n_adam_steps=80, n_lbfgs_steps=0,
-                    adaptive_budget=True, warm_start_cache=cache, diagnostics_out=diag,
+                    rig,
+                    x,
+                    y,
+                    cw,
+                    is_loop=False,
+                    n_adam_steps=80,
+                    n_lbfgs_steps=0,
+                    adaptive_budget=True,
+                    warm_start_cache=cache,
+                    diagnostics_out=diag,
                 )
                 metrics = vms.compute_motion_metrics(rig, rp, jo, cw, is_loop=False)
                 deliv_cov = vgd.evaluate_contact_pad_coverage(metrics, archetype=arch)
@@ -1478,8 +1748,12 @@ class Stage4B4AdaptiveBudgetAndCacheTests(unittest.TestCase):
         }
         cache_ret = vms.TrajectoryWarmStartCache(4)
         _, _, _, _, m_ret = vret.retarget_normalized_clip_to_rig(
-            rig_nopad, clip_stat, n_adam_steps=80, n_lbfgs_steps=0,
-            adaptive_budget=True, warm_start_cache=cache_ret,
+            rig_nopad,
+            clip_stat,
+            n_adam_steps=80,
+            n_lbfgs_steps=0,
+            adaptive_budget=True,
+            warm_start_cache=cache_ret,
         )
         sb = m_ret["solver_budget"]
         self.assertEqual(sb["adam_steps_executed"], 80)
@@ -1509,8 +1783,15 @@ class Stage4B4AdaptiveBudgetAndCacheTests(unittest.TestCase):
 
         diag: dict[str, Any] = {}
         rp, jo, _, loss = vms.solve_spatiotemporal_trajectory(
-            rig, x, y, c, is_loop=False, n_adam_steps=2, n_lbfgs_steps=0,
-            adaptive_budget=True, diagnostics_out=diag,
+            rig,
+            x,
+            y,
+            c,
+            is_loop=False,
+            n_adam_steps=2,
+            n_lbfgs_steps=0,
+            adaptive_budget=True,
+            diagnostics_out=diag,
         )
         self.assertTrue(math.isfinite(loss))
         self.assertFalse(diag["physics_evidence"]["passed"])
@@ -1542,7 +1823,9 @@ class Stage4B4AdaptiveBudgetAndCacheTests(unittest.TestCase):
         import vnext_zero_train_video as vz
 
         def _make_16f_video(shift: int = 10):
-            V = np.array([[-0.2, 0.15, 0.55], [0.2, 0.15, 0.55], [0.2, 0.45, 0.95], [-0.2, 0.45, 0.95]], dtype=np.float32)
+            V = np.array(
+                [[-0.2, 0.15, 0.55], [0.2, 0.15, 0.55], [0.2, 0.45, 0.95], [-0.2, 0.45, 0.95]], dtype=np.float32
+            )
             F = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int32)
             proxy = {
                 "u_verts": V,
@@ -1582,8 +1865,12 @@ class Stage4B4AdaptiveBudgetAndCacheTests(unittest.TestCase):
         torch.optim.Adam.step = _count_step  # type: ignore[method-assign]
         try:
             _, _, rep = vz.solve_zero_train_video_to_motion(
-                rig, proxy, specs,
-                stage1_adam_steps=120, stage2_adam_steps=80, lbfgs_steps=25,
+                rig,
+                proxy,
+                specs,
+                stage1_adam_steps=120,
+                stage2_adam_steps=80,
+                lbfgs_steps=25,
                 adaptive_budget=True,
             )
         finally:
@@ -1629,8 +1916,12 @@ class Stage4B4AdaptiveBudgetAndCacheTests(unittest.TestCase):
         vz.prepare_view_bundle = _zero_v1_flow  # type: ignore[assignment]
         try:
             _, _, rep_mv = vz.solve_zero_train_video_to_motion(
-                rig, proxy2, [specs2[0], spec_v1],
-                stage1_adam_steps=45, stage2_adam_steps=40, lbfgs_steps=0,
+                rig,
+                proxy2,
+                [specs2[0], spec_v1],
+                stage1_adam_steps=45,
+                stage2_adam_steps=40,
+                lbfgs_steps=0,
                 adaptive_budget=True,
             )
         finally:

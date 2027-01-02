@@ -1,19 +1,14 @@
 import { DatabaseSync } from "node:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import {
-  closeSync,
   constants as fsConstants,
   existsSync,
-  fsyncSync,
-  linkSync,
   mkdirSync,
-  openSync,
   promises as fsPromises,
   readdirSync,
   realpathSync,
   readFileSync,
   writeFileSync,
-  writeSync,
   renameSync,
   rmSync,
   statSync,
@@ -341,9 +336,9 @@ function put<T extends { id: string }>(
   ).run(obj.id, json(obj));
 }
 function getMeta(db: DatabaseSync, key: string): string | undefined {
-  const row = db
-    .prepare("SELECT value FROM meta WHERE key=?")
-    .get(key) as { value: string } | undefined;
+  const row = db.prepare("SELECT value FROM meta WHERE key=?").get(key) as
+    | { value: string }
+    | undefined;
   return row?.value;
 }
 function getMetaInt(db: DatabaseSync, key: string): number {
@@ -386,13 +381,17 @@ async function pathExistsAsync(filePath: string): Promise<boolean> {
     return false;
   }
 }
+const CONTROL_CHARS_RE = new RegExp(
+  `[${String.fromCharCode(0)}-${String.fromCharCode(31)}]`,
+);
+
 function isProcessAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
     return true;
-  } catch (error: any) {
-    return error?.code === "EPERM";
+  } catch (error: unknown) {
+    return (error as NodeJS.ErrnoException | null)?.code === "EPERM";
   }
 }
 async function writeAndFsyncTempFileAsync(tmpFile: string, content: string) {
@@ -446,7 +445,7 @@ const PORTABLE_TABLES = [
 interface ParsedPortableState {
   schemaVersion: number;
   changeSeq?: number;
-  project: Record<string, any> & { id: string };
+  project: Record<string, unknown> & { id: string };
   assets?: Array<{ id: string }>;
   revisions?: Array<{ id: string }>;
   canvases?: Array<{ id: string }>;
@@ -474,10 +473,7 @@ function parseAndValidatePortableState(raw: string): ParsedPortableState {
     );
   }
   const obj = parsed as Record<string, unknown>;
-  if (
-    obj.schemaVersion !== undefined &&
-    obj.schemaVersion !== 1
-  ) {
+  if (obj.schemaVersion !== undefined && obj.schemaVersion !== 1) {
     fail(
       `项目快照 .game-studio/state.json schemaVersion 不受支持：${String(obj.schemaVersion)}`,
       409,
@@ -575,8 +571,9 @@ async function withProjectExportLock<T>(
         await fh.close();
       }
       acquired = true;
-    } catch (error: any) {
-      if (error?.code !== "EEXIST") throw error;
+    } catch (error: unknown) {
+      if ((error as NodeJS.ErrnoException | null)?.code !== "EEXIST")
+        throw error;
       let stale = false;
       try {
         const raw = await fsPromises.readFile(lockPath, "utf8");
@@ -606,7 +603,11 @@ async function withProjectExportLock<T>(
         continue;
       }
       if (Date.now() >= deadline) {
-        fail("项目状态文件导出锁等待超时，请稍后重试", 503, "STATE_LOCK_TIMEOUT");
+        fail(
+          "项目状态文件导出锁等待超时，请稍后重试",
+          503,
+          "STATE_LOCK_TIMEOUT",
+        );
       }
       await sleepAsync(10);
     }
@@ -862,80 +863,6 @@ function extKind(ext: string): AssetKind {
   if ([".mp4", ".webm"].includes(ext)) return "video";
   if ([".wav", ".mp3", ".ogg", ".m4a"].includes(ext)) return "audio";
   return "source";
-}
-function findExistingProjectFile(
-  root: string,
-  name: string,
-  sizeBytes: number,
-  sha256: string,
-): string | undefined {
-  let projectMatch: string | undefined;
-  let studioMatch: string | undefined;
-  let scanned = 0;
-  const targetName = name.toLowerCase();
-  const targetExt = path.extname(name).toLowerCase();
-  const walk = (dir: string, insideStudio: boolean): string | undefined => {
-    if (scanned >= 2000) return undefined;
-    let entries;
-    try {
-      entries = readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return undefined;
-    }
-    for (const entry of entries) {
-      if (scanned >= 2000) break;
-      if (entry.name === ".git" || entry.name === "node_modules") continue;
-      if (
-        !insideStudio &&
-        entry.name.startsWith(".") &&
-        entry.name !== ".game-studio"
-      )
-        continue;
-      if (insideStudio && (entry.name === "work" || entry.name === "exports"))
-        continue;
-      const full = path.join(dir, entry.name);
-      const resolved = isWithinRoot(root, full);
-      if (!resolved) continue;
-      let st;
-      try {
-        st = statSync(resolved);
-      } catch {
-        continue;
-      }
-      if (st.isDirectory()) {
-        const exact = walk(
-          resolved,
-          insideStudio || entry.name === ".game-studio",
-        );
-        if (exact) return exact;
-      } else if (st.isFile() && st.size === sizeBytes) {
-        scanned++;
-        try {
-          const hash = createHash("sha256")
-            .update(readFileSync(resolved))
-            .digest("hex");
-          if (hash !== sha256) continue;
-          const rel = toRelativePath(root, resolved);
-          const sameName = entry.name.toLowerCase() === targetName;
-          if (!insideStudio) {
-            if (sameName) return rel;
-            if (
-              !projectMatch &&
-              path.extname(entry.name).toLowerCase() === targetExt
-            )
-              projectMatch = rel;
-          } else if (sameName && !studioMatch) {
-            studioMatch = rel;
-          }
-        } catch {
-          continue;
-        }
-      }
-    }
-    return undefined;
-  };
-  const exact = walk(root, false);
-  return exact || projectMatch || studioMatch;
 }
 function hasProjectStore(root: string) {
   return (
@@ -1322,7 +1249,9 @@ export class StudioCore {
         getMetaInt(db, "exportedSeq"),
       ) + 1;
     const prevMeta =
-      prevProjectMeta !== undefined ? prevProjectMeta : getMeta(db, "projectMeta");
+      prevProjectMeta !== undefined
+        ? prevProjectMeta
+        : getMeta(db, "projectMeta");
     const nextMeta = json(buildProjectMeta(p));
     setMeta(db, "projectId", p.id);
     setMeta(db, "projectMeta", nextMeta);
@@ -1371,7 +1300,7 @@ export class StudioCore {
   }
   private syncRegistryFromPortableMeta(
     project: Project,
-    portable: Record<string, any>,
+    portable: Record<string, unknown>,
   ): Project {
     const next: Project = {
       ...project,
@@ -1408,15 +1337,17 @@ export class StudioCore {
     };
     if (portable.cover === null || portable.cover === undefined) {
       delete next.cover;
-    } else if (
-      typeof portable.cover === "object" &&
-      typeof portable.cover.revisionId === "string" &&
-      typeof portable.cover.fileIndex === "number"
-    ) {
-      next.cover = {
-        revisionId: portable.cover.revisionId,
-        fileIndex: portable.cover.fileIndex,
-      };
+    } else if (typeof portable.cover === "object") {
+      const cover = portable.cover as Record<string, unknown>;
+      if (
+        typeof cover.revisionId === "string" &&
+        typeof cover.fileIndex === "number"
+      ) {
+        next.cover = {
+          revisionId: cover.revisionId,
+          fileIndex: cover.fileIndex,
+        };
+      }
     }
     if (json(next) !== json(project)) {
       put(this.registry, "projects", next);
@@ -1482,7 +1413,9 @@ export class StudioCore {
         );
       }
       const liveDiskRaw = readFileSync(within(root, stateFile), "utf8");
-      const liveDiskSha = createHash("sha256").update(liveDiskRaw).digest("hex");
+      const liveDiskSha = createHash("sha256")
+        .update(liveDiskRaw)
+        .digest("hex");
       if (liveDiskSha !== sha256) {
         fail(
           "项目状态冲突：外部导入期间 .game-studio/state.json 内容已变更，请重试。",
@@ -1704,7 +1637,10 @@ export class StudioCore {
                 const freshChangeSeq = getMetaInt(db, "changeSeq");
                 const freshPendingSeq = getMetaInt(db, "pendingExportSeq");
                 const freshExportedSeq = getMetaInt(db, "exportedSeq");
-                const freshTargetSeq = Math.max(freshChangeSeq, freshPendingSeq);
+                const freshTargetSeq = Math.max(
+                  freshChangeSeq,
+                  freshPendingSeq,
+                );
                 const freshRecordedSha = getMeta(db, "stateSha256");
                 if (freshTargetSeq <= freshExportedSeq) return;
                 if (!existsSync(stateFile)) {
@@ -1715,7 +1651,9 @@ export class StudioCore {
                   );
                 }
                 const liveRaw = readFileSync(within(root, stateFile), "utf8");
-                const liveSha = createHash("sha256").update(liveRaw).digest("hex");
+                const liveSha = createHash("sha256")
+                  .update(liveRaw)
+                  .digest("hex");
                 const freshPayload = this.buildPortableState(
                   db,
                   root,
@@ -1832,7 +1770,10 @@ export class StudioCore {
       if (preFileExists) {
         let diskRaw: string;
         try {
-          diskRaw = await fsPromises.readFile(within(p.root, stateFile), "utf8");
+          diskRaw = await fsPromises.readFile(
+            within(p.root, stateFile),
+            "utf8",
+          );
         } catch (error) {
           fail(
             `数据库已提交，文件待修复：读取现有 state.json 失败（${error instanceof Error ? error.message : String(error)}）`,
@@ -1848,7 +1789,9 @@ export class StudioCore {
             const curSha = getMeta(db, "stateSha256");
             if (
               curExported <= effectiveSeq &&
-              (!recordedSha || curSha === recordedSha || curSha === payload.sha256)
+              (!recordedSha ||
+                curSha === recordedSha ||
+                curSha === payload.sha256)
             ) {
               if (curSha && curSha !== payload.sha256) {
                 this.recordSupersededSha(db, curSha);
@@ -1940,7 +1883,9 @@ export class StudioCore {
               within(p.root, stateFile),
               "utf8",
             );
-            const currentSha = createHash("sha256").update(currentRaw).digest("hex");
+            const currentSha = createHash("sha256")
+              .update(currentRaw)
+              .digest("hex");
             if (
               expectedDiskSha === undefined ||
               currentSha !== expectedDiskSha
@@ -1974,8 +1919,10 @@ export class StudioCore {
             try {
               await fsPromises.rename(stateFile, backupFile);
               backupPreserved = true;
-            } catch (dispErr: any) {
-              if (dispErr?.code === "ENOENT") {
+            } catch (dispErr: unknown) {
+              if (
+                (dispErr as NodeJS.ErrnoException | null)?.code === "ENOENT"
+              ) {
                 fail(
                   "项目状态冲突：导出替换瞬间 .game-studio/state.json 被外部移除；已中止发布。",
                   409,
@@ -1989,8 +1936,8 @@ export class StudioCore {
             // stateFile between Step 1 and Step 2 fails with EEXIST instead of being overwritten!
             try {
               await fsPromises.link(tmpFile, stateFile);
-            } catch (pubErr: any) {
-              if (pubErr?.code === "EEXIST") {
+            } catch (pubErr: unknown) {
+              if ((pubErr as NodeJS.ErrnoException | null)?.code === "EEXIST") {
                 // External writer placed a brand-new state.json right after displacement.
                 // Keep that external state.json untouched, and only remove backupFile if it was our known base.
                 try {
@@ -2070,8 +2017,8 @@ export class StudioCore {
             // No pre-existing state.json: publish via NON-OVERWRITING link so a concurrent external creation is never overwritten.
             try {
               await fsPromises.link(tmpFile, stateFile);
-            } catch (pubErr: any) {
-              if (pubErr?.code === "EEXIST") {
+            } catch (pubErr: unknown) {
+              if ((pubErr as NodeJS.ErrnoException | null)?.code === "EEXIST") {
                 fail(
                   "项目状态冲突：首次导出瞬间检测到外部已创建 .game-studio/state.json；已保留外部文件。",
                   409,
@@ -2118,7 +2065,9 @@ export class StudioCore {
           const curSha = getMeta(db, "stateSha256");
           if (
             curExported <= effectiveSeq &&
-            (!recordedSha || curSha === recordedSha || curSha === payload.sha256)
+            (!recordedSha ||
+              curSha === recordedSha ||
+              curSha === payload.sha256)
           ) {
             if (curSha && curSha !== payload.sha256) {
               this.recordSupersededSha(db, curSha);
@@ -2136,13 +2085,19 @@ export class StudioCore {
           }
         } catch {}
       } finally {
-        if (exporterState && exporterState.inFlightExportSha === payload.sha256) {
+        if (
+          exporterState &&
+          exporterState.inFlightExportSha === payload.sha256
+        ) {
           exporterState.inFlightExportSha = undefined;
         }
       }
     });
   }
-  private toProjectExportError(error: unknown, seq: number): {
+  private toProjectExportError(
+    error: unknown,
+    seq: number,
+  ): {
     structured: ProjectExportError;
     errorObject: Error;
   } {
@@ -2158,8 +2113,7 @@ export class StudioCore {
         errorObject: error,
       };
     }
-    const errObj =
-      error instanceof Error ? error : new Error(String(error));
+    const errObj = error instanceof Error ? error : new Error(String(error));
     return {
       structured: {
         message: errObj.message,
@@ -2223,8 +2177,7 @@ export class StudioCore {
       state.timer = null;
     }
     if (state.inFlight) return state.inFlight;
-    let runPromise!: Promise<void>;
-    runPromise = (async () => {
+    const execute = async () => {
       try {
         while (true) {
           const runProject = state.project;
@@ -2279,7 +2232,8 @@ export class StudioCore {
           state.inFlight = null;
         }
       }
-    })();
+    };
+    const runPromise = execute();
     state.inFlight = runPromise;
     return runPromise;
   }
@@ -2340,7 +2294,9 @@ export class StudioCore {
       pending:
         pendingExportSeq > exportedSeq ||
         (changeSeq > 0 && changeSeq > exportedSeq),
-      scheduled: Boolean(state?.timer || state?.pendingSchedule || state?.needsTrailingRun),
+      scheduled: Boolean(
+        state?.timer || state?.pendingSchedule || state?.needsTrailingRun,
+      ),
       inFlight: Boolean(state?.inFlight),
       ...(state?.lastError ? { lastError: state.lastError } : {}),
     };
@@ -2362,10 +2318,13 @@ export class StudioCore {
       const changeSeq = getMetaInt(db, "changeSeq");
       const recordedSha = getMeta(db, "stateSha256");
       const stateFile = path.join(project.root, ".game-studio", "state.json");
-      let needsRebuild = pending > exported || !(await pathExistsAsync(stateFile));
+      let needsRebuild =
+        pending > exported || !(await pathExistsAsync(stateFile));
       if (!needsRebuild && recordedSha) {
         const diskSha = createHash("sha256")
-          .update(await fsPromises.readFile(within(project.root, stateFile), "utf8"))
+          .update(
+            await fsPromises.readFile(within(project.root, stateFile), "utf8"),
+          )
           .digest("hex");
         if (diskSha !== recordedSha) needsRebuild = true;
       }
@@ -2385,7 +2344,9 @@ export class StudioCore {
         );
       }
       const verifiedSha = createHash("sha256")
-        .update(await fsPromises.readFile(within(project.root, stateFile), "utf8"))
+        .update(
+          await fsPromises.readFile(within(project.root, stateFile), "utf8"),
+        )
         .digest("hex");
       const finalSha = getMeta(db, "stateSha256");
       if (!finalSha || verifiedSha !== finalSha) {
@@ -2914,7 +2875,12 @@ export class StudioCore {
   private buildSyncCursor(
     db: DatabaseSync,
     project: Project,
-  ): { cursor: ProjectSyncCursor; uncommittedSeq: number; minDeltaSeq: number; minLiveSeq: number } {
+  ): {
+    cursor: ProjectSyncCursor;
+    uncommittedSeq: number;
+    minDeltaSeq: number;
+    minLiveSeq: number;
+  } {
     const metaRows = db
       .prepare(
         "SELECT key, value FROM meta WHERE key IN ('changeSeq','liveSeq','syncEpoch','projectMetaSeq','minDeltaSeq','minLiveSeq','projectId')",
@@ -2932,11 +2898,14 @@ export class StudioCore {
     const projectMetaSeq = parseIntSafe("projectMetaSeq") || changeSeq;
     const minDeltaSeq = parseIntSafe("minDeltaSeq");
     const minLiveSeq = parseIntSafe("minLiveSeq");
-    const syncEpoch = map.get("syncEpoch") || map.get("projectId") || project.id;
+    const syncEpoch =
+      map.get("syncEpoch") || map.get("projectId") || project.id;
     let uncommittedSeq = 0;
     if (this.tableExists(db, "entity_changes")) {
       const row = db
-        .prepare("SELECT MAX(seq) AS seq FROM entity_changes WHERE change_seq=0")
+        .prepare(
+          "SELECT MAX(seq) AS seq FROM entity_changes WHERE change_seq=0",
+        )
         .get() as { seq: number | null } | undefined;
       uncommittedSeq = row?.seq ? Number(row.seq) : 0;
     }
@@ -2970,11 +2939,14 @@ export class StudioCore {
     const stateFile = path.join(dir, "state.json");
     const nowMs = Date.now();
     const intervalMs = options.externalCheckIntervalMs ?? 10_000;
-    let needsExternalVerify = Boolean(options.verifyExternalState) || !existsSync(dbFile);
+    let needsExternalVerify =
+      Boolean(options.verifyExternalState) || !existsSync(dbFile);
     let currentStateIdentity: string | undefined;
     if (existsSync(stateFile)) {
       try {
-        currentStateIdentity = serializeFileIdentity(statFileIdentity(stateFile));
+        currentStateIdentity = serializeFileIdentity(
+          statFileIdentity(stateFile),
+        );
         const cached = this.externalStateIdentityCache.get(projectId);
         if (
           !cached ||
@@ -3017,7 +2989,7 @@ export class StudioCore {
     fallback: Project,
   ): Project {
     const raw = getMeta(db, "projectMeta");
-    let portable: Record<string, any> | undefined;
+    let portable: Record<string, unknown> | undefined;
     if (raw) {
       try {
         const parsed = JSON.parse(raw);
@@ -3062,15 +3034,17 @@ export class StudioCore {
     };
     if (portable.cover === null || portable.cover === undefined) {
       delete merged.cover;
-    } else if (
-      typeof portable.cover === "object" &&
-      typeof portable.cover.revisionId === "string" &&
-      typeof portable.cover.fileIndex === "number"
-    ) {
-      merged.cover = {
-        revisionId: portable.cover.revisionId,
-        fileIndex: portable.cover.fileIndex,
-      };
+    } else if (typeof portable.cover === "object") {
+      const cover = portable.cover as Record<string, unknown>;
+      if (
+        typeof cover.revisionId === "string" &&
+        typeof cover.fileIndex === "number"
+      ) {
+        merged.cover = {
+          revisionId: cover.revisionId,
+          fileIndex: cover.fileIndex,
+        };
+      }
     }
     return merged;
   }
@@ -3256,7 +3230,10 @@ export class StudioCore {
             return res;
           }
           for (const row of changeRows) {
-            if (row.entity_type === "assets" || row.entity_type === "revisions") {
+            if (
+              row.entity_type === "assets" ||
+              row.entity_type === "revisions"
+            ) {
               touched.assets.add(row.entity_id);
             } else if (row.entity_type === "canvases") {
               touched.canvases.add(row.entity_id);
@@ -3533,9 +3510,9 @@ export class StudioCore {
   }
   private getCommittedStudioPaths(db: DatabaseSync): Set<string> {
     const committed = new Set<string>();
-    const revRows = db
-      .prepare("SELECT data FROM revisions")
-      .all() as Array<{ data: string }>;
+    const revRows = db.prepare("SELECT data FROM revisions").all() as Array<{
+      data: string;
+    }>;
     for (const row of revRows) {
       try {
         const rev = JSON.parse(row.data) as AssetRevision;
@@ -3608,7 +3585,7 @@ export class StudioCore {
         !name ||
         name.length > 220 ||
         name.startsWith(".") ||
-        /[\x00-\x1f]/.test(name)
+        CONTROL_CHARS_RE.test(name)
       )
         fail("文件名无效");
       return {
@@ -3756,16 +3733,19 @@ export class StudioCore {
       if (verified.sizeBytes !== f.sizeBytes)
         fail("上传暂存文件长度不一致，请重试", 409, "UPLOAD_STAGED_TAMPERED");
       if (f.sha256 && verified.sha256 !== f.sha256)
-        fail("上传暂存文件摘要校验失败，请重新上传", 409, "UPLOAD_STAGED_TAMPERED");
+        fail(
+          "上传暂存文件摘要校验失败，请重新上传",
+          409,
+          "UPLOAD_STAGED_TAMPERED",
+        );
       totalBytes += verified.sizeBytes;
-      if (totalBytes > MAX_IMPORT_COLLECTION_BYTES)
-        fail("文件集超过 200 MB");
+      if (totalBytes > MAX_IMPORT_COLLECTION_BYTES) fail("文件集超过 200 MB");
       const name = path.basename(f.name.replaceAll("\\", "/")).normalize("NFC");
       if (
         !name ||
         name.length > 220 ||
         name.startsWith(".") ||
-        /[\x00-\x1f]/.test(name)
+        CONTROL_CHARS_RE.test(name)
       )
         fail("文件名无效");
       const identified = identifyFilePath(
@@ -3979,7 +3959,7 @@ export class StudioCore {
               !name ||
               name.length > 220 ||
               name.startsWith(".") ||
-              /[\x00-\x1f]/.test(name)
+              CONTROL_CHARS_RE.test(name)
             )
               fail("文件名无效");
             return { source, isExternal, name, sizeBytes: st.size };
@@ -4270,7 +4250,7 @@ export class StudioCore {
               !name ||
               name.length > 220 ||
               name.startsWith(".") ||
-              /[\x00-\x1f]/.test(name)
+              CONTROL_CHARS_RE.test(name)
             )
               fail("文件名无效");
             const hashed = streamHashFile(source, { failFn: fail });
@@ -4317,7 +4297,7 @@ export class StudioCore {
               !name ||
               name.length > 220 ||
               name.startsWith(".") ||
-              /[\x00-\x1f]/.test(name)
+              CONTROL_CHARS_RE.test(name)
             )
               fail("文件名无效");
             const sha256 = createHash("sha256").update(f.bytes).digest("hex");
@@ -4390,9 +4370,7 @@ export class StudioCore {
         const spec = entrySpecs[eIdx];
         const matchedItems = spec.files.map((f, fIdx) => ({
           insideRel: f.insideRel,
-          dedupMatch: f.insideRel
-            ? undefined
-            : dedupMap.get(`${eIdx}:${fIdx}`),
+          dedupMatch: f.insideRel ? undefined : dedupMap.get(`${eIdx}:${fIdx}`),
         }));
         const needsWrite = matchedItems.some(
           (m) => !m.insideRel && !m.dedupMatch,
@@ -4602,10 +4580,7 @@ export class StudioCore {
         }
         // Dedup target disappeared or changed between prepare & commit -> materialize own copy!
         if (!stagedDir) {
-          stagedDir = safeDir(
-            p.root,
-            path.join(prepared.batchDir, item.revId),
-          );
+          stagedDir = safeDir(p.root, path.join(prepared.batchDir, item.revId));
         }
         needsWrite = true;
         const destFile = path.join(stagedDir, spec.name);
@@ -4680,7 +4655,10 @@ export class StudioCore {
       };
       put(db, "revisions", r);
       put(db, "assets", a);
-      event(db, "asset.imported", { assetId: item.assetId, revisionId: item.revId });
+      event(db, "asset.imported", {
+        assetId: item.assetId,
+        revisionId: item.revId,
+      });
       for (const f of finalRecordFiles) {
         if (f.relativePath.startsWith(".game-studio/")) {
           committedStudioPaths.add(f.relativePath);
@@ -4705,9 +4683,7 @@ export class StudioCore {
       )
       .min(1)
       .parse(input);
-    let projectRoot = "";
     const result = this.inProjectTransaction(projectId, (db, project) => {
-      projectRoot = project.root;
       const paths = new Map<string, (typeof entries)[number]>();
       const revisions = new Map<string, AssetRevision>();
       let changedFiles = 0;
@@ -4738,11 +4714,12 @@ export class StudioCore {
           fail("资源记录已变化，请重新生成迁移计划", 409);
         // Validate actual bytes, not refreshFileMetadata, which would accept edited history.
         const targets =
-          file.relativePath === entry.to
-            ? [entry.to]
-            : [entry.from, entry.to];
+          file.relativePath === entry.to ? [entry.to] : [entry.from, entry.to];
         for (const relative of targets) {
-          const resolved = within(project.root, path.join(project.root, relative));
+          const resolved = within(
+            project.root,
+            path.join(project.root, relative),
+          );
           const hashed = streamHashFile(resolved, { failFn: fail });
           if (
             hashed.sizeBytes !== entry.sizeBytes ||
@@ -4762,24 +4739,28 @@ export class StudioCore {
         let count = 0;
         for (const record of rows<{ id: string }>(db, table)) {
           let changed = false;
-          const visit = (value: any) => {
+          const visit = (value: unknown) => {
             if (!value || typeof value !== "object") return;
-            const entry = paths.get(value.relativePath);
+            const obj = value as Record<string, unknown>;
+            const entry =
+              typeof obj.relativePath === "string"
+                ? paths.get(obj.relativePath)
+                : undefined;
             if (
               entry &&
-              typeof value.name === "string" &&
-              typeof value.sha256 === "string" &&
-              typeof value.sizeBytes === "number"
+              typeof obj.name === "string" &&
+              typeof obj.sha256 === "string" &&
+              typeof obj.sizeBytes === "number"
             ) {
               if (
-                value.sha256 !== entry.sha256 ||
-                value.sizeBytes !== entry.sizeBytes
+                obj.sha256 !== entry.sha256 ||
+                obj.sizeBytes !== entry.sizeBytes
               )
                 fail("冻结输入与待迁移历史内容不一致", 409);
-              value.relativePath = entry.to;
+              obj.relativePath = entry.to;
               changed = true;
             }
-            for (const nested of Object.values(value)) visit(nested);
+            for (const nested of Object.values(obj)) visit(nested);
           };
           visit(record);
           if (changed) {
@@ -5194,28 +5175,28 @@ export class StudioCore {
       if (a.action === "create")
         return this.createCanvas(db, nameSchema.parse(a.name));
       const c = get<Canvas>(db, "canvases", idSchema.parse(a.canvasId));
-        if (a.action === "duplicate") {
-          const copy = {
-            ...c,
-            id: uid("c"),
-            name: a.name || `${c.name} 副本`,
-            instances: [],
-            nodes: c.nodes
-              .filter((n) => n.type !== "workflow" && n.type !== "generation")
-              .map((n) => ({ ...n, id: uid("n") })),
-            edges: [],
-            graphRevision: 0,
-            layoutRevision: 0,
-            updatedAt: now(),
-          };
-          put(db, "canvases", copy);
-          return copy;
-        }
-        cas(c.graphRevision, z.number().int().parse(a.expectedRevision));
-        if (a.name) c.name = a.name;
-        if (a.archived !== undefined) c.archived = a.archived;
-        c.graphRevision++;
-        c.updatedAt = now();
+      if (a.action === "duplicate") {
+        const copy = {
+          ...c,
+          id: uid("c"),
+          name: a.name || `${c.name} 副本`,
+          instances: [],
+          nodes: c.nodes
+            .filter((n) => n.type !== "workflow" && n.type !== "generation")
+            .map((n) => ({ ...n, id: uid("n") })),
+          edges: [],
+          graphRevision: 0,
+          layoutRevision: 0,
+          updatedAt: now(),
+        };
+        put(db, "canvases", copy);
+        return copy;
+      }
+      cas(c.graphRevision, z.number().int().parse(a.expectedRevision));
+      if (a.name) c.name = a.name;
+      if (a.archived !== undefined) c.archived = a.archived;
+      c.graphRevision++;
+      c.updatedAt = now();
       put(db, "canvases", c);
       return c;
     });
@@ -5234,169 +5215,167 @@ export class StudioCore {
       const c = get<Canvas>(db, "canvases", a.canvasId);
       cas(
         a.target === "graph" ? c.graphRevision : c.layoutRevision,
-          a.expectedRevision,
-        );
-        for (const raw of a.ops) {
-          const op = z.object({ op: z.string() }).passthrough().parse(raw);
-          if (a.target === "layout") {
-            if (op.op === "move") {
-              const v = z.object({ id: idSchema, position }).parse(raw);
-              const n = c.nodes.find((n) => n.id === v.id);
-              if (!n) fail("节点不存在", 409);
-              n!.position = v.position;
-            } else if (op.op === "resize") {
-              const v = z
-                .object({
-                  id: idSchema,
-                  width: nodeWidth.nullable(),
-                  height: nodeHeight.nullable(),
-                })
-                .refine((v) => (v.width === null) === (v.height === null), {
-                  message: "宽高必须同时设置或恢复默认",
-                })
-                .parse(raw);
-              const n = c.nodes.find((n) => n.id === v.id);
-              if (!n) fail("节点不存在", 409);
-              if (v.width === null || v.height === null) {
-                delete n!.width;
-                delete n!.height;
-              } else {
-                n!.width = v.width;
-                n!.height = v.height;
-              }
-            } else if (op.op === "viewport")
-              c.viewport = z
-                .object({
-                  x: z.number().finite(),
-                  y: z.number().finite(),
-                  zoom: z.number().min(0.1).max(4),
-                })
-                .parse(op.viewport);
-            else fail("布局操作仅支持 move、resize 和 viewport");
-          } else {
-            if (op.op === "add") {
-              const n = nodeSchema.parse(op.node) as StudioNode;
-              if (c.nodes.some((x) => x.id === n.id)) fail("节点身份重复");
-              if (n.type === "generation")
-                fail("请使用 generation_create 创建生成任务");
-              if (n.type === "workflow")
-                fail("请使用 instantiate 操作创建制作分组");
-              if (n.type === "asset") {
-                const r = get<AssetRevision>(
-                  db,
-                  "revisions",
-                  idSchema.parse(n.data.revisionId),
-                );
-                if (r.assetId !== n.data.assetId) fail("资源与版本不匹配");
-              }
-              c.nodes.push(n);
-            } else if (op.op === "remove") {
-              const id = idSchema.parse(op.id);
-              if (c.nodes.find((n) => n.id === id)?.type === "workflow")
-                fail("制作分组请保留以追溯运行历史");
-              c.nodes = c.nodes.filter((n) => n.id !== id);
-              c.edges = c.edges.filter(
-                (e) => e.source !== id && e.target !== id,
+        a.expectedRevision,
+      );
+      for (const raw of a.ops) {
+        const op = z.object({ op: z.string() }).passthrough().parse(raw);
+        if (a.target === "layout") {
+          if (op.op === "move") {
+            const v = z.object({ id: idSchema, position }).parse(raw);
+            const n = c.nodes.find((n) => n.id === v.id);
+            if (!n) fail("节点不存在", 409);
+            n!.position = v.position;
+          } else if (op.op === "resize") {
+            const v = z
+              .object({
+                id: idSchema,
+                width: nodeWidth.nullable(),
+                height: nodeHeight.nullable(),
+              })
+              .refine((v) => (v.width === null) === (v.height === null), {
+                message: "宽高必须同时设置或恢复默认",
+              })
+              .parse(raw);
+            const n = c.nodes.find((n) => n.id === v.id);
+            if (!n) fail("节点不存在", 409);
+            if (v.width === null || v.height === null) {
+              delete n!.width;
+              delete n!.height;
+            } else {
+              n!.width = v.width;
+              n!.height = v.height;
+            }
+          } else if (op.op === "viewport")
+            c.viewport = z
+              .object({
+                x: z.number().finite(),
+                y: z.number().finite(),
+                zoom: z.number().min(0.1).max(4),
+              })
+              .parse(op.viewport);
+          else fail("布局操作仅支持 move、resize 和 viewport");
+        } else {
+          if (op.op === "add") {
+            const n = nodeSchema.parse(op.node) as StudioNode;
+            if (c.nodes.some((x) => x.id === n.id)) fail("节点身份重复");
+            if (n.type === "generation")
+              fail("请使用 generation_create 创建生成任务");
+            if (n.type === "workflow")
+              fail("请使用 instantiate 操作创建制作分组");
+            if (n.type === "asset") {
+              const r = get<AssetRevision>(
+                db,
+                "revisions",
+                idSchema.parse(n.data.revisionId),
               );
-            } else if (op.op === "note") {
-              const v = z
-                .object({
-                  id: idSchema,
-                  title: nameSchema.optional(),
-                  text: z.string().max(30000).optional(),
-                })
-                .refine((v) => v.title !== undefined || v.text !== undefined, {
-                  message: "请提供便签名称或内容",
-                })
-                .parse(op);
-              const n = c.nodes.find((n) => n.id === v.id && n.type === "note");
-              if (!n) fail("便签不存在");
-              if (v.title !== undefined) n!.data.title = v.title;
-              if (v.text !== undefined) n!.data.text = v.text;
-            } else if (op.op === "connect") {
-              const e = edgeSchema.parse(op.edge);
-              const error = canvasConnectionError(c, e.source, e.target);
-              if (error) fail(error);
-              if (c.edges.some((x) => x.id === e.id)) fail("连线重复");
-              c.edges.push(e);
-            } else if (op.op === "disconnect")
-              c.edges = c.edges.filter((e) => e.id !== idSchema.parse(op.id));
-            else if (op.op === "instantiate") {
-              const inputNodeIds = z
-                .array(idSchema)
-                .max(20)
-                .parse(op.inputNodeIds || []);
-              const inputRevisionIds = z
-                .array(idSchema)
-                .max(20)
-                .parse(op.inputRevisionIds || []);
-              if (!inputNodeIds.length && !inputRevisionIds.length)
-                fail("请指定制作输入节点或资产版本");
-              for (const id of inputRevisionIds)
-                get<AssetRevision>(db, "revisions", id);
-              for (const id of inputNodeIds)
-                if (!c.nodes.some((n) => n.id === id && n.type !== "workflow"))
-                  fail("制作输入节点不存在或类型无效");
-              const sources = [
-                ...new Set([
-                  ...inputNodeIds,
-                  ...inputRevisionIds.flatMap((id) => {
-                    const n = c.nodes.find(
-                      (n) => n.type === "asset" && n.data.revisionId === id,
-                    );
-                    return n ? [n.id] : [];
-                  }),
-                ]),
-              ];
-              const requestedTemplateId =
-                op.templateId !== undefined
-                  ? templateIdSchema.parse(op.templateId)
-                  : undefined;
-              const resolvedTemplate = getWorkflowTemplate(
-                requestedTemplateId || defaultTemplate.id,
-              );
-              const workflowTitle =
-                resolvedTemplate.id === "monster_vnext"
-                  ? "怪物绑定与动作"
-                  : "角色制作";
-              const inst: WorkflowInstance = {
-                id: uid("wf"),
-                name: workflowTitle,
-                ...(requestedTemplateId
-                  ? { templateId: requestedTemplateId }
-                  : {}),
-                templateVersion: resolvedTemplate.version,
-                inputRevisionIds: inputRevisionIds.filter(
-                  (id) =>
-                    !sources.some(
-                      (source) =>
-                        c.nodes.find((n) => n.id === source)?.data
-                          .revisionId === id,
-                    ),
-                ),
-              };
-              c.instances.push(inst);
-              const nodeId = uid("n");
-              c.nodes.push({
-                id: nodeId,
-                type: "workflow",
-                position: position.parse(op.position),
-                data: { title: workflowTitle, instanceId: inst.id },
+              if (r.assetId !== n.data.assetId) fail("资源与版本不匹配");
+            }
+            c.nodes.push(n);
+          } else if (op.op === "remove") {
+            const id = idSchema.parse(op.id);
+            if (c.nodes.find((n) => n.id === id)?.type === "workflow")
+              fail("制作分组请保留以追溯运行历史");
+            c.nodes = c.nodes.filter((n) => n.id !== id);
+            c.edges = c.edges.filter((e) => e.source !== id && e.target !== id);
+          } else if (op.op === "note") {
+            const v = z
+              .object({
+                id: idSchema,
+                title: nameSchema.optional(),
+                text: z.string().max(30000).optional(),
+              })
+              .refine((v) => v.title !== undefined || v.text !== undefined, {
+                message: "请提供便签名称或内容",
+              })
+              .parse(op);
+            const n = c.nodes.find((n) => n.id === v.id && n.type === "note");
+            if (!n) fail("便签不存在");
+            if (v.title !== undefined) n!.data.title = v.title;
+            if (v.text !== undefined) n!.data.text = v.text;
+          } else if (op.op === "connect") {
+            const e = edgeSchema.parse(op.edge);
+            const error = canvasConnectionError(c, e.source, e.target);
+            if (error) fail(error);
+            if (c.edges.some((x) => x.id === e.id)) fail("连线重复");
+            c.edges.push(e);
+          } else if (op.op === "disconnect")
+            c.edges = c.edges.filter((e) => e.id !== idSchema.parse(op.id));
+          else if (op.op === "instantiate") {
+            const inputNodeIds = z
+              .array(idSchema)
+              .max(20)
+              .parse(op.inputNodeIds || []);
+            const inputRevisionIds = z
+              .array(idSchema)
+              .max(20)
+              .parse(op.inputRevisionIds || []);
+            if (!inputNodeIds.length && !inputRevisionIds.length)
+              fail("请指定制作输入节点或资产版本");
+            for (const id of inputRevisionIds)
+              get<AssetRevision>(db, "revisions", id);
+            for (const id of inputNodeIds)
+              if (!c.nodes.some((n) => n.id === id && n.type !== "workflow"))
+                fail("制作输入节点不存在或类型无效");
+            const sources = [
+              ...new Set([
+                ...inputNodeIds,
+                ...inputRevisionIds.flatMap((id) => {
+                  const n = c.nodes.find(
+                    (n) => n.type === "asset" && n.data.revisionId === id,
+                  );
+                  return n ? [n.id] : [];
+                }),
+              ]),
+            ];
+            const requestedTemplateId =
+              op.templateId !== undefined
+                ? templateIdSchema.parse(op.templateId)
+                : undefined;
+            const resolvedTemplate = getWorkflowTemplate(
+              requestedTemplateId || defaultTemplate.id,
+            );
+            const workflowTitle =
+              resolvedTemplate.id === "monster_vnext"
+                ? "怪物绑定与动作"
+                : "角色制作";
+            const inst: WorkflowInstance = {
+              id: uid("wf"),
+              name: workflowTitle,
+              ...(requestedTemplateId
+                ? { templateId: requestedTemplateId }
+                : {}),
+              templateVersion: resolvedTemplate.version,
+              inputRevisionIds: inputRevisionIds.filter(
+                (id) =>
+                  !sources.some(
+                    (source) =>
+                      c.nodes.find((n) => n.id === source)?.data.revisionId ===
+                      id,
+                  ),
+              ),
+            };
+            c.instances.push(inst);
+            const nodeId = uid("n");
+            c.nodes.push({
+              id: nodeId,
+              type: "workflow",
+              position: position.parse(op.position),
+              data: { title: workflowTitle, instanceId: inst.id },
+            });
+            for (const source of sources)
+              c.edges.push({
+                id: uid("e"),
+                source,
+                target: nodeId,
+                kind: "reference",
               });
-              for (const source of sources)
-                c.edges.push({
-                  id: uid("e"),
-                  source,
-                  target: nodeId,
-                  kind: "reference",
-                });
-            } else fail("未知画布操作");
-          }
+          } else fail("未知画布操作");
         }
-        if (a.target === "graph") c.graphRevision++;
-        else c.layoutRevision++;
-        c.updatedAt = now();
-        put(db, "canvases", c);
+      }
+      if (a.target === "graph") c.graphRevision++;
+      else c.layoutRevision++;
+      c.updatedAt = now();
+      put(db, "canvases", c);
       event(db, "canvas.patched", { canvasId: c.id, target: a.target });
       return c;
     });
@@ -5450,21 +5429,33 @@ export class StudioCore {
             fail,
           );
           if (!sameFileIdentity(statFileIdentity(resolved), hashed.identity)) {
-            fail("输入文件在冻结校验期间发生变化，请重试", 409, "INPUT_CHANGED_DURING_FREEZE");
+            fail(
+              "输入文件在冻结校验期间发生变化，请重试",
+              409,
+              "INPUT_CHANGED_DURING_FREEZE",
+            );
           }
           f.sha256 = hashed.sha256;
           f.sizeBytes = hashed.sizeBytes;
           f.mime = identified.mime;
           f.role = identified.role;
           effectiveMime = identified.mime;
-          if (item.role === "prompt" && effectiveMime === "text/plain" && !captureText) {
+          if (
+            item.role === "prompt" &&
+            effectiveMime === "text/plain" &&
+            !captureText
+          ) {
             const reRead = streamHashAndOptionalText(resolved, {
               captureText: true,
               maxTextChars: 30000,
               failFn: fail,
             });
             if (!sameFileIdentity(reRead.identity, hashed.identity)) {
-              fail("输入文件在冻结校验期间发生变化，请重试", 409, "INPUT_CHANGED_DURING_FREEZE");
+              fail(
+                "输入文件在冻结校验期间发生变化，请重试",
+                409,
+                "INPUT_CHANGED_DURING_FREEZE",
+              );
             }
             promptText = reRead.text;
             promptTruncated = reRead.textTruncated;
@@ -5503,36 +5494,36 @@ export class StudioCore {
       const c = get<Canvas>(db, "canvases", a.canvasId);
       const i = c.instances.find((i) => i.id === a.instanceId);
       if (!i) fail("制作分组不存在");
-        const node = c.nodes.find(
-          (n) => n.type === "workflow" && n.data.instanceId === i!.id,
-        );
-        if (!node) fail("制作分组节点不存在");
-        const inputSnapshot = this.freezeInputs(
-          this.resolveInputs(c, [node.id], inputAssets(db)),
-          p,
-          db,
-        );
-        if (!inputSnapshot.items.length)
-          fail("制作分组没有输入，请先连接素材或便签");
-        const resolvedTemplateId = resolveWorkflowTemplateId(i);
-        const resolvedTemplate = getWorkflowTemplate(resolvedTemplateId);
-        const plan = {
-          id: uid("plan"),
-          ...a,
-          graphRevision: c.graphRevision,
-          inputRevisionIds: inputSnapshot.revisionIds,
-          inputSnapshot,
-          ...(i.templateId ? { templateId: resolvedTemplateId } : {}),
-          templateVersion: resolvedTemplate.version,
-          createdAt: now(),
-          executionMode: "manual_import",
-          providerAvailable: false,
-          cost: {
-            status: "not_applicable",
-            estimate: null,
-            reason: "当前路线使用 Codex 与人工导入，不提交模型服务请求。",
-          },
-        };
+      const node = c.nodes.find(
+        (n) => n.type === "workflow" && n.data.instanceId === i!.id,
+      );
+      if (!node) fail("制作分组节点不存在");
+      const inputSnapshot = this.freezeInputs(
+        this.resolveInputs(c, [node.id], inputAssets(db)),
+        p,
+        db,
+      );
+      if (!inputSnapshot.items.length)
+        fail("制作分组没有输入，请先连接素材或便签");
+      const resolvedTemplateId = resolveWorkflowTemplateId(i);
+      const resolvedTemplate = getWorkflowTemplate(resolvedTemplateId);
+      const plan = {
+        id: uid("plan"),
+        ...a,
+        graphRevision: c.graphRevision,
+        inputRevisionIds: inputSnapshot.revisionIds,
+        inputSnapshot,
+        ...(i.templateId ? { templateId: resolvedTemplateId } : {}),
+        templateVersion: resolvedTemplate.version,
+        createdAt: now(),
+        executionMode: "manual_import",
+        providerAvailable: false,
+        cost: {
+          status: "not_applicable",
+          estimate: null,
+          reason: "当前路线使用 Codex 与人工导入，不提交模型服务请求。",
+        },
+      };
       put(db, "plans", plan);
       return plan;
     });
@@ -5550,105 +5541,100 @@ export class StudioCore {
       const operationId = `start:${a.idempotencyKey}`;
       const prior = db
         .prepare("SELECT data FROM operations WHERE id=?")
-          .get(operationId) as { data: string } | undefined;
-        if (prior) {
-          const op = JSON.parse(prior.data);
-          if (op.planId !== a.planId) fail("幂等键已用于不同计划", 409);
-          return get<WorkflowRun>(db, "runs", op.runId);
-        }
-        const plan = get<{
-          id: string;
-          canvasId: string;
-          instanceId: string;
-          templateId?: CharacterTemplateId;
-          templateVersion?: string;
-          graphRevision: number;
-          inputRevisionIds: string[];
-          inputSnapshot?: CanvasInputSnapshot;
-        }>(db, "plans", a.planId);
-        const c = get<Canvas>(db, "canvases", plan.canvasId);
-        cas(c.graphRevision, a.expectedRevision);
-        cas(c.graphRevision, plan.graphRevision);
-        const inst = c.instances.find((item) => item.id === plan.instanceId);
-        const node = c.nodes.find((n) => n.data.instanceId === plan.instanceId);
-        if (!node) fail("制作分组节点不存在");
-        const inputSnapshot = this.freezeInputs(
-          plan.inputSnapshot ||
-            this.resolveInputs(c, [node.id], inputAssets(db)),
-          p,
-          db,
-        );
-        if (
-          rows<WorkflowRun>(db, "runs").some(
-            (r) => r.instanceId === plan.instanceId && r.status === "active",
-          )
+        .get(operationId) as { data: string } | undefined;
+      if (prior) {
+        const op = JSON.parse(prior.data);
+        if (op.planId !== a.planId) fail("幂等键已用于不同计划", 409);
+        return get<WorkflowRun>(db, "runs", op.runId);
+      }
+      const plan = get<{
+        id: string;
+        canvasId: string;
+        instanceId: string;
+        templateId?: CharacterTemplateId;
+        templateVersion?: string;
+        graphRevision: number;
+        inputRevisionIds: string[];
+        inputSnapshot?: CanvasInputSnapshot;
+      }>(db, "plans", a.planId);
+      const c = get<Canvas>(db, "canvases", plan.canvasId);
+      cas(c.graphRevision, a.expectedRevision);
+      cas(c.graphRevision, plan.graphRevision);
+      const inst = c.instances.find((item) => item.id === plan.instanceId);
+      const node = c.nodes.find((n) => n.data.instanceId === plan.instanceId);
+      if (!node) fail("制作分组节点不存在");
+      const inputSnapshot = this.freezeInputs(
+        plan.inputSnapshot || this.resolveInputs(c, [node.id], inputAssets(db)),
+        p,
+        db,
+      );
+      if (
+        rows<WorkflowRun>(db, "runs").some(
+          (r) => r.instanceId === plan.instanceId && r.status === "active",
         )
-          fail("该制作分组已有活动运行，请继续已有运行", 409);
-        const resolvedTemplateId = resolveWorkflowTemplateId({
-          templateId: plan.templateId || inst?.templateId,
-          templateVersion: plan.templateVersion || inst?.templateVersion,
-        });
-        const resolvedTemplate = getWorkflowTemplate(resolvedTemplateId);
-        const firstImgItem = inputSnapshot.items.find(
-          (i) => i.kind === "image",
-        );
-        const firstModelItem = inputSnapshot.items.find(
-          (i) => i.kind === "model",
-        );
-        const run: WorkflowRun = ensureRunDag({
-          id: uid("run"),
-          projectId: a.projectId,
-          canvasId: c.id,
-          instanceId: plan.instanceId,
-          templateId: resolvedTemplate.id,
-          templateVersion: resolvedTemplate.version,
-          graphRevision: c.graphRevision,
-          inputRevisionIds: [...inputSnapshot.revisionIds],
-          inputSnapshot,
-          steps: resolvedTemplate.macroSteps.map((s, index) => ({
-            ...s,
-            status: index === 0 ? initialStepStatus(s.mode) : "pending",
-            inputRevisionIds: index === 0 ? [...inputSnapshot.revisionIds] : [],
-            outputRevisionIds: [],
-            stale: false,
-          })),
-          dag: createInitialWorkflowDag(
-            resolvedTemplate.id,
-            inputSnapshot.revisionIds,
-          ),
-          dagState: createInitialWorkflowState(resolvedTemplate.id, {
-            characterName:
-              node.data.title ||
-              firstModelItem?.title ||
-              firstImgItem?.title ||
-              (resolvedTemplate.id === "monster_vnext"
-                ? "怪物制作"
-                : "角色制作"),
-            stylePrompt: inputSnapshot.prompt || "",
-            initialImageRevisionId: firstImgItem?.revisionId,
-            initialImagePath: firstImgItem?.files?.[0]?.relativePath,
-            sourceModelRevisionId: firstModelItem?.revisionId,
-            sourceModelRelativePath: firstModelItem?.files?.[0]?.relativePath,
-          }),
-          status: "active",
-          revision: 0,
-          createdAt: now(),
-          updatedAt: now(),
-          cost: {
-            status: "not_applicable",
-            estimate: null,
-            reason: "人工导入路线；没有向模型服务发送请求",
-          },
-        });
-        put(db, "runs", run);
-        put(db, "operations", {
-          id: operationId,
-          runId: run.id,
-          planId: a.planId,
-        });
-        event(db, "workflow.started", { runId: run.id });
-        return run;
+      )
+        fail("该制作分组已有活动运行，请继续已有运行", 409);
+      const resolvedTemplateId = resolveWorkflowTemplateId({
+        templateId: plan.templateId || inst?.templateId,
+        templateVersion: plan.templateVersion || inst?.templateVersion,
       });
+      const resolvedTemplate = getWorkflowTemplate(resolvedTemplateId);
+      const firstImgItem = inputSnapshot.items.find((i) => i.kind === "image");
+      const firstModelItem = inputSnapshot.items.find(
+        (i) => i.kind === "model",
+      );
+      const run: WorkflowRun = ensureRunDag({
+        id: uid("run"),
+        projectId: a.projectId,
+        canvasId: c.id,
+        instanceId: plan.instanceId,
+        templateId: resolvedTemplate.id,
+        templateVersion: resolvedTemplate.version,
+        graphRevision: c.graphRevision,
+        inputRevisionIds: [...inputSnapshot.revisionIds],
+        inputSnapshot,
+        steps: resolvedTemplate.macroSteps.map((s, index) => ({
+          ...s,
+          status: index === 0 ? initialStepStatus(s.mode) : "pending",
+          inputRevisionIds: index === 0 ? [...inputSnapshot.revisionIds] : [],
+          outputRevisionIds: [],
+          stale: false,
+        })),
+        dag: createInitialWorkflowDag(
+          resolvedTemplate.id,
+          inputSnapshot.revisionIds,
+        ),
+        dagState: createInitialWorkflowState(resolvedTemplate.id, {
+          characterName:
+            node.data.title ||
+            firstModelItem?.title ||
+            firstImgItem?.title ||
+            (resolvedTemplate.id === "monster_vnext" ? "怪物制作" : "角色制作"),
+          stylePrompt: inputSnapshot.prompt || "",
+          initialImageRevisionId: firstImgItem?.revisionId,
+          initialImagePath: firstImgItem?.files?.[0]?.relativePath,
+          sourceModelRevisionId: firstModelItem?.revisionId,
+          sourceModelRelativePath: firstModelItem?.files?.[0]?.relativePath,
+        }),
+        status: "active",
+        revision: 0,
+        createdAt: now(),
+        updatedAt: now(),
+        cost: {
+          status: "not_applicable",
+          estimate: null,
+          reason: "人工导入路线；没有向模型服务发送请求",
+        },
+      });
+      put(db, "runs", run);
+      put(db, "operations", {
+        id: operationId,
+        runId: run.id,
+        planId: a.planId,
+      });
+      event(db, "workflow.started", { runId: run.id });
+      return run;
+    });
   }
   private advance(run: WorkflowRun, index: number) {
     const next = run.steps[index + 1];
@@ -5678,52 +5664,52 @@ export class StudioCore {
       const r = get<WorkflowRun>(db, "runs", a.runId);
       cas(r.revision, a.expectedRevision);
       if (r.status !== "active") fail("此运行已结束");
-        const index = r.steps.findIndex((s) => s.key === a.stepKey);
-        const step = r.steps[index];
-        if (
-          !step ||
-          !["awaiting_manual", "awaiting_agent"].includes(step.status) ||
-          step.mode === "local"
+      const index = r.steps.findIndex((s) => s.key === a.stepKey);
+      const step = r.steps[index];
+      if (
+        !step ||
+        !["awaiting_manual", "awaiting_agent"].includes(step.status) ||
+        step.mode === "local"
+      )
+        fail("此阶段不能提交人工成果");
+      const revs = a.revisionIds.map((id) =>
+        get<AssetRevision>(db, "revisions", id),
+      );
+      const files = revs.flatMap((r) => r.files);
+      if (step.key === "brief" && !files.some((f) => f.mime === "text/plain"))
+        fail("角色目标阶段需要 Brief 文档");
+      if (
+        step.key === "reference" &&
+        !files.some((f) => f.mime.startsWith("image/"))
+      )
+        fail("参考阶段需要图片");
+      if (
+        ["candidate", "assembly", "rig"].includes(step.key) &&
+        !revs.every((r) => r.files.some((f) => f.role === "runtime"))
+      )
+        fail("每个模型候选都需要 GLB");
+      if (
+        ["assembly", "rig"].includes(step.key) &&
+        !revs.every(
+          (r) =>
+            r.files.some((f) => f.name.endsWith(".blend")) &&
+            r.files.some((f) => f.name.endsWith(".glb")),
         )
-          fail("此阶段不能提交人工成果");
-        const revs = a.revisionIds.map((id) =>
-          get<AssetRevision>(db, "revisions", id),
-        );
-        const files = revs.flatMap((r) => r.files);
-        if (step.key === "brief" && !files.some((f) => f.mime === "text/plain"))
-          fail("角色目标阶段需要 Brief 文档");
-        if (
-          step.key === "reference" &&
-          !files.some((f) => f.mime.startsWith("image/"))
-        )
-          fail("参考阶段需要图片");
-        if (
-          ["candidate", "assembly", "rig"].includes(step.key) &&
-          !revs.every((r) => r.files.some((f) => f.role === "runtime"))
-        )
-          fail("每个模型候选都需要 GLB");
-        if (
-          ["assembly", "rig"].includes(step.key) &&
-          !revs.every(
-            (r) =>
-              r.files.some((f) => f.name.endsWith(".blend")) &&
-              r.files.some((f) => f.name.endsWith(".glb")),
-          )
-        )
-          fail("请将同次制作的 Blend 与 GLB 作为同一个资源版本文件集导入");
-        step.outputRevisionIds = a.revisionIds;
-        step.status = "succeeded";
-        step.stale = false;
-        this.advance(r, index);
-        ensureRunDag(r, true);
-        put(db, "runs", r);
-        event(db, "workflow.artifact_submitted", {
-          runId: r.id,
-          stepKey: step.key,
-          revisionIds: a.revisionIds,
-        });
-        return r;
+      )
+        fail("请将同次制作的 Blend 与 GLB 作为同一个资源版本文件集导入");
+      step.outputRevisionIds = a.revisionIds;
+      step.status = "succeeded";
+      step.stale = false;
+      this.advance(r, index);
+      ensureRunDag(r, true);
+      put(db, "runs", r);
+      event(db, "workflow.artifact_submitted", {
+        runId: r.id,
+        stepKey: step.key,
+        revisionIds: a.revisionIds,
       });
+      return r;
+    });
   }
   decide(input: unknown) {
     const a = z
@@ -5742,47 +5728,47 @@ export class StudioCore {
       const run = get<WorkflowRun>(db, "runs", a.runId);
       cas(run.revision, a.expectedRevision);
       if (run.status !== "active") fail("此运行已结束");
-        const index = run.steps.findIndex((s) => s.key === a.stepKey);
-        const s = run.steps[index];
-        if (
-          s.status !== "awaiting_review" ||
-          !s.inputRevisionIds.includes(a.revisionId)
-        )
-          fail("审核输入已变化，请刷新候选", 409);
-        if (a.decision === "request_changes" && !a.comment.trim())
-          fail("返修需要具体描述");
-        const d: ReviewDecision = {
-          id: uid("review"),
-          runId: run.id,
-          stepKey: a.stepKey,
-          inputRevisionIds: [...s.inputRevisionIds],
-          outputRevisionIds: [a.revisionId],
-          scope: a.stepKey === "appearance" ? "appearance" : "deformation",
-          decision: a.decision,
-          actor: a.actor,
-          comment: a.comment,
-          createdAt: now(),
-        };
-        put(db, "reviews", d);
-        if (a.decision === "accept") {
-          s.outputRevisionIds = [a.revisionId];
-          s.status = "succeeded";
-          s.stale = false;
-          this.advance(run, index);
-        } else {
-          const prev = run.steps[index - 1];
-          prev.status = "awaiting_manual";
-          prev.stale = true;
-          s.status = "pending";
-          s.stale = true;
-          run.revision++;
-          run.updatedAt = now();
-        }
-        ensureRunDag(run, true);
-        put(db, "runs", run);
-        event(db, "workflow.reviewed", { reviewId: d.id, runId: run.id });
-        return run;
-      });
+      const index = run.steps.findIndex((s) => s.key === a.stepKey);
+      const s = run.steps[index];
+      if (
+        s.status !== "awaiting_review" ||
+        !s.inputRevisionIds.includes(a.revisionId)
+      )
+        fail("审核输入已变化，请刷新候选", 409);
+      if (a.decision === "request_changes" && !a.comment.trim())
+        fail("返修需要具体描述");
+      const d: ReviewDecision = {
+        id: uid("review"),
+        runId: run.id,
+        stepKey: a.stepKey,
+        inputRevisionIds: [...s.inputRevisionIds],
+        outputRevisionIds: [a.revisionId],
+        scope: a.stepKey === "appearance" ? "appearance" : "deformation",
+        decision: a.decision,
+        actor: a.actor,
+        comment: a.comment,
+        createdAt: now(),
+      };
+      put(db, "reviews", d);
+      if (a.decision === "accept") {
+        s.outputRevisionIds = [a.revisionId];
+        s.status = "succeeded";
+        s.stale = false;
+        this.advance(run, index);
+      } else {
+        const prev = run.steps[index - 1];
+        prev.status = "awaiting_manual";
+        prev.stale = true;
+        s.status = "pending";
+        s.stale = true;
+        run.revision++;
+        run.updatedAt = now();
+      }
+      ensureRunDag(run, true);
+      put(db, "runs", run);
+      event(db, "workflow.reviewed", { reviewId: d.id, runId: run.id });
+      return run;
+    });
   }
   rerun(input: unknown) {
     const a = z
@@ -5799,111 +5785,111 @@ export class StudioCore {
       const key = `rerun:${a.idempotencyKey}`;
       const prior = db
         .prepare("SELECT data FROM operations WHERE id=?")
-          .get(key) as { data: string } | undefined;
-        if (prior) {
-          const op = JSON.parse(prior.data);
-          if (
-            op.parentRunId !== a.runId ||
-            op.fromStep !== a.fromStep ||
-            json(op.inputRevisionIds) !== json(a.inputRevisionIds)
-          )
-            fail("幂等键已用于不同返修请求", 409);
-          return get<WorkflowRun>(db, "runs", op.runId);
-        }
-        const old = get<WorkflowRun>(db, "runs", a.runId);
-        cas(old.revision, a.expectedRevision);
-        const index = old.steps.findIndex((s) => s.key === a.fromStep);
-        if (index < 0 || ["review", "local"].includes(old.steps[index].mode))
-          fail("请选择产出阶段重新运行");
+        .get(key) as { data: string } | undefined;
+      if (prior) {
+        const op = JSON.parse(prior.data);
         if (
-          old.steps
-            .slice(0, index)
-            .some((s) => s.status !== "succeeded" || s.stale)
+          op.parentRunId !== a.runId ||
+          op.fromStep !== a.fromStep ||
+          json(op.inputRevisionIds) !== json(a.inputRevisionIds)
         )
-          fail("前置阶段尚未完成");
-        if (a.inputRevisionIds)
-          for (const id of a.inputRevisionIds)
-            get<AssetRevision>(db, "revisions", id);
-        const r: WorkflowRun = structuredClone(old);
-        r.id = uid("run");
-        r.parentRunId = old.id;
-        r.revision = 0;
-        r.status = "active";
-        r.createdAt = r.updatedAt = now();
-        for (let i = index; i < r.steps.length; i++) {
-          r.steps[i].stale = true;
-          r.steps[i].status =
-            i === index
-              ? r.steps[i].mode === "agent"
-                ? "awaiting_agent"
-                : "awaiting_manual"
-              : "pending";
-          r.steps[i].outputRevisionIds = [];
-          if (i > index) r.steps[i].inputRevisionIds = [];
+          fail("幂等键已用于不同返修请求", 409);
+        return get<WorkflowRun>(db, "runs", op.runId);
+      }
+      const old = get<WorkflowRun>(db, "runs", a.runId);
+      cas(old.revision, a.expectedRevision);
+      const index = old.steps.findIndex((s) => s.key === a.fromStep);
+      if (index < 0 || ["review", "local"].includes(old.steps[index].mode))
+        fail("请选择产出阶段重新运行");
+      if (
+        old.steps
+          .slice(0, index)
+          .some((s) => s.status !== "succeeded" || s.stale)
+      )
+        fail("前置阶段尚未完成");
+      if (a.inputRevisionIds)
+        for (const id of a.inputRevisionIds)
+          get<AssetRevision>(db, "revisions", id);
+      const r: WorkflowRun = structuredClone(old);
+      r.id = uid("run");
+      r.parentRunId = old.id;
+      r.revision = 0;
+      r.status = "active";
+      r.createdAt = r.updatedAt = now();
+      for (let i = index; i < r.steps.length; i++) {
+        r.steps[i].stale = true;
+        r.steps[i].status =
+          i === index
+            ? r.steps[i].mode === "agent"
+              ? "awaiting_agent"
+              : "awaiting_manual"
+            : "pending";
+        r.steps[i].outputRevisionIds = [];
+        if (i > index) r.steps[i].inputRevisionIds = [];
+      }
+      if (a.inputRevisionIds) {
+        r.steps[index].inputRevisionIds = a.inputRevisionIds;
+        if (index === 0) {
+          r.inputRevisionIds = [...new Set(a.inputRevisionIds)];
+          const c = get<Canvas>(db, "canvases", old.canvasId);
+          // Preserve frozen notes; explicit rerun inputs replace the asset set.
+          const replaced = this.resolveInputs(
+            {
+              ...c,
+              nodes: [
+                {
+                  id: "rerun-inputs",
+                  type: "workflow",
+                  position: { x: 0, y: 0 },
+                  data: { title: "返修输入", instanceId: "rerun-inputs" },
+                },
+              ],
+              edges: [],
+              instances: [
+                {
+                  id: "rerun-inputs",
+                  name: "返修输入",
+                  ...(old.templateId ? { templateId: old.templateId } : {}),
+                  templateVersion: old.templateVersion,
+                  inputRevisionIds: r.inputRevisionIds,
+                },
+              ],
+            },
+            ["rerun-inputs"],
+            inputAssets(db),
+          );
+          replaced.graphRevision =
+            old.inputSnapshot?.graphRevision ?? old.graphRevision;
+          replaced.targetNodeIds = old.inputSnapshot?.targetNodeIds || [];
+          replaced.items.unshift(
+            ...(old.inputSnapshot?.items.filter((i) => i.type === "note") ||
+              []),
+          );
+          r.inputSnapshot = this.freezeInputs(replaced, p, db);
         }
-        if (a.inputRevisionIds) {
-          r.steps[index].inputRevisionIds = a.inputRevisionIds;
-          if (index === 0) {
-            r.inputRevisionIds = [...new Set(a.inputRevisionIds)];
-            const c = get<Canvas>(db, "canvases", old.canvasId);
-            // Preserve frozen notes; explicit rerun inputs replace the asset set.
-            const replaced = this.resolveInputs(
-              {
-                ...c,
-                nodes: [
-                  {
-                    id: "rerun-inputs",
-                    type: "workflow",
-                    position: { x: 0, y: 0 },
-                    data: { title: "返修输入", instanceId: "rerun-inputs" },
-                  },
-                ],
-                edges: [],
-                instances: [
-                  {
-                    id: "rerun-inputs",
-                    name: "返修输入",
-                    ...(old.templateId ? { templateId: old.templateId } : {}),
-                    templateVersion: old.templateVersion,
-                    inputRevisionIds: r.inputRevisionIds,
-                  },
-                ],
-              },
-              ["rerun-inputs"],
-              inputAssets(db),
-            );
-            replaced.graphRevision =
-              old.inputSnapshot?.graphRevision ?? old.graphRevision;
-            replaced.targetNodeIds = old.inputSnapshot?.targetNodeIds || [];
-            replaced.items.unshift(
-              ...(old.inputSnapshot?.items.filter((i) => i.type === "note") ||
-                []),
-            );
-            r.inputSnapshot = this.freezeInputs(replaced, p, db);
-          }
-        }
-        if (old.status === "active") {
-          old.status = "cancelled";
-          old.revision++;
-          old.updatedAt = now();
-          put(db, "runs", old);
-        }
-        ensureRunDag(r, true);
-        put(db, "runs", r);
-        put(db, "operations", {
-          id: key,
-          runId: r.id,
-          parentRunId: a.runId,
-          fromStep: a.fromStep,
-          inputRevisionIds: a.inputRevisionIds,
-        });
-        event(db, "workflow.rerun", {
-          parentRunId: old.id,
-          runId: r.id,
-          fromStep: a.fromStep,
-        });
-        return r;
+      }
+      if (old.status === "active") {
+        old.status = "cancelled";
+        old.revision++;
+        old.updatedAt = now();
+        put(db, "runs", old);
+      }
+      ensureRunDag(r, true);
+      put(db, "runs", r);
+      put(db, "operations", {
+        id: key,
+        runId: r.id,
+        parentRunId: a.runId,
+        fromStep: a.fromStep,
+        inputRevisionIds: a.inputRevisionIds,
       });
+      event(db, "workflow.rerun", {
+        parentRunId: old.id,
+        runId: r.id,
+        fromStep: a.fromStep,
+      });
+      return r;
+    });
   }
   cancel(projectId: string, runId: string, expectedRevision: number) {
     return this.inProjectTransaction(projectId, (db) => {
@@ -5939,7 +5925,11 @@ export class StudioCore {
       return r;
     });
   }
-  assetFileVerified(projectId: string, revisionId: string, index: number): {
+  assetFileVerified(
+    projectId: string,
+    revisionId: string,
+    index: number,
+  ): {
     file: string;
     metadata: AssetFile;
     identity: FileIdentity;
@@ -6087,7 +6077,8 @@ export class StudioCore {
                 r.stepKey === "delivery" &&
                 r.scope === "final" &&
                 r.decision === "accept" &&
-                json([...new Set(r.inputRevisionIds)].sort()) === json(sortedReq),
+                json([...new Set(r.inputRevisionIds)].sort()) ===
+                  json(sortedReq),
             );
           if (
             gateNode.status !== "succeeded" ||
@@ -6161,10 +6152,7 @@ export class StudioCore {
     const runReviews = prep.runReviews!;
     const revisions = prep.revisions!;
     const id = uid("export");
-    const base = safeDir(
-      p.root,
-      path.join(p.root, ".game-studio", "exports"),
-    );
+    const base = safeDir(p.root, path.join(p.root, ".game-studio", "exports"));
     const stage = safeDir(
       p.root,
       path.join(p.root, ".game-studio", "work", id),
@@ -6410,11 +6398,13 @@ export class StudioCore {
       throw error;
     }
   }
-  projectProjection(
-    projectId: string,
-    options: ProjectProjectionOptions = {},
-  ) {
-    if (!options.sections?.length && !options.canvasId && options.includeRevisions === undefined && !options.taskSummaryOnly) {
+  projectProjection(projectId: string, options: ProjectProjectionOptions = {}) {
+    if (
+      !options.sections?.length &&
+      !options.canvasId &&
+      options.includeRevisions === undefined &&
+      !options.taskSummaryOnly
+    ) {
       return this.snapshot(projectId);
     }
     const requested = new Set(

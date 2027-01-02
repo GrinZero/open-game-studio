@@ -38,6 +38,7 @@ def _has_scipy() -> bool:
     try:
         import scipy.sparse  # noqa: F401
         import scipy.sparse.linalg  # noqa: F401
+
         return True
     except ImportError:
         return False
@@ -152,13 +153,15 @@ def _reference_baseline_solve_arrays(
             )
             best_b = int(np.argmin(cd))
             W_u[u_ids, best_b] = 1.0
-            comp_report.append({
-                "cid": int(cid),
-                "u_verts": int(M),
-                "mode": "rigid_lock",
-                "bone": bone_names[best_b],
-                "diag_over_H": round(c_diag / H, 4),
-            })
+            comp_report.append(
+                {
+                    "cid": int(cid),
+                    "u_verts": int(M),
+                    "mode": "rigid_lock",
+                    "bone": bone_names[best_b],
+                    "diag_over_H": round(c_diag / H, 4),
+                }
+            )
             continue
 
         d_sub = dists[u_ids]
@@ -179,7 +182,7 @@ def _reference_baseline_solve_arrays(
         valid_mask[np.arange(M), nearest_b] = True
 
         sigma = np.maximum(0.022 * H, 0.30 * min_d)[:, None]
-        logits = -((d_sub - min_d[:, None]) / sigma) ** 2
+        logits = -(((d_sub - min_d[:, None]) / sigma) ** 2)
         logits = np.where(valid_mask, logits, -1e9)
         exp_l = np.exp(np.clip(logits, -50.0, 0.0))
         W_seed = exp_l / np.maximum(exp_l.sum(axis=1, keepdims=True), 1e-12)
@@ -213,13 +216,15 @@ def _reference_baseline_solve_arrays(
 
         W_u[u_ids] = W_diff
         dom_bones = [bone_names[i] for i in np.argsort(-W_diff.sum(axis=0))[:4]]
-        comp_report.append({
-            "cid": int(cid),
-            "u_verts": int(M),
-            "mode": "intrinsic_geodesic_laplacian",
-            "diag_over_H": round(c_diag / H, 4),
-            "dominant_bones": dom_bones,
-        })
+        comp_report.append(
+            {
+                "cid": int(cid),
+                "u_verts": int(M),
+                "mode": "intrinsic_geodesic_laplacian",
+                "diag_over_H": round(c_diag / H, 4),
+                "dominant_bones": dom_bones,
+            }
+        )
 
     return W_u[inv], {"n_components": int(n_comp), "components": comp_report}
 
@@ -232,10 +237,12 @@ def _make_multicomp_rig_fixture(nx: int = 20, ny: int = 20, n_rigid: int = 3):
     gz = 0.85 + 0.22 * np.sin(gx * 3.0) + 0.14 * np.cos(gy * 2.5)
     v_main = np.column_stack([gx.ravel(), gy.ravel(), gz.ravel()])
     i0 = (np.arange(ny - 1)[:, None] * nx + np.arange(nx - 1)[None, :]).ravel()
-    t_main = np.vstack([
-        np.column_stack([i0, i0 + 1, i0 + nx + 1]),
-        np.column_stack([i0, i0 + nx + 1, i0 + nx]),
-    ])
+    t_main = np.vstack(
+        [
+            np.column_stack([i0, i0 + 1, i0 + nx + 1]),
+            np.column_stack([i0, i0 + nx + 1, i0 + nx]),
+        ]
+    )
 
     # Secondary non-rigid geodesic component (large enough to exceed rigid_vert_ratio)
     nx2, ny2 = 8, 8
@@ -245,10 +252,15 @@ def _make_multicomp_rig_fixture(nx: int = 20, ny: int = 20, n_rigid: int = 3):
     v_sec = np.column_stack([gx2.ravel(), gy2.ravel(), np.full(gx2.size, 1.18, dtype=np.float64)])
     off2 = len(v_main)
     j0 = (np.arange(ny2 - 1)[:, None] * nx2 + np.arange(nx2 - 1)[None, :]).ravel()
-    t_sec = np.vstack([
-        np.column_stack([j0, j0 + 1, j0 + nx2 + 1]),
-        np.column_stack([j0, j0 + nx2 + 1, j0 + nx2]),
-    ]) + off2
+    t_sec = (
+        np.vstack(
+            [
+                np.column_stack([j0, j0 + 1, j0 + nx2 + 1]),
+                np.column_stack([j0, j0 + nx2 + 1, j0 + nx2]),
+            ]
+        )
+        + off2
+    )
 
     # UV seam duplicates of main vertices
     v_seam = v_main[[0, 5, 17]].copy()
@@ -264,12 +276,15 @@ def _make_multicomp_rig_fixture(nx: int = 20, ny: int = 20, n_rigid: int = 3):
     ]
     for r_idx in range(n_rigid):
         c = centers[r_idx % len(centers)]
-        rv = np.array([
-            c + [0.0, 0.0, 0.0],
-            c + [0.02, 0.0, 0.0],
-            c + [0.01, 0.02, 0.0],
-            c + [0.01, 0.01, 0.02],
-        ], dtype=np.float64)
+        rv = np.array(
+            [
+                c + [0.0, 0.0, 0.0],
+                c + [0.02, 0.0, 0.0],
+                c + [0.01, 0.02, 0.0],
+                c + [0.01, 0.01, 0.02],
+            ],
+            dtype=np.float64,
+        )
         rt = np.array([[0, 1, 2], [0, 1, 3], [1, 2, 3], [0, 2, 3]], dtype=np.int64) + off_r
         verts_list.append(rv)
         tris_list.append(rt)
@@ -279,26 +294,37 @@ def _make_multicomp_rig_fixture(nx: int = 20, ny: int = 20, n_rigid: int = 3):
     tris = np.vstack(tris_list)
 
     bone_names = [
-        "Hips", "Spine", "Chest", "Neck", "Head",
-        "Arm.L", "LowerArm.L", "Hand.L",
-        "Arm.R", "LowerArm.R", "Hand.R",
+        "Hips",
+        "Spine",
+        "Chest",
+        "Neck",
+        "Head",
+        "Arm.L",
+        "LowerArm.L",
+        "Hand.L",
+        "Arm.R",
+        "LowerArm.R",
+        "Hand.R",
         "Tail1",
     ]
     bone_parents = [-1, 0, 1, 2, 3, 2, 5, 6, 2, 8, 9, 0]
-    bone_heads = np.array([
-        [0.0, -0.05, 0.72],
-        [0.0, 0.10, 0.82],
-        [0.0, 0.24, 0.92],
-        [0.0, 0.36, 1.02],
-        [0.0, 0.44, 1.12],
-        [0.18, 0.24, 0.92],
-        [0.32, 0.24, 0.88],
-        [0.44, 0.24, 0.84],
-        [-0.18, 0.24, 0.92],
-        [-0.32, 0.24, 0.88],
-        [-0.44, 0.24, 0.84],
-        [0.0, -0.25, 0.76],
-    ], dtype=np.float64)
+    bone_heads = np.array(
+        [
+            [0.0, -0.05, 0.72],
+            [0.0, 0.10, 0.82],
+            [0.0, 0.24, 0.92],
+            [0.0, 0.36, 1.02],
+            [0.0, 0.44, 1.12],
+            [0.18, 0.24, 0.92],
+            [0.32, 0.24, 0.88],
+            [0.44, 0.24, 0.84],
+            [-0.18, 0.24, 0.92],
+            [-0.32, 0.24, 0.88],
+            [-0.44, 0.24, 0.84],
+            [0.0, -0.25, 0.76],
+        ],
+        dtype=np.float64,
+    )
     bone_tails = bone_heads + np.array([0.0, 0.08, 0.08], dtype=np.float64)
     return verts, tris, bone_names, bone_parents, bone_heads, bone_tails
 
@@ -306,6 +332,7 @@ def _make_multicomp_rig_fixture(nx: int = 20, ny: int = 20, n_rigid: int = 3):
 # ---------------------------------------------------------------------------
 # Group 1: Pure-NumPy tests (run on both Python 3.13 venv & system Python 3.15)
 # ---------------------------------------------------------------------------
+
 
 class Stage4B3PureNumpyTests(unittest.TestCase):
     def test_streaming_topk_matches_continuous_projection_across_block_sizes(self):
@@ -341,8 +368,20 @@ class Stage4B3PureNumpyTests(unittest.TestCase):
                 return True
 
             bidx, bw_arr, n_ties = vs._solve_and_project_blocked_stage(
-                M, n_b, k, None, rhs_buf, top_val, top_idx, cur_min_val, cur_min_slot,
-                c_verts, b_heads, b_tails, _fill, block_w=bw,
+                M,
+                n_b,
+                k,
+                None,
+                rhs_buf,
+                top_val,
+                top_idx,
+                cur_min_val,
+                cur_min_slot,
+                c_verts,
+                b_heads,
+                b_tails,
+                _fill,
+                block_w=bw,
             )
             self.assertGreaterEqual(n_ties, 5, f"Expected near/flat tie rows to trigger exact recompute (bw={bw})")
             W_got = vs.expand_compact_weights_dense(bidx, bw_arr, np.arange(M, dtype=np.int32), n_b)
@@ -359,13 +398,16 @@ class Stage4B3PureNumpyTests(unittest.TestCase):
         b_tails[2] = b_heads[2] + np.array([0.0, 0.0, 0.25])
         bn = [f"B{i}" for i in range(8)]
         bp = [-1] + [0] * 7
-        verts = np.array([
-            [0.0, 0.0, 0.12],      # exact flat tie among 8 bones
-            [0.0, 0.0, 0.12],      # UV seam duplicate
-            [1e-8, 0.0, 0.12],     # near-flat tie
-            [0.25, 0.10, 0.12],
-            [-0.20, -0.18, 0.12],
-        ], dtype=np.float64)
+        verts = np.array(
+            [
+                [0.0, 0.0, 0.12],  # exact flat tie among 8 bones
+                [0.0, 0.0, 0.12],  # UV seam duplicate
+                [1e-8, 0.0, 0.12],  # near-flat tie
+                [0.25, 0.10, 0.12],
+                [-0.20, -0.18, 0.12],
+            ],
+            dtype=np.float64,
+        )
         tris = np.zeros((0, 3), dtype=np.int64)
 
         u_bidx, u_bw, inv, rep_c = vs.solve_intrinsic_geodesic_weights_compact(
@@ -397,6 +439,7 @@ class Stage4B3PureNumpyTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # Group 2: Sparse solver, factorization reuse, equivalence & near-tie tests
 # ---------------------------------------------------------------------------
+
 
 class Stage4B3SparseSolverTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -446,7 +489,11 @@ class Stage4B3SparseSolverTests(unittest.TestCase):
         factor_calls.clear()
         with (
             patch.object(vs, "_factorize_geodesic_system", side_effect=_spy_factor),
-            patch.object(vs, "_point_to_segment_dist", side_effect=lambda *a, **kw: (dist_calls.append(1), orig_dist(*a, **kw))[1]),
+            patch.object(
+                vs,
+                "_point_to_segment_dist",
+                side_effect=lambda *a, **kw: (dist_calls.append(1), orig_dist(*a, **kw))[1],
+            ),
         ):
             W_rigid, rep_rigid = vs.solve_intrinsic_geodesic_weights_arrays(
                 all_rv, all_rt, bn, bp, bh, bt, rigid_vert_ratio=0.05, rigid_diag_ratio=0.22
@@ -542,10 +589,12 @@ class Stage4B3SparseSolverTests(unittest.TestCase):
         gx, gy = np.meshgrid(xs, ys, indexing="xy")
         v_strip = np.column_stack([gx.ravel(), gy.ravel(), np.zeros(gx.size)])
         i0 = (np.arange(3)[:, None] * 40 + np.arange(39)[None, :]).ravel()
-        t_strip = np.vstack([
-            np.column_stack([i0, i0 + 1, i0 + 41]),
-            np.column_stack([i0, i0 + 41, i0 + 40]),
-        ])
+        t_strip = np.vstack(
+            [
+                np.column_stack([i0, i0 + 1, i0 + 41]),
+                np.column_stack([i0, i0 + 41, i0 + 40]),
+            ]
+        )
         bn_c = [f"Chain{i}" for i in range(12)]
         bp_c = [-1] + list(range(11))
         bh_c = np.column_stack([np.linspace(0.0, 1.9, 12), np.zeros(12), np.zeros(12)])
@@ -571,17 +620,20 @@ class Stage4B3SparseSolverTests(unittest.TestCase):
         bt[3] = bh[3] + np.array([0.0, 0.0, 0.2])
         bn = [f"B{i}" for i in range(8)]
         bp = [-1] + [0] * 7
-        v_sym = np.array([
-            [0.0, 0.0, 0.1],
-            [1e-8, 0.0, 0.1],
-            [0.0, 1e-8, 0.1],
-            [0.02, 0.0, 0.1],
-            [-0.02, 0.0, 0.1],
-            [0.0, 0.02, 0.1],
-            [0.0, -0.02, 0.1],
-            [0.0, 0.0, 0.3],
-            [0.0, 0.0, -0.1],
-        ], dtype=np.float64)
+        v_sym = np.array(
+            [
+                [0.0, 0.0, 0.1],
+                [1e-8, 0.0, 0.1],
+                [0.0, 1e-8, 0.1],
+                [0.02, 0.0, 0.1],
+                [-0.02, 0.0, 0.1],
+                [0.0, 0.02, 0.1],
+                [0.0, -0.02, 0.1],
+                [0.0, 0.0, 0.3],
+                [0.0, 0.0, -0.1],
+            ],
+            dtype=np.float64,
+        )
         t_sym = np.array([[0, 3, 5], [0, 5, 4], [0, 4, 6], [0, 6, 3], [1, 3, 7], [2, 5, 8], [0, 1, 2]], dtype=np.int64)
 
         W_ref_a, _ = _reference_baseline_solve_arrays(
@@ -611,7 +663,16 @@ class Stage4B3SparseSolverTests(unittest.TestCase):
             v_many, t_many, bn10, bp10, bh10, bt10, alpha=14.0, polish_alpha=4.0, isolate_lr_midline=False
         )
         W_new_b, rep_b = vs.solve_intrinsic_geodesic_weights_arrays(
-            v_many, t_many, bn10, bp10, bh10, bt10, alpha=14.0, polish_alpha=4.0, isolate_lr_midline=False, bone_block_size=3
+            v_many,
+            t_many,
+            bn10,
+            bp10,
+            bh10,
+            bt10,
+            alpha=14.0,
+            polish_alpha=4.0,
+            isolate_lr_midline=False,
+            bone_block_size=3,
         )
         self.assertGreaterEqual(rep_b["solver_stats"]["near_tie_recomputed_rows"], 20)
         self.assertGreaterEqual(rep_b["solver_stats"]["colamd_fallback_stages"], 1)
@@ -653,8 +714,20 @@ class Stage4B3SparseSolverTests(unittest.TestCase):
                 return True
 
             bidx_ns, bw_out_ns, nt_ns = vs._solve_and_project_blocked_stage(
-                M_ns, n_b_ns, 4, lu_ns, rhs_buf, tv, ti, mv, ms,
-                pts_ns, bh_ns, bt_ns, _fill_ns, block_w=bw_ns,
+                M_ns,
+                n_b_ns,
+                4,
+                lu_ns,
+                rhs_buf,
+                tv,
+                ti,
+                mv,
+                ms,
+                pts_ns,
+                bh_ns,
+                bt_ns,
+                _fill_ns,
+                block_w=bw_ns,
             )
             self.assertGreaterEqual(nt_ns, n_flat)
             W_got_ns = vs.expand_compact_weights_dense(bidx_ns, bw_out_ns, np.arange(M_ns, dtype=np.int32), n_b_ns)
@@ -667,10 +740,12 @@ class Stage4B3SparseSolverTests(unittest.TestCase):
         gx, gy = np.meshgrid(xs, ys, indexing="xy")
         v = np.column_stack([gx.ravel(), gy.ravel(), np.zeros(gx.size, dtype=np.float64)])
         i0 = (np.arange(ny - 1)[:, None] * nx + np.arange(nx - 1)[None, :]).ravel()
-        t = np.vstack([
-            np.column_stack([i0, i0 + 1, i0 + nx + 1]),
-            np.column_stack([i0, i0 + nx + 1, i0 + nx]),
-        ])
+        t = np.vstack(
+            [
+                np.column_stack([i0, i0 + 1, i0 + nx + 1]),
+                np.column_stack([i0, i0 + nx + 1, i0 + nx]),
+            ]
+        )
         return v, t
 
     @classmethod
@@ -709,7 +784,9 @@ class Stage4B3SparseSolverTests(unittest.TestCase):
             verts, tris, bn, bp, bh, bt = self._make_tie64_fixture(n, sc)
             for po in (0.0, 4.0):
                 W_ref, rep_ref = _reference_baseline_solve_arrays(verts, tris, bn, bp, bh, bt, polish_alpha=po)
-                W_new, rep_new = vs.solve_intrinsic_geodesic_weights_arrays(verts, tris, bn, bp, bh, bt, polish_alpha=po)
+                W_new, rep_new = vs.solve_intrinsic_geodesic_weights_arrays(
+                    verts, tris, bn, bp, bh, bt, polish_alpha=po
+                )
                 self.assertLess(float(np.abs(W_ref - W_new).max()), 1e-12, f"tie n={n} po={po}")
                 self.assertTrue(np.array_equal(W_ref > 1e-5, W_new > 1e-5))
                 self.assertEqual(rep_ref["components"], rep_new["components"])
@@ -719,7 +796,9 @@ class Stage4B3SparseSolverTests(unittest.TestCase):
         v_iso = np.array([[-0.5, 0.0, 0.0], [0.0, 0.0, 0.0], [0.5, 0.0, 0.0]], dtype=np.float64)
         t_iso = np.array([[0, 1, 0], [1, 2, 1]], dtype=np.int64)
         W_iso_ref, _ = _reference_baseline_solve_arrays(v_iso, t_iso, bn, bp, bh, bt, alpha=10.0, polish_alpha=0.0)
-        W_iso_new, _ = vs.solve_intrinsic_geodesic_weights_arrays(v_iso, t_iso, bn, bp, bh, bt, alpha=10.0, polish_alpha=0.0)
+        W_iso_new, _ = vs.solve_intrinsic_geodesic_weights_arrays(
+            v_iso, t_iso, bn, bp, bh, bt, alpha=10.0, polish_alpha=0.0
+        )
         self.assertLess(float(np.abs(W_iso_ref - W_iso_new).max()), 1e-12)
         self.assertEqual(np.flatnonzero(W_iso_new[1]).tolist(), np.flatnonzero(W_iso_ref[1]).tolist())
 
@@ -739,7 +818,9 @@ class Stage4B3SparseSolverTests(unittest.TestCase):
             (14.0, 0.0, 1),
         ):
             W_ref, _ = _reference_baseline_solve_arrays(v, t, bn, bp, h, h + [0.0, 0.0, 1.0], alpha=al, polish_alpha=po)
-            W_new, rep = vs.solve_intrinsic_geodesic_weights_arrays(v, t, bn, bp, h, h + [0.0, 0.0, 1.0], alpha=al, polish_alpha=po)
+            W_new, rep = vs.solve_intrinsic_geodesic_weights_arrays(
+                v, t, bn, bp, h, h + [0.0, 0.0, 1.0], alpha=al, polish_alpha=po
+            )
             self.assertEqual(rep["solver_stats"]["factorizations_total"], exp_fact, f"alpha={al}, polish={po}")
             self.assertLess(float(np.abs(W_ref - W_new).max()), 1e-12, f"alpha={al}, polish={po}")
 
@@ -749,8 +830,12 @@ class Stage4B3SparseSolverTests(unittest.TestCase):
             v, t = self._make_sheet(n, n)
             for x0 in (0.2, 0.5):
                 h = np.array([[-x0, 0.0, -0.2], [x0, 0.0, -0.2]], dtype=np.float64)
-                W_ref, rep_ref = _reference_baseline_solve_arrays(v, t, ["Arm.R", "Arm.L"], [-1, 0], h, h + [0.0, 0.0, 0.4])
-                W_new, rep_new = vs.solve_intrinsic_geodesic_weights_arrays(v, t, ["Arm.R", "Arm.L"], [-1, 0], h, h + [0.0, 0.0, 0.4])
+                W_ref, rep_ref = _reference_baseline_solve_arrays(
+                    v, t, ["Arm.R", "Arm.L"], [-1, 0], h, h + [0.0, 0.0, 0.4]
+                )
+                W_new, rep_new = vs.solve_intrinsic_geodesic_weights_arrays(
+                    v, t, ["Arm.R", "Arm.L"], [-1, 0], h, h + [0.0, 0.0, 0.4]
+                )
                 self.assertEqual(rep_new["components"], rep_ref["components"], f"simple drift n={n}, x={x0}")
                 self.assertLess(float(np.abs(W_ref - W_new).max()), 1e-13)
 
@@ -814,6 +899,7 @@ class Stage4B3SparseSolverTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # Group 3: Blender compact binding, prop protection & Gate 1 audit equivalence
 # ---------------------------------------------------------------------------
+
 
 class _MockVec:
     def __init__(self, xyz):
@@ -1074,7 +1160,9 @@ class _MockArmObj:
         by_name: dict[str, _MockBone] = {}
         bones: list[_MockBone] = []
         for nm, par, h, t in bones_spec:
-            b = _MockBone(nm, by_name.get(par) if par else None, np.array(h, dtype=np.float64), np.array(t, dtype=np.float64))
+            b = _MockBone(
+                nm, by_name.get(par) if par else None, np.array(h, dtype=np.float64), np.array(t, dtype=np.float64)
+            )
             by_name[nm] = b
             bones.append(b)
         self.data = types.SimpleNamespace(bones=bones)
@@ -1090,7 +1178,11 @@ class _MockArmObj:
         world: dict[str, np.ndarray] = {}
         for b in self.data.bones:
             pb = self.pose.bones[b.name]
-            rot = pb.rotation_euler.to_matrix3() if isinstance(pb.rotation_euler, _MockEuler) else _MockEuler(pb.rotation_euler).to_matrix3()
+            rot = (
+                pb.rotation_euler.to_matrix3()
+                if isinstance(pb.rotation_euler, _MockEuler)
+                else _MockEuler(pb.rotation_euler).to_matrix3()
+            )
             T_rel = np.eye(4, dtype=np.float64)
             if b.parent is None:
                 T_rel[:3, 3] = b.head_local._a
@@ -1114,7 +1206,6 @@ class Stage4B3BlenderAndGate1Tests(unittest.TestCase):
         verts, tris, bn, bp, bh, bt = _make_multicomp_rig_fixture(nx=12, ny=12, n_rigid=2)
         # Split body into two mesh objects: main torso+rigid and secondary upper patch
         n_main = 12 * 12
-        n_sec = 8 * 8
         m_body1 = _MockMeshObj("Body_Main", verts[:n_main], tris[tris[:, 0] < n_main])
         # Build second body mesh with secondary geodesic shell + 2 rigid buckles
         v_other = verts[n_main:]
@@ -1122,14 +1213,18 @@ class Stage4B3BlenderAndGate1Tests(unittest.TestCase):
         m_body2 = _MockMeshObj("Body_Armor", v_other, t_other)
 
         # Prop mesh 1: already weighted to Prop_BowBone (must be preserved)
-        p_bow_v = np.array([[0.30, 0.25, 0.90], [0.32, 0.25, 0.90], [0.31, 0.28, 0.92], [0.31, 0.26, 0.95]], dtype=np.float64)
+        p_bow_v = np.array(
+            [[0.30, 0.25, 0.90], [0.32, 0.25, 0.90], [0.31, 0.28, 0.92], [0.31, 0.26, 0.95]], dtype=np.float64
+        )
         p_bow_t = np.array([[0, 1, 2], [0, 1, 3], [1, 2, 3]], dtype=np.int64)
         m_bow = _MockMeshObj("Prop_Bow", p_bow_v, p_bow_t)
         vg_bow = m_bow.vertex_groups.new("Prop_BowBone")
         vg_bow.add([0, 1, 2, 3], 1.0, "REPLACE")
 
         # Prop mesh 2: unweighted quiver (must rigid-lock to nearest prop bone Prop_QuiverBone)
-        p_quiv_v = np.array([[-0.18, 0.15, 0.96], [-0.16, 0.15, 0.96], [-0.17, 0.18, 0.98], [-0.17, 0.16, 1.02]], dtype=np.float64)
+        p_quiv_v = np.array(
+            [[-0.18, 0.15, 0.96], [-0.16, 0.15, 0.96], [-0.17, 0.18, 0.98], [-0.17, 0.16, 1.02]], dtype=np.float64
+        )
         p_quiv_t = np.array([[0, 1, 2], [0, 1, 3], [1, 2, 3]], dtype=np.int64)
         m_quiv = _MockMeshObj("Prop_Quiver", p_quiv_v, p_quiv_t)
 
@@ -1157,7 +1252,11 @@ class Stage4B3BlenderAndGate1Tests(unittest.TestCase):
         arm_ref, body_ref, props_ref = self._build_scene()
 
         # 1. Run new bind_geodesic_vnext_in_blender and verify dense expansion is NEVER called!
-        with patch.object(vs, "expand_compact_weights_dense", side_effect=AssertionError("Dense expansion must not be called in Blender path")):
+        with patch.object(
+            vs,
+            "expand_compact_weights_dense",
+            side_effect=AssertionError("Dense expansion must not be called in Blender path"),
+        ):
             rep_new = vs.bind_geodesic_vnext_in_blender(body_new + props_new, arm_new, alpha=14.0, polish_alpha=4.0)
 
         # 2. Bind reference scene using exact 47aa01d0 dense solver + baseline vertex group write
@@ -1176,7 +1275,9 @@ class Stage4B3BlenderAndGate1Tests(unittest.TestCase):
             all_t.append(t)
             slices.append((obj, off, off + len(v)))
             off += len(v)
-        W_ref, _ = _reference_baseline_solve_arrays(np.vstack(all_v), np.vstack(all_t), bone_names, bone_parents, bh, bt, alpha=14.0, polish_alpha=4.0)
+        W_ref, _ = _reference_baseline_solve_arrays(
+            np.vstack(all_v), np.vstack(all_t), bone_names, bone_parents, bh, bt, alpha=14.0, polish_alpha=4.0
+        )
         for obj, s, e in slices:
             obj.vertex_groups.clear()
             vgs = [obj.vertex_groups.new(bn) for bn in bone_names]
@@ -1325,8 +1426,21 @@ out = {"base": _run(True), "cand": _run(False)}
 print("BLENDER_LONG_JSON:" + json.dumps(out))
 """
         proc = subprocess.run(
-            [blender_bin, "--background", "--factory-startup", "-t", "2", "--python-exit-code", "1",
-             "--python-expr", probe, "--", str(WORKER_DIR), str(ROOT), site_pkgs],
+            [
+                blender_bin,
+                "--background",
+                "--factory-startup",
+                "-t",
+                "2",
+                "--python-exit-code",
+                "1",
+                "--python-expr",
+                probe,
+                "--",
+                str(WORKER_DIR),
+                str(ROOT),
+                site_pkgs,
+            ],
             capture_output=True,
             text=True,
         )
@@ -1348,6 +1462,7 @@ print("BLENDER_LONG_JSON:" + json.dumps(out))
 # ---------------------------------------------------------------------------
 # Group 4: Isolated-subprocess large-mesh peak memory & runtime gate test
 # ---------------------------------------------------------------------------
+
 
 class Stage4B3MemoryBenchmarkTests(unittest.TestCase):
     def setUp(self) -> None:

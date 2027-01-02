@@ -25,6 +25,9 @@ jobs:
           cache: pip
           cache-dependency-path: packages/monster/requirements-ci.txt
       - run: npm ci
+      - run: python -m pip install ruff
+      - run: npm run monster:lint
+      - run: npm run monster:format:check
       # Reader regression tests use a tiny CPU backbone and pinned wheels for deterministic CI.
       - run: python -m pip install -r packages/monster/requirements-ci.txt
       - run: sudo apt-get update && sudo apt-get install -y ffmpeg

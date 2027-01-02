@@ -3,7 +3,7 @@ import { Maximize2, X } from "lucide-react";
 import { PreviewState } from "./PreviewState";
 import { Modal } from "./ui-primitives";
 
-type ViewerElement = HTMLElement & {
+export type ViewerElement = HTMLElement & {
   loaded?: boolean;
   availableAnimations?: string[];
   cameraOrbit: string;
@@ -250,27 +250,4 @@ function ModelPreviewContent({
       )}
     </div>
   );
-}
-
-declare module "react" {
-  namespace JSX {
-    interface IntrinsicElements {
-      "model-viewer": React.DetailedHTMLProps<
-        React.HTMLAttributes<ViewerElement>,
-        ViewerElement
-      > & {
-        src: string;
-        alt: string;
-        loading?: string;
-        "camera-controls"?: boolean;
-        "auto-rotate"?: boolean;
-        autoplay?: boolean;
-        "animation-name"?: string;
-        "interaction-prompt"?: string;
-        "shadow-intensity"?: string;
-        exposure?: string;
-        "environment-image"?: string;
-      };
-    }
-  }
 }

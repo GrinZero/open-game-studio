@@ -159,11 +159,14 @@ test("连线递归传递文档、便签和固定图片版本，跨路径去重�
     const response = dispatch(x.core, "workflow_get", {
       projectId: x.p.id,
       runId: run.id,
-    }) as any;
+    }) as {
+      executionInputs: {
+        referenceFiles: Array<{ revisionId: string }>;
+        prompt: string;
+      };
+    };
     assert.deepEqual(
-      response.executionInputs.referenceFiles
-        .map((f: any) => f.revisionId)
-        .sort(),
+      response.executionInputs.referenceFiles.map((f) => f.revisionId).sort(),
       [x.doc.id, x.image.id].sort(),
     );
     assert.equal(response.executionInputs.prompt, plan.inputSnapshot.prompt);

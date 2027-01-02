@@ -1,11 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import {
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -54,7 +49,11 @@ async function waitForHealth(baseUrl, timeoutMs = 15000) {
 
 async function fetchOkBytes(url) {
   const res = await fetch(url);
-  assert.equal(res.status, 200, `Expected HTTP 200 for ${url}, got ${res.status}`);
+  assert.equal(
+    res.status,
+    200,
+    `Expected HTTP 200 for ${url}, got ${res.status}`,
+  );
   return Buffer.from(await res.arrayBuffer());
 }
 
@@ -69,7 +68,10 @@ const tsxCli = path.resolve("node_modules/tsx/dist/cli.mjs");
 
 const versionSource = readFileSync("src/shared/version.ts", "utf8");
 const markerMatch = versionSource.match(/studioVersionMarker = "([^"]+)"/);
-assert.ok(markerMatch, "studioVersionMarker must exist in src/shared/version.ts");
+assert.ok(
+  markerMatch,
+  "studioVersionMarker must exist in src/shared/version.ts",
+);
 const versionMarker = markerMatch[1];
 
 const releaseManifest = JSON.parse(
@@ -228,18 +230,26 @@ try {
 
   // Import a file via HTTP into the same project
   const docFile = path.join(projectRoot, "design.md");
-  writeFileSync(docFile, "# CI Smoke Spec\nVerified HTTP + MCP shared state.\n");
-  const importRes = await fetch(`${baseUrl}/api/projects/${project.id}/import-paths`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ fileRefs: ["design.md"], name: "CI Spec" }),
-  });
+  writeFileSync(
+    docFile,
+    "# CI Smoke Spec\nVerified HTTP + MCP shared state.\n",
+  );
+  const importRes = await fetch(
+    `${baseUrl}/api/projects/${project.id}/import-paths`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ fileRefs: ["design.md"], name: "CI Spec" }),
+    },
+  );
   assert.equal(importRes.status, 200, await importRes.clone().text());
   const imported = await importRes.json();
   assert.ok(imported.id);
 
   // Read snapshot from both HTTP and MCP and assert parity
-  const httpSnap = await (await fetch(`${baseUrl}/api/projects/${project.id}`)).json();
+  const httpSnap = await (
+    await fetch(`${baseUrl}/api/projects/${project.id}`)
+  ).json();
   const mcpOpen = await client.callTool({
     name: "project_open",
     arguments: { projectId: project.id },

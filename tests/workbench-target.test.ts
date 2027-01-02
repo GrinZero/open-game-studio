@@ -105,7 +105,12 @@ test("打开资源、固定版本、远处节点、工作流步骤和任务：�
       const opened = dispatch(core, "studio_open", {
         projectId: project.id,
         ...input,
-      }) as any;
+      }) as {
+        navigationStatus: string;
+        navigationId: string;
+        url: string;
+        target: WorkbenchTarget;
+      };
       assert.equal(opened.navigationStatus, "requested");
       assert.ok(opened.navigationId);
       const parsed = readWorkbenchTarget(
@@ -116,7 +121,7 @@ test("打开资源、固定版本、远处节点、工作流步骤和任务：�
     const located = dispatch(core, "studio_open", {
       projectId: project.id,
       revisionId: v1.id,
-    }) as any;
+    }) as { canvasId: string; nodeId: string };
     assert.equal(located.canvasId, usageCanvas.id);
     assert.equal(located.nodeId, "fixed-version-usage");
     assert.equal(
@@ -124,7 +129,7 @@ test("打开资源、固定版本、远处节点、工作流步骤和任务：�
         dispatch(core, "studio_open", {
           projectId: project.id,
           assetId: v1.assetId,
-        }) as any
+        }) as { revisionId: string }
       ).revisionId,
       v2.id,
     );

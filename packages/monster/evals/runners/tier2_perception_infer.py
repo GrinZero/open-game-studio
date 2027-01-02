@@ -20,9 +20,10 @@ WORKER_DIR = MONSTER_ROOT / "worker"
 if str(WORKER_DIR) not in sys.path:
     sys.path.insert(0, str(WORKER_DIR))
 
+from pose_features import dinov2_panel_padding  # noqa: E402
+
 from evals.datasets.loader import load_benchmark_fixture  # noqa: E402
 from evals.runners.tier1_fast_solver import RUNS_ROOT, execute_tier1_fast  # noqa: E402
-from pose_features import dinov2_panel_padding  # noqa: E402
 
 
 def _sha256_file(path: Path) -> str:
@@ -44,9 +45,9 @@ def run_dinov2_2k_inference(
     """Extracts 2K (`2560x1440`) dual-orthographic frames via ffmpeg and runs `dinov2_head.pt`
     inference on MPS/CUDA/CPU to produce `observations.npz`.
     """
+    import dinov2_pose_trainer as trainer
     import torch
     from PIL import Image
-    import dinov2_pose_trainer as trainer
 
     calib = studio_rig_meta.get("calibration", {})
     panel_w = int(calib.get("panel_width", 1280))
@@ -77,13 +78,19 @@ def run_dinov2_2k_inference(
         dinov2_repo_dir,
         Path(os.environ.get("MONSTER_DINOV2_REPO", "")) if os.environ.get("MONSTER_DINOV2_REPO") else None,
         Path.home() / ".cache/torch/hub/facebookresearch_dinov2_main",
-        Path("/Users/bugyaluwang/project/star-maker/.asset-workbench/local/runs/fantasy_creature_notebook_enhanced_v0003_20261021/dinov2_repo"),
+        Path(
+            "/Users/bugyaluwang/project/star-maker/.asset-workbench/local/runs/fantasy_creature_notebook_enhanced_v0003_20261021/dinov2_repo"
+        ),
     ]
     local_repo = next((p for p in repo_candidates if p is not None and p.is_dir()), None)
     if local_repo is not None:
-        backbone = torch.hub.load(str(local_repo), ck.get("backbone_name", "dinov2_vitb14_reg"), source="local", pretrained=True)
+        backbone = torch.hub.load(
+            str(local_repo), ck.get("backbone_name", "dinov2_vitb14_reg"), source="local", pretrained=True
+        )
     else:
-        backbone = torch.hub.load("facebookresearch/dinov2", ck.get("backbone_name", "dinov2_vitb14_reg"), pretrained=True)
+        backbone = torch.hub.load(
+            "facebookresearch/dinov2", ck.get("backbone_name", "dinov2_vitb14_reg"), pretrained=True
+        )
 
     model = trainer.MonsterDINOv2PoseProbe(
         num_kp,
@@ -143,7 +150,11 @@ def run_dinov2_2k_inference(
                 arrays[f"uv_{v}_all"][fi, :, 1] = uv_np[:, 1] * padded_h - pad_top
                 arrays[f"conf_{v}_all"][fi] = cf.float().cpu().numpy()[0]
 
-                for prefix, key in (("depth", "depth"), ("visibility", "visibility_logits"), ("logvar", "depth_logvar")):
+                for prefix, key in (
+                    ("depth", "depth"),
+                    ("visibility", "visibility_logits"),
+                    ("logvar", "depth_logvar"),
+                ):
                     val = aux[key].float()
                     if prefix == "visibility":
                         val = torch.sigmoid(val)

@@ -38,7 +38,6 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from sop_gate import (  # noqa: E402
-    MONSTER_ROOT,
     WORKER_DIR,
     derive_invalidations,
     load_ledger,
@@ -46,6 +45,10 @@ from sop_gate import (  # noqa: E402
     save_ledger,
     sha256_file,
 )
+
+if str(WORKER_DIR) not in sys.path:
+    sys.path.insert(0, str(WORKER_DIR))
+
 from bone_taxonomy import (  # noqa: E402
     classify_rig_bones,
     validate_canonical_rig_bone_names,
@@ -116,7 +119,7 @@ def check_workspace_redlines(project_root: Path | str, monster_id: str) -> dict[
                     ["git", "status", "--porcelain"],
                     cwd=str(proj),
                     text=True,
-                     stderr=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
                     timeout=5,
                 )
                 for line in out.splitlines():
@@ -125,7 +128,9 @@ def check_workspace_redlines(project_root: Path | str, monster_id: str) -> dict[
                     status_code = line[:2]
                     file_rel = line[3:].strip()
                     if status_code.strip() and status_code != "??":
-                        if file_rel.startswith("scratch/") or any(pat in file_rel for pat in FORBIDDEN_INTERMEDIATE_PATTERNS):
+                        if file_rel.startswith("scratch/") or any(
+                            pat in file_rel for pat in FORBIDDEN_INTERMEDIATE_PATTERNS
+                        ):
                             violations.append(f"过程文件已被加入 Git 暂存或跟踪: {file_rel}")
             except Exception:
                 pass
@@ -180,16 +185,30 @@ def inspect_glb_binary_preflight(glb_path: Path) -> dict[str, Any]:
             prims = m_obj.get("primitives", [])
             is_decor_candidate = any(
                 kw in n_name.lower()
-                for kw in ("armor", "cape", "cloak", "chain", "pendant", "horn", "ornament", "weapon", "hair", "skirt", "ribbon")
+                for kw in (
+                    "armor",
+                    "cape",
+                    "cloak",
+                    "chain",
+                    "pendant",
+                    "horn",
+                    "ornament",
+                    "weapon",
+                    "hair",
+                    "skirt",
+                    "ribbon",
+                )
             )
-            mesh_node_summaries.append({
-                "node_index": idx,
-                "name": n_name,
-                "mesh_name": m_obj.get("name", f"mesh_{m_idx}"),
-                "num_primitives": len(prims),
-                "has_unapplied_transform": has_offset,
-                "decoration_candidate": is_decor_candidate,
-            })
+            mesh_node_summaries.append(
+                {
+                    "node_index": idx,
+                    "name": n_name,
+                    "mesh_name": m_obj.get("name", f"mesh_{m_idx}"),
+                    "num_primitives": len(prims),
+                    "has_unapplied_transform": has_offset,
+                    "decoration_candidate": is_decor_candidate,
+                }
+            )
 
     has_existing_rig = len(skins) > 0
     bone_validation = {
@@ -214,7 +233,9 @@ def inspect_glb_binary_preflight(glb_path: Path) -> dict[str, Any]:
                 continue
             b_name = nodes[j].get("name") or f"bone_{j}"
             p_idx = parent_map.get(j)
-            p_name = (nodes[p_idx].get("name") or f"bone_{p_idx}") if p_idx is not None and 0 <= p_idx < len(nodes) else None
+            p_name = (
+                (nodes[p_idx].get("name") or f"bone_{p_idx}") if p_idx is not None and 0 <= p_idx < len(nodes) else None
+            )
             t = nodes[j].get("translation", [0.0, 0.0, 0.0])
             raw_bones[b_name] = {
                 "parent": p_name,
@@ -249,6 +270,7 @@ def inspect_glb_binary_preflight(glb_path: Path) -> dict[str, Any]:
 def _find_bpy_python() -> str | None:
     """Finds a Python interpreter with `bpy` installed, or returns None if unavailable."""
     from blender_runtime import bpy_python_candidates
+
     candidates = bpy_python_candidates()
     for cand in candidates:
         if not cand or not Path(cand).is_file():
@@ -274,7 +296,9 @@ def _worker_command(arguments: list[str]) -> list[str] | None:
     if python:
         return [python, str(worker), *arguments]
     candidates = [os.environ.get("MONSTER_BLENDER"), shutil.which("blender")]
-    candidates.extend(str(p) for p in sorted(Path("/Applications").glob("Blender*.app/Contents/MacOS/Blender"), reverse=True))
+    candidates.extend(
+        str(p) for p in sorted(Path("/Applications").glob("Blender*.app/Contents/MacOS/Blender"), reverse=True)
+    )
     for executable in candidates:
         if executable and Path(executable).is_file():
             expression = (
@@ -284,7 +308,15 @@ def _worker_command(arguments: list[str]) -> list[str] | None:
                 f"sys.argv={[str(worker), *arguments]!r}; "
                 f"runpy.run_path({str(worker)!r}, run_name='__main__')"
             )
-            return [executable, "--background", "--factory-startup", "--python-exit-code", "1", "--python-expr", expression]
+            return [
+                executable,
+                "--background",
+                "--factory-startup",
+                "--python-exit-code",
+                "1",
+                "--python-expr",
+                expression,
+            ]
     return None
 
 
@@ -412,9 +444,15 @@ def run_preflight(
     report_path = checks_dir / "preflight_report.json"
     review_html_path = checks_dir / "preflight_review.html"
     report: dict[str, Any] = {
-        "schema_version": 2, "monster_id": monster_id, "checked_at": now_taipei_iso(),
-        "source_model": str(src_path), "source_sha256": sha256_file(src_path),
-        "passed": False, "automatic_ready": False, "status": "running", "evidence": {},
+        "schema_version": 2,
+        "monster_id": monster_id,
+        "checked_at": now_taipei_iso(),
+        "source_model": str(src_path),
+        "source_sha256": sha256_file(src_path),
+        "passed": False,
+        "automatic_ready": False,
+        "status": "running",
+        "evidence": {},
     }
     # Invalidate the last success before doing anything that can fail.
     _write_report(report_path, report)
@@ -430,13 +468,29 @@ def run_preflight(
         report["glb_inspection"] = inspect_glb_binary_preflight(src_path)
         with tempfile.TemporaryDirectory(prefix=".preflight-", dir=work_dir) as temporary:
             stage = Path(temporary)
-            args = ["--mode", "preflight_check", "--input_glb", str(src_path),
-                    "--out_dir", str(stage), "--out_glb", str(stage / "rig_input_variant.glb"),
-                    "--out_report", str(stage / "bpy_preflight.json"), "--monster_id", monster_id,
-                    "--yaw_deg", str(yaw_deg), "--canonicalize_existing_rig", str(int(canonicalize_existing_rig))]
+            args = [
+                "--mode",
+                "preflight_check",
+                "--input_glb",
+                str(src_path),
+                "--out_dir",
+                str(stage),
+                "--out_glb",
+                str(stage / "rig_input_variant.glb"),
+                "--out_report",
+                str(stage / "bpy_preflight.json"),
+                "--monster_id",
+                monster_id,
+                "--yaw_deg",
+                str(yaw_deg),
+                "--canonicalize_existing_rig",
+                str(int(canonicalize_existing_rig)),
+            ]
             command = _worker_command(args)
             if command is None:
-                raise RuntimeError("找不到可用的 bpy/Blender；设置 MONSTER_BPY_PYTHON 或 MONSTER_BLENDER 后重试。未生成有效绑定输入。")
+                raise RuntimeError(
+                    "找不到可用的 bpy/Blender；设置 MONSTER_BPY_PYTHON 或 MONSTER_BLENDER 后重试。未生成有效绑定输入。"
+                )
             subprocess.run(command, check=True)
             bpy_report = json.loads((stage / "bpy_preflight.json").read_text(encoding="utf-8"))
             report["prepared_glb_inspection"] = inspect_glb_binary_preflight(stage / "rig_input_variant.glb")
@@ -448,8 +502,11 @@ def run_preflight(
                 if not png_file.is_file():
                     raise RuntimeError(f"Blender 预检未输出有效的 {label} PNG: {png_name}")
                 image_header = png_file.read_bytes()[:24]
-                if (len(image_header) != 24 or image_header[:8] != b"\x89PNG\r\n\x1a\n"
-                        or struct.unpack(">II", image_header[16:24]) not in allowed_sizes):
+                if (
+                    len(image_header) != 24
+                    or image_header[:8] != b"\x89PNG\r\n\x1a\n"
+                    or struct.unpack(">II", image_header[16:24]) not in allowed_sizes
+                ):
                     raise RuntimeError(f"Blender 预检未输出有效的 {label} PNG: {png_name}")
             artifacts = {
                 "rig_input": ("rig_input_variant.glb", work_dir),
@@ -467,7 +524,10 @@ def run_preflight(
                 if not artifact.is_file() or artifact.stat().st_size < 16:
                     raise RuntimeError(f"Blender 预检缺少有效产物: {filename}")
                 shutil.copy2(artifact, destination / filename)
-                report["evidence"][name] = {"path": str(destination / filename), "sha256": sha256_file(destination / filename)}
+                report["evidence"][name] = {
+                    "path": str(destination / filename),
+                    "sha256": sha256_file(destination / filename),
+                }
             if "rig_meta" not in artifacts:
                 (work_dir / "studio_rig_meta.json").unlink(missing_ok=True)
             report["evidence"]["source"] = {"path": str(src_path), "sha256": report["source_sha256"]}
@@ -476,38 +536,42 @@ def run_preflight(
             bpy_report["watertight_shell"]["path"] = str(work_dir / "shell.npz")
             bpy_report["watertight_shell"]["mesh_glb_path"] = str(work_dir / "watertight_shell.glb")
             bpy_report["watertight_shell"]["preview_image_path"] = str(checks_dir / "preflight_watertight_shell.png")
-        report.update({
-            "backend": "blender", "bpy_preflight": bpy_report, "checks": bpy_report["checks"],
-            "rig_input_variant_glb": str(work_dir / "rig_input_variant.glb"),
-            "rig_input_sha256": sha256_file(work_dir / "rig_input_variant.glb"),
-            "watertight_shell_npz": str(work_dir / "shell.npz"),
-            "watertight_shell_sha256": sha256_file(work_dir / "shell.npz"),
-            "watertight_shell_glb": str(work_dir / "watertight_shell.glb"),
-            "watertight_shell_glb_sha256": sha256_file(work_dir / "watertight_shell.glb"),
-            "watertight_shell": bpy_report.get("watertight_shell"),
-            "decoration_manifest": str(work_dir / "decoration_manifest.json"),
-            "front_side_check_image": str(checks_dir / "preflight_front_side.png"),
-            "watertight_shell_check_image": str(checks_dir / "preflight_watertight_shell.png"),
-            "preflight_review_html": str(review_html_path),
-            "automatic_ready": bpy_report["automatic_ready"] is True,
-            "human_in_the_loop_required": True,
-            "next_action": (
-                "请向用户展示 preflight_front_side.png（原模型正侧视图）与 preflight_watertight_shell.png（水密壳正侧视图），"
-                "明确告知当前预检步骤与水密壳状态 OK，等待用户明确确认后，再使用 --review-visual --user-quote '<用户原话>' --sync-u1 进入下一步。"
-            ),
-            "visual_review": {
-                "status": "pending",
-                "user_decision": "pending",
-                "required_checks": [
-                    "pose_and_orientation",
-                    "limb_occlusion",
-                    "decorations_and_topology",
-                    "intentional_open_surfaces",
-                    "watertight_shell_integrity",
-                ],
-            },
-            "status": "awaiting_preflight_review" if bpy_report["automatic_ready"] else "needs_repair",
-        })
+        report.update(
+            {
+                "backend": "blender",
+                "bpy_preflight": bpy_report,
+                "checks": bpy_report["checks"],
+                "rig_input_variant_glb": str(work_dir / "rig_input_variant.glb"),
+                "rig_input_sha256": sha256_file(work_dir / "rig_input_variant.glb"),
+                "watertight_shell_npz": str(work_dir / "shell.npz"),
+                "watertight_shell_sha256": sha256_file(work_dir / "shell.npz"),
+                "watertight_shell_glb": str(work_dir / "watertight_shell.glb"),
+                "watertight_shell_glb_sha256": sha256_file(work_dir / "watertight_shell.glb"),
+                "watertight_shell": bpy_report.get("watertight_shell"),
+                "decoration_manifest": str(work_dir / "decoration_manifest.json"),
+                "front_side_check_image": str(checks_dir / "preflight_front_side.png"),
+                "watertight_shell_check_image": str(checks_dir / "preflight_watertight_shell.png"),
+                "preflight_review_html": str(review_html_path),
+                "automatic_ready": bpy_report["automatic_ready"] is True,
+                "human_in_the_loop_required": True,
+                "next_action": (
+                    "请向用户展示 preflight_front_side.png（原模型正侧视图）与 preflight_watertight_shell.png（水密壳正侧视图），"
+                    "明确告知当前预检步骤与水密壳状态 OK，等待用户明确确认后，再使用 --review-visual --user-quote '<用户原话>' --sync-u1 进入下一步。"
+                ),
+                "visual_review": {
+                    "status": "pending",
+                    "user_decision": "pending",
+                    "required_checks": [
+                        "pose_and_orientation",
+                        "limb_occlusion",
+                        "decorations_and_topology",
+                        "intentional_open_surfaces",
+                        "watertight_shell_integrity",
+                    ],
+                },
+                "status": "awaiting_preflight_review" if bpy_report["automatic_ready"] else "needs_repair",
+            }
+        )
         _validate_preflight_evidence(report)
         _write_preflight_review_html(review_html_path, report)
     except Exception as exc:
@@ -565,11 +629,7 @@ def sync_u1_to_drive(
 ) -> dict[str, Any]:
     """Uploads preflight-verified `rig_input_variant.glb`, `shell.npz`, `watertight_shell.glb` and manifest to Google Drive (U1 node)."""
     proj = Path(project_root or os.environ.get("MONSTER_PROJECT_ROOT") or Path.cwd()).resolve()
-    drv = Path(
-        drive_root
-        or os.environ.get("MONSTER_DRIVE_ROOT")
-        or "/content/drive/MyDrive/MonsterStudio"
-    ).resolve()
+    drv = Path(drive_root or os.environ.get("MONSTER_DRIVE_ROOT") or "/content/drive/MyDrive/MonsterStudio").resolve()
 
     dirs = resolve_scratch_dirs(proj, monster_id)
     rig_input_glb = dirs["work_dir"] / "rig_input_variant.glb"
@@ -582,18 +642,23 @@ def sync_u1_to_drive(
 
     report = json.loads(report_path.read_text(encoding="utf-8"))
     _validate_preflight_evidence(report)
-    if (report.get("monster_id") != monster_id
-            or report["evidence"]["rig_input"]["path"] != str(rig_input_glb)
-            or report["evidence"]["shell"]["path"] != str(shell_npz)
-            or report["evidence"]["shell_glb"]["path"] != str(shell_glb)
-            or not shell_npz.is_file()
-            or not shell_glb.is_file()
-            or not check_workspace_redlines(proj, monster_id)["passed"]):
+    if (
+        report.get("monster_id") != monster_id
+        or report["evidence"]["rig_input"]["path"] != str(rig_input_glb)
+        or report["evidence"]["shell"]["path"] != str(shell_npz)
+        or report["evidence"]["shell_glb"]["path"] != str(shell_glb)
+        or not shell_npz.is_file()
+        or not shell_glb.is_file()
+        or not check_workspace_redlines(proj, monster_id)["passed"]
+    ):
         raise RuntimeError("U1 输入或工作区与预检报告不匹配")
-    if not (report.get("passed") is True and report.get("automatic_ready") is True
-            and report.get("visual_review", {}).get("status") == "approved"
-            and report["visual_review"].get("front_side_sha256") == report["evidence"]["front_side"]["sha256"]
-            and report["visual_review"].get("shell_preview_sha256") == report["evidence"]["shell_preview"]["sha256"]):
+    if not (
+        report.get("passed") is True
+        and report.get("automatic_ready") is True
+        and report.get("visual_review", {}).get("status") == "approved"
+        and report["visual_review"].get("front_side_sha256") == report["evidence"]["front_side"]["sha256"]
+        and report["visual_review"].get("shell_preview_sha256") == report["evidence"]["shell_preview"]["sha256"]
+    ):
         raise RuntimeError("预检未通过或尚未完成水密壳用户确认，严禁执行 U1 上传")
 
     u1_dir = drv / "monsters" / monster_id / "u1"
@@ -622,7 +687,7 @@ def sync_u1_to_drive(
         shutil.copy2(shell_glb, target_shell_glb)
         if shell_preview_png.is_file():
             shutil.copy2(shell_preview_png, target_shell_png)
-    shutil.copy2(dirs['checks_dir'] / 'preflight_front_side.png', u1_dir / 'preflight_front_side.png')
+    shutil.copy2(dirs["checks_dir"] / "preflight_front_side.png", u1_dir / "preflight_front_side.png")
     shutil.copy2(report_path, u1_dir / "preflight_report.json")
 
     u1_manifest = {
@@ -631,8 +696,8 @@ def sync_u1_to_drive(
         "synced_at": now_taipei_iso(),
         "skipped_unchanged_upload": already_synced,
         "drive_u1_glb": str(target_glb),
-        "drive_orientation_review_png": str(u1_dir / 'preflight_front_side.png'),
-        "orientation_review_png_sha256": report['visual_review']['front_side_sha256'],
+        "drive_orientation_review_png": str(u1_dir / "preflight_front_side.png"),
+        "orientation_review_png_sha256": report["visual_review"]["front_side_sha256"],
         "drive_u1_shell_npz": str(target_shell),
         "drive_u1_shell_glb": str(target_shell_glb),
         "drive_u1_shell_preview_png": str(target_shell_png),
@@ -660,10 +725,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--project-root", default=None)
     parser.add_argument("--drive-root", default=None)
     parser.add_argument("--yaw-deg", type=float, default=0.0)
-    parser.add_argument("--review-visual", action="store_true", help="Record Human-in-the-Loop user approval of the current preflight & watertight shell evidence; do not rerun Blender")
-    parser.add_argument("--review-note", default="", help="Observed pose, occlusion, decoration, topology and watertight shell findings")
-    parser.add_argument("--user-quote", "--quote", dest="user_quote", default="", help="Required Human-in-the-Loop user confirmation quote after presenting preflight_front_side.png and preflight_watertight_shell.png to the user")
-    parser.add_argument("--sync-u1", action="store_true", help="Sync U1 package to Google Drive after user-confirmed preflight")
+    parser.add_argument(
+        "--review-visual",
+        action="store_true",
+        help="Record Human-in-the-Loop user approval of the current preflight & watertight shell evidence; do not rerun Blender",
+    )
+    parser.add_argument(
+        "--review-note", default="", help="Observed pose, occlusion, decoration, topology and watertight shell findings"
+    )
+    parser.add_argument(
+        "--user-quote",
+        "--quote",
+        dest="user_quote",
+        default="",
+        help="Required Human-in-the-Loop user confirmation quote after presenting preflight_front_side.png and preflight_watertight_shell.png to the user",
+    )
+    parser.add_argument(
+        "--sync-u1", action="store_true", help="Sync U1 package to Google Drive after user-confirmed preflight"
+    )
     parser.add_argument("--check-redlines-only", action="store_true", help="Only run workspace & VCS redline checks")
     return parser
 

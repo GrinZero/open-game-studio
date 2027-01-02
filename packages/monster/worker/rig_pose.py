@@ -18,11 +18,7 @@ def rigid_rotation(value, name="rotation"):
 
 def rigid_pose_basis(value, name="pose_basis"):
     local = np.asarray(value, dtype=float).copy()
-    if (
-        local.shape != (4, 4)
-        or not np.isfinite(local).all()
-        or not np.allclose(local[3], [0, 0, 0, 1])
-    ):
+    if local.shape != (4, 4) or not np.isfinite(local).all() or not np.allclose(local[3], [0, 0, 0, 1]):
         raise ValueError(f"{name}: invalid saved pose_basis")
     local[:3, :3] = rigid_rotation(local[:3, :3], name)
     return local
@@ -45,20 +41,12 @@ def start_pose_matrices(bones):
     posed = {}
     pending = set(bones)
     while pending:
-        ready = sorted(
-            n
-            for n in pending
-            if bones[n].get("parent") not in bones or bones[n]["parent"] in posed
-        )
+        ready = sorted(n for n in pending if bones[n].get("parent") not in bones or bones[n]["parent"] in posed)
         if not ready:
             raise ValueError("Starting-pose hierarchy is cyclic")
         for name in ready:
             parent = bones[name].get("parent")
-            base = (
-                posed[parent] @ np.linalg.solve(rest[parent], rest[name])
-                if parent in bones
-                else rest[name]
-            )
+            base = posed[parent] @ np.linalg.solve(rest[parent], rest[name]) if parent in bones else rest[name]
             posed[name] = base @ basis[name]
         pending.difference_update(ready)
     return posed
@@ -70,9 +58,7 @@ def start_pose_vertices(skin, bones):
     if "start_verts" in skin:
         start = np.asarray(skin["start_verts"], dtype=float)
         if start.shape != vertices.shape or not np.isfinite(start).all():
-            raise ValueError(
-                "Saved frame-zero mesh differs from the rest mesh topology"
-            )
+            raise ValueError("Saved frame-zero mesh differs from the rest mesh topology")
         return start
     names = list(skin["bone_names"])
     posed = start_pose_matrices(bones)

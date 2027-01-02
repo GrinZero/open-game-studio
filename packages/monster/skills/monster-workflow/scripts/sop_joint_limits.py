@@ -28,26 +28,30 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from sop_gate import (  # noqa: E402
+    WORKER_DIR,
     assert_gate,
-    resolve_g1_candidate_files,
     derive_invalidations,
     load_ledger,
     now_taipei_iso,
+    resolve_g1_candidate_files,
     save_ledger,
     sha256_file,
 )
+
+if str(WORKER_DIR) not in sys.path:
+    sys.path.insert(0, str(WORKER_DIR))
+
 from bone_taxonomy import (  # noqa: E402
     JOINT_LIMITS_SCHEMA,
-    apply_joint_limits_profile,
     probe_rig_joint_limits,
     validate_canonical_rig_bone_names,
 )
+from rig_skinning_artifact import load_probe_skinning  # noqa: E402
+from sop_formal_gate import verify_rig_formal_gate  # noqa: E402
 from sop_preflight import (  # noqa: E402
     _worker_command,
     resolve_scratch_dirs,
 )
-from sop_formal_gate import verify_rig_formal_gate  # noqa: E402
-from rig_skinning_artifact import load_probe_skinning  # noqa: E402
 
 
 def resolve_joint_limits_path(project_root: Path, monster_id: str) -> Path:
@@ -127,7 +131,8 @@ def probe_joint_limits(
     save_ledger(ledger, project_root=proj, drive_root=drive_root)
 
     formal_gate = verify_rig_formal_gate(
-        rig_meta.get("bones", {}), profile,
+        rig_meta.get("bones", {}),
+        profile,
         rig_skinning=load_probe_skinning(profile, blend_path, rig_meta.get("bones", {})),
         assert_passed=True,
     )
@@ -290,8 +295,10 @@ def apply_custom_joint_limits(
 
     # Sync ROOT bone limits with root_motion pitch/yaw/roll if ROOT bone exists and wasn't explicitly overridden
     for b_name, b_entry in bones_prof.items():
-        if b_entry.get("kind") == "root" and b_name not in updated_bones and any(
-            x is not None for x in (set_root_pitch, set_root_roll, set_root_yaw)
+        if (
+            b_entry.get("kind") == "root"
+            and b_name not in updated_bones
+            and any(x is not None for x in (set_root_pitch, set_root_roll, set_root_yaw))
         ):
             p_deg = root_motion["global_pitch_deg"]
             r_deg = root_motion["global_roll_deg"]
@@ -321,7 +328,8 @@ def apply_custom_joint_limits(
     if meta_path.is_file():
         rig_meta = json.loads(meta_path.read_text(encoding="utf-8"))
         formal_gate = verify_rig_formal_gate(
-            rig_meta.get("bones", {}), profile,
+            rig_meta.get("bones", {}),
+            profile,
             rig_skinning=load_probe_skinning(profile, _blend_path, rig_meta.get("bones", {})),
             assert_passed=True,
         )

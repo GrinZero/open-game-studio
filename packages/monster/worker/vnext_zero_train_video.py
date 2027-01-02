@@ -21,11 +21,9 @@ import cv2
 import numpy as np
 import torch
 import torch.nn.functional as F
-
 from vnext_motion_solver import (
     AdaptiveConvergenceController,
     DifferentiableRig,
-    axis_angle_to_quat,
     batch_segment_distance,
     evaluate_physics_evidence,
     export_hemisphere_continuous_motion_npz,
@@ -532,8 +530,7 @@ def extract_zero_train_tracks_and_flows(
         fb_err = np.linalg.norm(cur_pts[:, 0, :] - bwd_pts[:, 0, :], axis=-1)
 
         in_img = (
-            (nxt_pts[:, 0, 0] >= 2) & (nxt_pts[:, 0, 0] < W - 2)
-            & (nxt_pts[:, 0, 1] >= 2) & (nxt_pts[:, 0, 1] < H - 2)
+            (nxt_pts[:, 0, 0] >= 2) & (nxt_pts[:, 0, 0] < W - 2) & (nxt_pts[:, 0, 1] >= 2) & (nxt_pts[:, 0, 1] < H - 2)
         )
         nx_i = np.clip(np.round(nxt_pts[:, 0, 0]).astype(np.int32), 0, W - 1)
         ny_i = np.clip(np.round(nxt_pts[:, 0, 1]).astype(np.int32), 0, H - 1)
@@ -713,9 +710,7 @@ def solve_zero_train_video_to_motion(
         else:
             frames_bgr, fps_v = load_video_frames(spec["video_path"])
         cam = {**cam, "fps": float(cam.get("fps", fps_v))}
-        views.append(
-            prepare_view_bundle(u_verts, u_tris, u_bidx, u_bw, cam, frames_bgr, rig.n_bones, device=device)
-        )
+        views.append(prepare_view_bundle(u_verts, u_tris, u_bidx, u_bw, cam, frames_bgr, rig.n_bones, device=device))
     if not views:
         raise ValueError("At least one calibrated view spec is required")
 
@@ -757,27 +752,29 @@ def solve_zero_train_video_to_motion(
         has_anc = len(vw["anchor_ids"]) > 0 and T > 1
         c_sub = vw["confs"][1:T] if has_anc else None
         fg_after_f0 = sum(int((m > 0).sum()) for m in vw["masks"][1:T])
-        view_cache.append({
-            "vw": vw,
-            "W": vw["W"],
-            "H": vw["H"],
-            "K": vw["K"],
-            "R": vw["R"],
-            "t": vw["t"],
-            "has_anc": has_anc,
-            "fg_after_f0": fg_after_f0,
-            "anc_verts": vw["anc_verts"],
-            "anc_bidx": vw["anc_bidx"],
-            "anc_bw": vw["anc_bw"],
-            "tracks_sub": vw["tracks"][1:T] if has_anc else None,
-            "c_sub": c_sub,
-            "c_sub_denom": torch.clamp(c_sub.sum(), min=1.0) if c_sub is not None else None,
-            "flows_sub": vw["flows"][: T - 1] if has_anc else None,
-            "fvalid_sub": vw["fvalid"][: T - 1] if has_anc else None,
-            "flow_vis_bal": (vw["flow_vis"][: T - 1] * vw["anc_bal"].unsqueeze(0)) if has_anc else None,
-            "dt_out_sub": vw["dt_out"][1:T] if T > 1 else None,
-            "contours_sub": vw["contours"][1:T:2] if T > 2 else None,
-        })
+        view_cache.append(
+            {
+                "vw": vw,
+                "W": vw["W"],
+                "H": vw["H"],
+                "K": vw["K"],
+                "R": vw["R"],
+                "t": vw["t"],
+                "has_anc": has_anc,
+                "fg_after_f0": fg_after_f0,
+                "anc_verts": vw["anc_verts"],
+                "anc_bidx": vw["anc_bidx"],
+                "anc_bw": vw["anc_bw"],
+                "tracks_sub": vw["tracks"][1:T] if has_anc else None,
+                "c_sub": c_sub,
+                "c_sub_denom": torch.clamp(c_sub.sum(), min=1.0) if c_sub is not None else None,
+                "flows_sub": vw["flows"][: T - 1] if has_anc else None,
+                "fvalid_sub": vw["fvalid"][: T - 1] if has_anc else None,
+                "flow_vis_bal": (vw["flow_vis"][: T - 1] * vw["anc_bal"].unsqueeze(0)) if has_anc else None,
+                "dt_out_sub": vw["dt_out"][1:T] if T > 1 else None,
+                "contours_sub": vw["contours"][1:T:2] if T > 2 else None,
+            }
+        )
 
     def _refresh_view_flow_vis_cache() -> None:
         for vc in view_cache:
@@ -910,7 +907,9 @@ def solve_zero_train_video_to_motion(
                     valid_flow_by_view.append(0.0)
 
             sil_uv, _ = project_points_torch(sil_w, vc["K"], vc["R"], vc["t"])
-            l_sf = sample_2d_field(vc["dt_out_sub"], sil_uv[1:T], W, H).squeeze(-1).pow(2).mean() if T > 1 else zero_scalar
+            l_sf = (
+                sample_2d_field(vc["dt_out_sub"], sil_uv[1:T], W, H).squeeze(-1).pow(2).mean() if T > 1 else zero_scalar
+            )
             if T > 2:
                 dmat2 = torch.cdist(vc["contours_sub"], sil_uv[1:T:2], p=2.0).pow(2)
                 l_sb = (2500.0 * torch.log1p(dmat2.min(dim=-1).values / 2500.0)).mean()
@@ -975,7 +974,11 @@ def solve_zero_train_video_to_motion(
                 elif wt.shape[1] == 1:
                     z_candidates.append(float(wt[:, 0, 2].min().item()))
                     z_candidates.append(float(wtail[:, 0, 2].min().item()))
-                if pads_all_packed is not None and rig._pad_valid_row is not None and bool(rig._pad_valid_row.any().item()):
+                if (
+                    pads_all_packed is not None
+                    and rig._pad_valid_row is not None
+                    and bool(rig._pad_valid_row.any().item())
+                ):
                     z_candidates.append(float(pads_all_packed[:, rig._pad_valid_row, :, 2].min().item()))
                 if fg_all is not None and fg_all.numel() > 0:
                     z_candidates.append(float(fg_all[..., 2].min().item()))
@@ -1200,7 +1203,11 @@ def solve_zero_train_video_to_motion(
                 abs_imp = prev_lbfgs_loss - cur_lbfgs_loss
                 rel_imp = abs_imp / max(abs(prev_lbfgs_loss), 1e-6)
                 prev_lbfgs_loss = cur_lbfgs_loss
-                if bool(last_evidence.get("passed", False)) and math.isfinite(cur_lbfgs_loss) and (rel_imp < 0.01 or abs_imp < 5.0e-4):
+                if (
+                    bool(last_evidence.get("passed", False))
+                    and math.isfinite(cur_lbfgs_loss)
+                    and (rel_imp < 0.01 or abs_imp < 5.0e-4)
+                ):
                     lbfgs_early_stopped = lbfgs_iters_done < lbfgs_steps
                     break
 
@@ -1240,7 +1247,6 @@ def solve_zero_train_video_to_motion(
         pred_root = torch.cat([z_r0, root_dyn[: T - 1]], dim=0) if T > 1 else z_r0.clone()
         pred_omega = torch.cat([z_o0, omega_dyn[: T - 1]], dim=0) if T > 1 else z_o0.clone()
         pred_wR, pred_wt, _ = rig.fk(pred_root, pred_omega)
-        pred_q = axis_angle_to_quat(pred_omega).cpu().numpy()
 
     # Silhouette IoU check on View 0 (reusing full-frame final verification when available)
     ious: list[float] = []

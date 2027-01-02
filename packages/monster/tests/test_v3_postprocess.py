@@ -7,15 +7,16 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "worker"))
-from reprojection_solver import RigModel, aligned_rest_rotation
 from reading_pipeline import (
     despike_reading_backed,
     recover_root_translation_from_steps,
     simulate_damped_spring_chains,
 )
+from reprojection_solver import RigModel, aligned_rest_rotation
 
 
 def leg_rig():
@@ -114,12 +115,8 @@ class DespikeAcceptanceTests(unittest.TestCase):
         for real_motion in (True, False):
             truth = parameters if real_motion else np.zeros_like(parameters)
             uv = np.array([[c.project(rig.fk(p)[0]) for c in cameras] for p in truth])
-            output = despike_reading_backed(
-                rig, parameters, cameras, uv, np.ones(uv.shape[:-1])
-            )
-            np.testing.assert_allclose(
-                output, parameters if real_motion else 0.0, atol=1e-12
-            )
+            output = despike_reading_backed(rig, parameters, cameras, uv, np.ones(uv.shape[:-1]))
+            np.testing.assert_allclose(output, parameters if real_motion else 0.0, atol=1e-12)
 
     def test_translation_is_preserved_when_a_joint_spike_is_removed(self):
         from test_video2rig_v3 import fixture
@@ -143,9 +140,7 @@ class DespikeAcceptanceTests(unittest.TestCase):
         ix, _ = rig.slices["Arm.L"]
         p[1, ix[0]] = math.radians(6)
         uv = np.array([[c.project(rig.fk(rig.zero())[0]) for c in cameras]] * 3)
-        np.testing.assert_array_equal(
-            despike_reading_backed(rig, p, cameras, uv, np.ones(uv.shape[:-1])), p
-        )
+        np.testing.assert_array_equal(despike_reading_backed(rig, p, cameras, uv, np.ones(uv.shape[:-1])), p)
 
 
 class RootStepsAcceptanceTests(unittest.TestCase):
@@ -158,9 +153,7 @@ class RootStepsAcceptanceTests(unittest.TestCase):
         self.assertAlmostEqual(report["displacement"][1], 0.2, places=8)
         foot = 2 * rig.index["Foot.L"] + 1
         positions = np.array([rig.fk(q)[0][foot] for q in out])
-        np.testing.assert_allclose(
-            positions, positions[[0]].repeat(len(t), axis=0), atol=1e-8
-        )
+        np.testing.assert_allclose(positions, positions[[0]].repeat(len(t), axis=0), atol=1e-8)
         held = rig.slices["Prop_held"]
         world = rig.slices["Prop_world"]
         self.assertIn("Prop_held", report["translated_props"])
@@ -197,19 +190,13 @@ class RootStepsAcceptanceTests(unittest.TestCase):
         for backward, expected in ((95, False), (96, True)):
             velocity = np.r_[-np.ones(backward), np.ones(100 - backward)] * 0.2
             y = 0.1 + np.r_[0, np.cumsum(velocity) / 100]
-            _, report = recover_root_translation_from_steps(
-                rig, planted_sequence(rig, y), 100, frame_times=times
-            )
-            self.assertAlmostEqual(
-                report["direction_consistency"], abs(1 - 2 * backward / 100), places=10
-            )
+            _, report = recover_root_translation_from_steps(rig, planted_sequence(rig, y), 100, frame_times=times)
+            self.assertAlmostEqual(report["direction_consistency"], abs(1 - 2 * backward / 100), places=10)
             self.assertEqual(report["applied"], expected, report)
         t = np.arange(1200) / 120
         velocity = np.column_stack(
             [
-                0.2
-                + 0.03 * np.sin(2 * np.pi * 0.5 * t)
-                + 0.03 * np.sin(2 * np.pi * 8 * t),
+                0.2 + 0.03 * np.sin(2 * np.pi * 0.5 * t) + 0.03 * np.sin(2 * np.pi * 8 * t),
                 np.zeros(len(t)),
             ]
         )
@@ -217,11 +204,7 @@ class RootStepsAcceptanceTests(unittest.TestCase):
         middle = (t >= 1) & (t < 9)
 
         def amplitude(f):
-            return 2 * abs(
-                np.mean(
-                    (filtered[middle, 0] - 0.2) * np.exp(-2j * np.pi * f * t[middle])
-                )
-            )
+            return 2 * abs(np.mean((filtered[middle, 0] - 0.2) * np.exp(-2j * np.pi * f * t[middle])))
 
         self.assertGreater(amplitude(0.5), 0.03 * 0.97)
         self.assertLess(amplitude(8), 0.03 * 0.01)
@@ -328,9 +311,7 @@ class SpringAcceptanceTests(unittest.TestCase):
         expected_ratio = np.exp(-2 * np.pi * 0.55 / np.sqrt(1 - 0.55**2))
         self.assertAlmostEqual(measured_ratio, expected_ratio, delta=0.003)
         self.assertLess(abs(error[-1]), 1e-6)
-        self.assertTrue(
-            (out >= rig.lower - 1e-12).all() and (out <= rig.upper + 1e-12).all()
-        )
+        self.assertTrue((out >= rig.lower - 1e-12).all() and (out <= rig.upper + 1e-12).all())
 
     def test_playback_time_and_duplicate_frames_do_not_double_the_spring_frequency(
         self,
@@ -345,12 +326,8 @@ class SpringAcceptanceTests(unittest.TestCase):
         np.testing.assert_allclose(actual, expected, atol=1e-12)
         duplicate_times = np.insert(times, 20, times[20])
         duplicate_params = np.insert(params, 20, params[20], axis=0)
-        duplicate = simulate_damped_spring_chains(
-            rig, duplicate_params, 30, frame_times=duplicate_times
-        )
-        np.testing.assert_allclose(
-            np.delete(duplicate, 20, axis=0), expected, atol=1e-12
-        )
+        duplicate = simulate_damped_spring_chains(rig, duplicate_params, 30, frame_times=duplicate_times)
+        np.testing.assert_allclose(np.delete(duplicate, 20, axis=0), expected, atol=1e-12)
 
     def test_local_bounds_and_bone_lengths_survive_large_parent_movement(self):
         rig = spring_rig()
@@ -362,15 +339,10 @@ class SpringAcceptanceTests(unittest.TestCase):
         p[3:, s.start + 3] = 0.6
         out = simulate_damped_spring_chains(rig, p, 24)
         self.assertTrue(np.isfinite(out).all())
-        self.assertTrue(
-            (out[:, tail_indices] <= 0.2 + 1e-12).all()
-            and (out[:, tail_indices] >= -0.2 - 1e-12).all()
-        )
+        self.assertTrue((out[:, tail_indices] <= 0.2 + 1e-12).all() and (out[:, tail_indices] >= -0.2 - 1e-12).all())
         points = np.array([rig.fk(q)[0] for q in out])
         k = 2 * rig.index["Tail1"]
-        np.testing.assert_allclose(
-            np.linalg.norm(points[:, k + 1] - points[:, k], axis=-1), 1.0, atol=1e-12
-        )
+        np.testing.assert_allclose(np.linalg.norm(points[:, k + 1] - points[:, k], axis=-1), 1.0, atol=1e-12)
 
     def test_nested_tail_ears_and_flex_follow_parent_without_breaking_attachment(self):
         rig = spring_rig()
@@ -419,6 +391,7 @@ class Video2RigTwoPathAndCompletionTests(unittest.TestCase):
     def test_two_path_feature_flags_and_legacy_mode_switching(self):
         import os
         from unittest.mock import patch
+
         from pose_features import (
             backbone_mode,
             clean_motion_enabled,
@@ -597,12 +570,13 @@ class Video2RigTwoPathAndCompletionTests(unittest.TestCase):
 
     def test_parabola_decode_zbuffer_visibility_and_npz_label_export(self):
         import tempfile
-        from studio_camera import Camera
+
         from reader_v3 import (
             compute_zbuffer_visibility,
             decode_heatmap_parabola_numpy,
             export_video2rig_npz_labels,
         )
+        from studio_camera import Camera
 
         logits = np.full((1, 2, 16, 16), -6.0, dtype=float)
         logits[0, 0, 8, 5] = 4.0
@@ -631,19 +605,14 @@ class Video2RigTwoPathAndCompletionTests(unittest.TestCase):
             "triangles": np.array([[0, 1, 2]], dtype=int),
         }
         pts3d = np.array([[0.0, 0.05, 0.3], [10.0, 10.0, 0.3]], dtype=float)
-        vis = compute_zbuffer_visibility(
-            verts, skin, camera, pts3d, ["Root", "Root"], rig.meta, bone_names=rig.names
-        )
+        vis = compute_zbuffer_visibility(verts, skin, camera, pts3d, ["Root", "Root"], rig.meta, bone_names=rig.names)
         self.assertEqual(vis[0], 1.0)
         self.assertEqual(vis[1], 0.0)
 
         with tempfile.TemporaryDirectory() as tmp:
             records = [
                 {
-                    "joints": {
-                        n: {"head_3d": list(rig.h[n]), "tail_3d": list(rig.t[n])}
-                        for n in rig.names
-                    },
+                    "joints": {n: {"head_3d": list(rig.h[n]), "tail_3d": list(rig.t[n])} for n in rig.names},
                     "reader_points": {
                         "front": {
                             "uv": [[10.0, 10.0]] * (2 * len(rig.names)),
@@ -666,8 +635,8 @@ class Video2RigTwoPathAndCompletionTests(unittest.TestCase):
                 self.assertEqual(vis_npz["vis"].shape, (1, 1, 2 * len(rig.names)))
 
     def test_clean_motion_eight_step_postprocessing_pipeline(self):
-        from studio_camera import Camera
         from reading_pipeline import clean_motion
+        from studio_camera import Camera
 
         rig = leg_rig()
         cameras = [
@@ -688,9 +657,7 @@ class Video2RigTwoPathAndCompletionTests(unittest.TestCase):
         conf = np.ones(uv.shape[:-1])
         # Inject a single-frame root yaw spike at frame 10
         p[10, 2] += 0.35
-        cleaned, report = clean_motion(
-            rig, cameras, p, uv, conf, fps=24.0, frame_times=t
-        )
+        cleaned, report = clean_motion(rig, cameras, p, uv, conf, fps=24.0, frame_times=t)
         self.assertEqual(cleaned.shape, p.shape)
         self.assertTrue(np.isfinite(cleaned).all())
         self.assertEqual(len(report["steps_applied"]), 8)
@@ -703,9 +670,7 @@ class Video2RigTwoPathAndCompletionTests(unittest.TestCase):
         from reprojection_solver import surface_keypoints
         from studio_camera import Camera
 
-        cam = Camera(
-            np.eye(3), [0.0, 0.0, 0.0], 256, 256, "persp", focal_px=300.0
-        )
+        cam = Camera(np.eye(3), [0.0, 0.0, 0.0], 256, 256, "persp", focal_px=300.0)
         behind = np.array([[0.2, -0.3, -1.5]], dtype=float)
         uv0, J = cam.project(behind, jac=True)
         eps = 1e-6
@@ -793,9 +758,7 @@ class Video2RigTwoPathAndCompletionTests(unittest.TestCase):
                     },
                 }
             ]
-            exported = export_video2rig_npz_labels(
-                tmp, records, rig.meta, rig.names, [], {"view_order": ["front"]}
-            )
+            exported = export_video2rig_npz_labels(tmp, records, rig.meta, rig.names, [], {"view_order": ["front"]})
             with np.load(exported["poses_npz"]) as p_npz:
                 self.assertFalse(np.allclose(p_npz["quats"][0, 0], [1.0, 0.0, 0.0, 0.0]))
                 np.testing.assert_allclose(p_npz["root_offsets"][0], [0.1, -0.2, 0.05], atol=1e-5)
@@ -881,9 +844,7 @@ class Video2RigTwoPathAndCompletionTests(unittest.TestCase):
         # Sampling Jaw with rolled axis=2 opens channel 2, not channel 0
         import random
 
-        eulers_sampled, _, _ = sample_v3_pose(
-            meta, {}, random.Random(7), skin=skin, events={"jaw": True}
-        )
+        eulers_sampled, _, _ = sample_v3_pose(meta, {}, random.Random(7), skin=skin, events={"jaw": True})
         self.assertNotAlmostEqual(eulers_sampled["Jaw"][2], 0.0)
 
         # Prop_sword below floor must NOT lift Root Z in floor_bend_and_smooth_lift
@@ -947,19 +908,17 @@ class Video2RigTwoPathAndCompletionTests(unittest.TestCase):
         conf_t = np.full((2, len(rig_skinned.point_names)), 0.8, dtype=float)
         elsewhere, own = body_picture(rig_skinned, cameras, p0, uv_t)
         self.assertTrue(bool(elsewhere[0, shin_tail]))
-        w_out = _apply_body_picture_weights(
-            rig_skinned, cameras, p0, uv_t, conf_t, conf_t[..., None].copy()
-        )
+        w_out = _apply_body_picture_weights(rig_skinned, cameras, p0, uv_t, conf_t, conf_t[..., None].copy())
         self.assertLess(float(w_out[0, shin_tail, 0]), 0.2)
 
         gate = geometric_consistency(cameras, uv_t[None], conf_t[None], 128)
         self.assertIn("vertical_trajectory_corr", gate)
 
     def test_pass2_review_counterexamples_promoted_hips_surface_contact_and_poses_roundtrip(self):
-        from scipy.spatial.transform import Rotation
         from reader_v3 import export_video2rig_npz_labels
         from reading_pipeline import panel_drift
         from reprojection_solver import RigModel
+        from scipy.spatial.transform import Rotation
         from studio_camera import Camera
         from surface_contact import apply_surface_floor_constraints
         from video2rig_pipeline import geometric_consistency
@@ -1074,9 +1033,7 @@ class Video2RigTwoPathAndCompletionTests(unittest.TestCase):
                 "v3_sampling": {"translation": [0.1, -0.15, 0.05]},
                 "reader_points": {"front": {"visibility": [1.0, 1.0, 1.0, 1.0]}},
             }
-            exp = export_video2rig_npz_labels(
-                tmp, [rec], meta_rot, ["Root", "Shin.L"], [], {"view_order": ["front"]}
-            )
+            exp = export_video2rig_npz_labels(tmp, [rec], meta_rot, ["Root", "Shin.L"], [], {"view_order": ["front"]})
             with np.load(exp["poses_npz"]) as pz:
                 X_recon = rig_rot.fk(pz["params"][0])[0]
                 np.testing.assert_allclose(X_recon, X_true, atol=1e-5)

@@ -4,8 +4,9 @@ Extrinsics use computer-vision axes (+x right, +y down, +z forward).
 Blender conversion is explicit, so custom cameras and generated studios share one model.
 """
 
-from dataclasses import dataclass
 import json
+from dataclasses import dataclass
+
 import numpy as np
 
 
@@ -23,10 +24,7 @@ class Camera:
     def __post_init__(self):
         object.__setattr__(self, "R", np.asarray(self.R, dtype=float).reshape(3, 3))
         object.__setattr__(self, "t", np.asarray(self.t, dtype=float).reshape(3))
-        if (
-            self.type not in ("ortho", "persp")
-            or min(self.width, self.height, self.scale, self.focal_px) <= 0
-        ):
+        if self.type not in ("ortho", "persp") or min(self.width, self.height, self.scale, self.focal_px) <= 0:
             raise ValueError("Invalid camera type, resolution, scale or focal length")
         if (
             not np.isfinite(self.R).all()
@@ -62,11 +60,7 @@ class Camera:
     def ray_at_depth(self, u, z):
         xy = np.asarray(u) - np.array([self.width / 2, self.height / 2]) - self.shift_px
         z = np.asarray(z)
-        xy = xy * (
-            z[..., None] / self.focal_px
-            if self.type == "persp"
-            else self.scale / self.height
-        )
+        xy = xy * (z[..., None] / self.focal_px if self.type == "persp" else self.scale / self.height)
         q = np.concatenate([xy, np.broadcast_to(z, xy.shape[:-1])[..., None]], axis=-1)
         return (q - self.t) @ self.R
 
@@ -89,9 +83,7 @@ class Camera:
         R = C @ M[:3, :3].T
         data = obj.data
         # Blender VERTICAL sensor fit is used by generated studios. AUTO follows image aspect.
-        vertical = data.sensor_fit == "VERTICAL" or (
-            data.sensor_fit == "AUTO" and height > width
-        )
+        vertical = data.sensor_fit == "VERTICAL" or (data.sensor_fit == "AUTO" and height > width)
         fit_pixels = height if vertical else width
         # AUTO selects its fit axis by aspect, but Blender still uses sensor_width
         # as the physical sensor size. Only explicit VERTICAL uses sensor_height.
@@ -136,11 +128,7 @@ def triangulate(cameras, uv, confidence, previous=None):
     uv, confidence = np.asarray(uv), np.asarray(confidence)
     points = np.zeros((uv.shape[1], 3))
     for k in range(len(points)):
-        valid = [
-            v
-            for v in range(len(cameras))
-            if confidence[v, k] >= 0.2 and np.isfinite(uv[v, k]).all()
-        ]
+        valid = [v for v in range(len(cameras)) if confidence[v, k] >= 0.2 and np.isfinite(uv[v, k]).all()]
         if len(valid) < 2:
             if previous is not None:
                 points[k] = previous[k]
@@ -154,11 +142,7 @@ def triangulate(cameras, uv, confidence, previous=None):
         for v in valid:
             c, w = cameras[v], confidence[v, k]
             if c.type == "ortho":
-                xy = (
-                    (uv[v, k] - [c.width / 2, c.height / 2] - c.shift_px)
-                    * c.scale
-                    / c.height
-                )
+                xy = (uv[v, k] - [c.width / 2, c.height / 2] - c.shift_px) * c.scale / c.height
                 a, rhs = c.R[:2], xy - c.t[:2]
             else:
                 xy = (uv[v, k] - [c.width / 2, c.height / 2] - c.shift_px) / c.focal_px
@@ -171,12 +155,7 @@ def triangulate(cameras, uv, confidence, previous=None):
 
 
 def export_cameras(path, named_cameras, width, height):
-    payload = {
-        name: Camera.from_blender(obj, width, height).as_dict()
-        for name, obj in named_cameras.items()
-    }
+    payload = {name: Camera.from_blender(obj, width, height).as_dict() for name, obj in named_cameras.items()}
     with open(path, "w") as stream:
-        json.dump(
-            {"schema": "monster-cameras-v1", "cameras": payload}, stream, indent=2
-        )
+        json.dump({"schema": "monster-cameras-v1", "cameras": payload}, stream, indent=2)
     return payload

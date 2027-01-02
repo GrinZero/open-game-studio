@@ -199,7 +199,8 @@ test("Q1 P0-2：截断损坏 state.json 执行 create/link 中止且原件完好
     // 1. 截断损坏的克隆目录：无 studio.db，仅有半截 state.json
     const brokenRoot = path.join(dir, "corrupt-clone");
     mkdirSync(path.join(brokenRoot, ".game-studio"), { recursive: true });
-    const truncated = '{"schemaVersion":1,"project":{"id":"p_old","name":"重要项目"},"assets":[{"id":"a1"';
+    const truncated =
+      '{"schemaVersion":1,"project":{"id":"p_old","name":"重要项目"},"assets":[{"id":"a1"';
     const brokenStateFile = path.join(brokenRoot, ".game-studio", "state.json");
     writeFileSync(brokenStateFile, truncated);
 
@@ -219,7 +220,10 @@ test("Q1 P0-2：截断损坏 state.json 执行 create/link 中止且原件完好
     }
     // 确认原件一字未改、未创建空 studio.db、未登记项目
     assert.equal(readFileSync(brokenStateFile, "utf8"), truncated);
-    assert.equal(existsSync(path.join(brokenRoot, ".game-studio", "studio.db")), false);
+    assert.equal(
+      existsSync(path.join(brokenRoot, ".game-studio", "studio.db")),
+      false,
+    );
     assert.equal(core.listProjects().length, 0);
 
     // 2. 合法外部修改 project.name：snapshot 与 listProjects 立刻返回新名，保留本地 root，且后续写入绝不写回旧名
@@ -254,7 +258,7 @@ test("Q1 P0-2：截断损坏 state.json 执行 create/link 中止且原件完好
 
 test("Q1 P0-3：导出前高序号外部文件立刻报 409 冲突；写盘替换窗口外部编辑不被覆盖", async () => {
   // 1. 导出前磁盘出现更高序号外部文件（seq=123）-> 当场报 409 STATE_SYNC_CONFLICT，绝不虚报成功
-  let injectHighSeq = false;
+  const injectHighSeq = false;
   const x1 = await setupProject({
     onStateExportWrite: () => {
       // 不应走到写盘，提前在磁盘摘要核验处拦截
@@ -409,12 +413,18 @@ test("Q1 P0-4 + P1-1：待发布状态下纯读 0 写盘 0 写 meta；显式 rep
       "待发布状态下纯读不得写入 meta 或业务表",
     );
     assert.equal(statSync(x.stateFile).mtimeMs, statBeforeReads.mtimeMs);
-    assert.equal(JSON.parse(readFileSync(x.stateFile, "utf8")).revisions.length, 1);
+    assert.equal(
+      JSON.parse(readFileSync(x.stateFile, "utf8")).revisions.length,
+      1,
+    );
 
     // 2. 显式调用 repairProjectState：真实补齐导出并确认序号
     const repaired = await x.core.repairProjectState(x.project.id);
     assert.equal(repaired.exportedSeq, repaired.changeSeq);
-    assert.equal(JSON.parse(readFileSync(x.stateFile, "utf8")).revisions.length, 2);
+    assert.equal(
+      JSON.parse(readFileSync(x.stateFile, "utf8")).revisions.length,
+      2,
+    );
 
     // 3. rename 后确认前崩溃：纯读 0 写 meta，显式修复后无冲突确认
     crashAfterRename = true;
@@ -445,13 +455,18 @@ test("Q1 P0-4 + P1-1：待发布状态下纯读 0 写盘 0 写 meta；显式 rep
     assert.equal(existsSync(x.stateFile), false);
     const rebuilt = await x.core.repairProjectState(x.project.id);
     assert.equal(rebuilt.exportedSeq, rebuilt.changeSeq);
-    assert.equal(existsSync(x.stateFile), true, "repairProjectState 必须重建缺失的 state.json");
+    assert.equal(
+      existsSync(x.stateFile),
+      true,
+      "repairProjectState 必须重建缺失的 state.json",
+    );
     const rebuiltJson = JSON.parse(readFileSync(x.stateFile, "utf8"));
     assert.equal(rebuiltJson.revisions.length, 3);
 
     // 确认无残留临时文件
     const leftovers = readdirSync(x.studioDir).filter(
-      (n) => n.startsWith(".state.json.tmp.") || n.startsWith(".state.json.prev."),
+      (n) =>
+        n.startsWith(".state.json.tmp.") || n.startsWith(".state.json.prev."),
     );
     assert.deepEqual(leftovers, []);
   } finally {
@@ -482,7 +497,10 @@ test("Q1 HTTP / MCP 双实例交错写入：单调序号不倒退、state.json �
       const reader = i % 2 === 0 ? mcpCore : x.core;
       assert.equal(reader.snapshot(x.project.id).assets.length, expectedAssets);
     }
-    assert.equal(existsSync(path.join(x.studioDir, ".state.export.lock")), false);
+    assert.equal(
+      existsSync(path.join(x.studioDir, ".state.export.lock")),
+      false,
+    );
   } finally {
     await mcpCore.close();
     await x.clean();
@@ -495,7 +513,8 @@ test("Q1 R2 P0-1：导出改名后确认前抛错，纯读零写盘，清故障�
   const x = await setupProject({
     onDbSql: (sql) => capturedSql.push(sql),
     onStateExportAfterRenameBeforeConfirm: () => {
-      if (crashAfterRename) throw new Error("simulated crash after rename before confirm");
+      if (crashAfterRename)
+        throw new Error("simulated crash after rename before confirm");
     },
   });
   try {
@@ -504,7 +523,10 @@ test("Q1 R2 P0-1：导出改名后确认前抛错，纯读零写盘，清故障�
       { name: "first.md", bytes: Buffer.from("# first") },
     ]);
     await x.core.flushProjectExports(x.project.id);
-    assert.equal(JSON.parse(readFileSync(x.stateFile, "utf8")).assets.length, 1);
+    assert.equal(
+      JSON.parse(readFileSync(x.stateFile, "utf8")).assets.length,
+      1,
+    );
 
     // 触发 seq=2 改名后、SQLite 确认前中断 -> 返回 STATE_EXPORT_PENDING
     crashAfterRename = true;
@@ -561,7 +583,10 @@ test("Q1 R2 P0-3：替换最后瞬间外部同目录原子改名与原位写均�
       const cur = JSON.parse(readFileSync(stateFile, "utf8"));
       if (injectMode === "atomic") {
         cur.project.name = "external-atomic";
-        const extTmp = path.join(path.dirname(stateFile), ".ext-editor-tmp.json");
+        const extTmp = path.join(
+          path.dirname(stateFile),
+          ".ext-editor-tmp.json",
+        );
         writeFileSync(extTmp, `${JSON.stringify(cur, null, 2)}\n`);
         renameSync(extTmp, stateFile);
       } else if (injectMode === "inplace") {
@@ -569,7 +594,10 @@ test("Q1 R2 P0-3：替换最后瞬间外部同目录原子改名与原位写均�
         writeFileSync(stateFile, `${JSON.stringify(cur, null, 2)}\n`);
       } else if (injectMode === "restore-fail") {
         cur.project.name = "external-restore-fail";
-        const extTmp = path.join(path.dirname(stateFile), ".ext-editor-fail.json");
+        const extTmp = path.join(
+          path.dirname(stateFile),
+          ".ext-editor-fail.json",
+        );
         writeFileSync(extTmp, `${JSON.stringify(cur, null, 2)}\n`);
         renameSync(extTmp, stateFile);
       }
@@ -679,7 +707,10 @@ test("Q1 R2 P0-3：替换最后瞬间外部同目录原子改名与原位写均�
         err.status === 409 &&
         err.code === "STATE_SYNC_CONFLICT",
     );
-    assert.ok(backup3 && existsSync(backup3), "恢复失败时唯一备份文件必须保留在磁盘上");
+    assert.ok(
+      backup3 && existsSync(backup3),
+      "恢复失败时唯一备份文件必须保留在磁盘上",
+    );
     assert.equal(
       JSON.parse(readFileSync(backup3, "utf8")).project.name,
       "external-sole-backup",

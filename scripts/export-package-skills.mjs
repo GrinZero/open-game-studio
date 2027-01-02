@@ -13,10 +13,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import {
-  assertSafePathWithin,
-  isIgnoredSkillEntry,
-} from "./runtime-copy.mjs";
+import { assertSafePathWithin, isIgnoredSkillEntry } from "./runtime-copy.mjs";
 
 export const SKILLS_MANIFEST_RELATIVE_PATH = "dist/skills-manifest.json";
 export const SKILL_MARKER_FILE = ".package-skill.json";
@@ -57,7 +54,9 @@ export function loadBuiltInLegacySkillBaselines() {
   if (!existsSync(BUILTIN_BASELINES_PATH)) return {};
   try {
     const parsed = JSON.parse(readFileSync(BUILTIN_BASELINES_PATH, "utf8"));
-    return parsed && typeof parsed.skills === "object" && !Array.isArray(parsed.skills)
+    return parsed &&
+      typeof parsed.skills === "object" &&
+      !Array.isArray(parsed.skills)
       ? parsed.skills
       : {};
   } catch {
@@ -166,15 +165,15 @@ export function exportPackageSkills(repo = process.cwd(), options = {}) {
     if (existsSync(skillsRoot)) {
       assertSafePathWithin(skillsRoot, repoAbs, "skills 根目录");
     }
-    for (const pkg of readdirSync(packages, { withFileTypes: true }).sort((a, b) =>
-      codepointSort(a.name, b.name),
+    for (const pkg of readdirSync(packages, { withFileTypes: true }).sort(
+      (a, b) => codepointSort(a.name, b.name),
     )) {
       if (!pkg.isDirectory()) continue;
       const sourceRoot = path.join(packages, pkg.name, "skills");
       if (!existsSync(sourceRoot)) continue;
       assertSafePathWithin(sourceRoot, packages, `包技能目录 ${pkg.name}`);
-      for (const skill of readdirSync(sourceRoot, { withFileTypes: true }).sort((a, b) =>
-        codepointSort(a.name, b.name),
+      for (const skill of readdirSync(sourceRoot, { withFileTypes: true }).sort(
+        (a, b) => codepointSort(a.name, b.name),
       )) {
         if (!skill.isDirectory()) continue;
         const source = path.join(sourceRoot, skill.name);
@@ -188,7 +187,10 @@ export function exportPackageSkills(repo = process.cwd(), options = {}) {
         assertSafePathWithin(skillsRoot, repoAbs, "skills 根目录");
         assertSafePathWithin(target, skillsRoot, `导出技能目录 ${skill.name}`);
 
-        const relative = path.relative(repoAbs, source).split(path.sep).join("/");
+        const relative = path
+          .relative(repoAbs, source)
+          .split(path.sep)
+          .join("/");
         const marker = path.join(target, SKILL_MARKER_FILE);
 
         const sourceFiles = collectSkillFiles(source);
@@ -210,7 +212,9 @@ export function exportPackageSkills(repo = process.cwd(), options = {}) {
         if (existsSync(target)) {
           const targetStat = lstatSync(target);
           if (targetStat.isSymbolicLink() || !targetStat.isDirectory()) {
-            throw new Error(`Export target is not a regular directory: ${target}`);
+            throw new Error(
+              `Export target is not a regular directory: ${target}`,
+            );
           }
           const existingMarker = readPackageSkillMarker(target);
           if (!existingMarker || existingMarker.source !== relative) {
@@ -236,9 +240,13 @@ export function exportPackageSkills(repo = process.cwd(), options = {}) {
             if (curHash === nextHash) continue;
             const prevHash = prevManaged[rel];
             if (typeof prevHash !== "string") {
-              conflicts.push(`${rel} (unmanaged file collides with package skill file)`);
+              conflicts.push(
+                `${rel} (unmanaged file collides with package skill file)`,
+              );
             } else if (curHash !== prevHash) {
-              conflicts.push(`${rel} (user modified exported package skill file)`);
+              conflicts.push(
+                `${rel} (user modified exported package skill file)`,
+              );
             }
           }
           if (conflicts.length > 0) {
@@ -249,8 +257,8 @@ export function exportPackageSkills(repo = process.cwd(), options = {}) {
 
           // Only remove stale files whose previous managed hash is provably unmodified!
           const staleManagedToRemove = [];
-          for (const [rel, prevHash] of Object.entries(prevManaged).sort((a, b) =>
-            codepointSort(a[0], b[0]),
+          for (const [rel, prevHash] of Object.entries(prevManaged).sort(
+            (a, b) => codepointSort(a[0], b[0]),
           )) {
             if (rel in sourceFiles) continue;
             if (rel.includes("..") || path.isAbsolute(rel)) {
@@ -336,8 +344,8 @@ export function buildControlledSkillsManifest(repo = process.cwd()) {
 
   if (existsSync(skillsRoot)) {
     assertSafePathWithin(skillsRoot, repoAbs, "skills 根目录");
-    const entries = readdirSync(skillsRoot, { withFileTypes: true }).sort((a, b) =>
-      codepointSort(a.name, b.name),
+    const entries = readdirSync(skillsRoot, { withFileTypes: true }).sort(
+      (a, b) => codepointSort(a.name, b.name),
     );
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
@@ -377,7 +385,9 @@ export function buildControlledSkillsManifest(repo = process.cwd()) {
   const aggHash = createHash("sha256");
   for (const name of names) {
     const item = skills[name];
-    aggHash.update(`${name}\0${item.kind}\0${item.source}\0${item.contentDigest}\n`);
+    aggHash.update(
+      `${name}\0${item.kind}\0${item.source}\0${item.contentDigest}\n`,
+    );
   }
 
   return {
@@ -398,7 +408,10 @@ export function writeControlledSkillsManifest(
   const manifest = buildControlledSkillsManifest(repo);
   mkdirSync(path.dirname(outputPath), { recursive: true });
   const serialized = JSON.stringify(manifest, null, 2) + "\n";
-  if (!existsSync(outputPath) || readFileSync(outputPath, "utf8") !== serialized) {
+  if (
+    !existsSync(outputPath) ||
+    readFileSync(outputPath, "utf8") !== serialized
+  ) {
     atomicWriteText(outputPath, serialized);
   }
   return manifest;

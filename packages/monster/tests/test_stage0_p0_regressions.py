@@ -1,4 +1,5 @@
 """Stage 0 regression suite locking Appendix B (Q2/Q4/Q5) and Appendix C (Q3) failure modes."""
+
 from __future__ import annotations
 
 import importlib.util
@@ -100,9 +101,11 @@ class Stage0AppendixBCRegressionTests(unittest.TestCase):
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text(json.dumps(rec), encoding="utf-8")
 
-            with patch.object(server, "DRIVE_ROOT", drive), \
-                 patch.object(server, "WORK_ROOT", work), \
-                 patch.dict(os.environ, {"MONSTER_DRIVE_ROOT": str(drive), "MONSTER_WORK_ROOT": str(work)}):
+            with (
+                patch.object(server, "DRIVE_ROOT", drive),
+                patch.object(server, "WORK_ROOT", work),
+                patch.dict(os.environ, {"MONSTER_DRIVE_ROOT": str(drive), "MONSTER_WORK_ROOT": str(work)}),
+            ):
                 srv_snap = server._read_best_progress_snapshot("Other", "J_b2")
                 nb_snap = self.runtime.get_progress_data(monster_id="Other", job_id="J_b2")
                 for snap in (srv_snap, nb_snap):
@@ -139,13 +142,23 @@ class Stage0AppendixBCRegressionTests(unittest.TestCase):
             stale_tp = work / "work" / "A" / "task_progress.json"
             stale_tp.parent.mkdir(parents=True, exist_ok=True)
             stale_tp.write_text(
-                json.dumps({**rec, "stage": "stage3_dinov2_done", "status": "completed", "overall_pct": 100.0, "updated_unix": now + 10.0}),
+                json.dumps(
+                    {
+                        **rec,
+                        "stage": "stage3_dinov2_done",
+                        "status": "completed",
+                        "overall_pct": 100.0,
+                        "updated_unix": now + 10.0,
+                    }
+                ),
                 encoding="utf-8",
             )
 
-            with patch.object(server, "DRIVE_ROOT", drive), \
-                 patch.object(server, "WORK_ROOT", work), \
-                 patch.dict(os.environ, {"MONSTER_DRIVE_ROOT": str(drive), "MONSTER_WORK_ROOT": str(work)}):
+            with (
+                patch.object(server, "DRIVE_ROOT", drive),
+                patch.object(server, "WORK_ROOT", work),
+                patch.dict(os.environ, {"MONSTER_DRIVE_ROOT": str(drive), "MONSTER_WORK_ROOT": str(work)}),
+            ):
                 srv_snap = server._read_best_progress_snapshot("A", "J_b3")
                 nb_snap = self.runtime.get_progress_data(monster_id="A", job_id="J_b3")
                 for snap in (srv_snap, nb_snap):
@@ -188,10 +201,12 @@ class Stage0AppendixBCRegressionTests(unittest.TestCase):
                 events.append(f"progress:{kw.get('status')}")
                 return {}
 
-            with patch.object(server, "DRIVE_ROOT", drive), \
-                 patch.object(server, "WORK_ROOT", work), \
-                 patch.object(server, "atomic_write_json", side_effect=traced_atomic), \
-                 patch.object(server, "write_task_progress", side_effect=traced_progress):
+            with (
+                patch.object(server, "DRIVE_ROOT", drive),
+                patch.object(server, "WORK_ROOT", work),
+                patch.object(server, "atomic_write_json", side_effect=traced_atomic),
+                patch.object(server, "write_task_progress", side_effect=traced_progress),
+            ):
                 resp = json.loads(server.api_cancel_job("J_b4"))
                 self.assertEqual(resp["status"], "cancelling")
                 self.assertIn("signal", events)
@@ -216,9 +231,11 @@ class Stage0AppendixBCRegressionTests(unittest.TestCase):
                 "updated_at": "2026-12-31 00:00:10",
                 "updated_unix": time.time(),
             }
-            with patch.object(server, "DRIVE_ROOT", drive), \
-                 patch.object(server, "WORK_ROOT", work), \
-                 patch.object(server, "atomic_write_json", return_value=False):
+            with (
+                patch.object(server, "DRIVE_ROOT", drive),
+                patch.object(server, "WORK_ROOT", work),
+                patch.object(server, "atomic_write_json", return_value=False),
+            ):
                 res = server._persist_job_record(rec)
                 self.assertIsInstance(res, dict)
                 self.assertFalse(res["ok"])
@@ -249,9 +266,11 @@ class Stage0AppendixBCRegressionTests(unittest.TestCase):
                 discover_registry_path=_offline,
             )
 
-            with patch.object(self.guard, "REPO_ROOT", root / "repo"), \
-                 patch.dict(os.environ, {"MONSTER_SKIP_PS_SCAN": "1"}), \
-                 patch.dict(sys.modules, {"monster_client": fake_client_mod}):
+            with (
+                patch.object(self.guard, "REPO_ROOT", root / "repo"),
+                patch.dict(os.environ, {"MONSTER_SKIP_PS_SCAN": "1"}),
+                patch.dict(sys.modules, {"monster_client": fake_client_mod}),
+            ):
                 self.guard.acquire_session_lease("A", session_id="sess_A", drive_root=drive, workspace_dir=proj)
                 res = self.guard.execute_safe_shutdown(
                     "A",

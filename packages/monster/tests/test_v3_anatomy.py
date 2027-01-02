@@ -3,19 +3,20 @@
 import copy
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
+
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "worker"))
-from bone_taxonomy import (
+from bone_taxonomy import (  # noqa: E402
     classify_rig_bones,
-    parse_canonical_bone_name,
     default_limits_and_corr_for_kind,
+    parse_canonical_bone_name,
 )
 
 
@@ -59,11 +60,7 @@ def paired_case(wing=False, common_digit_heads=False, legacy=False, distal_only=
                 ]
                 parent = "Spine1"
             for j, (head, tail) in enumerate(zip(points, points[1:]), 1):
-                name = (
-                    f"LIMB_{side}_{1 if family == 'leg' else 2:02d}_{j:02d}"
-                    if legacy
-                    else f"bone_{len(meta):03d}"
-                )
+                name = f"LIMB_{side}_{1 if family == 'leg' else 2:02d}_{j:02d}" if legacy else f"bone_{len(meta):03d}"
                 marked = family == "wing" and (not distal_only or j == 4)
                 parent = add(
                     name,
@@ -72,11 +69,7 @@ def paired_case(wing=False, common_digit_heads=False, legacy=False, distal_only=
                     tail,
                     "wing" if marked else "limb",
                     side,
-                    **(
-                        {"flatness": 6.0, "winged": True, "role": "wing"}
-                        if marked
-                        else {}
-                    ),
+                    **({"flatness": 6.0, "winged": True, "role": "wing"} if marked else {}),
                 )
                 logical[(family, side, j)] = parent
             hub = parent
@@ -88,9 +81,7 @@ def paired_case(wing=False, common_digit_heads=False, legacy=False, distal_only=
                 for j in (1, 2):
                     tail = base + [0, -0.04 * j, 0]
                     name = f"branch_{len(meta):03d}"
-                    parent = add(
-                        name, hub if j == 1 else parent, head, tail, "digit", side
-                    )
+                    parent = add(name, hub if j == 1 else parent, head, tail, "digit", side)
                     logical[(family + "_digit", side, finger, j)] = parent
                     head = tail
     return meta, logical
@@ -112,12 +103,8 @@ class AnatomicalMeaningTests(unittest.TestCase):
                     indices = []
                     for finger in (1, 2, 3):
                         for joint in (1, 2):
-                            left = actual[
-                                logical[(family + "_digit", "L", finger, joint)]
-                            ]["canonical_name"]
-                            right = actual[
-                                logical[(family + "_digit", "R", finger, joint)]
-                            ]["canonical_name"]
+                            left = actual[logical[(family + "_digit", "L", finger, joint)]]["canonical_name"]
+                            right = actual[logical[(family + "_digit", "R", finger, joint)]]["canonical_name"]
                             self.assertTrue(left.startswith(prefix))
                             self.assertEqual(left[:-2] + ".R", right)
                         indices.append(int(left.split("_")[0][len(prefix) :]))
@@ -126,33 +113,24 @@ class AnatomicalMeaningTests(unittest.TestCase):
                 reversed_meta = dict(reversed(list(meta.items())))
                 self.assertEqual(
                     {n: b["canonical_name"] for n, b in actual.items()},
-                    {
-                        n: b["canonical_name"]
-                        for n, b in classify(reversed_meta).items()
-                    },
+                    {n: b["canonical_name"] for n, b in classify(reversed_meta).items()},
                 )
 
     def test_marked_wing_survives_digit_hub_and_propagates_to_proximal_chain(self):
         for legacy in (False, True):
             for distal_only in (False, True):
                 with self.subTest(legacy=legacy, distal_only=distal_only):
-                    meta, logical = paired_case(
-                        wing=True, legacy=legacy, distal_only=distal_only
-                    )
+                    meta, logical = paired_case(wing=True, legacy=legacy, distal_only=distal_only)
                     actual = classify(meta)
                     for side in ("L", "R"):
-                        for j, role in enumerate(
-                            ("WingShoulder", "WingUpper", "WingForearm", "WingHand"), 1
-                        ):
+                        for j, role in enumerate(("WingShoulder", "WingUpper", "WingForearm", "WingHand"), 1):
                             b = actual[logical[("wing", side, j)]]
                             self.assertEqual(b["kind"], "wing")
                             self.assertEqual(b["canonical_name"], role + "." + side)
                         for finger in (1, 2, 3):
                             for joint in (1, 2):
                                 self.assertEqual(
-                                    actual[
-                                        logical[("wing_digit", side, finger, joint)]
-                                    ]["kind"],
+                                    actual[logical[("wing_digit", side, finger, joint)]]["kind"],
                                     "digit",
                                 )
                     self.assertEqual(actual["Spine1"]["kind"], "spine")
@@ -161,12 +139,7 @@ class AnatomicalMeaningTests(unittest.TestCase):
                         all(
                             b["kind"] == "limb"
                             for n, b in actual.items()
-                            if n
-                            in [
-                                logical[("leg", side, j)]
-                                for side in ("L", "R")
-                                for j in (1, 2, 3, 4)
-                            ]
+                            if n in [logical[("leg", side, j)] for side in ("L", "R") for j in (1, 2, 3, 4)]
                         )
                     )
 
@@ -174,13 +147,8 @@ class AnatomicalMeaningTests(unittest.TestCase):
         meta, _ = paired_case(wing=True)
         initial = classify(meta)
         renames = {old: b["canonical_name"] for old, b in initial.items()}
-        canonical = {
-            renames[old]: {**b, "parent": renames.get(b.get("parent"))}
-            for old, b in initial.items()
-        }
-        self.assertTrue(
-            all(b["canonical_name"] == name for name, b in classify(canonical).items())
-        )
+        canonical = {renames[old]: {**b, "parent": renames.get(b.get("parent"))} for old, b in initial.items()}
+        self.assertTrue(all(b["canonical_name"] == name for name, b in classify(canonical).items()))
         for name, kind, side in [
             ("LIMB_L_02_03", "limb", "L"),
             ("DIGIT_R_21_02", "digit", "R"),
@@ -207,10 +175,7 @@ class AnatomicalMeaningTests(unittest.TestCase):
         meta, logical = paired_case()
         initial = classify(meta)
         renames = {old: b["canonical_name"] for old, b in initial.items()}
-        canonical = {
-            renames[old]: {**b, "parent": renames.get(b.get("parent"))}
-            for old, b in initial.items()
-        }
+        canonical = {renames[old]: {**b, "parent": renames.get(b.get("parent"))} for old, b in initial.items()}
         for side in ("L", "R"):
             canonical["Hand." + side].update(kind="wing", flatness=9.0, role="wing")
         actual = classify(canonical)
@@ -235,19 +200,14 @@ class AnatomicalMeaningTests(unittest.TestCase):
         actual = classify(initial)
         expected, correlation, _ = default_limits_and_corr_for_kind("wing", "hand_hub")
         left = logical[("arm", "L", 4)]
-        np.testing.assert_allclose(
-            actual[left]["limits_rad"], np.round(expected, 4), atol=1e-12
-        )
+        np.testing.assert_allclose(actual[left]["limits_rad"], np.round(expected, 4), atol=1e-12)
         self.assertEqual(actual[left]["chain_corr"], correlation)
         self.assertEqual(actual[custom]["limits_rad"], initial[custom]["limits_rad"])
         self.assertEqual(actual[custom]["chain_corr"], 0.123)
 
     def test_v2_wing_group_and_joint_indices_stay_readable(self):
         meta, logical = paired_case(wing=True, legacy=True)
-        rename = {
-            old: old.replace("LIMB_", "WING_") if key[0] == "wing" else old
-            for key, old in logical.items()
-        }
+        rename = {old: old.replace("LIMB_", "WING_") if key[0] == "wing" else old for key, old in logical.items()}
         remapped = {
             rename.get(old, old): {
                 **info,

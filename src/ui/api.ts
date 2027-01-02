@@ -55,7 +55,11 @@ export async function reloadWorkbench() {
   const shell = resource.contents.find(
     (item) => item.uri === "ui://game-studio/workbench" && "text" in item,
   );
-  if (!shell || !("text" in shell) || validateWorkbenchHtml(shell.text) !== null)
+  if (
+    !shell ||
+    !("text" in shell) ||
+    validateWorkbenchHtml(shell.text) !== null
+  )
     throw new Error(translate("api.incompleteWorkbenchHtml"));
   if (typeof DOMParser !== "undefined") {
     const parsed = new DOMParser().parseFromString(shell.text, "text/html");
@@ -145,14 +149,20 @@ async function uploadFormDataChunked<T>(
     },
     signal,
   );
-  const chunkSize = Math.min(Math.max(session.chunkSize || 512 * 1024, 64 * 1024), 512 * 1024);
+  const chunkSize = Math.min(
+    Math.max(session.chunkSize || 512 * 1024, 64 * 1024),
+    512 * 1024,
+  );
   try {
     for (let fileIndex = 0; fileIndex < files.length; fileIndex++) {
       const file = files[fileIndex];
       let offset = 0;
       while (offset < file.size) {
         signal?.throwIfAborted();
-        const slice = file.slice(offset, Math.min(offset + chunkSize, file.size));
+        const slice = file.slice(
+          offset,
+          Math.min(offset + chunkSize, file.size),
+        );
         const bytes = new Uint8Array(await slice.arrayBuffer());
         await appRequest(
           {
@@ -190,7 +200,10 @@ async function uploadFormDataChunked<T>(
 }
 
 function sanitizeErrorExcerpt(raw: string, maxLength = 160): string {
-  const withoutTags = raw.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+  const withoutTags = raw
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
   const text = withoutTags || raw.replace(/\s+/g, " ").trim();
   if (!text) return "";
   return text.length > maxLength ? `${text.slice(0, maxLength)}…` : text;
@@ -281,7 +294,11 @@ export type PreviewDocumentResult =
 
 export async function fetchPreviewText(
   url: string,
-  options?: { signal?: AbortSignal; maxLength?: number; fetchImpl?: typeof fetch },
+  options?: {
+    signal?: AbortSignal;
+    maxLength?: number;
+    fetchImpl?: typeof fetch;
+  },
 ): Promise<PreviewDocumentResult> {
   const fetchFn = options?.fetchImpl ?? fetch;
   const response = await fetchFn(url, { signal: options?.signal });
@@ -301,7 +318,7 @@ export async function fetchPreviewText(
   const maxLength = options?.maxLength ?? 15000;
   return { status: "ready", text: content.slice(0, maxLength) };
 }
-export function call<T = any>(name: string, args: unknown) {
+export function call<T = unknown>(name: string, args: unknown) {
   return request<T>(`/api/tools/${name}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -376,7 +393,7 @@ async function readFile(
     }
     releaseTransferBestEffort(route, file.transferId);
     return { blob, name: file.name };
-  } catch (error) {
+  } catch {
     if (signal.aborted) {
       releaseTransferBestEffort(route, pendingTransfer?.transferId);
       signal.throwIfAborted();

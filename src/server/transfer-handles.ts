@@ -263,7 +263,13 @@ export class AssetTransferManager {
       const bytes = Buffer.allocUnsafe(toRead);
       let count = 0;
       while (count < toRead) {
-        const n = readSync(fd, bytes, count, toRead - count, params.offset + count);
+        const n = readSync(
+          fd,
+          bytes,
+          count,
+          toRead - count,
+          params.offset + count,
+        );
         if (n <= 0) break;
         count += n;
       }

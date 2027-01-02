@@ -1,0 +1,13 @@
+node_modules/
+dist/
+packages/monster/dist/
+skills/monster-workflow/
+package-lock.json
+coverage/
+var/
+.venv/
+.game-studio/
+*.tsbuildinfo
+playwright-report/
+test-results/
+scratch/

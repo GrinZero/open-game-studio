@@ -1,4 +1,5 @@
 """bone_taxonomy.py — Canonical Bone Taxonomy, Joint Limits & Kinematic Solvers (Schema v3)."""
+
 from __future__ import annotations
 
 import copy
@@ -10,7 +11,8 @@ from pathlib import Path
 from typing import Any
 
 _WORKER_DIR = str(Path(__file__).resolve().parent)
-if _WORKER_DIR not in sys.path: sys.path.insert(0, _WORKER_DIR)
+if _WORKER_DIR not in sys.path:
+    sys.path.insert(0, _WORKER_DIR)
 
 try:
     import numpy as np
@@ -18,135 +20,315 @@ except ImportError:
     np = None  # type: ignore
 
 try:
-    from pose_features import lbs_deform_vertices_numpy, compute_mesh_edge_stretch_metric, rig_contract_v3_enabled
+    from pose_features import compute_mesh_edge_stretch_metric, lbs_deform_vertices_numpy, rig_contract_v3_enabled
 except ImportError:
     lbs_deform_vertices_numpy, compute_mesh_edge_stretch_metric, rig_contract_v3_enabled = None, None, lambda: True
 
-BONE_TAXONOMY_SCHEMA, JOINT_LIMITS_SCHEMA, DEFAULT_SYNTH_SAMPLES = "monster-bone-taxonomy-v3", "monster-joint-limits-v1", 5000
+BONE_TAXONOMY_SCHEMA, JOINT_LIMITS_SCHEMA, DEFAULT_SYNTH_SAMPLES = (
+    "monster-bone-taxonomy-v3",
+    "monster-joint-limits-v1",
+    5000,
+)
 
-CANONICAL_BONE_KINDS: tuple[str, ...] = ("root", "rigid", "spine", "head", "jaw", "limb", "wing", "flex", "tail", "digit")
+CANONICAL_BONE_KINDS: tuple[str, ...] = (
+    "root",
+    "rigid",
+    "spine",
+    "head",
+    "jaw",
+    "limb",
+    "wing",
+    "flex",
+    "tail",
+    "digit",
+)
 CANONICAL_KINDS, CANONICAL_SIDES = CANONICAL_BONE_KINDS, ("C", "L", "R")
-_CANONICAL_NAME_RE = re.compile(r"^(ROOT|RIGID|SPINE|HEAD|JAW|LIMB|WING|FLEX|TAIL|DIGIT)_([CLR])_([0-9]{2})_([0-9]{2})$")
+_CANONICAL_NAME_RE = re.compile(
+    r"^(ROOT|RIGID|SPINE|HEAD|JAW|LIMB|WING|FLEX|TAIL|DIGIT)_([CLR])_([0-9]{2})_([0-9]{2})$"
+)
 
 POSE_SAMPLING_REGIMES = ("synergistic", "decoupled", "antiphase_extreme", "workspace_cross_occlusion")
-G2_BOUNDARY_REGIMES = ("in_phase_boundary_extension", "antiphase_fold_boundary", "cross_occlusion_twist_boundary", "full_body_dynamic_root_boundary", "quasi_uniform_interior_coverage")
+G2_BOUNDARY_REGIMES = (
+    "in_phase_boundary_extension",
+    "antiphase_fold_boundary",
+    "cross_occlusion_twist_boundary",
+    "full_body_dynamic_root_boundary",
+    "quasi_uniform_interior_coverage",
+)
 G1_VIEWS, G1_SYNC_VIEWS = ("front", "side", "back", "three_quarter"), ("front", "side", "three_quarter")
 
 ARCHETYPE_SPECS: dict[str, dict[str, Any]] = {
-    "winged": {"title": "带翼类 · 展翅拍翼与收翼周期", "sop_clause": "SOP §3.3 带翼类", "focus_checks": "翼根/翼中/翼尖联动", "action": "wing_spread_flap_fold", "frames": 48, "fps": 24}, "humanoid": {"title": "人形类 · 握拳半蹲至双手举顶站立", "sop_clause": "SOP §3.3 人形类", "focus_checks": "肩/肘/前臂扭转/腕/指闭合", "action": "fist_squat_to_overhead_reach", "frames": 48, "fps": 24},
-    "quadruped": {"title": "四足/多足兽 · 重心转移、走跑与下颌撕咬", "sop_clause": "SOP §3.3 四足/多足兽", "focus_checks": "前后腿交替与下颌开合", "action": "weight_shift_gait_jaw_bite", "frames": 48, "fps": 24}, "aberrant": {"title": "异形怪物 · 多肢抓取与触手盘绕", "sop_clause": "SOP §3.3 异形怪物", "focus_checks": "多节链条扭转累积与软肢", "action": "multi_limb_grasp_async_coil", "frames": 48, "fps": 24},
+    "winged": {
+        "title": "带翼类 · 展翅拍翼与收翼周期",
+        "sop_clause": "SOP §3.3 带翼类",
+        "focus_checks": "翼根/翼中/翼尖联动",
+        "action": "wing_spread_flap_fold",
+        "frames": 48,
+        "fps": 24,
+    },
+    "humanoid": {
+        "title": "人形类 · 握拳半蹲至双手举顶站立",
+        "sop_clause": "SOP §3.3 人形类",
+        "focus_checks": "肩/肘/前臂扭转/腕/指闭合",
+        "action": "fist_squat_to_overhead_reach",
+        "frames": 48,
+        "fps": 24,
+    },
+    "quadruped": {
+        "title": "四足/多足兽 · 重心转移、走跑与下颌撕咬",
+        "sop_clause": "SOP §3.3 四足/多足兽",
+        "focus_checks": "前后腿交替与下颌开合",
+        "action": "weight_shift_gait_jaw_bite",
+        "frames": 48,
+        "fps": 24,
+    },
+    "aberrant": {
+        "title": "异形怪物 · 多肢抓取与触手盘绕",
+        "sop_clause": "SOP §3.3 异形怪物",
+        "focus_checks": "多节链条扭转累积与软肢",
+        "action": "multi_limb_grasp_async_coil",
+        "frames": 48,
+        "fps": 24,
+    },
 }
 
 DEFAULT_EULER_LIMITS_BY_KIND: dict[str, list[list[float]]] = {
-    "root": [[-12.0, 12.0], [-18.0, 18.0], [-15.0, 15.0]], "rigid": [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]], "spine": [[-15.0, 15.0], [-3.0, 3.0], [-15.0, 15.0]],
-    "head": [[-22.0, 22.0], [-20.0, 20.0], [-20.0, 20.0]], "jaw": [[0.0, 35.0], [-2.0, 2.0], [-3.0, 3.0]], "tail": [[-18.0, 18.0], [-3.0, 3.0], [-14.0, 14.0]],
-    "flex": [[-25.0, 25.0], [-10.0, 10.0], [-18.0, 18.0]], "wing": [[-40.0, 45.0], [-8.0, 8.0], [-35.0, 35.0]], "digit": [[-15.0, 35.0], [-2.0, 2.0], [-12.0, 12.0]], "limb": [[-45.0, 95.0], [-35.0, 35.0], [-45.0, 45.0]],
+    "root": [[-12.0, 12.0], [-18.0, 18.0], [-15.0, 15.0]],
+    "rigid": [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]],
+    "spine": [[-15.0, 15.0], [-3.0, 3.0], [-15.0, 15.0]],
+    "head": [[-22.0, 22.0], [-20.0, 20.0], [-20.0, 20.0]],
+    "jaw": [[0.0, 35.0], [-2.0, 2.0], [-3.0, 3.0]],
+    "tail": [[-18.0, 18.0], [-3.0, 3.0], [-14.0, 14.0]],
+    "flex": [[-25.0, 25.0], [-10.0, 10.0], [-18.0, 18.0]],
+    "wing": [[-40.0, 45.0], [-8.0, 8.0], [-35.0, 35.0]],
+    "digit": [[-15.0, 35.0], [-2.0, 2.0], [-12.0, 12.0]],
+    "limb": [[-45.0, 95.0], [-35.0, 35.0], [-45.0, 45.0]],
 }
 
 LEG_PLANS = {
-    "biped": ("Thigh", "Shin", "Foot", "Toes"), "hind": ("Thigh", "Shin", "HindPaw", "HindToes"), "front": ("Scapula", "UpperArm", "Forearm", "FrontPaw", "FrontToes"),
-    "arm": ("Shoulder", "Arm", "LowerArm", "Hand"), "wing": ("WingShoulder", "WingUpper", "WingForearm", "WingHand"), "many": ("Coxa", "Femur", "Tibia", "Tarsus"),
+    "biped": ("Thigh", "Shin", "Foot", "Toes"),
+    "hind": ("Thigh", "Shin", "HindPaw", "HindToes"),
+    "front": ("Scapula", "UpperArm", "Forearm", "FrontPaw", "FrontToes"),
+    "arm": ("Shoulder", "Arm", "LowerArm", "Hand"),
+    "wing": ("WingShoulder", "WingUpper", "WingForearm", "WingHand"),
+    "many": ("Coxa", "Femur", "Tibia", "Tarsus"),
 }
 
 _V3_ANATOMICAL_RE = re.compile(
     r"^(Root|Pelvis|Hips|Chest|Spine\d*|Neck\d*(?:X\d*)?|Head(?:X\d*)?|Jaw|Tail\d*|Shoulder|Scapula|Arm|UpperArm|LowerArm|Forearm|Hand|FrontPaw|FrontToes|UpperLeg|Thigh|LowerLeg|Shin|Foot|HindPaw|Toe|Toes|HindToes|Wing\d*|WingShoulder|WingUpper|WingForearm|WingHand|(?:Finger|Toe)\d*_\d*|(?:Pair|Tentacle|Limb)\d*(?:_\d*)?|Ear\d*_\d*|Flex\d*_\d*|(?:Coxa|Femur|Tibia|Tarsus)\d*|Rigid\d*|Weapon|Prop_[A-Za-z0-9_]+)(?:\.([LR]))?$"
 )
 
+
 def _parse_anatomical_name_local(name: str) -> dict[str, Any] | None:
-    if not isinstance(name, str): return None
+    if not isinstance(name, str):
+        return None
     m = _V3_ANATOMICAL_RE.fullmatch(name.strip())
-    if not m: return None
+    if not m:
+        return None
     stem, side = m.groups()
-    midline = stem.startswith(("Root", "Pelvis", "Hips", "Chest", "Spine", "Neck", "Head", "Jaw", "Tail", "Prop_")) and not stem.startswith(("HeadX", "NeckX"))
-    if midline and side: return None
-    lateral = stem.startswith(("Shoulder", "Scapula", "Arm", "UpperArm", "LowerArm", "Forearm", "Hand", "FrontPaw", "FrontToes",
-                              "UpperLeg", "Thigh", "LowerLeg", "Shin", "Foot", "HindPaw", "Toe", "Toes", "HindToes", "Finger", "Coxa", "Femur", "Tibia", "Tarsus", "Weapon"))
-    if lateral and not side and not stem.startswith(("Pair", "Limb", "Wing")): return None
+    midline = stem.startswith(
+        ("Root", "Pelvis", "Hips", "Chest", "Spine", "Neck", "Head", "Jaw", "Tail", "Prop_")
+    ) and not stem.startswith(("HeadX", "NeckX"))
+    if midline and side:
+        return None
+    lateral = stem.startswith(
+        (
+            "Shoulder",
+            "Scapula",
+            "Arm",
+            "UpperArm",
+            "LowerArm",
+            "Forearm",
+            "Hand",
+            "FrontPaw",
+            "FrontToes",
+            "UpperLeg",
+            "Thigh",
+            "LowerLeg",
+            "Shin",
+            "Foot",
+            "HindPaw",
+            "Toe",
+            "Toes",
+            "HindToes",
+            "Finger",
+            "Coxa",
+            "Femur",
+            "Tibia",
+            "Tarsus",
+            "Weapon",
+        )
+    )
+    if lateral and not side and not stem.startswith(("Pair", "Limb", "Wing")):
+        return None
     kind = "limb"
-    if stem in ("Root", "Pelvis", "Hips") or stem.startswith("Prop_"): kind = "root"
-    elif stem.startswith(("Spine", "Chest")): kind = "spine"
-    elif stem.startswith(("Head", "Neck")) and not stem.startswith(("HeadX", "NeckX")): kind = "head"
-    elif stem == "Jaw": kind = "jaw"
-    elif stem.startswith("Tail"): kind = "tail"
-    elif stem.startswith(("Finger", "Toe")) and stem not in ("Toes", "Toe"): kind = "digit"
-    elif stem.startswith("Wing"): kind = "wing"
-    elif stem.startswith(("Ear", "Flex", "HeadX", "NeckX", "Tentacle")): kind = "flex"
-    elif stem.startswith("Rigid") or stem == "Weapon": kind = "rigid"
+    if stem in ("Root", "Pelvis", "Hips") or stem.startswith("Prop_"):
+        kind = "root"
+    elif stem.startswith(("Spine", "Chest")):
+        kind = "spine"
+    elif stem.startswith(("Head", "Neck")) and not stem.startswith(("HeadX", "NeckX")):
+        kind = "head"
+    elif stem == "Jaw":
+        kind = "jaw"
+    elif stem.startswith("Tail"):
+        kind = "tail"
+    elif stem.startswith(("Finger", "Toe")) and stem not in ("Toes", "Toe"):
+        kind = "digit"
+    elif stem.startswith("Wing"):
+        kind = "wing"
+    elif stem.startswith(("Ear", "Flex", "HeadX", "NeckX", "Tentacle")):
+        kind = "flex"
+    elif stem.startswith("Rigid") or stem == "Weapon":
+        kind = "rigid"
     nums = re.findall(r"\d+", stem)
-    return {"kind": kind, "side": side or "C", "group_id": nums[0] if nums else "0", "chain_index": int(nums[-1]) if nums else 1, "anatomical_role": stem, "schema_version": 3}
+    return {
+        "kind": kind,
+        "side": side or "C",
+        "group_id": nums[0] if nums else "0",
+        "chain_index": int(nums[-1]) if nums else 1,
+        "anatomical_role": stem,
+        "schema_version": 3,
+    }
+
 
 def parse_anatomical_name(name: str) -> dict[str, Any] | None:
     res = _parse_anatomical_name_local(name)
     if res is None:
         try:
             from skeleton_postprocess import parse_anatomical_name as _spp
+
             res = _spp(name)
-        except Exception: return None
-    if res and res.get("kind") in ("root_Hips", "pelvis"): res["kind"] = "root"
+        except Exception:
+            return None
+    if res and res.get("kind") in ("root_Hips", "pelvis"):
+        res["kind"] = "root"
     return res
+
 
 def parse_canonical_bone_name(name: str) -> dict[str, Any] | None:
     v3 = parse_anatomical_name(name.strip())
-    if v3 is not None: return v3
+    if v3 is not None:
+        return v3
     m = _CANONICAL_NAME_RE.match(name.strip())
     if m:
         k_str, s_str, grp_str, idx_str = m.groups()
-        return {"kind": k_str.lower(), "side": s_str, "group_id": grp_str, "chain_index": int(idx_str), "anatomical_role": f"{k_str.lower()}_{idx_str}", "schema_version": 2}
+        return {
+            "kind": k_str.lower(),
+            "side": s_str,
+            "group_id": grp_str,
+            "chain_index": int(idx_str),
+            "anatomical_role": f"{k_str.lower()}_{idx_str}",
+            "schema_version": 2,
+        }
     return None
+
 
 def format_canonical_bone_name(kind: str, side: str, group: int | str, index: int) -> str:
     return f"{kind.strip().upper()}_{side.strip().upper() if side else 'C'}_{int(group):02d}_{int(index):02d}"
 
-def validate_canonical_rig_bone_names(bones_meta_or_names: dict[str, Any] | list[str] | tuple[str, ...], strict: bool = True) -> dict[str, Any]:
-    b_names = sorted(str(k) for k in bones_meta_or_names.keys()) if isinstance(bones_meta_or_names, dict) else [str(k) for k in bones_meta_or_names]
+
+def validate_canonical_rig_bone_names(
+    bones_meta_or_names: dict[str, Any] | list[str] | tuple[str, ...], strict: bool = True
+) -> dict[str, Any]:
+    b_names = (
+        sorted(str(k) for k in bones_meta_or_names.keys())
+        if isinstance(bones_meta_or_names, dict)
+        else [str(k) for k in bones_meta_or_names]
+    )
     canons, non_canons, by_k, by_s = [], [], {}, {}
     for n in b_names:
         p = parse_canonical_bone_name(n)
-        if p is None: non_canons.append(n); continue
-        canons.append(n); k, s = str(p["kind"]), str(p["side"])
-        by_k[k] = by_k.get(k, 0) + 1; by_s[s] = by_s.get(s, 0) + 1
+        if p is None:
+            non_canons.append(n)
+            continue
+        canons.append(n)
+        k, s = str(p["kind"]), str(p["side"])
+        by_k[k] = by_k.get(k, 0) + 1
+        by_s[s] = by_s.get(s, 0) + 1
     uniq = len(set(b_names)) == len(b_names)
-    return {"schema": BONE_TAXONOMY_SCHEMA, "valid": bool(b_names and not non_canons and uniq), "total_bones": len(b_names),
-            "canonical_count": len(canons), "non_canonical_bones": non_canons, "has_unique_names": uniq, "counts_by_kind": by_k, "counts_by_side": by_s}
+    return {
+        "schema": BONE_TAXONOMY_SCHEMA,
+        "valid": bool(b_names and not non_canons and uniq),
+        "total_bones": len(b_names),
+        "canonical_count": len(canons),
+        "non_canonical_bones": non_canons,
+        "has_unique_names": uniq,
+        "counts_by_kind": by_k,
+        "counts_by_side": by_s,
+    }
 
-def default_limits_and_corr_for_kind(kind: str, sub_role: str = "", is_leaf: bool = False) -> tuple[list[list[float]], float, bool]:
+
+def default_limits_and_corr_for_kind(
+    kind: str, sub_role: str = "", is_leaf: bool = False
+) -> tuple[list[list[float]], float, bool]:
     deg = math.radians
-    if kind == "root": return [[-deg(12), deg(12)], [-deg(18), deg(18)], [-deg(15), deg(15)]], 0.0, False
-    if kind == "rigid": return [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]], 0.0, True
-    if kind == "spine": return [[-deg(15), deg(15)], [-deg(3), deg(3)], [-deg(15), deg(15)]], 0.65, False
-    if kind == "head": return [[-deg(22), deg(22)], [-deg(20), deg(20)], [-deg(20), deg(20)]], 0.55, False
-    if kind == "jaw": return [[0.0, deg(35)], [-deg(2), deg(2)], [-deg(3), deg(3)]], 0.0, False
-    if kind == "tail": return [[-deg(18), deg(18)], [-deg(3), deg(3)], [-deg(14), deg(14)]], 0.75, False
-    if kind == "flex": return [[-deg(25), deg(25)], [-deg(10), deg(10)], [-deg(18), deg(18)]], 0.65, False
-    if kind == "wing": return [[-deg(40), deg(45)], [-deg(8), deg(8)], [-deg(35), deg(35)]], 0.55, False
-    if kind == "digit": ry = 0.0 if is_leaf else deg(2); return [[-deg(15), deg(35)], [-ry, ry], [-deg(12), deg(12)]], 0.70, False
-    if sub_role == "clavicle_socket": return [[-deg(20), deg(20)], [-deg(8), deg(8)], [-deg(20), deg(20)]], 0.0, False
-    if sub_role in ("upper_limb", "ball_socket"): return [[-deg(55), deg(65)], [-deg(25), deg(25)], [-deg(40), deg(40)]], 0.0, False
-    if sub_role == "forearm_hinge": return [[-deg(45), deg(95)], [-deg(35), deg(35)], [-deg(45), deg(45)]], 0.0, False
-    if sub_role == "hand_hub": return [[-deg(35), deg(35)], [-deg(3), deg(3)], [-deg(25), deg(25)]], 0.0, False
+    if kind == "root":
+        return [[-deg(12), deg(12)], [-deg(18), deg(18)], [-deg(15), deg(15)]], 0.0, False
+    if kind == "rigid":
+        return [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]], 0.0, True
+    if kind == "spine":
+        return [[-deg(15), deg(15)], [-deg(3), deg(3)], [-deg(15), deg(15)]], 0.65, False
+    if kind == "head":
+        return [[-deg(22), deg(22)], [-deg(20), deg(20)], [-deg(20), deg(20)]], 0.55, False
+    if kind == "jaw":
+        return [[0.0, deg(35)], [-deg(2), deg(2)], [-deg(3), deg(3)]], 0.0, False
+    if kind == "tail":
+        return [[-deg(18), deg(18)], [-deg(3), deg(3)], [-deg(14), deg(14)]], 0.75, False
+    if kind == "flex":
+        return [[-deg(25), deg(25)], [-deg(10), deg(10)], [-deg(18), deg(18)]], 0.65, False
+    if kind == "wing":
+        return [[-deg(40), deg(45)], [-deg(8), deg(8)], [-deg(35), deg(35)]], 0.55, False
+    if kind == "digit":
+        ry = 0.0 if is_leaf else deg(2)
+        return [[-deg(15), deg(35)], [-ry, ry], [-deg(12), deg(12)]], 0.70, False
+    if sub_role == "clavicle_socket":
+        return [[-deg(20), deg(20)], [-deg(8), deg(8)], [-deg(20), deg(20)]], 0.0, False
+    if sub_role in ("upper_limb", "ball_socket"):
+        return [[-deg(55), deg(65)], [-deg(25), deg(25)], [-deg(40), deg(40)]], 0.0, False
+    if sub_role == "forearm_hinge":
+        return [[-deg(45), deg(95)], [-deg(35), deg(35)], [-deg(45), deg(45)]], 0.0, False
+    if sub_role == "hand_hub":
+        return [[-deg(35), deg(35)], [-deg(3), deg(3)], [-deg(25), deg(25)]], 0.0, False
     return [[-deg(25), deg(30)], [-deg(2), deg(2)], [-deg(10), deg(10)]], 0.50, False
 
-def classify_rig_bones(bones_meta: dict[str, dict[str, Any]], bbox_min: Any = None, bbox_max: Any = None,
-                       inplace: bool = False, constraints_meta: Any = None) -> dict[str, dict[str, Any]]:
+
+def classify_rig_bones(
+    bones_meta: dict[str, dict[str, Any]],
+    bbox_min: Any = None,
+    bbox_max: Any = None,
+    inplace: bool = False,
+    constraints_meta: Any = None,
+) -> dict[str, dict[str, Any]]:
     meta = bones_meta if inplace else copy.deepcopy(bones_meta)
-    if not meta: return meta
+    if not meta:
+        return meta
     names = sorted(meta.keys())
     children: dict[str, list[str]] = {b: [] for b in names}
     for b in names:
         p = meta[b].get("parent")
-        if p and p in children: children[p].append(b)
-    for b in names: children[b].sort(); meta[b]["children"] = list(children[b])
+        if p and p in children:
+            children[p].append(b)
+    for b in names:
+        children[b].sort()
+        meta[b]["children"] = list(children[b])
+
     def _d(b: str) -> int:
         d, c, vis = 0, meta[b].get("parent"), {b}
-        while c and c in meta and c not in vis: vis.add(c); d += 1; c = meta[c].get("parent")
+        while c and c in meta and c not in vis:
+            vis.add(c)
+            d += 1
+            c = meta[c].get("parent")
         return d
+
     for b in names:
         if "rest_head_world" not in meta[b] and "head" in meta[b]:
             meta[b]["rest_head_world"] = list(meta[b]["head"])
         if "rest_tail_world" not in meta[b] and "tail" in meta[b]:
             meta[b]["rest_tail_world"] = list(meta[b]["tail"])
-        if bool(meta[b].get("fixed_local", False)): meta[b]["kind"] = "rigid"
-        if not meta[b].get("parent"): meta[b].setdefault("kind", "root")
+        if bool(meta[b].get("fixed_local", False)):
+            meta[b]["kind"] = "rigid"
+        if not meta[b].get("parent"):
+            meta[b].setdefault("kind", "root")
         meta[b]["depth"] = int(meta[b].get("depth", _d(b)))
     topo = sorted(names, key=lambda b: (meta[b]["depth"], b))
     root_x = float(meta[topo[0]].get("rest_head_world", [0, 0, 0])[0])
@@ -161,22 +343,37 @@ def classify_rig_bones(bones_meta: dict[str, dict[str, Any]], bbox_min: Any = No
                 if p_side in ("L", "R"):
                     side_val = p_side
             meta[b]["side"] = side_val
-    wing_set = {b for b in topo if not (parse_canonical_bone_name(b) or {}).get("schema_version") == 3
-                and (meta[b].get("kind") == "wing" or bool(meta[b].get("winged")) or str(meta[b].get("role", "")).lower() == "wing" or (meta[b].get("flatness") is not None and float(meta[b]["flatness"]) > 5.0))}
+    wing_set = {
+        b
+        for b in topo
+        if not (parse_canonical_bone_name(b) or {}).get("schema_version") == 3
+        and (
+            meta[b].get("kind") == "wing"
+            or bool(meta[b].get("winged"))
+            or str(meta[b].get("role", "")).lower() == "wing"
+            or (meta[b].get("flatness") is not None and float(meta[b]["flatness"]) > 5.0)
+        )
+    }
     for wb in list(wing_set):
         c = wb
         while c and c in meta and meta[c].get("kind") not in ("root", "spine"):
-            if (parse_canonical_bone_name(c) or {}).get("schema_version") != 3 and meta[c].get("kind") in ("limb", "wing"):
+            if (parse_canonical_bone_name(c) or {}).get("schema_version") != 3 and meta[c].get("kind") in (
+                "limb",
+                "wing",
+            ):
                 meta[c]["kind"] = "wing"
             c = meta[c].get("parent")
+
     def _d_key(n: str, side: str) -> tuple[float, float, float, str]:
         e = n
         while True:
             ds = [c for c in children[e] if meta.get(c, {}).get("kind") == "digit"]
-            if len(ds) != 1: break
+            if len(ds) != 1:
+                break
             e = ds[0]
         pt = meta[e].get("rest_tail_world", meta[n].get("rest_head_world", [root_x, 0, 0]))
         return ((-1.0 if side == "R" else 1.0) * (float(pt[0]) - root_x), float(pt[1]), float(pt[2]), n)
+
     digit_g, digit_c = {}, {}
     for b in topo:
         if meta[b].get("kind") == "digit":
@@ -184,25 +381,41 @@ def classify_rig_bones(bones_meta: dict[str, dict[str, Any]], bbox_min: Any = No
             if p and meta.get(p, {}).get("kind") == "digit":
                 digit_g[b], digit_c[b] = digit_g.get(p, 1), digit_c.get(p, 1) + 1
             else:
-                sibs = sorted([c for c in children.get(p or "", []) if meta.get(c, {}).get("kind") == "digit"], key=lambda c: _d_key(c, s))
+                sibs = sorted(
+                    [c for c in children.get(p or "", []) if meta.get(c, {}).get("kind") == "digit"],
+                    key=lambda c: _d_key(c, s),
+                )
                 digit_g[b], digit_c[b] = (sibs.index(b) + 1) if b in sibs else 1, 1
+
     def _infer_kind(r_str: str) -> str:
         r = str(r_str or "").lower()
-        if not r: return ""
-        if "root" in r or "hips" in r or ("pelvis" in r and "attach" not in r): return "root"
-        if "spine" in r or "torso" in r: return "spine"
-        if "neck" in r or "head" in r: return "head"
-        if "jaw" in r: return "jaw"
-        if "tail" in r: return "tail"
-        if "wing" in r: return "wing"
-        if "finger" in r or "toe" in r: return "digit"
-        if "rigid" in r or "prop" in r or "weapon" in r: return "rigid"
-        if "flex" in r or "cape" in r or "ear" in r: return "flex"
-        if "limb" in r or "arm" in r or "leg" in r or "hip" in r or "knee" in r or "paw" in r: return "limb"
+        if not r:
+            return ""
+        if "root" in r or "hips" in r or ("pelvis" in r and "attach" not in r):
+            return "root"
+        if "spine" in r or "torso" in r:
+            return "spine"
+        if "neck" in r or "head" in r:
+            return "head"
+        if "jaw" in r:
+            return "jaw"
+        if "tail" in r:
+            return "tail"
+        if "wing" in r:
+            return "wing"
+        if "finger" in r or "toe" in r:
+            return "digit"
+        if "rigid" in r or "prop" in r or "weapon" in r:
+            return "rigid"
+        if "flex" in r or "cape" in r or "ear" in r:
+            return "flex"
+        if "limb" in r or "arm" in r or "leg" in r or "hip" in r or "knee" in r or "paw" in r:
+            return "limb"
         return ""
 
     lateral_mid_hubs = [
-        meta[b]["depth"] for b in names
+        meta[b]["depth"]
+        for b in names
         if meta[b].get("side") == "C" and any(meta.get(c, {}).get("side") in ("L", "R") for c in children[b])
     ]
     chest_hub_depth = max(lateral_mid_hubs) if lateral_mid_hubs else 1
@@ -224,15 +437,31 @@ def classify_rig_bones(bones_meta: dict[str, dict[str, Any]], bbox_min: Any = No
     roles: dict[str, str] = {}
     for b in topo:
         k, s, p = meta[b].get("kind", "limb"), meta[b].get("side", "C"), meta[b].get("parent")
-        if k in ("limb", "wing") and s in ("L", "R") and (not p or meta.get(p, {}).get("kind") not in ("limb", "wing") or meta.get(p, {}).get("side") != s):
+        if (
+            k in ("limb", "wing")
+            and s in ("L", "R")
+            and (not p or meta.get(p, {}).get("kind") not in ("limb", "wing") or meta.get(p, {}).get("side") != s)
+        ):
             ch = [b]
             while True:
-                nxt = [c for c in children[ch[-1]] if meta.get(c, {}).get("kind") == k and meta.get(c, {}).get("side") == s]
-                if len(nxt) != 1: break
+                nxt = [
+                    c for c in children[ch[-1]] if meta.get(c, {}).get("kind") == k and meta.get(c, {}).get("side") == s
+                ]
+                if len(nxt) != 1:
+                    break
                 ch.append(nxt[0])
-            plan = "wing" if k == "wing" else ("arm" if meta[topo[0]].get("rest_head_world", [0, 0, 0])[2] < meta[b].get("rest_head_world", [0, 0, 0])[2] else "biped")
+            plan = (
+                "wing"
+                if k == "wing"
+                else (
+                    "arm"
+                    if meta[topo[0]].get("rest_head_world", [0, 0, 0])[2] < meta[b].get("rest_head_world", [0, 0, 0])[2]
+                    else "biped"
+                )
+            )
             for i, bn in enumerate(ch):
-                if i < len(LEG_PLANS[plan]): roles[bn] = LEG_PLANS[plan][i]
+                if i < len(LEG_PLANS[plan]):
+                    roles[bn] = LEG_PLANS[plan][i]
 
     used_canon: set[str] = set()
     counters: dict[tuple[str, str], int] = {}
@@ -261,21 +490,35 @@ def classify_rig_bones(bones_meta: dict[str, dict[str, Any]], bbox_min: Any = No
             counters[key] = counters.get(key, 0) + 1
             i = counters[key]
             sfx = f".{s}" if s in ("L", "R") else ""
-            if k == "root": role = "Root" if not p else "Hips"
+            if k == "root":
+                role = "Root" if not p else "Hips"
             elif k == "digit":
                 anc, foot = p, False
                 while anc and anc in meta:
-                    if any(t in roles.get(anc, anc) for t in ("Paw", "Foot", "Toes", "Shin", "Thigh")): foot = True; break
+                    if any(t in roles.get(anc, anc) for t in ("Paw", "Foot", "Toes", "Shin", "Thigh")):
+                        foot = True
+                        break
                     anc = meta[anc].get("parent")
                 role = ("Toe" if foot else "Finger") + f"{digit_g.get(b, 1)}_{digit_c.get(b, 1)}"
-            elif k == "spine": role = f"Spine{i}"
+            elif k == "spine":
+                role = f"Spine{i}"
             elif k == "head":
                 r_low = str(info.get("role", "")).lower() + " " + b.lower()
-                role = f"Neck{i}" if "neck" in r_low or any(meta.get(c, {}).get("kind") == "head" for c in children[b]) or "Head" in used_canon else "Head"
-            elif k == "jaw": role = "Jaw"
-            elif k == "tail": role = f"Tail{i}"
-            elif k == "rigid": role = "Weapon" if "weapon" in b.lower() or info.get("weapon") else f"Rigid{i}"
-            elif k == "flex": role = ("Ear" if "ear" in b.lower() else "Flex") + f"{digit_g.get(b, i)}_{digit_c.get(b, 1)}"
+                role = (
+                    f"Neck{i}"
+                    if "neck" in r_low
+                    or any(meta.get(c, {}).get("kind") == "head" for c in children[b])
+                    or "Head" in used_canon
+                    else "Head"
+                )
+            elif k == "jaw":
+                role = "Jaw"
+            elif k == "tail":
+                role = f"Tail{i}"
+            elif k == "rigid":
+                role = "Weapon" if "weapon" in b.lower() or info.get("weapon") else f"Rigid{i}"
+            elif k == "flex":
+                role = ("Ear" if "ear" in b.lower() else "Flex") + f"{digit_g.get(b, i)}_{digit_c.get(b, 1)}"
             else:
                 role = roles.get(b, f"Pair{i}_1" if sfx else f"Limb{i}_1")
             cand = role + (sfx if k in ("limb", "wing", "digit", "rigid", "flex") else "")
@@ -291,43 +534,89 @@ def classify_rig_bones(bones_meta: dict[str, dict[str, Any]], bbox_min: Any = No
             parsed = parse_canonical_bone_name(canon)
         k = str(parsed["kind"]) if parsed else str(info.get("kind", "limb"))
         s = str(parsed["side"]) if parsed else str(info.get("side", "C"))
-        grp = int(parsed["group_id"]) if (parsed and "group_id" in parsed) else int(info.get("group_index", info.get("group_id", 0)))
+        grp = (
+            int(parsed["group_id"])
+            if (parsed and "group_id" in parsed)
+            else int(info.get("group_index", info.get("group_id", 0)))
+        )
         c_i = int(parsed["chain_index"]) if (parsed and "chain_index" in parsed) else int(info.get("chain_index", 1))
-        if not rig_contract_v3_enabled(): canon = format_canonical_bone_name(k, s, grp, 0 if k == "root" else c_i)
+        if not rig_contract_v3_enabled():
+            canon = format_canonical_bone_name(k, s, grp, 0 if k == "root" else c_i)
         role_low = str(info.get("role", "")).lower()
-        if k == "rigid": sub = "rigid_support"
-        elif k == "root": sub = "root"
-        elif k == "spine": sub = "spine_hub" if len(children[b]) >= 2 else "spine_chain"
-        elif k == "head": sub = "head_leaf" if not children[b] else "neck_chain"
-        elif k == "jaw": sub = "jaw_hinge"
-        elif k == "tail": sub = "tail_chain"
-        elif k == "flex": sub = "flex_chain"
-        elif k == "wing": sub = "wing_chain"
-        elif k == "digit": sub = "digit_distal" if not children[b] else "digit_proximal"
+        if k == "rigid":
+            sub = "rigid_support"
+        elif k == "root":
+            sub = "root"
+        elif k == "spine":
+            sub = "spine_hub" if len(children[b]) >= 2 else "spine_chain"
+        elif k == "head":
+            sub = "head_leaf" if not children[b] else "neck_chain"
+        elif k == "jaw":
+            sub = "jaw_hinge"
+        elif k == "tail":
+            sub = "tail_chain"
+        elif k == "flex":
+            sub = "flex_chain"
+        elif k == "wing":
+            sub = "wing_chain"
+        elif k == "digit":
+            sub = "digit_distal" if not children[b] else "digit_proximal"
         elif k == "limb":
             p_b = info.get("parent")
-            if not children[b]: sub = "distal_limb"
-            elif p_b and meta.get(p_b, {}).get("kind") in ("root", "spine", "rigid"): sub = "ball_socket"
-            elif len(children[b]) == 1 and not children[children[b][0]]: sub = "forearm_hinge"
-            elif any(tok in role_low for tok in ("elbow", "knee", "hock", "hinge", "forearm", "shin", "calf")): sub = "forearm_hinge"
-            elif len(children[b]) >= 3: sub = "hand_hub"
-            else: sub = "upper_limb"
+            if not children[b]:
+                sub = "distal_limb"
+            elif p_b and meta.get(p_b, {}).get("kind") in ("root", "spine", "rigid"):
+                sub = "ball_socket"
+            elif len(children[b]) == 1 and not children[children[b][0]]:
+                sub = "forearm_hinge"
+            elif any(tok in role_low for tok in ("elbow", "knee", "hock", "hinge", "forearm", "shin", "calf")):
+                sub = "forearm_hinge"
+            elif len(children[b]) >= 3:
+                sub = "hand_hub"
+            else:
+                sub = "upper_limb"
         else:
             sub = str(info.get("sub_role", ""))
         def_lims, def_corr, def_fixed = default_limits_and_corr_for_kind(k, sub, is_leaf=is_leaf)
-        has_custom = bool(info.get("limits_rad")) and str(info.get("limits_source", "")) not in ("", "canonical_default", "stage1_heuristic")
-        info.update({"canonical_name": canon, "anatomical_role": str(parsed.get("anatomical_role") if parsed and parsed.get("anatomical_role") else canon.split(".")[0]), "kind": k, "side": s, "sub_role": sub, "group_index": grp, "group_id": f"{grp:02d}",
-                     "chain_index": c_i, "chain_length": int(info.get("chain_length", 1)), "fixed_local": bool(info.get("fixed_local", def_fixed or k == "rigid")),
-                     "is_primary": k != "digit", "chain_corr": (0.0 if has_custom else def_corr) if "chain_corr" not in info or str(info.get("limits_source","")) in ("", "canonical_default", "stage1_heuristic") else float(info["chain_corr"])})
+        has_custom = bool(info.get("limits_rad")) and str(info.get("limits_source", "")) not in (
+            "",
+            "canonical_default",
+            "stage1_heuristic",
+        )
+        info.update(
+            {
+                "canonical_name": canon,
+                "anatomical_role": str(
+                    parsed.get("anatomical_role") if parsed and parsed.get("anatomical_role") else canon.split(".")[0]
+                ),
+                "kind": k,
+                "side": s,
+                "sub_role": sub,
+                "group_index": grp,
+                "group_id": f"{grp:02d}",
+                "chain_index": c_i,
+                "chain_length": int(info.get("chain_length", 1)),
+                "fixed_local": bool(info.get("fixed_local", def_fixed or k == "rigid")),
+                "is_primary": k != "digit",
+                "chain_corr": (0.0 if has_custom else def_corr)
+                if "chain_corr" not in info
+                or str(info.get("limits_source", "")) in ("", "canonical_default", "stage1_heuristic")
+                else float(info["chain_corr"]),
+            }
+        )
         if not has_custom:
             info["limits_rad"] = [[round(lo, 4), round(hi, 4)] for lo, hi in def_lims]
             info["limits_source"] = "canonical_default"
-        info["euler_limits_deg"] = info.get("limits_deg") or [[round(math.degrees(lo), 1), round(math.degrees(hi), 1)] for lo, hi in info["limits_rad"]]
-        if "hinge_axis" not in info: info["hinge_axis"] = int(info.get("hinge", {}).get("axis", 0 if k in ("limb", "digit") else 2))
+        info["euler_limits_deg"] = info.get("limits_deg") or [
+            [round(math.degrees(lo), 1), round(math.degrees(hi), 1)] for lo, hi in info["limits_rad"]
+        ]
+        if "hinge_axis" not in info:
+            info["hinge_axis"] = int(info.get("hinge", {}).get("axis", 0 if k in ("limb", "digit") else 2))
         if "rest_rot_mat_world" not in info:
             h = np.asarray(info.get("rest_head_world", [0, 0, 0]), dtype=np.float64)
             t = np.asarray(info.get("rest_tail_world", [0, 0, 0.05]), dtype=np.float64)
-            v = t - h; d0 = v / max(1e-8, float(np.linalg.norm(v)))
+            v = t - h
+            d0 = v / max(1e-8, float(np.linalg.norm(v)))
             info["rest_rot_mat_world"] = _build_default_rest_rot_matrix(d0).tolist()
         if "rest_length" not in info:
             h = np.asarray(info.get("rest_head_world", [0, 0, 0]), dtype=np.float64)
@@ -336,22 +625,32 @@ def classify_rig_bones(bones_meta: dict[str, dict[str, Any]], bbox_min: Any = No
         info["rest_rot_matrix"] = info["rest_rot_mat_world"]
     return meta
 
-def canonicalize_rig_bone_names_in_blender(arm_obj: Any, mesh_objs: list[Any], classified_bones: dict[str, dict[str, Any]]) -> dict[str, str]:
+
+def canonicalize_rig_bone_names_in_blender(
+    arm_obj: Any, mesh_objs: list[Any], classified_bones: dict[str, dict[str, Any]]
+) -> dict[str, str]:
     rename_map, used = {}, set()
     for old, info in sorted(classified_bones.items()):
         cand, idx = str(info.get("canonical_name", old)), int(info.get("chain_index", 1))
-        while cand in used: idx += 1; cand = f"Limb{idx}_1" + ("." + info["side"] if info["side"] in ("L", "R") else "")
-        used.add(cand); rename_map[old] = cand
+        while cand in used:
+            idx += 1
+            cand = f"Limb{idx}_1" + ("." + info["side"] if info["side"] in ("L", "R") else "")
+        used.add(cand)
+        rename_map[old] = cand
     for phase in (1, 2):
         for old, new in rename_map.items():
-            if old == new: continue
+            if old == new:
+                continue
             src, dst = (old, f"__tmp_canon_{old}") if phase == 1 else (f"__tmp_canon_{old}", new)
             b = arm_obj.data.bones.get(src)
-            if b: b.name = dst
+            if b:
+                b.name = dst
             for m in mesh_objs:
                 vg = m.vertex_groups.get(src)
-                if vg: vg.name = dst
+                if vg:
+                    vg.name = dst
     return rename_map
+
 
 def euler_xyz_to_matrix_numpy(rx: float, ry: float, rz: float) -> np.ndarray:
     """Computes Blender's extrinsic `'XYZ'` PoseBone local rotation matrix `Rz(rz) @ Ry(ry) @ Rx(rx)`."""
@@ -380,22 +679,30 @@ def matrix_to_euler_xyz_numpy(R: np.ndarray) -> np.ndarray:
         dtype=np.float64,
     )
 
+
 def minimum_swing_matrix_numpy(curr_dir: np.ndarray, target_dir: np.ndarray) -> np.ndarray:
     v1 = np.asarray(curr_dir, dtype=np.float64) / max(1e-8, float(np.linalg.norm(curr_dir)))
     v2 = np.asarray(target_dir, dtype=np.float64) / max(1e-8, float(np.linalg.norm(target_dir)))
     c = float(np.clip(np.dot(v1, v2), -1.0, 1.0))
-    if c > 0.999999: return np.eye(3, dtype=np.float64)
+    if c > 0.999999:
+        return np.eye(3, dtype=np.float64)
     if c < -0.999999:
         ax = np.array([1.0, 0.0, 0.0] if abs(v1[0]) <= 0.9 else [0.0, 1.0, 0.0], dtype=np.float64)
-        ortho = np.cross(v1, ax); ortho /= np.linalg.norm(ortho)
+        ortho = np.cross(v1, ax)
+        ortho /= np.linalg.norm(ortho)
         return 2.0 * np.outer(ortho, ortho) - np.eye(3, dtype=np.float64)
-    axis = np.cross(v1, v2); s = float(np.linalg.norm(axis)); axis /= s
+    axis = np.cross(v1, v2)
+    s = float(np.linalg.norm(axis))
+    axis /= s
     K = np.array([[0.0, -axis[2], axis[1]], [axis[2], 0.0, -axis[0]], [-axis[1], axis[0], 0.0]], dtype=np.float64)
     return np.eye(3, dtype=np.float64) + K * s + (K @ K) * (1.0 - c)
 
+
 def _build_default_rest_rot_matrix(d0: np.ndarray) -> np.ndarray:
-    d = np.asarray(d0, dtype=np.float64); n = float(np.linalg.norm(d))
-    if n < 1e-8: return np.eye(3, dtype=np.float64)
+    d = np.asarray(d0, dtype=np.float64)
+    n = float(np.linalg.norm(d))
+    if n < 1e-8:
+        return np.eye(3, dtype=np.float64)
     d = d / n
     x_proj = np.array([1.0, 0.0, 0.0], dtype=np.float64) - d * float(d[0])
     if float(np.linalg.norm(x_proj)) < 1e-6:
@@ -404,6 +711,7 @@ def _build_default_rest_rot_matrix(d0: np.ndarray) -> np.ndarray:
     z_ax = np.cross(x_ax, d)
     z_ax /= max(1e-8, float(np.linalg.norm(z_ax)))
     return np.column_stack([x_ax, d, z_ax])
+
 
 def build_bounded_local_euler_rotation(
     d_loc: np.ndarray,
@@ -435,7 +743,7 @@ def build_bounded_local_euler_rotation(
         )
         rz_c = float(np.clip(rz_raw, float(rz_lims[0]), float(rz_lims[1])))
         R_cand = euler_xyz_to_matrix_numpy(rx_c, ry, rz_c)
-        align = float(np.dot(R_cand[:, 1], d_unit)) - 1e-4 * (rx_c ** 2)
+        align = float(np.dot(R_cand[:, 1], d_unit)) - 1e-4 * (rx_c**2)
         if align > best_align:
             best_align = align
             best_R = R_cand
@@ -475,10 +783,7 @@ def clamp_swing_twist_delta(
     if ang_sw > max_swing and ang_sw > 1e-6:
         u = max_swing / ang_sw
         y_ax = np.array([0.0, 1.0, 0.0], dtype=np.float64)
-        d_loc = (
-            math.sin((1.0 - u) * ang_sw) / math.sin(ang_sw) * y_ax
-            + math.sin(u * ang_sw) / math.sin(ang_sw) * d_loc
-        )
+        d_loc = math.sin((1.0 - u) * ang_sw) / math.sin(ang_sw) * y_ax + math.sin(u * ang_sw) / math.sin(ang_sw) * d_loc
         d_loc /= max(1e-12, float(np.linalg.norm(d_loc)))
     R_swing = minimum_swing_matrix_numpy(np.array([0.0, 1.0, 0.0], dtype=np.float64), d_loc)
     R_twist = R_swing.T @ R_delta
@@ -571,23 +876,35 @@ def blend_rotation_matrices_slerp(
     q_blend = (math.sin((1.0 - eff_alpha) * theta) / sin_theta) * q0 + (math.sin(eff_alpha * theta) / sin_theta) * q1
     return quat_wxyz_to_mat_numpy(q_blend / float(np.linalg.norm(q_blend)))
 
+
 def savgol_smooth_array(x: np.ndarray) -> np.ndarray:
-    arr = np.asarray(x, dtype=np.float64); T = int(arr.shape[0])
-    if T < 5: return arr.copy()
+    arr = np.asarray(x, dtype=np.float64)
+    T = int(arr.shape[0])
+    if T < 5:
+        return arr.copy()
     p = np.pad(arr, ((2, 2),) + ((0, 0),) * (arr.ndim - 1), mode="edge")
     return (-3.0 * p[:-4] + 12.0 * p[1:-3] + 17.0 * p[2:-2] + 12.0 * p[3:-1] - 3.0 * p[4:]) / 35.0
 
-def whittaker_smooth_trajectory(x: np.ndarray, weights: np.ndarray | None = None, lam_accel: float = 4.0, lam_jerk: float = 10.0, lam: float = 1.0) -> np.ndarray:
+
+def whittaker_smooth_trajectory(
+    x: np.ndarray, weights: np.ndarray | None = None, lam_accel: float = 4.0, lam_jerk: float = 10.0, lam: float = 1.0
+) -> np.ndarray:
     arr = np.asarray(x, dtype=np.float64)
     T = int(arr.shape[0])
-    if T < 3: return arr.copy()
-    if T < 7: return savgol_smooth_array(arr)
+    if T < 3:
+        return arr.copy()
+    if T < 7:
+        return savgol_smooth_array(arr)
     eye = np.eye(T, dtype=np.float64)
     d2 = eye[2:] - 2.0 * eye[1:-1] + eye[:-2]
     d3 = eye[3:] - 3.0 * eye[2:-1] + 3.0 * eye[1:-2] - eye[:-3]
     penalty = float(lam_accel) * (d2.T @ d2) + float(lam_jerk) * (d3.T @ d3)
     if arr.ndim == 2:
-        w = np.ones(T, dtype=np.float64) if weights is None else np.clip(np.asarray(weights, dtype=np.float64).reshape(T), 0.05, 1.0)
+        w = (
+            np.ones(T, dtype=np.float64)
+            if weights is None
+            else np.clip(np.asarray(weights, dtype=np.float64).reshape(T), 0.05, 1.0)
+        )
         A = np.diag(w) + penalty
         return np.linalg.solve(A, w[:, None] * arr)
     if arr.ndim == 3:
@@ -604,14 +921,19 @@ def whittaker_smooth_trajectory(x: np.ndarray, weights: np.ndarray | None = None
         return out
     return savgol_smooth_array(arr)
 
+
 def short_gap_fill_1d_or_nd(values: np.ndarray, bad_mask: np.ndarray, max_gap: int = 3) -> np.ndarray:
     arr, mask, T = np.asarray(values, dtype=np.float64).copy(), np.asarray(bad_mask, dtype=bool), int(values.shape[0])
-    if T == 0 or not np.any(mask): return arr
+    if T == 0 or not np.any(mask):
+        return arr
     t = 0
     while t < T:
-        if not mask[t]: t += 1; continue
+        if not mask[t]:
+            t += 1
+            continue
         start = t
-        while t < T and mask[t]: t += 1
+        while t < T and mask[t]:
+            t += 1
         g = t - start
         if g <= max_gap and start > 0 and t < T:
             for s in range(g):
@@ -619,12 +941,15 @@ def short_gap_fill_1d_or_nd(values: np.ndarray, bad_mask: np.ndarray, max_gap: i
                 arr[start + s] = (1.0 - a) * arr[start - 1] + a * arr[t]
     return arr
 
+
 def clean_uv_short_gaps_hampel(uv: np.ndarray, scale: float = 1.0, max_gap: int = 3) -> np.ndarray:
     arr = np.asarray(uv, dtype=np.float64).copy()
-    if arr.shape[0] < 3: return arr
+    if arr.shape[0] < 3:
+        return arr
     bad = np.zeros(arr.shape[:-1], dtype=bool)
     bad[1:] = np.linalg.norm(arr[1:] - arr[:-1], axis=-1) > (35.0 * float(scale))
     return short_gap_fill_1d_or_nd(arr, bad, max_gap=max_gap)
+
 
 def select_root_kabsch_anchors(
     bones_meta: dict[str, dict[str, Any]],
@@ -717,7 +1042,7 @@ def _child_twist_cost(
                         float(np.clip(np.dot(p_c / nc, p_t / nt), -1.0, 1.0)),
                     )
                     w_lever = min(12.0, (nc / 0.06) ** 2)
-                    cost += w_lever * (ang_diff ** 2)
+                    cost += w_lever * (ang_diff**2)
 
         vec_c = t_c - h_c
         norm_c = float(np.linalg.norm(vec_c))
@@ -732,11 +1057,7 @@ def _child_twist_cost(
             c_rx_lims = (float(c_lims[0][0]), float(c_lims[0][1]))
             c_ry_lo, c_ry_hi = float(c_lims[1][0]), float(c_lims[1][1])
             c_rz_lims = (float(c_lims[2][0]), float(c_lims[2][1]))
-            ry_c_cands = (
-                (0.0,)
-                if (c_ry_hi - c_ry_lo) < 1e-4
-                else (0.0, 0.5 * c_ry_lo, 0.5 * c_ry_hi, c_ry_lo, c_ry_hi)
-            )
+            ry_c_cands = (0.0,) if (c_ry_hi - c_ry_lo) < 1e-4 else (0.0, 0.5 * c_ry_lo, 0.5 * c_ry_hi, c_ry_lo, c_ry_hi)
             min_miss = 1e18
             for ry_c in ry_c_cands:
                 R_c_try = build_bounded_local_euler_rotation(d_c_loc, ry_c, c_rx_lims, c_rz_lims)
@@ -757,14 +1078,14 @@ def _child_twist_cost(
                     cxc = math.cos(rxc)
                     rzc = math.atan2(-cxc * float(d_c_loc[0]), cxc * float(d_c_loc[1]))
                     if coincident_hinge:
-                        hinge_pull = 2.5 * (rzc ** 2) / max(0.06, sin_perp ** 2)
+                        hinge_pull = 2.5 * (rzc**2) / max(0.06, sin_perp**2)
                     elif c_rz_span <= math.radians(15.0):
-                        hinge_pull = 0.25 * (rzc ** 2)
+                        hinge_pull = 0.25 * (rzc**2)
                     else:
                         hinge_pull = 0.0
                     if hinge_pull < c_best_pen:
                         c_best_pen = hinge_pull
-                cost += (sin_perp ** 2) * c_best_pen * 6.0
+                cost += (sin_perp**2) * c_best_pen * 6.0
 
     return cost
 
@@ -786,7 +1107,9 @@ def _map_child_pivot_to_parent_local_y(
     info_c = bones_meta.get(c_name, {})
     if "rest_head_world" not in info_b or "rest_head_world" not in info_c:
         return None
-    v_rest = np.array(info_c["rest_head_world"], dtype=np.float64) - np.array(info_b["rest_head_world"], dtype=np.float64)
+    v_rest = np.array(info_c["rest_head_world"], dtype=np.float64) - np.array(
+        info_b["rest_head_world"], dtype=np.float64
+    )
     n_rest = float(np.linalg.norm(v_rest))
     if n_rest < 1e-4:
         return None
@@ -832,18 +1155,19 @@ def _fixed_child_rotation_evidence(b_name, valid_children, bones_meta, rest_R, o
     for name in rigid_tree:
         point_specs.append((name, "head", True))
         point_specs.append((name, "tail", True))
-        ch_list = (
-            children_map.get(name, [])
-            if children_map is not None
-            else (valid_children if name == b_name else [])
-        )
+        ch_list = children_map.get(name, []) if children_map is not None else (valid_children if name == b_name else [])
         t_p_rest = bones_meta.get(name, {}).get("rest_tail_world")
         for c in ch_list:
             if c in rigid_tree or c not in bones_meta or c not in observations:
                 continue
             h_c_rest = bones_meta[c].get("rest_head_world")
             if h_c_rest is not None and t_p_rest is not None:
-                if float(np.linalg.norm(np.asarray(h_c_rest, dtype=np.float64) - np.asarray(t_p_rest, dtype=np.float64))) > 0.008:
+                if (
+                    float(
+                        np.linalg.norm(np.asarray(h_c_rest, dtype=np.float64) - np.asarray(t_p_rest, dtype=np.float64))
+                    )
+                    > 0.008
+                ):
                     point_specs.append((c, "head", False))
 
     if len(point_specs) <= 2:
@@ -982,7 +1306,7 @@ def solve_bone_rotation_by_kind(
             gp_name = bones_meta.get(p_name, {}).get("parent") if p_name else None
             gp_children = children_map.get(gp_name, []) if gp_name else []
             rest_len_d = float(info.get("rest_length", np.linalg.norm(t_b - h_b)))
-            is_multi_digit_fan = (len(p_children) >= 3 or len(gp_children) >= 3 or rest_len_d < 0.035)
+            is_multi_digit_fan = len(p_children) >= 3 or len(gp_children) >= 3 or rest_len_d < 0.035
             if is_multi_digit_fan:
                 delta_damped = clamp_local_delta_euler(
                     blend_rotation_matrices_slerp(np.eye(3, dtype=np.float64), delta_raw, 0.20, 2.5),
@@ -993,7 +1317,10 @@ def solve_bone_rotation_by_kind(
 
     # 3. Limb Solver: Gimbal-Free Swing-Twist + Palm Centroid Swing (`hand_hub`) + Child-Pivot Swing-Twist (`forearm_hinge`)
     if kind == "limb":
-        explicit_custom = lims_override is not None or str(info.get("limits_source", "")) in ("agent_custom", "probe_initial")
+        explicit_custom = lims_override is not None or str(info.get("limits_source", "")) in (
+            "agent_custom",
+            "probe_initial",
+        )
         has_custom_profile = str(info.get("limits_source", "")) in ("agent_custom", "probe_initial")
         h_b_obs = np.array(obs_lookup.get(b_name, b_data)["head_3d"], dtype=np.float64)
         t_b_obs = np.array(obs_lookup.get(b_name, b_data)["tail_3d"], dtype=np.float64)
@@ -1100,7 +1427,9 @@ def solve_bone_rotation_by_kind(
                         w_clean = 1.0
 
                     # If forearm tail is foreshortened relative to child wrist pivot, favor child wrist pivot
-                    rel_c = float(np.clip(0.62 + 0.30 * ((n_c_obs / n_c_rest) - (norm_obs_dir / rest_len_b)), 0.50, 0.88))
+                    rel_c = float(
+                        np.clip(0.62 + 0.30 * ((n_c_obs / n_c_rest) - (norm_obs_dir / rest_len_b)), 0.50, 0.88)
+                    )
                     w_c = (1.0 - w_clean) * rel_c
                     d_blend = (1.0 - w_c) * d_t_loc + w_c * d_c_mapped_loc
                     d_loc = d_blend / max(1e-8, float(np.linalg.norm(d_blend)))
@@ -1143,8 +1472,7 @@ def solve_bone_rotation_by_kind(
     rigid_evidence = _fixed_child_rotation_evidence(
         b_name, valid_children, bones_meta, rest_R, obs_lookup, children_map=children_map
     )
-    grid_ry = np.unique(np.r_[np.linspace(ry_lo, ry_hi, 11),
-                              np.clip([0.0, ry_prior], ry_lo, ry_hi)])
+    grid_ry = np.unique(np.r_[np.linspace(ry_lo, ry_hi, 11), np.clip([0.0, ry_prior], ry_lo, ry_hi)])
     best_ry = ry_prior
     best_cost = 1e18
     prior_w = 1.25 if (corr > 0.0 or b_name in prev_ry_map) else 0.05
@@ -1162,7 +1490,7 @@ def solve_bone_rotation_by_kind(
         if rigid_evidence is not None:
             x, y, weights, leverage, _ = rigid_evidence
             residual = x @ R_cand.T - y
-            data_cost = float(np.sum(weights * np.sum(residual ** 2, axis=1)) / leverage)
+            data_cost = float(np.sum(weights * np.sum(residual**2, axis=1)) / leverage)
         else:
             data_cost = _child_twist_cost(
                 b_name, R_cand, v, h_b, valid_children, frame_bones, bones_meta, rest_R, obs_lookup=obs_lookup
@@ -1188,10 +1516,19 @@ def solve_bone_rotation_by_kind(
     R_loc_best = build_bounded_local_euler_rotation(d_loc, best_ry, rx_lims, rz_lims)
     return R_init @ R_loc_best, best_ry
 
-def reconstruct_frames_with_kind_solvers(pts_3d: np.ndarray, trust: np.ndarray, bone_names: list[str],
-                                         classified_bones: dict[str, dict[str, Any]], depth_scale: float = 1.0,
-                                         dense_correspondences: Any = None, rig_skinning: Any = None, calib: Any = None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+
+def reconstruct_frames_with_kind_solvers(
+    pts_3d: np.ndarray,
+    trust: np.ndarray,
+    bone_names: list[str],
+    classified_bones: dict[str, dict[str, Any]],
+    depth_scale: float = 1.0,
+    dense_correspondences: Any = None,
+    rig_skinning: Any = None,
+    calib: Any = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     names, T = list(bone_names), int(pts_3d.shape[0])
+
     def _compute_bone_depth(b: str) -> int:
         if "depth" in classified_bones.get(b, {}):
             return int(classified_bones[b]["depth"])
@@ -1275,15 +1612,26 @@ def reconstruct_frames_with_kind_solvers(pts_3d: np.ndarray, trust: np.ndarray, 
                 anchors = select_root_kabsch_anchors(classified_bones, n, children_map)
                 valid_anchors = [(bn, ep) for bn, ep in anchors if bn in all_obs]
                 if len(valid_anchors) >= 2:
-                    ref_pts = np.array([
-                        np.asarray(classified_bones[bn]["rest_head_world"] if ep == 0 else classified_bones[bn]["rest_tail_world"], dtype=np.float64)
-                        for bn, ep in valid_anchors
-                    ])
-                    obs_pts = np.array([
-                        np.asarray(all_obs[bn]["head_3d"] if ep == 0 else all_obs[bn]["tail_3d"], dtype=np.float64)
-                        for bn, ep in valid_anchors
-                    ])
-                    fit_R, fit_t = fit_root_rigid_irls_kabsch(ref_pts, obs_pts, np.ones(len(valid_anchors)), depth_scale=depth_scale)
+                    ref_pts = np.array(
+                        [
+                            np.asarray(
+                                classified_bones[bn]["rest_head_world"]
+                                if ep == 0
+                                else classified_bones[bn]["rest_tail_world"],
+                                dtype=np.float64,
+                            )
+                            for bn, ep in valid_anchors
+                        ]
+                    )
+                    obs_pts = np.array(
+                        [
+                            np.asarray(all_obs[bn]["head_3d"] if ep == 0 else all_obs[bn]["tail_3d"], dtype=np.float64)
+                            for bn, ep in valid_anchors
+                        ]
+                    )
+                    fit_R, fit_t = fit_root_rigid_irls_kabsch(
+                        ref_pts, obs_pts, np.ones(len(valid_anchors)), depth_scale=depth_scale
+                    )
                     root_lims = info.get("limits_rad")
                     if root_lims is not None:
                         root_delta = clamp_local_delta_euler(rest_R[n].T @ fit_R @ rest_R[n], root_lims)
@@ -1364,45 +1712,74 @@ def reconstruct_frames_with_kind_solvers(pts_3d: np.ndarray, trust: np.ndarray, 
     }
     return frames_out, diag
 
-def effective_sampling_limits_for_bone(info: dict[str, Any], enforce_anatomical_floor: bool = True) -> list[list[float]]:
+
+def effective_sampling_limits_for_bone(
+    info: dict[str, Any], enforce_anatomical_floor: bool = True
+) -> list[list[float]]:
     kind = str(info.get("kind", "limb"))
-    if kind == "rigid" or bool(info.get("fixed_local", False)): return [[0.0, 0.0]] * 3
+    if kind == "rigid" or bool(info.get("fixed_local", False)):
+        return [[0.0, 0.0]] * 3
     sub, is_leaf = str(info.get("sub_role", "")), not bool(info.get("children"))
     explicit = str(info.get("limits_source", "")) in ("agent_custom", "probe_initial")
     def_lims, _, _ = default_limits_and_corr_for_kind(kind, sub, is_leaf=is_leaf)
     raw = info.get("limits_rad")
-    if not isinstance(raw, list) or len(raw) != 3: return [[float(p[0]), float(p[1])] for p in def_lims]
+    if not isinstance(raw, list) or len(raw) != 3:
+        return [[float(p[0]), float(p[1])] for p in def_lims]
     out = []
     for ax in range(3):
         lo, hi = float(raw[ax][0]), float(raw[ax][1])
-        if enforce_anatomical_floor and not explicit and kind in ("digit", "limb", "flex", "tail", "wing", "head", "jaw"):
+        if (
+            enforce_anatomical_floor
+            and not explicit
+            and kind in ("digit", "limb", "flex", "tail", "wing", "head", "jaw")
+        ):
             d_lo, d_hi = float(def_lims[ax][0]), float(def_lims[ax][1])
-            if (hi - lo) < 0.50 * (d_hi - d_lo): lo, hi = min(lo, 0.65 * d_lo), max(hi, 0.65 * d_hi)
+            if (hi - lo) < 0.50 * (d_hi - d_lo):
+                lo, hi = min(lo, 0.65 * d_lo), max(hi, 0.65 * d_hi)
         if is_leaf and ax == 1 and not bool(info.get("allow_leaf_twist", False)):
             from scipy.spatial.transform import Rotation
+
             basis = np.asarray(info.get("pose_basis", np.eye(4)), float)
             start_twist = Rotation.from_matrix(basis[:3, :3]).as_euler("xyz")[1]
             lo = hi = float(info.get("frozen_start_channels_rad", {}).get("ry", start_twist))
         out.append([lo, hi])
     return out
 
-def resolve_joint_limits_profile_from_paths(*search_paths: str | Path | None, fallback_profile: dict[str, Any] | None = None) -> tuple[dict[str, Any] | None, str | None]:
+
+def resolve_joint_limits_profile_from_paths(
+    *search_paths: str | Path | None, fallback_profile: dict[str, Any] | None = None
+) -> tuple[dict[str, Any] | None, str | None]:
     seen, candidates = set(), []
     for raw in search_paths:
-        if not raw: continue
-        p = Path(raw); dirs = [p] if p.is_dir() else [p.parent, p.parent.parent]
-        for f in ([p] if p.is_file() and (p.name == "joint_limits.json" or "limit" in p.name.lower()) else []) + [d / "joint_limits.json" for d in dirs]:
-            if str(f) not in seen: seen.add(str(f)); candidates.append(f)
+        if not raw:
+            continue
+        p = Path(raw)
+        dirs = [p] if p.is_dir() else [p.parent, p.parent.parent]
+        for f in ([p] if p.is_file() and (p.name == "joint_limits.json" or "limit" in p.name.lower()) else []) + [
+            d / "joint_limits.json" for d in dirs
+        ]:
+            if str(f) not in seen:
+                seen.add(str(f))
+                candidates.append(f)
     for c in candidates:
         if c.is_file():
             try:
                 prof = json.loads(c.read_text(encoding="utf-8"))
-                if isinstance(prof, dict) and (prof.get("schema") == JOINT_LIMITS_SCHEMA or isinstance(prof.get("bones"), dict)): return prof, str(c)
-            except Exception: pass
+                if isinstance(prof, dict) and (
+                    prof.get("schema") == JOINT_LIMITS_SCHEMA or isinstance(prof.get("bones"), dict)
+                ):
+                    return prof, str(c)
+            except Exception:
+                pass
     return (copy.deepcopy(fallback_profile), None) if isinstance(fallback_profile, dict) else (None, None)
 
-def apply_joint_limits_profile(bones_meta: dict[str, dict[str, Any]], joint_limits_profile: dict[str, Any] | None = None,
-                               bbox_min: Any = None, bbox_max: Any = None) -> dict[str, dict[str, Any]]:
+
+def apply_joint_limits_profile(
+    bones_meta: dict[str, dict[str, Any]],
+    joint_limits_profile: dict[str, Any] | None = None,
+    bbox_min: Any = None,
+    bbox_max: Any = None,
+) -> dict[str, dict[str, Any]]:
     first_info = next(iter(bones_meta.values())) if bones_meta else {}
     classified = (
         copy.deepcopy(bones_meta)
@@ -1410,25 +1787,37 @@ def apply_joint_limits_profile(bones_meta: dict[str, dict[str, Any]], joint_limi
         else classify_rig_bones(bones_meta, bbox_min=bbox_min, bbox_max=bbox_max)
     )
     meta = copy.deepcopy(classified)
-    if not joint_limits_profile or not isinstance(joint_limits_profile, dict): return meta
-    deg = math.radians; p_bones = joint_limits_profile.get("bones") or {}
+    if not joint_limits_profile or not isinstance(joint_limits_profile, dict):
+        return meta
+    deg = math.radians
+    p_bones = joint_limits_profile.get("bones") or {}
     g_root = copy.deepcopy(joint_limits_profile.get("global_root") or {})
     roots = [b for b in sorted(meta) if meta[b].get("kind") == "root" or not meta[b].get("parent")]
     primary_root = roots[0] if roots else (sorted(meta)[0] if meta else None)
     for b_name, info in meta.items():
         if b_name in p_bones and isinstance(p_bones[b_name], dict):
             bp = p_bones[b_name]
-            if "fixed_local" in bp: info["fixed_local"] = bool(bp["fixed_local"])
+            if "fixed_local" in bp:
+                info["fixed_local"] = bool(bp["fixed_local"])
             if bool(info.get("fixed_local", False)) or info.get("kind") == "rigid":
                 info["limits_deg"], info["limits_rad"] = [[0.0, 0.0]] * 3, [[0.0, 0.0]] * 3
             elif "limits_deg" in bp and isinstance(bp["limits_deg"], dict):
-                info["limits_deg"] = [[round(float(bp["limits_deg"].get(ax, [-15, 15])[0]), 2), round(float(bp["limits_deg"].get(ax, [-15, 15])[1]), 2)] for ax in ("rx", "ry", "rz")]
+                info["limits_deg"] = [
+                    [
+                        round(float(bp["limits_deg"].get(ax, [-15, 15])[0]), 2),
+                        round(float(bp["limits_deg"].get(ax, [-15, 15])[1]), 2),
+                    ]
+                    for ax in ("rx", "ry", "rz")
+                ]
                 info["limits_rad"] = [[round(deg(p[0]), 4), round(deg(p[1]), 4)] for p in info["limits_deg"]]
             elif "limits_rad" in bp and isinstance(bp["limits_rad"], list) and len(bp["limits_rad"]) == 3:
                 info["limits_rad"] = [[round(float(p[0]), 4), round(float(p[1]), 4)] for p in bp["limits_rad"]]
-                info["limits_deg"] = [[round(math.degrees(p[0]), 2), round(math.degrees(p[1]), 2)] for p in info["limits_rad"]]
+                info["limits_deg"] = [
+                    [round(math.degrees(p[0]), 2), round(math.degrees(p[1]), 2)] for p in info["limits_rad"]
+                ]
             for k in ("axis_roles", "axis_role_source", "hinge", "frozen_start_channels_rad", "probe_safe_limits_deg"):
-                if k in bp: info[k] = copy.deepcopy(bp[k])
+                if k in bp:
+                    info[k] = copy.deepcopy(bp[k])
             src_cand = (
                 "agent_custom"
                 if "agent_custom" in (bp.get("source"), bp.get("limits_source"))
@@ -1446,27 +1835,46 @@ def apply_joint_limits_profile(bones_meta: dict[str, dict[str, Any]], joint_limi
                 info["allow_leaf_twist"] = True
             elif "allow_leaf_twist" in bp:
                 info["allow_leaf_twist"] = bool(bp["allow_leaf_twist"])
-            elif abs(info.get("limits_rad", [[0,0],[0,0],[0,0]])[1][0]) > 1e-4 or abs(info.get("limits_rad", [[0,0],[0,0],[0,0]])[1][1]) > 1e-4:
+            elif (
+                abs(info.get("limits_rad", [[0, 0], [0, 0], [0, 0]])[1][0]) > 1e-4
+                or abs(info.get("limits_rad", [[0, 0], [0, 0], [0, 0]])[1][1]) > 1e-4
+            ):
                 info["allow_leaf_twist"] = True
             for ch, val in bp.get("frozen_start_channels_rad", {}).items():
-                idx = ("rx", "ry", "rz").index(ch); f_deg = round(math.degrees(val), 2)
+                idx = ("rx", "ry", "rz").index(ch)
+                f_deg = round(math.degrees(val), 2)
                 info["limits_rad"][idx], info["limits_deg"][idx] = [float(val), float(val)], [f_deg, f_deg]
             if info.get("hinge") and not info.get("fixed_local"):
                 ha = int(info["hinge"].get("axis", 0))
                 lo, hi = info["hinge"]["limits"]
                 safe = info.get("probe_safe_limits_deg")
-                if safe: lo, hi = max(lo, math.radians(safe[ha][0])), min(hi, math.radians(safe[ha][1]))
+                if safe:
+                    lo, hi = max(lo, math.radians(safe[ha][0])), min(hi, math.radians(safe[ha][1]))
                 lo, hi = max(lo, info["limits_rad"][ha][0]), min(hi, info["limits_rad"][ha][1])
-                if lo > hi: raise ValueError(f"{b_name}: joint profile and safe geometric hinge do not intersect")
+                if lo > hi:
+                    raise ValueError(f"{b_name}: joint profile and safe geometric hinge do not intersect")
                 info["limits_rad"][ha], info["limits_deg"][ha] = [lo, hi], [math.degrees(lo), math.degrees(hi)]
             info["limits_source"] = str(bp.get("limits_source") or bp.get("source") or "agent_custom")
-        if b_name == primary_root and g_root: info["global_root"] = copy.deepcopy(g_root)
+        if b_name == primary_root and g_root:
+            info["global_root"] = copy.deepcopy(g_root)
     return meta
 
-def probe_rig_joint_limits(bones_meta: dict[str, dict[str, Any]], bbox_min: Any = None, bbox_max: Any = None,
-                           rig_skinning: dict[str, Any] | None = None, max_bad_edge_ratio: float = 0.02, max_stretch_ratio: float = 1.80,
-                           monster_id: str = "monster", archetype: str = "humanoid", selected_candidate_id: str = "0",
-                           rig_meta_sha256: Any = None, restored_decorations: Any = None, lbs_evaluator_fn: Any = None, stretch_metric_fn: Any = None) -> dict[str, Any]:
+
+def probe_rig_joint_limits(
+    bones_meta: dict[str, dict[str, Any]],
+    bbox_min: Any = None,
+    bbox_max: Any = None,
+    rig_skinning: dict[str, Any] | None = None,
+    max_bad_edge_ratio: float = 0.02,
+    max_stretch_ratio: float = 1.80,
+    monster_id: str = "monster",
+    archetype: str = "humanoid",
+    selected_candidate_id: str = "0",
+    rig_meta_sha256: Any = None,
+    restored_decorations: Any = None,
+    lbs_evaluator_fn: Any = None,
+    stretch_metric_fn: Any = None,
+) -> dict[str, Any]:
     classified = classify_rig_bones(bones_meta, bbox_min=bbox_min, bbox_max=bbox_max)
     order = sorted(classified.keys(), key=lambda b: (int(classified[b].get("depth", 0)), b))
     has_lbs = (
@@ -1481,38 +1889,68 @@ def probe_rig_joint_limits(bones_meta: dict[str, dict[str, Any]], bbox_min: Any 
         def_lims, def_corr, _ = default_limits_and_corr_for_kind(k, sub, is_leaf=is_leaf)
         def_deg = [[round(math.degrees(lo), 1), round(math.degrees(hi), 1)] for lo, hi in def_lims]
         safe_deg = copy.deepcopy(def_deg)
-        if has_lbs and (lbs_evaluator_fn or lbs_deform_vertices_numpy) and (stretch_metric_fn or compute_mesh_edge_stretch_metric):
+        if (
+            has_lbs
+            and (lbs_evaluator_fn or lbs_deform_vertices_numpy)
+            and (stretch_metric_fn or compute_mesh_edge_stretch_metric)
+        ):
             ha = int(info.get("hinge", {}).get("axis", 0))
+
             def _chk(a: float) -> bool:
                 try:
                     from reprojection_solver import RigModel
-                    rm = RigModel(classified); p = rm.zero(); p[rm.slices[b][0][ha]] = math.radians(a)
+
+                    rm = RigModel(classified)
+                    p = rm.zero()
+                    p[rm.slices[b][0][ha]] = math.radians(a)
                     _, h, r = rm.fk(p)
                     rv, rs, bn = np.asarray(rig_skinning["rest_verts"]), rig_skinning, rig_skinning["bone_names"]
-                    pv = (lbs_evaluator_fn or lbs_deform_vertices_numpy)(rv, np.asarray(rs["skin_indices"]), np.asarray(rs["skin_weights"]),
-                        np.asarray(rs["rest_heads"]), np.asarray(rs["rest_R"]), np.array([h[n] for n in bn]), np.array([r[n] for n in bn]))
-                    return bool((stretch_metric_fn or compute_mesh_edge_stretch_metric)(rv, pv, np.asarray(rs["triangles"]), max_stretch=max_stretch_ratio, max_bad_ratio=max_bad_edge_ratio)["passed"])
-                except Exception: return True
+                    pv = (lbs_evaluator_fn or lbs_deform_vertices_numpy)(
+                        rv,
+                        np.asarray(rs["skin_indices"]),
+                        np.asarray(rs["skin_weights"]),
+                        np.asarray(rs["rest_heads"]),
+                        np.asarray(rs["rest_R"]),
+                        np.array([h[n] for n in bn]),
+                        np.array([r[n] for n in bn]),
+                    )
+                    return bool(
+                        (stretch_metric_fn or compute_mesh_edge_stretch_metric)(
+                            rv,
+                            pv,
+                            np.asarray(rs["triangles"]),
+                            max_stretch=max_stretch_ratio,
+                            max_bad_ratio=max_bad_edge_ratio,
+                        )["passed"]
+                    )
+                except Exception:
+                    return True
+
             l_safe = 0.0
             for ang in [15.0, 30.0, 45.0, 60.0, 75.0, 90.0]:
-                if _chk(ang): l_safe = ang
+                if _chk(ang):
+                    l_safe = ang
                 else:
                     f_bad = ang
                     for _ in range(8):
                         m = (l_safe + f_bad) / 2.0
-                        if _chk(m): l_safe = m
-                        else: f_bad = m
+                        if _chk(m):
+                            l_safe = m
+                        else:
+                            f_bad = m
                     break
             safe_deg[ha][1] = math.floor(l_safe * 10 + 1e-8) / 10.0
         frozen, leaf_tw = {}, bool(info.get("allow_leaf_twist", False))
         if is_leaf:
             if "ry" in info.get("frozen_start_channels_rad", {}):
-                frozen["ry"] = float(info["frozen_start_channels_rad"]["ry"]); leaf_tw = True
+                frozen["ry"] = float(info["frozen_start_channels_rad"]["ry"])
+                leaf_tw = True
             elif "pose_basis" in info or info.get("axis_role_source") == "geometry_start_pose":
                 basis = np.asarray(info.get("pose_basis", np.eye(4)), dtype=float)
                 ry_val = float(matrix_to_euler_xyz_numpy(basis[:3, :3])[1])
                 if abs(ry_val) > 1e-8 or "pose_basis" in info:
-                    frozen["ry"] = ry_val; leaf_tw = True
+                    frozen["ry"] = ry_val
+                    leaf_tw = True
         rec_deg = copy.deepcopy(safe_deg)
         hinge_info = info.get("hinge")
         if hinge_info:
@@ -1522,22 +1960,43 @@ def probe_rig_joint_limits(bones_meta: dict[str, dict[str, Any]], bbox_min: Any 
         lrad = [[round(math.radians(p[0]), 4), round(math.radians(p[1]), 4)] for p in rec_deg]
         if hinge_info:
             h_ax = int(hinge_info.get("axis", 0))
-            lrad[h_ax] = [max(math.radians(rec_deg[h_ax][0]), hinge_info["limits"][0]), min(math.radians(rec_deg[h_ax][1]), hinge_info["limits"][1])]
+            lrad[h_ax] = [
+                max(math.radians(rec_deg[h_ax][0]), hinge_info["limits"][0]),
+                min(math.radians(rec_deg[h_ax][1]), hinge_info["limits"][1]),
+            ]
         for ch, val in frozen.items():
-            idx = ("rx", "ry", "rz").index(ch); deg_val = math.degrees(val)
+            idx = ("rx", "ry", "rz").index(ch)
+            deg_val = math.degrees(val)
             lrad[idx], safe_deg[idx], rec_deg[idx] = [val, val], [deg_val, deg_val], [deg_val, deg_val]
         bones_profile[b] = {
-            "kind": k, "probe_safe_limits_deg": safe_deg, "limits_deg": {"rx": rec_deg[0], "ry": rec_deg[1], "rz": rec_deg[2]},
-            "limits_deg_list": rec_deg, "limits_rad": lrad, "chain_corr": round(float(def_corr), 3),
-            "limits_source": "probe_initial", "source": "probe_initial", "frozen_start_channels_rad": frozen, "allow_leaf_twist": leaf_tw,
+            "kind": k,
+            "probe_safe_limits_deg": safe_deg,
+            "limits_deg": {"rx": rec_deg[0], "ry": rec_deg[1], "rz": rec_deg[2]},
+            "limits_deg_list": rec_deg,
+            "limits_rad": lrad,
+            "chain_corr": round(float(def_corr), 3),
+            "limits_source": "probe_initial",
+            "source": "probe_initial",
+            "frozen_start_channels_rad": frozen,
+            "allow_leaf_twist": leaf_tw,
             "axis_semantics": {"rx": "bend", "ry": "twist", "rz": "side"},
-            **{attr: copy.deepcopy(info[attr]) for attr in ("axis_roles", "axis_role_source", "hinge") if attr in info}
+            **{attr: copy.deepcopy(info[attr]) for attr in ("axis_roles", "axis_role_source", "hinge") if attr in info},
         }
     couplings = []
     for b, info in classified.items():
         p = info.get("parent")
         if p and p in classified:
-            couplings.append({"bone_a": p, "axis_a": "rx", "sign_a": 1, "bone_b": b, "axis_b": "rx", "sign_b": 1, "coupling_type": "chain_synergy"})
+            couplings.append(
+                {
+                    "bone_a": p,
+                    "axis_a": "rx",
+                    "sign_a": 1,
+                    "bone_b": b,
+                    "axis_b": "rx",
+                    "sign_b": 1,
+                    "coupling_type": "chain_synergy",
+                }
+            )
     bone_spheres = {}
     for b, info in classified.items():
         h0 = np.asarray(info.get("rest_head_world", [0, 0, 0]), dtype=np.float64)
@@ -1551,65 +2010,146 @@ def probe_rig_joint_limits(bones_meta: dict[str, dict[str, Any]], bbox_min: Any 
             {"center_loc": [round(float(x), 5) for x in v_loc], "radius": rad},
         ]
     body_part_volumes = {"spheres_per_bone": bone_spheres, "bones": bone_spheres}
-    return {"schema": JOINT_LIMITS_SCHEMA, "monster_id": monster_id, "archetype": archetype, "selected_candidate_id": str(selected_candidate_id),
-            "bones": bones_profile, "global_root": {"rotation_limits_deg": [[-28, 32], [-22, 22], [-25, 25]], "translation_fraction_xyz": [0.08, 0.08, 0.10], "rationale": "Global root envelope"},
-            "root_motion": {"translation_fraction_xyz": [0.08, 0.08, 0.10]},
-            "coordination": {"schema": "monster-joint-coordination-v1", "inter_bone_couplings": couplings, "body_part_volumes": body_part_volumes}}
+    return {
+        "schema": JOINT_LIMITS_SCHEMA,
+        "monster_id": monster_id,
+        "archetype": archetype,
+        "selected_candidate_id": str(selected_candidate_id),
+        "bones": bones_profile,
+        "global_root": {
+            "rotation_limits_deg": [[-28, 32], [-22, 22], [-25, 25]],
+            "translation_fraction_xyz": [0.08, 0.08, 0.10],
+            "rationale": "Global root envelope",
+        },
+        "root_motion": {"translation_fraction_xyz": [0.08, 0.08, 0.10]},
+        "coordination": {
+            "schema": "monster-joint-coordination-v1",
+            "inter_bone_couplings": couplings,
+            "body_part_volumes": body_part_volumes,
+        },
+    }
+
 
 def select_pose_sampling_regime(sample_idx: int | None, rng: Any) -> str:
     s = (int(sample_idx) % 20) if sample_idx is not None else int(rng.random() * 20.0)
-    return "synergistic" if s < 8 else ("decoupled" if s < 14 else ("antiphase_extreme" if s < 17 else "workspace_cross_occlusion"))
+    return (
+        "synergistic"
+        if s < 8
+        else ("decoupled" if s < 14 else ("antiphase_extreme" if s < 17 else "workspace_cross_occlusion"))
+    )
+
 
 def select_g2_boundary_regime(sample_idx: int | None, rng: Any, total_samples: int = 50) -> str:
     s = (int(sample_idx) % 20) if sample_idx is not None else int(rng.random() * 20.0)
-    return "in_phase_boundary_extension" if s < 5 else ("antiphase_fold_boundary" if s < 9 else ("cross_occlusion_twist_boundary" if s < 13 else ("full_body_dynamic_root_boundary" if s < 17 else "quasi_uniform_interior_coverage")))
+    return (
+        "in_phase_boundary_extension"
+        if s < 5
+        else (
+            "antiphase_fold_boundary"
+            if s < 9
+            else (
+                "cross_occlusion_twist_boundary"
+                if s < 13
+                else ("full_body_dynamic_root_boundary" if s < 17 else "quasi_uniform_interior_coverage")
+            )
+        )
+    )
 
-def sample_stratified_pose_euler_dict(bones_meta: dict[str, dict[str, Any]], rng: Any, sample_idx: int | None = None,
-                                      enforce_anatomical_floor: bool = True, joint_limits_profile: dict[str, Any] | None = None,
-                                      boundary_exploration: bool = False) -> tuple[dict[str, list[float]], str]:
+
+def sample_stratified_pose_euler_dict(
+    bones_meta: dict[str, dict[str, Any]],
+    rng: Any,
+    sample_idx: int | None = None,
+    enforce_anatomical_floor: bool = True,
+    joint_limits_profile: dict[str, Any] | None = None,
+    boundary_exploration: bool = False,
+) -> tuple[dict[str, list[float]], str]:
     if boundary_exploration:
-        e, r, _ = sample_boundary_exploration_pose_euler_dict(bones_meta, rng, sample_idx=sample_idx, joint_limits_profile=joint_limits_profile, enforce_anatomical_floor=False)
+        e, r, _ = sample_boundary_exploration_pose_euler_dict(
+            bones_meta,
+            rng,
+            sample_idx=sample_idx,
+            joint_limits_profile=joint_limits_profile,
+            enforce_anatomical_floor=False,
+        )
         return e, r
-    if not bones_meta: return {}, "synergistic"
-    classified = apply_joint_limits_profile(bones_meta, joint_limits_profile) if joint_limits_profile else classify_rig_bones(bones_meta)
+    if not bones_meta:
+        return {}, "synergistic"
+    classified = (
+        apply_joint_limits_profile(bones_meta, joint_limits_profile)
+        if joint_limits_profile
+        else classify_rig_bones(bones_meta)
+    )
     regime, eulers = select_pose_sampling_regime(sample_idx, rng), {}
     for b, info in classified.items():
-        if info.get("kind") == "rigid" or bool(info.get("fixed_local", False)): eulers[b] = [0.0, 0.0, 0.0]; continue
+        if info.get("kind") == "rigid" or bool(info.get("fixed_local", False)):
+            eulers[b] = [0.0, 0.0, 0.0]
+            continue
         lims = effective_sampling_limits_for_bone(info, enforce_anatomical_floor)
         b_euls = []
         for ax in range(3):
             lo, hi = float(lims[ax][0]), float(lims[ax][1])
-            if abs(hi - lo) < 1e-5: b_euls.append(lo)
+            if abs(hi - lo) < 1e-5:
+                b_euls.append(lo)
             elif regime == "antiphase_extreme" and rng.random() < 0.6:
-                b_euls.append(float(rng.uniform(lo, lo + 0.15 * (hi - lo))) if rng.random() < 0.5 else float(rng.uniform(hi - 0.15 * (hi - lo), hi)))
-            else: b_euls.append(float(rng.uniform(lo, hi)))
+                b_euls.append(
+                    float(rng.uniform(lo, lo + 0.15 * (hi - lo)))
+                    if rng.random() < 0.5
+                    else float(rng.uniform(hi - 0.15 * (hi - lo), hi))
+                )
+            else:
+                b_euls.append(float(rng.uniform(lo, hi)))
         eulers[b] = b_euls
     return eulers, regime
 
-def sample_boundary_exploration_pose_euler_dict(bones_meta: dict[str, dict[str, Any]], rng: Any, sample_idx: int | None = None,
-                                                num_total_samples: int = 50, total_samples: Any = None, joint_limits_profile: Any = None,
-                                                enforce_anatomical_floor: bool = False) -> tuple[dict[str, list[float]], str, dict[str, Any]]:
-    if not bones_meta: return {}, "in_phase_boundary_extension", {"boundary_joint_count": 0, "active_axes_count": 0, "boundary_joints": []}
-    classified = apply_joint_limits_profile(bones_meta, joint_limits_profile) if joint_limits_profile else classify_rig_bones(bones_meta)
+
+def sample_boundary_exploration_pose_euler_dict(
+    bones_meta: dict[str, dict[str, Any]],
+    rng: Any,
+    sample_idx: int | None = None,
+    num_total_samples: int = 50,
+    total_samples: Any = None,
+    joint_limits_profile: Any = None,
+    enforce_anatomical_floor: bool = False,
+) -> tuple[dict[str, list[float]], str, dict[str, Any]]:
+    if not bones_meta:
+        return (
+            {},
+            "in_phase_boundary_extension",
+            {"boundary_joint_count": 0, "active_axes_count": 0, "boundary_joints": []},
+        )
+    classified = (
+        apply_joint_limits_profile(bones_meta, joint_limits_profile)
+        if joint_limits_profile
+        else classify_rig_bones(bones_meta)
+    )
     idx = int(sample_idx) if sample_idx is not None else int(rng.random() * max(1, num_total_samples))
     regime, eulers = select_g2_boundary_regime(idx, rng), {}
     for b, info in classified.items():
-        if info.get("kind") == "rigid" or bool(info.get("fixed_local", False)): eulers[b] = [0.0, 0.0, 0.0]; continue
+        if info.get("kind") == "rigid" or bool(info.get("fixed_local", False)):
+            eulers[b] = [0.0, 0.0, 0.0]
+            continue
         lims = effective_sampling_limits_for_bone(info, enforce_anatomical_floor=False)
         b_euls = []
         for ax in range(3):
-            lo, hi = float(lims[ax][0]), float(lims[ax][1]); span = hi - lo
+            lo, hi = float(lims[ax][0]), float(lims[ax][1])
+            span = hi - lo
             if info.get("kind") == "root" and ax == 1:
                 max_yaw = math.radians(22.0) if regime == "full_body_dynamic_root_boundary" else math.radians(15.0)
                 lo, hi = max(lo, -max_yaw), min(hi, max_yaw)
                 span = hi - lo
-            if span < 1e-5: b_euls.append(lo)
-            elif regime == "quasi_uniform_interior_coverage": b_euls.append(float(rng.uniform(lo, hi)))
+            if span < 1e-5:
+                b_euls.append(lo)
+            elif regime == "quasi_uniform_interior_coverage":
+                b_euls.append(float(rng.uniform(lo, hi)))
             else:
                 coin = rng.random()
-                if coin < 0.42: b_euls.append(float(rng.uniform(lo, lo + 0.14 * span)))
-                elif coin < 0.84: b_euls.append(float(rng.uniform(hi - 0.14 * span, hi)))
-                else: b_euls.append(float(rng.uniform(lo, hi)))
+                if coin < 0.42:
+                    b_euls.append(float(rng.uniform(lo, lo + 0.14 * span)))
+                elif coin < 0.84:
+                    b_euls.append(float(rng.uniform(hi - 0.14 * span, hi)))
+                else:
+                    b_euls.append(float(rng.uniform(lo, hi)))
         eulers[b] = b_euls
     b_util = inspect_pose_boundary_utilization(eulers, classified)
     b_util["coordination_report"] = {
@@ -1620,55 +2160,108 @@ def sample_boundary_exploration_pose_euler_dict(bones_meta: dict[str, dict[str, 
     }
     return eulers, regime, b_util
 
-def sample_root_translation_offset(bones_meta: dict[str, dict[str, Any]], rng: Any, sample_idx: Any = None,
-                                   max_xy_fraction: float = 0.08, max_z_fraction: float = 0.10, joint_limits_profile: Any = None,
-                                   boundary_exploration: bool = False) -> list[float]:
+
+def sample_root_translation_offset(
+    bones_meta: dict[str, dict[str, Any]],
+    rng: Any,
+    sample_idx: Any = None,
+    max_xy_fraction: float = 0.08,
+    max_z_fraction: float = 0.10,
+    joint_limits_profile: Any = None,
+    boundary_exploration: bool = False,
+) -> list[float]:
     pts = [info[k] for info in bones_meta.values() for k in ("rest_head_world", "rest_tail_world") if k in info]
     span = np.maximum(1e-3, np.ptp(np.asarray(pts, dtype=np.float64), axis=0)) if pts else np.array([1.0, 1.0, 1.0])
-    return [float(rng.uniform(-max_xy_fraction * span[0], max_xy_fraction * span[0])),
-            float(rng.uniform(-max_xy_fraction * span[1], max_xy_fraction * span[1])),
-            float(rng.uniform(-max_z_fraction * span[2], max_z_fraction * span[2]))]
+    return [
+        float(rng.uniform(-max_xy_fraction * span[0], max_xy_fraction * span[0])),
+        float(rng.uniform(-max_xy_fraction * span[1], max_xy_fraction * span[1])),
+        float(rng.uniform(-max_z_fraction * span[2], max_z_fraction * span[2])),
+    ]
 
-def synthesize_archetype_pose_eulers(classified_bones: dict[str, dict[str, Any]], archetype: str,
-                                     phase_or_frame: float | int, total_frames: int | None = None) -> dict[str, list[float]]:
-    if archetype not in ARCHETYPE_SPECS: raise ValueError(f"Unsupported archetype: {archetype!r}")
-    pr = 2.0 * math.pi * float(phase_or_frame) / float(max(1, total_frames)) if total_frames is not None else float(phase_or_frame)
+
+def synthesize_archetype_pose_eulers(
+    classified_bones: dict[str, dict[str, Any]],
+    archetype: str,
+    phase_or_frame: float | int,
+    total_frames: int | None = None,
+) -> dict[str, list[float]]:
+    if archetype not in ARCHETYPE_SPECS:
+        raise ValueError(f"Unsupported archetype: {archetype!r}")
+    pr = (
+        2.0 * math.pi * float(phase_or_frame) / float(max(1, total_frames))
+        if total_frames is not None
+        else float(phase_or_frame)
+    )
     s1, c1, s2, deg = math.sin(pr), math.cos(pr), math.sin(2.0 * pr), math.radians
     eulers = {}
     for b, info in classified_bones.items():
-        k, sub, s, c_i = str(info.get("kind", "limb")).lower(), str(info.get("sub_role", "")).lower(), str(info.get("side", "C")).upper(), int(info.get("chain_index", 1))
+        k, sub, s, c_i = (
+            str(info.get("kind", "limb")).lower(),
+            str(info.get("sub_role", "")).lower(),
+            str(info.get("side", "C")).upper(),
+            int(info.get("chain_index", 1)),
+        )
         ss = 1.0 if s == "L" else (-1.0 if s == "R" else 0.0)
-        if k == "rigid" or info.get("fixed_local"): e = [0.0, 0.0, 0.0]
-        elif k == "root": e = [deg(4.0) * s1, 0.0, deg(5.0) * c1]
-        elif k == "spine": e = [deg(8.0) * s1, deg(3.0) * c1, deg(6.0) * s2]
-        elif k == "head": e = [deg(10.0) * c1, deg(5.0) * s1, deg(8.0) * s1]
-        elif k == "jaw": e = [deg(26.0) * max(0.0, math.sin(pr * 1.5)), 0.0, 0.0]
+        if k == "rigid" or info.get("fixed_local"):
+            e = [0.0, 0.0, 0.0]
+        elif k == "root":
+            e = [deg(4.0) * s1, 0.0, deg(5.0) * c1]
+        elif k == "spine":
+            e = [deg(8.0) * s1, deg(3.0) * c1, deg(6.0) * s2]
+        elif k == "head":
+            e = [deg(10.0) * c1, deg(5.0) * s1, deg(8.0) * s1]
+        elif k == "jaw":
+            e = [deg(26.0) * max(0.0, math.sin(pr * 1.5)), 0.0, 0.0]
         elif k == "wing":
             flap, fold = math.sin(pr - 0.35 * c_i), 0.5 * (1.0 - math.cos(pr * 0.5))
             e = [deg(38.0) * flap, deg(10.0) * ss * fold, deg(28.0) * ss * (0.6 * flap - 0.4 * fold)]
         elif k == "limb":
             reach = math.sin(pr)
-            if sub in ("upper_limb", "ball_socket"): e = [deg(45.0) * reach, deg(10.0) * ss, deg(20.0) * ss * reach]
-            elif sub == "forearm_hinge": e = [deg(45.0) * max(0.0, -reach), deg(15.0) * s1, 0.0]
-            else: e = [deg(18.0) * s1, 0.0, deg(10.0) * c1]
-        elif k == "digit": e = [deg(30.0) * 0.5 * (1.0 + math.sin(pr)), 0.0, 0.0]
-        elif k in ("tail", "flex"): e = [deg(16.0) * math.sin(pr * 1.5 - 0.45 * c_i), deg(4.0) * c1, deg(20.0) * math.sin(pr * 1.5 - 0.45 * c_i)]
-        else: e = [deg(10.0) * s1, 0.0, deg(10.0) * c1]
+            if sub in ("upper_limb", "ball_socket"):
+                e = [deg(45.0) * reach, deg(10.0) * ss, deg(20.0) * ss * reach]
+            elif sub == "forearm_hinge":
+                e = [deg(45.0) * max(0.0, -reach), deg(15.0) * s1, 0.0]
+            else:
+                e = [deg(18.0) * s1, 0.0, deg(10.0) * c1]
+        elif k == "digit":
+            e = [deg(30.0) * 0.5 * (1.0 + math.sin(pr)), 0.0, 0.0]
+        elif k in ("tail", "flex"):
+            e = [
+                deg(16.0) * math.sin(pr * 1.5 - 0.45 * c_i),
+                deg(4.0) * c1,
+                deg(20.0) * math.sin(pr * 1.5 - 0.45 * c_i),
+            ]
+        else:
+            e = [deg(10.0) * s1, 0.0, deg(10.0) * c1]
         eulers[b] = e
     return eulers
 
-def inspect_pose_boundary_utilization(eulers_rad: dict[str, list[float]], bones_meta: dict[str, dict[str, Any]],
-                                      boundary_band_ratio: float = 0.15, enforce_anatomical_floor: bool = False) -> dict[str, Any]:
+
+def inspect_pose_boundary_utilization(
+    eulers_rad: dict[str, list[float]],
+    bones_meta: dict[str, dict[str, Any]],
+    boundary_band_ratio: float = 0.15,
+    enforce_anatomical_floor: bool = False,
+) -> dict[str, Any]:
     b_joints, axes = [], 0
     for b, info in sorted(bones_meta.items()):
-        if info.get("kind") == "rigid" or bool(info.get("fixed_local", False)): continue
-        lims, val = effective_sampling_limits_for_bone(info, enforce_anatomical_floor=enforce_anatomical_floor), eulers_rad.get(b, [0.0, 0.0, 0.0])
+        if info.get("kind") == "rigid" or bool(info.get("fixed_local", False)):
+            continue
+        lims, val = (
+            effective_sampling_limits_for_bone(info, enforce_anatomical_floor=enforce_anatomical_floor),
+            eulers_rad.get(b, [0.0, 0.0, 0.0]),
+        )
         for ax in range(3):
-            lo, hi = float(lims[ax][0]), float(lims[ax][1]); span = hi - lo
-            if span <= 1e-4: continue
-            axes += 1; band, v = float(boundary_band_ratio) * span, float(val[ax])
-            if v <= lo + band or v >= hi - band: b_joints.append({"bone": b, "axis": ax, "value": v, "lo": lo, "hi": hi})
+            lo, hi = float(lims[ax][0]), float(lims[ax][1])
+            span = hi - lo
+            if span <= 1e-4:
+                continue
+            axes += 1
+            band, v = float(boundary_band_ratio) * span, float(val[ax])
+            if v <= lo + band or v >= hi - band:
+                b_joints.append({"bone": b, "axis": ax, "value": v, "lo": lo, "hi": hi})
     return {"boundary_joint_count": len(b_joints), "active_axes_count": axes, "boundary_joints": b_joints}
+
 
 def audit_boundary_exploration_coverage(
     samples_or_records: list[dict[str, Any]],
@@ -1677,10 +2270,10 @@ def audit_boundary_exploration_coverage(
     boundary_band_ratio: float = 0.15,
 ) -> dict[str, Any]:
     """Audits a G2 50-pose boundary exploration pack to verify:
-      1. 100% of sampled poses stay strictly within `joint_limits.json` (`max_limit_violation_deg == 0.0`).
-      2. High boundary touch coverage across all active bone axes (`lower_boundary_touch_ratio` and
-         `upper_boundary_touch_ratio` in the outer `boundary_band_ratio` = 15% quartiles).
-      3. Standard inter-finger and parent-child decoupling criteria (`audit_pose_dataset_coverage`).
+    1. 100% of sampled poses stay strictly within `joint_limits.json` (`max_limit_violation_deg == 0.0`).
+    2. High boundary touch coverage across all active bone axes (`lower_boundary_touch_ratio` and
+       `upper_boundary_touch_ratio` in the outer `boundary_band_ratio` = 15% quartiles).
+    3. Standard inter-finger and parent-child decoupling criteria (`audit_pose_dataset_coverage`).
     """
     first_info = next(iter(bones_meta.values())) if bones_meta else {}
     classified = (
@@ -1786,7 +2379,8 @@ def audit_boundary_exploration_coverage(
     if max_violation_deg > 0.05:
         boundary_failures.append(f"Pose exceeded configured joint limits by {max_violation_deg:.2f}°")
     start_policy = bool(samples_or_records) and all(
-        r.get("sampling_regime") in ("video2rig_calm", "video2rig_active") for r in samples_or_records)
+        r.get("sampling_regime") in ("video2rig_calm", "video2rig_active") for r in samples_or_records
+    )
     if not start_policy and N >= 20 and both_ratio < 0.85:
         boundary_failures.append(
             f"Insufficient G2 boundary exploration coverage: both_boundaries_touch_ratio={both_ratio:.3f} < 0.85"
@@ -1816,6 +2410,7 @@ def audit_boundary_exploration_coverage(
         "failures": boundary_failures,
     }
 
+
 def audit_pose_dataset_coverage(
     samples_or_eulers: list[dict[str, Any]] | dict[str, Any],
     bones_meta: dict[str, dict[str, Any]],
@@ -1832,9 +2427,7 @@ def audit_pose_dataset_coverage(
 
     if isinstance(samples_or_eulers, list):
         N = len(samples_or_eulers)
-        eulers_by_bone: dict[str, np.ndarray] = {
-            b: np.zeros((N, 3), dtype=np.float64) for b in bone_names
-        }
+        eulers_by_bone: dict[str, np.ndarray] = {b: np.zeros((N, 3), dtype=np.float64) for b in bone_names}
         for s_idx, item in enumerate(samples_or_eulers):
             reg = item.get("sampling_regime")
             if isinstance(reg, str):
@@ -1856,8 +2449,11 @@ def audit_pose_dataset_coverage(
     else:
         raise TypeError("samples_or_eulers must be a list of sample records or a dict of Euler arrays")
 
-    start_policy = isinstance(samples_or_eulers, list) and bool(samples_or_eulers) and all(
-        r.get("sampling_regime") in ("video2rig_calm", "video2rig_active") for r in samples_or_eulers)
+    start_policy = (
+        isinstance(samples_or_eulers, list)
+        and bool(samples_or_eulers)
+        and all(r.get("sampling_regime") in ("video2rig_calm", "video2rig_active") for r in samples_or_eulers)
+    )
     stalled_axes = []
     invalid_axes = []
     p90_ratios: list[float] = []
@@ -1919,7 +2515,7 @@ def audit_pose_dataset_coverage(
             eig_sum = float(np.sum(eigvals))
             if eig_sum > 1e-9:
                 digit_pc1_var_ratio = float(np.max(eigvals) / eig_sum)
-                part_ratio = (eig_sum ** 2) / float(np.sum(eigvals ** 2))
+                part_ratio = (eig_sum**2) / float(np.sum(eigvals**2))
                 digit_eff_rank_ratio = float(part_ratio / float(len(eigvals)))
 
     # Proximal finger bones across different `(side, group_id)` groups
@@ -1983,9 +2579,7 @@ def audit_pose_dataset_coverage(
     if under_covered_bones and not start_policy:
         failures.append(f"Under-covered primary flexion axis (<50% p90 span) on bones: {under_covered_bones[:8]}")
     if len(digit_bones) >= 3 and digit_pc1_var_ratio > 0.55:
-        failures.append(
-            f"Coupled hand/digit curl detected: digit PC1 variance ratio {digit_pc1_var_ratio:.3f} > 0.55"
-        )
+        failures.append(f"Coupled hand/digit curl detected: digit PC1 variance ratio {digit_pc1_var_ratio:.3f} > 0.55")
     if len(prox_bones) >= 2 and max_inter_finger_corr > 0.65:
         failures.append(
             f"Inter-finger fixed-ratio coupling detected: max pairwise |corr| {max_inter_finger_corr:.3f} > 0.65"
@@ -2029,18 +2623,24 @@ def audit_pose_dataset_coverage(
         "failures": failures,
     }
 
-def compute_stratified_motion_metrics(frames_pred: list[dict[str, Any]], frames_gt: list[dict[str, Any]],
-                                      bones_meta: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    classified = classify_rig_bones(bones_meta); names = sorted(classified.keys())
+
+def compute_stratified_motion_metrics(
+    frames_pred: list[dict[str, Any]], frames_gt: list[dict[str, Any]], bones_meta: dict[str, dict[str, Any]]
+) -> dict[str, Any]:
+    classified = classify_rig_bones(bones_meta)
+    names = sorted(classified.keys())
     per_b = {b: {"direction": [], "rotation": [], "position": []} for b in names}
     for fpr, fgt in zip(frames_pred, frames_gt):
         bp, bg = fpr.get("bones", fpr.get("joints", {})), fgt.get("bones", fgt.get("joints", {}))
         for b in names:
-            if b not in bp or b not in bg: continue
+            if b not in bp or b not in bg:
+                continue
             hp, tp = np.array(bp[b]["head_3d"], dtype=float), np.array(bp[b]["tail_3d"], dtype=float)
             hg, tg = np.array(bg[b]["head_3d"], dtype=float), np.array(bg[b]["tail_3d"], dtype=float)
-            vp, vg = tp - hp, tg - hg; nlp, nlg = float(np.linalg.norm(vp)), float(np.linalg.norm(vg))
-            if nlp > 1e-6 and nlg > 1e-6: per_b[b]["direction"].append(math.degrees(math.acos(float(np.clip(np.dot(vp / nlp, vg / nlg), -1, 1)))))
+            vp, vg = tp - hp, tg - hg
+            nlp, nlg = float(np.linalg.norm(vp)), float(np.linalg.norm(vg))
+            if nlp > 1e-6 and nlg > 1e-6:
+                per_b[b]["direction"].append(math.degrees(math.acos(float(np.clip(np.dot(vp / nlp, vg / nlg), -1, 1)))))
             if "rot_mat_world" in bp[b] and "rot_mat_world" in bg[b]:
                 Rp, Rg = np.array(bp[b]["rot_mat_world"], dtype=float), np.array(bg[b]["rot_mat_world"], dtype=float)
                 if np.allclose(Rp, Rg):
@@ -2050,12 +2650,42 @@ def compute_stratified_motion_metrics(frames_pred: list[dict[str, Any]], frames_
                     per_b[b]["rotation"].append(math.degrees(math.acos(tr)))
             per_b[b]["position"].append(0.5 * (float(np.linalg.norm(hp - hg)) + float(np.linalg.norm(tp - tg))))
     summ = {b: {k: round(float(np.mean(v)), 4) if v else 0.0 for k, v in m.items()} for b, m in per_b.items()}
+
     def _agg(sub: list[str]) -> dict[str, Any]:
-        if not sub: return {"count": 0, "direction_mean_deg": 0.0, "direction_max_bone_deg": 0.0, "full_rot_mean_deg": 0.0, "nonleaf_rot_mean_deg": 0.0, "endpoint_position_mean": 0.0}
-        d, r, p = [summ[b]["direction"] for b in sub], [summ[b]["rotation"] for b in sub], [summ[b]["position"] for b in sub]
+        if not sub:
+            return {
+                "count": 0,
+                "direction_mean_deg": 0.0,
+                "direction_max_bone_deg": 0.0,
+                "full_rot_mean_deg": 0.0,
+                "nonleaf_rot_mean_deg": 0.0,
+                "endpoint_position_mean": 0.0,
+            }
+        d, r, p = (
+            [summ[b]["direction"] for b in sub],
+            [summ[b]["rotation"] for b in sub],
+            [summ[b]["position"] for b in sub],
+        )
         nl = [summ[b]["rotation"] for b in sub if classified[b].get("children")]
-        return {"count": len(sub), "direction_mean_deg": round(float(np.mean(d)), 3), "direction_max_bone_deg": round(float(np.max(d)), 3),
-                "full_rot_mean_deg": round(float(np.mean(r)), 3), "nonleaf_rot_mean_deg": round(float(np.mean(nl if nl else r)), 3), "endpoint_position_mean": round(float(np.mean(p)), 5)}
+        return {
+            "count": len(sub),
+            "direction_mean_deg": round(float(np.mean(d)), 3),
+            "direction_max_bone_deg": round(float(np.max(d)), 3),
+            "full_rot_mean_deg": round(float(np.mean(r)), 3),
+            "nonleaf_rot_mean_deg": round(float(np.mean(nl if nl else r)), 3),
+            "endpoint_position_mean": round(float(np.mean(p)), 5),
+        }
+
     primary = [b for b in names if classified[b].get("is_primary", True)]
-    by_k = {k: _agg([b for b in names if classified[b].get("kind") == k]) for k in CANONICAL_KINDS if any(classified[b].get("kind") == k for b in names)}
-    return {"schema": BONE_TAXONOMY_SCHEMA, "all_bones": _agg(names), "primary_bones": _agg(primary), "by_kind": by_k, "per_bone": summ}
+    by_k = {
+        k: _agg([b for b in names if classified[b].get("kind") == k])
+        for k in CANONICAL_KINDS
+        if any(classified[b].get("kind") == k for b in names)
+    }
+    return {
+        "schema": BONE_TAXONOMY_SCHEMA,
+        "all_bones": _agg(names),
+        "primary_bones": _agg(primary),
+        "by_kind": by_k,
+        "per_bone": summ,
+    }

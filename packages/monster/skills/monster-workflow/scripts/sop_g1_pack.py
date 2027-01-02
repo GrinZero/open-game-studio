@@ -30,8 +30,8 @@ import struct
 import subprocess
 import sys
 import tempfile
-from contextlib import nullcontext
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -40,7 +40,6 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from sop_gate import (  # noqa: E402
-    MONSTER_ROOT,
     WORKER_DIR,
     derive_invalidations,
     load_ledger,
@@ -49,12 +48,14 @@ from sop_gate import (  # noqa: E402
     save_ledger,
     sha256_file,
 )
+
+if str(WORKER_DIR) not in sys.path:
+    sys.path.insert(0, str(WORKER_DIR))
+
 from bone_taxonomy import (  # noqa: E402
     ARCHETYPE_SPECS,
-    BONE_TAXONOMY_SCHEMA,
     G1_SYNC_VIEWS,
     G1_VIEWS,
-    synthesize_archetype_pose_eulers,
     validate_canonical_rig_bone_names,
 )
 from sop_preflight import (  # noqa: E402
@@ -72,7 +73,11 @@ def _validate_candidate_video_map(videos: dict) -> dict[int, dict[str, str]]:
         raise RuntimeError("G1 独立视频必须包含候选 #0..3，不能回退四宫格主展示")
     result = {int(cid): views for cid, views in videos.items()}
     for cid, views in result.items():
-        if not isinstance(views, dict) or set(views) != set(G1_SYNC_VIEWS) or not all(isinstance(v, str) and v for v in views.values()):
+        if (
+            not isinstance(views, dict)
+            or set(views) != set(G1_SYNC_VIEWS)
+            or not all(isinstance(v, str) and v for v in views.values())
+        ):
             raise RuntimeError(f"G1 候选 #{cid} 缺少正/侧/3⁄4 独立视频")
     if len({rel for views in result.values() for rel in views.values()}) != 12:
         raise RuntimeError("G1 候选和视角必须引用 12 段独立视频")
@@ -217,9 +222,11 @@ def _encode_sync_comparison_video(
                 for candidate_id in range(4):
                     x = (candidate_id % 2) * (frame.width // 2) + 12
                     y = (candidate_id // 2) * (frame.height // 2) + 12
-                    label = f"Candidate {candidate_id} | {candidate_view} | Frame {index + 1:03d}/{len(frame_images):03d}"
+                    label = (
+                        f"Candidate {candidate_id} | {candidate_view} | Frame {index + 1:03d}/{len(frame_images):03d}"
+                    )
                     bounds = draw.textbbox((x, y), label, font=font)
-                    draw.rectangle((bounds[0]-6, bounds[1]-4, bounds[2]+6, bounds[3]+4), fill=(12, 18, 26))
+                    draw.rectangle((bounds[0] - 6, bounds[1] - 4, bounds[2] + 6, bounds[3] + 4), fill=(12, 18, 26))
                     draw.text((x, y), label, font=font, fill="white")
                 target = Path(temp) / f"sync_frame_{index + 1:04d}.png"
                 frame.save(target)
@@ -278,12 +285,30 @@ def encode_g1_candidate_videos(sync_videos: dict[str, Path], out_dir: Path) -> d
         _validate_mp4_file(source)
         for cid in range(4):
             name = f"candidate_{cid}_{view}.mp4"
-            subprocess.run([
-                ffmpeg, "-y", "-i", str(source), "-vf",
-                f"crop=iw/2:ih/2:{'iw/2' if cid % 2 else '0'}:{'ih/2' if cid >= 2 else '0'}",
-                "-an", "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p",
-                "-movflags", "+faststart", str(out_dir / name),
-            ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60)
+            subprocess.run(
+                [
+                    ffmpeg,
+                    "-y",
+                    "-i",
+                    str(source),
+                    "-vf",
+                    f"crop=iw/2:ih/2:{'iw/2' if cid % 2 else '0'}:{'ih/2' if cid >= 2 else '0'}",
+                    "-an",
+                    "-c:v",
+                    "libx264",
+                    "-crf",
+                    "18",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-movflags",
+                    "+faststart",
+                    str(out_dir / name),
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                timeout=60,
+            )
             _validate_mp4_file(out_dir / name)
             videos[cid][view] = name
     return _validate_candidate_video_map(videos)
@@ -318,16 +343,22 @@ def validate_g1_evidence(report: dict[str, Any]) -> None:
                 item = evidence["candidate_videos"][f"candidate_{cid}_{view}"]
                 if Path(item.get("path", "")).resolve() != (review_dir / rel).resolve():
                     raise RuntimeError("G1 独立候选视频引用与哈希证据不一致")
-                if contract and (item.get("source_sync_sha256") != evidence.get("sync_videos", {}).get(view, {}).get("sha256")
-                                 or item.get("crop_xywh") != [(cid % 2) * 640, (cid // 2) * 360, 640, 360]):
+                if contract and (
+                    item.get("source_sync_sha256") != evidence.get("sync_videos", {}).get(view, {}).get("sha256")
+                    or item.get("crop_xywh") != [(cid % 2) * 640, (cid // 2) * 360, 640, 360]
+                ):
                     raise RuntimeError("G1 独立候选视频缺少一致的源视频哈希或裁切映射")
         if contract:
             timing = report.get("video_timing", {})
             counts = timing.get("frames_by_view", {})
-            if (not isinstance(timing.get("fps"), (int, float)) or timing["fps"] <= 0
-                    or set(counts) != set(G1_SYNC_VIEWS) or len(set(counts.values())) != 1
-                    or not all(isinstance(n, int) and n >= 8 for n in counts.values())
-                    or timing.get("transform") != "quadrant_crop_only_no_retiming"):
+            if (
+                not isinstance(timing.get("fps"), (int, float))
+                or timing["fps"] <= 0
+                or set(counts) != set(G1_SYNC_VIEWS)
+                or len(set(counts.values())) != 1
+                or not all(isinstance(n, int) and n >= 8 for n in counts.values())
+                or timing.get("transform") != "quadrant_crop_only_no_retiming"
+            ):
                 raise RuntimeError("G1 独立候选视频缺少一致的帧率与同步帧数记录")
     required_groups = {
         "candidate_inputs",
@@ -390,19 +421,25 @@ def build_g1_review_html(
             _validate_mp4_file(out_html_path.parent / rel)
     spec = ARCHETYPE_SPECS[archetype]
 
-    all_failed = bool(follow_through_issues) and all(x.get('status') == 'FAIL' for x in follow_through_issues)
-    status_banner = ('G1 自动检查未通过 · 失败证据已保留，不能进入 G2' if all_failed
-                     else 'G1 待人工审阅 · 自动检查不代替用户选择和批准')
+    all_failed = bool(follow_through_issues) and all(x.get("status") == "FAIL" for x in follow_through_issues)
+    status_banner = (
+        "G1 自动检查未通过 · 失败证据已保留，不能进入 G2"
+        if all_failed
+        else "G1 待人工审阅 · 自动检查不代替用户选择和批准"
+    )
     individual_cards = []
-    view_labels = {'side': '侧面', 'front': '正面', 'three_quarter': '3/4 视角'}
+    view_labels = {"side": "侧面", "front": "正面", "three_quarter": "3/4 视角"}
     for cid, videos in candidate_video_rels.items():
-        default = videos.get('side') or next(iter(videos.values()))
-        options = ''.join(f'<option value="{html.escape(videos[v], quote=True)}"'
-                          f'{" selected" if videos[v] == default else ""}>{view_labels[v]}</option>'
-                          for v in ('side', 'front', 'three_quarter') if v in videos)
-        issue = next((x for x in follow_through_issues if str(x['candidate_id']) == str(cid)), {})
-        status = html.escape(str(issue.get('status', '未记录')))
-        stretch = html.escape(str(issue.get('metrics', {}).get('max_edge_stretch_ratio', '未记录')))
+        default = videos.get("side") or next(iter(videos.values()))
+        options = "".join(
+            f'<option value="{html.escape(videos[v], quote=True)}"'
+            f"{' selected' if videos[v] == default else ''}>{view_labels[v]}</option>"
+            for v in ("side", "front", "three_quarter")
+            if v in videos
+        )
+        issue = next((x for x in follow_through_issues if str(x["candidate_id"]) == str(cid)), {})
+        status = html.escape(str(issue.get("status", "未记录")))
+        stretch = html.escape(str(issue.get("metrics", {}).get("max_edge_stretch_ratio", "未记录")))
         individual_cards.append(f'''<article class="candidate-video-card">
           <div class="card-header"><h3>候选 #{cid}</h3><span>自动检查：{status}</span></div>
           <video id="candidate-video-{cid}" controls loop muted playsinline preload="metadata"
@@ -433,26 +470,26 @@ def build_g1_review_html(
         <section class="card">
           <div class="card-header">
             <h2>候选 #{cid} (<code>candidate_{cid}</code>)</h2>
-            <span class="badge pass">规范命名 100% 合规 ({val['canonical_count']}/{val['total_bones']} 骨 · 零匿名骨)</span>
+            <span class="badge pass">规范命名 100% 合规 ({val["canonical_count"]}/{val["total_bones"]} 骨 · 零匿名骨)</span>
           </div>
           <p class="meta">
-            几何评分：<code>{html.escape(str(audit_rep.get('score', 'N/A')))}</code> |
-            穿出率：<code>{html.escape(str(audit_rep.get('outside_ratio', 'N/A')))}</code> |
-            四象限覆盖：<code>{html.escape(str(audit_rep.get('quadrants_covered', 'N/A')))}</code> |
-            已恢复装饰：{len(c.get('restored_decorations', []))} 项 |
-            Blend: <code>{html.escape(Path(c.get('blend_file', '')).name)}</code>
+            几何评分：<code>{html.escape(str(audit_rep.get("score", "N/A")))}</code> |
+            穿出率：<code>{html.escape(str(audit_rep.get("outside_ratio", "N/A")))}</code> |
+            四象限覆盖：<code>{html.escape(str(audit_rep.get("quadrants_covered", "N/A")))}</code> |
+            已恢复装饰：{len(c.get("restored_decorations", []))} 项 |
+            Blend: <code>{html.escape(Path(c.get("blend_file", "")).name)}</code>
           </p>
-          <p class="meta">实际管线：<code>{html.escape(str(c.get('pipeline_feature_flags', {}).get('pipeline_mode', '未记录')))}</code> |
-            骨架：<code>{html.escape(str(c.get('bone_taxonomy_schema', '未记录')))}</code> |
-            Reader 契约：<code>{html.escape(str(c.get('reader_contract', '未记录')))}</code><br>
-            G1 驱动：<code>{html.escape(str(c.get('g1_driver', {}).get('contract', '未记录')))}</code> |
-            基准：<code>{html.escape(str(c.get('g1_driver', {}).get('reference_pose', '未记录')))}</code><br>
-            世界运动根：<code>{html.escape(', '.join(c.get('g1_driver', {}).get('motion_roots', [])))}</code> |
-            拟合骨 {len(c.get('g1_driver', {}).get('fitted_bones', []))}，冻结骨 {len(c.get('g1_driver', {}).get('frozen_bones', []))}。
+          <p class="meta">实际管线：<code>{html.escape(str(c.get("pipeline_feature_flags", {}).get("pipeline_mode", "未记录")))}</code> |
+            骨架：<code>{html.escape(str(c.get("bone_taxonomy_schema", "未记录")))}</code> |
+            Reader 契约：<code>{html.escape(str(c.get("reader_contract", "未记录")))}</code><br>
+            G1 驱动：<code>{html.escape(str(c.get("g1_driver", {}).get("contract", "未记录")))}</code> |
+            基准：<code>{html.escape(str(c.get("g1_driver", {}).get("reference_pose", "未记录")))}</code><br>
+            世界运动根：<code>{html.escape(", ".join(c.get("g1_driver", {}).get("motion_roots", [])))}</code> |
+            拟合骨 {len(c.get("g1_driver", {}).get("fitted_bones", []))}，冻结骨 {len(c.get("g1_driver", {}).get("frozen_bones", []))}。
             V3 使用实际 hinge.axis / axis_roles 与保存 p0；固定骨及未拟合骨保持保存局部基矩阵。</p>
           <div class="views-grid">{views_html}</div>
           <details style="margin-top:12px;">
-            <summary>查看骨骼规范命名映射表 (<code>{html.escape(str(c.get('bone_taxonomy_schema', '未记录')))}</code>：Root / Spine1 / Arm.L / Shin.R)</summary>
+            <summary>查看骨骼规范命名映射表 (<code>{html.escape(str(c.get("bone_taxonomy_schema", "未记录")))}</code>：Root / Spine1 / Arm.L / Shin.R)</summary>
             <table>
               <thead><tr><th>原骨骼名</th><th>规范骨骼名</th><th>KIND</th><th>Sub-Role</th></tr></thead>
               <tbody>{rename_rows}</tbody>
@@ -524,7 +561,7 @@ def build_g1_review_html(
       <p class="meta">角色：<code>{html.escape(monster_id)}</code></p>
       <p>本次检查 G1 模板动作下的真实网格变形、起始姿态骨骼图与命名；未执行 G2 采样、Reader 训练或视频求解。报告 schema_version=2 是报告格式，DINOv2 是视觉主干名称。</p>
       <p>四套使用相同时间、相位、相机与灯光。补充四宫格排列：左上 #0，右上 #1，左下 #2，右下 #3。</p>
-      <p class="meta">测试动作：{html.escape(spec['title'])} · {html.escape(spec['focus_checks'])}</p>
+      <p class="meta">测试动作：{html.escape(spec["title"])} · {html.escape(spec["focus_checks"])}</p>
     </details>
     <details class="card"><summary>随动与网格拉伸检查清单</summary>
       <table>
@@ -579,9 +616,9 @@ def build_g1_review_pack(
     proj = Path(project_root or os.environ.get("MONSTER_PROJECT_ROOT") or Path.cwd()).resolve()
     dirs = resolve_scratch_dirs(proj, monster_id)
     work_dir = dirs["work_dir"]
-    rig_id = 'rig_' + uuid.uuid4().hex
-    run_dir = work_dir / 'rig' / rig_id
-    stage_root = run_dir / 'g1_diagnostics'
+    rig_id = "rig_" + uuid.uuid4().hex
+    run_dir = work_dir / "rig" / rig_id
+    stage_root = run_dir / "g1_diagnostics"
     stage_root.mkdir(parents=True, exist_ok=False)
     checks_dir = dirs["checks_dir"] / "g1_review" / rig_id
     checks_dir.mkdir(parents=True, exist_ok=True)
@@ -614,9 +651,7 @@ def build_g1_review_pack(
         cand_glbs = [cand_src_dir / f"candidate_{cid}.glb" for cid in range(4)]
         missing_cands = [str(p) for p in cand_glbs if not p.is_file()]
         if missing_cands:
-            raise FileNotFoundError(
-                f"G1 缺少 4 个真实候选绑定 GLB (candidate_0..3.glb): {missing_cands}"
-            )
+            raise FileNotFoundError(f"G1 缺少 4 个真实候选绑定 GLB (candidate_0..3.glb): {missing_cands}")
 
         decor_manifest_path = work_dir / "decoration_manifest.json"
         with nullcontext(str(stage_root)) as temp_dir:
@@ -638,9 +673,7 @@ def build_g1_review_pack(
 
             command = _worker_command(worker_args)
             if not command:
-                raise RuntimeError(
-                    "缺少 bpy/Blender 运行时，无法生成真实 G1 四候选骨架渲染、装饰恢复与同步对比视频"
-                )
+                raise RuntimeError("缺少 bpy/Blender 运行时，无法生成真实 G1 四候选骨架渲染、装饰恢复与同步对比视频")
 
             subprocess.run(command, check=True, timeout=1800)
 
@@ -767,9 +800,7 @@ def build_g1_review_pack(
                 frame_dir = stage_dir / "sync_frames" / v_name
                 frame_images = sorted(frame_dir.glob("sync_frame_*.png"))
                 if len(frame_images) < 8:
-                    raise RuntimeError(
-                        f"G1 同步对比视角 {v_name} 渲染帧数不足 ({len(frame_images)} < 8)"
-                    )
+                    raise RuntimeError(f"G1 同步对比视角 {v_name} 渲染帧数不足 ({len(frame_images)} < 8)")
                 for f_img in frame_images:
                     _validate_png_file(f_img, expected_size=(1280, 720))
 
@@ -788,11 +819,14 @@ def build_g1_review_pack(
                 {v: checks_dir / name for v, name in sync_video_rels.items()}, checks_dir
             )
             candidate_video_evidence = {
-                f"candidate_{cid}_{view}": {"path": str(checks_dir / name),
-                                          "sha256": sha256_file(checks_dir / name),
-                                          "source_sync_sha256": evidence_videos[view]["sha256"],
-                                          "crop_xywh": [(cid % 2) * 640, (cid // 2) * 360, 640, 360]}
-                for cid, views in candidate_video_rels.items() for view, name in views.items()
+                f"candidate_{cid}_{view}": {
+                    "path": str(checks_dir / name),
+                    "sha256": sha256_file(checks_dir / name),
+                    "source_sync_sha256": evidence_videos[view]["sha256"],
+                    "crop_xywh": [(cid % 2) * 640, (cid // 2) * 360, 640, 360],
+                }
+                for cid, views in candidate_video_rels.items()
+                for view, name in views.items()
             }
 
             issues_path = checks_dir / "follow_through_issues.json"
@@ -827,9 +861,14 @@ def build_g1_review_pack(
                     "sync_videos": {k: str(checks_dir / v) for k, v in sync_video_rels.items()},
                     "candidate_videos": candidate_video_rels,
                     "presentation_contract": G1_REVIEW_CONTRACT,
-                    "video_timing": {"fps": eff_fps, "frames_by_view": {
-                        view: len(list((stage_dir / "sync_frames" / view).glob("sync_frame_*.png")))
-                        for view in G1_SYNC_VIEWS}, "transform": "quadrant_crop_only_no_retiming"},
+                    "video_timing": {
+                        "fps": eff_fps,
+                        "frames_by_view": {
+                            view: len(list((stage_dir / "sync_frames" / view).glob("sync_frame_*.png")))
+                            for view in G1_SYNC_VIEWS
+                        },
+                        "transform": "quadrant_crop_only_no_retiming",
+                    },
                     "video_validation": video_box_reports,
                     "evidence": {
                         "candidate_inputs": evidence_inputs,
@@ -851,12 +890,19 @@ def build_g1_review_pack(
             )
             _write_report(report_path, report)
             _write_report(latest_report_path, report)
-            _write_report(run_dir / 'rig_manifest.json', {
-                'schema': 'monster-rig-batch-v1', 'character_id': monster_id,
-                'rig_id': rig_id, 'status': 'failed' if all_failed else 'completed',
-                'g1_report': str(report_path), 'review_html': str(html_path),
-                'candidate_inputs': evidence_inputs, 'created_at': report['checked_at'],
-            })
+            _write_report(
+                run_dir / "rig_manifest.json",
+                {
+                    "schema": "monster-rig-batch-v1",
+                    "character_id": monster_id,
+                    "rig_id": rig_id,
+                    "status": "failed" if all_failed else "completed",
+                    "g1_report": str(report_path),
+                    "review_html": str(html_path),
+                    "candidate_inputs": evidence_inputs,
+                    "created_at": report["checked_at"],
+                },
+            )
 
     except Exception as exc:
         report["status"] = "failed"
@@ -867,10 +913,14 @@ def build_g1_review_pack(
 
     if all_failed:
         ledger = load_ledger(monster_id, project_root=proj, drive_root=drive_root)
-        ledger['gates']['G1'].update(status='not_ready', user_decision='pending',
-            failure_report=str(report_path), diagnostic_review=str(html_path))
+        ledger["gates"]["G1"].update(
+            status="not_ready",
+            user_decision="pending",
+            failure_report=str(report_path),
+            diagnostic_review=str(html_path),
+        )
         save_ledger(ledger, project_root=proj, drive_root=drive_root)
-        raise RuntimeError(report['error'])
+        raise RuntimeError(report["error"])
 
     # Register awaiting_rig_review in SOP ledger only after all real Blender + FFmpeg evidence is verified
     ledger = load_ledger(monster_id, project_root=proj, drive_root=drive_root)
@@ -887,8 +937,10 @@ def build_g1_review_pack(
             "candidate_blends": [c["blend_file"] for c in candidates_summary],
             "octahedral_views_count": 16,
             "sync_videos": {k: str(checks_dir / v) for k, v in sync_video_rels.items()},
-            "candidate_videos": {str(cid): {v: str(checks_dir / name) for v, name in views.items()}
-                                 for cid, views in candidate_video_rels.items()},
+            "candidate_videos": {
+                str(cid): {v: str(checks_dir / name) for v, name in views.items()}
+                for cid, views in candidate_video_rels.items()
+            },
             "follow_through_issues_json": str(issues_path),
         },
     )
@@ -903,8 +955,10 @@ def build_g1_review_pack(
         "review_html": str(html_path),
         "octahedral_views_rendered": 16,
         "sync_videos": {k: str(checks_dir / v) for k, v in sync_video_rels.items()},
-        "candidate_videos": {str(cid): {v: str(checks_dir / name) for v, name in views.items()}
-                             for cid, views in candidate_video_rels.items()},
+        "candidate_videos": {
+            str(cid): {v: str(checks_dir / name) for v, name in views.items()}
+            for cid, views in candidate_video_rels.items()
+        },
         "candidates": [
             {
                 "candidate_id": c["candidate_id"],

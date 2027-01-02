@@ -4,7 +4,11 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { StudioCore, StudioError, type BatchImportEntry } from "../src/server/core.js";
+import {
+  StudioCore,
+  StudioError,
+  type BatchImportEntry,
+} from "../src/server/core.js";
 import {
   claimDagNode,
   createStandaloneCharacterRun,
@@ -40,9 +44,7 @@ function packGlb(doc: Record<string, unknown>, bin?: Buffer): Buffer {
 }
 
 function makeSkinnedGlbBytes(nodeName = "MonsterMesh"): Buffer {
-  const pos = Buffer.from(
-    new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]).buffer,
-  );
+  const pos = Buffer.from(new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]).buffer);
   const joints = Buffer.from(
     new Uint8Array([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).buffer,
   );
@@ -63,7 +65,11 @@ function makeSkinnedGlbBytes(nodeName = "MonsterMesh"): Buffer {
     bufferViews: [
       { buffer: 0, byteOffset: 0, byteLength: pos.length },
       { buffer: 0, byteOffset: pos.length, byteLength: joints.length },
-      { buffer: 0, byteOffset: pos.length + joints.length, byteLength: weights.length },
+      {
+        buffer: 0,
+        byteOffset: pos.length + joints.length,
+        byteLength: weights.length,
+      },
       {
         buffer: 0,
         byteOffset: pos.length + joints.length + weights.length,
@@ -71,7 +77,8 @@ function makeSkinnedGlbBytes(nodeName = "MonsterMesh"): Buffer {
       },
       {
         buffer: 0,
-        byteOffset: pos.length + joints.length + weights.length + animTime.length,
+        byteOffset:
+          pos.length + joints.length + weights.length + animTime.length,
         byteLength: animRot.length,
       },
     ],
@@ -85,7 +92,9 @@ function makeSkinnedGlbBytes(nodeName = "MonsterMesh"): Buffer {
     meshes: [
       {
         name: `${nodeName}_Mesh`,
-        primitives: [{ attributes: { POSITION: 0, JOINTS_0: 1, WEIGHTS_0: 2 } }],
+        primitives: [
+          { attributes: { POSITION: 0, JOINTS_0: 1, WEIGHTS_0: 2 } },
+        ],
       },
     ],
     skins: [{ name: "Rig", joints: [1] }],
@@ -111,7 +120,10 @@ function sha256Hex(buf: Buffer): string {
   return createHash("sha256").update(buf).digest("hex");
 }
 
-function makeValidGate10Summary(glbSha256: string, archetype: "quadruped" | "biped" = "quadruped") {
+function makeValidGate10Summary(
+  glbSha256: string,
+  archetype: "quadruped" | "biped" = "quadruped",
+) {
   const req = archetype === "biped" ? ["L", "R"] : ["FL", "FR", "HL", "HR"];
   return {
     schema: "monster-vnext-10gate-audit-v3",
@@ -237,7 +249,9 @@ function setup() {
         nodeKey: "monster_rig_skinning",
         agentId: "local-monster-runner",
       });
-      const lease = claimed.dag!.find((n) => n.key === "monster_rig_skinning")!.lease!;
+      const lease = claimed.dag!.find(
+        (n) => n.key === "monster_rig_skinning",
+      )!.lease!;
       return submitDagNodeOutput(
         core,
         {
@@ -275,7 +289,9 @@ test("正向闭环（Gate 1）：request_changes -> 上游重新认领并提交 
 
     // Initial skinning -> Gate 1 enters awaiting_review with stale === false
     const afterSkin1 = x.claimAndSubmitSkin(run0.id, "skin-v1");
-    const gate1Initial = afterSkin1.dag!.find((n) => n.key === "monster_rig_gate")!;
+    const gate1Initial = afterSkin1.dag!.find(
+      (n) => n.key === "monster_rig_gate",
+    )!;
     assert.equal(gate1Initial.status, "awaiting_review");
     assert.equal(gate1Initial.stale, false);
 
@@ -288,8 +304,12 @@ test("正向闭环（Gate 1）：request_changes -> 上游重新认领并提交 
       comment: "左肩权重拉扯过大，请重新测地扩散蒙皮",
       expectedRevision: afterSkin1.revision,
     });
-    const gate1Rejected = afterReject.dag!.find((n) => n.key === "monster_rig_gate")!;
-    const skinRejected = afterReject.dag!.find((n) => n.key === "monster_rig_skinning")!;
+    const gate1Rejected = afterReject.dag!.find(
+      (n) => n.key === "monster_rig_gate",
+    )!;
+    const skinRejected = afterReject.dag!.find(
+      (n) => n.key === "monster_rig_skinning",
+    )!;
     assert.equal(gate1Rejected.status, "pending");
     assert.equal(gate1Rejected.stale, true);
     assert.equal(skinRejected.stale, true);
@@ -308,12 +328,20 @@ test("正向闭环（Gate 1）：request_changes -> 上游重新认领并提交 
 
     // Re-claim & re-submit skinning -> Gate 1 MUST return to awaiting_review with stale === false!
     const afterSkin2 = x.claimAndSubmitSkin(run0.id, "skin-v2-fixed");
-    const skinDone2 = afterSkin2.dag!.find((n) => n.key === "monster_rig_skinning")!;
-    const gate1Ready = afterSkin2.dag!.find((n) => n.key === "monster_rig_gate")!;
+    const skinDone2 = afterSkin2.dag!.find(
+      (n) => n.key === "monster_rig_skinning",
+    )!;
+    const gate1Ready = afterSkin2.dag!.find(
+      (n) => n.key === "monster_rig_gate",
+    )!;
     assert.equal(skinDone2.status, "succeeded");
     assert.equal(skinDone2.stale, false);
     assert.equal(gate1Ready.status, "awaiting_review");
-    assert.equal(gate1Ready.stale, false, "上游返修成功后 Gate 1 必须清除残留 stale");
+    assert.equal(
+      gate1Ready.stale,
+      false,
+      "上游返修成功后 Gate 1 必须清除残留 stale",
+    );
 
     // Gate 1 macro step must also have stale === false
     const rigGateMacro = afterSkin2.steps.find((s) => s.key === "rig_gate")!;
@@ -329,9 +357,15 @@ test("正向闭环（Gate 1）：request_changes -> 上游重新认领并提交 
       comment: "返修后肩部形变自然，Gate 1 通过",
       expectedRevision: afterSkin2.revision,
     });
-    const gate1Accepted = afterAccept.dag!.find((n) => n.key === "monster_rig_gate")!;
-    const trackA = afterAccept.dag!.find((n) => n.key === "monster_track_retarget")!;
-    const trackB = afterAccept.dag!.find((n) => n.key === "monster_track_video_recon")!;
+    const gate1Accepted = afterAccept.dag!.find(
+      (n) => n.key === "monster_rig_gate",
+    )!;
+    const trackA = afterAccept.dag!.find(
+      (n) => n.key === "monster_track_retarget",
+    )!;
+    const trackB = afterAccept.dag!.find(
+      (n) => n.key === "monster_track_video_recon",
+    )!;
     assert.equal(gate1Accepted.status, "succeeded");
     assert.equal(gate1Accepted.stale, false);
     assert.equal(trackA.status, "awaiting_agent");
@@ -344,7 +378,9 @@ test("正向闭环（Gate 1）：request_changes -> 上游重新认领并提交 
       nodeKey: "monster_track_retarget",
       agentId: "track-a-worker",
     });
-    const leaseA = claimedA.dag!.find((n) => n.key === "monster_track_retarget")!.lease!;
+    const leaseA = claimedA.dag!.find(
+      (n) => n.key === "monster_track_retarget",
+    )!.lease!;
     const trackAGlb = x.importGlb("track_a_v1.glb");
     const afterTrackA = submitDagNodeOutput(x.core, {
       projectId: x.project.id,
@@ -472,7 +508,9 @@ test("Gate 2 返修闭环（单轨跳过与双轨汇合）及上游变更负向�
       runId: runSingle.id,
       nodeKey: "monster_10gate_audit",
       revisionIds: [baked1.id],
-      payload: { gate10Summary: makeValidGate10Summary(baked1.sha256, "quadruped") },
+      payload: {
+        gate10Summary: makeValidGate10Summary(baked1.sha256, "quadruped"),
+      },
     });
     assert.equal(
       afterAudit1.dag!.find((n) => n.key === "monster_delivery_gate")!.status,
@@ -519,7 +557,9 @@ test("Gate 2 返修闭环（单轨跳过与双轨汇合）及上游变更负向�
       agentId: "audit-worker",
       expectedRevision: afterRejectG2.revision,
     });
-    const auditLease = claimedAudit.dag!.find((n) => n.key === "monster_10gate_audit")!.lease!;
+    const auditLease = claimedAudit.dag!.find(
+      (n) => n.key === "monster_10gate_audit",
+    )!.lease!;
     const baked2 = x.importGlb("single_baked_v2.glb");
     const afterAudit2 = submitDagNodeOutput(x.core, {
       projectId: x.project.id,
@@ -530,9 +570,13 @@ test("Gate 2 返修闭环（单轨跳过与双轨汇合）及上游变更负向�
       leaseGeneration: auditLease.leaseGeneration,
       expectedRevision: claimedAudit.revision,
       revisionIds: [baked2.id],
-      payload: { gate10Summary: makeValidGate10Summary(baked2.sha256, "quadruped") },
+      payload: {
+        gate10Summary: makeValidGate10Summary(baked2.sha256, "quadruped"),
+      },
     });
-    const g2Ready = afterAudit2.dag!.find((n) => n.key === "monster_delivery_gate")!;
+    const g2Ready = afterAudit2.dag!.find(
+      (n) => n.key === "monster_delivery_gate",
+    )!;
     assert.equal(g2Ready.status, "awaiting_review");
     assert.equal(g2Ready.stale, false);
 
@@ -595,7 +639,9 @@ test("Gate 2 返修闭环（单轨跳过与双轨汇合）及上游变更负向�
       runId: runDual.id,
       nodeKey: "monster_10gate_audit",
       revisionIds: [dualBaked1.id],
-      payload: { gate10Summary: makeValidGate10Summary(dualBaked1.sha256, "quadruped") },
+      payload: {
+        gate10Summary: makeValidGate10Summary(dualBaked1.sha256, "quadruped"),
+      },
     });
     assert.equal(
       dualAtG2.dag!.find((n) => n.key === "monster_delivery_gate")!.status,
@@ -614,7 +660,9 @@ test("Gate 2 返修闭环（单轨跳过与双轨汇合）及上游变更负向�
       reason: "切回单轨重算",
       expectedRevision: dualAtG2.revision,
     });
-    const g2AfterSkip = afterSkipTrackB.dag!.find((n) => n.key === "monster_delivery_gate")!;
+    const g2AfterSkip = afterSkipTrackB.dag!.find(
+      (n) => n.key === "monster_delivery_gate",
+    )!;
     assert.equal(g2AfterSkip.status, "pending");
     assert.equal(g2AfterSkip.stale, true);
     assert.throws(
@@ -641,7 +689,9 @@ test("Gate 2 返修闭环（单轨跳过与双轨汇合）及上游变更负向�
       runId: runDual.id,
       nodeKey: "monster_10gate_audit",
       revisionIds: [dualBaked2.id],
-      payload: { gate10Summary: makeValidGate10Summary(dualBaked2.sha256, "quadruped") },
+      payload: {
+        gate10Summary: makeValidGate10Summary(dualBaked2.sha256, "quadruped"),
+      },
     });
     assert.equal(
       dualAtG2Redo.dag!.find((n) => n.key === "monster_delivery_gate")!.status,
@@ -680,13 +730,18 @@ test("负向安全回归（绝不误放 409）：Gate 1 awaiting_review 期间�
     });
 
     // Helper: assert Gate 1 is blocked with stale=true and HTTP 409 on accept
-    const assertGate1StaleAndBlocked409 = (
-      run: typeof run0,
-      label: string,
-    ) => {
+    const assertGate1StaleAndBlocked409 = (run: typeof run0, label: string) => {
       const gate1 = run.dag!.find((n) => n.key === "monster_rig_gate")!;
-      assert.equal(gate1.stale, true, `${label}: Gate 1 必须立即标为 stale=true`);
-      assert.notEqual(gate1.status, "awaiting_review", `${label}: Gate 1 不应停留在可放行 awaiting_review`);
+      assert.equal(
+        gate1.stale,
+        true,
+        `${label}: Gate 1 必须立即标为 stale=true`,
+      );
+      assert.notEqual(
+        gate1.status,
+        "awaiting_review",
+        `${label}: Gate 1 不应停留在可放行 awaiting_review`,
+      );
       assert.throws(
         () =>
           decideDagGate(x.core, {
@@ -702,8 +757,14 @@ test("负向安全回归（绝不误放 409）：Gate 1 awaiting_review 期间�
 
     // 1) Reach Gate 1 awaiting_review (stale=false) -> swap model via updateMonsterConfig -> MUST stale=true & 409!
     const ready1 = x.claimAndSubmitSkin(run0.id, "guard-skin-1");
-    assert.equal(ready1.dag!.find((n) => n.key === "monster_rig_gate")!.status, "awaiting_review");
-    assert.equal(ready1.dag!.find((n) => n.key === "monster_rig_gate")!.stale, false);
+    assert.equal(
+      ready1.dag!.find((n) => n.key === "monster_rig_gate")!.status,
+      "awaiting_review",
+    );
+    assert.equal(
+      ready1.dag!.find((n) => n.key === "monster_rig_gate")!.stale,
+      false,
+    );
 
     const afterSwapModel = updateMonsterConfig(x.core, {
       projectId: x.project.id,
@@ -711,12 +772,21 @@ test("负向安全回归（绝不误放 409）：Gate 1 awaiting_review 期间�
       sourceModelRevisionId: glbB.id,
       expectedRevision: ready1.revision,
     });
-    assertGate1StaleAndBlocked409(afterSwapModel, "updateMonsterConfig 更换模型");
+    assertGate1StaleAndBlocked409(
+      afterSwapModel,
+      "updateMonsterConfig 更换模型",
+    );
 
     // 2) Re-skin on GLB B -> Gate 1 ready again -> change archetype/topology via updateMonsterConfig -> MUST stale=true & 409!
     const ready2 = x.claimAndSubmitSkin(run0.id, "guard-skin-2");
-    assert.equal(ready2.dag!.find((n) => n.key === "monster_rig_gate")!.status, "awaiting_review");
-    assert.equal(ready2.dag!.find((n) => n.key === "monster_rig_gate")!.stale, false);
+    assert.equal(
+      ready2.dag!.find((n) => n.key === "monster_rig_gate")!.status,
+      "awaiting_review",
+    );
+    assert.equal(
+      ready2.dag!.find((n) => n.key === "monster_rig_gate")!.stale,
+      false,
+    );
 
     const afterChangeConfig = updateMonsterConfig(x.core, {
       projectId: x.project.id,
@@ -725,12 +795,21 @@ test("负向安全回归（绝不误放 409）：Gate 1 awaiting_review 期间�
       topologySpec: { forwardAxis: "-Y" },
       expectedRevision: ready2.revision,
     });
-    assertGate1StaleAndBlocked409(afterChangeConfig, "updateMonsterConfig 修改原型/拓扑");
+    assertGate1StaleAndBlocked409(
+      afterChangeConfig,
+      "updateMonsterConfig 修改原型/拓扑",
+    );
 
     // 3) Re-skin -> Gate 1 ready -> re-submit monster_intake with GLB C -> MUST stale=true & 409!
     const ready3 = x.claimAndSubmitSkin(run0.id, "guard-skin-3");
-    assert.equal(ready3.dag!.find((n) => n.key === "monster_rig_gate")!.status, "awaiting_review");
-    assert.equal(ready3.dag!.find((n) => n.key === "monster_rig_gate")!.stale, false);
+    assert.equal(
+      ready3.dag!.find((n) => n.key === "monster_rig_gate")!.status,
+      "awaiting_review",
+    );
+    assert.equal(
+      ready3.dag!.find((n) => n.key === "monster_rig_gate")!.stale,
+      false,
+    );
 
     const intakeClaim = claimDagNode(x.core, {
       projectId: x.project.id,
@@ -738,7 +817,9 @@ test("负向安全回归（绝不误放 409）：Gate 1 awaiting_review 期间�
       nodeKey: "monster_intake",
       agentId: "intake-agent",
     });
-    const intakeLease = intakeClaim.dag!.find((n) => n.key === "monster_intake")!.lease!;
+    const intakeLease = intakeClaim.dag!.find(
+      (n) => n.key === "monster_intake",
+    )!.lease!;
     const afterIntakeChange = submitDagNodeOutput(x.core, {
       projectId: x.project.id,
       runId: run0.id,
@@ -748,12 +829,21 @@ test("负向安全回归（绝不误放 409）：Gate 1 awaiting_review 期间�
       leaseGeneration: intakeLease.leaseGeneration,
       revisionIds: [glbC.id],
     });
-    assertGate1StaleAndBlocked409(afterIntakeChange, "monster_intake 提交新模型");
+    assertGate1StaleAndBlocked409(
+      afterIntakeChange,
+      "monster_intake 提交新模型",
+    );
 
     // 4) Re-skin -> Gate 1 ready -> re-submit monster_intake with SAME GLB C but DIFFERENT archetype -> MUST stale=true & 409!
     const ready4 = x.claimAndSubmitSkin(run0.id, "guard-skin-4");
-    assert.equal(ready4.dag!.find((n) => n.key === "monster_rig_gate")!.status, "awaiting_review");
-    assert.equal(ready4.dag!.find((n) => n.key === "monster_rig_gate")!.stale, false);
+    assert.equal(
+      ready4.dag!.find((n) => n.key === "monster_rig_gate")!.status,
+      "awaiting_review",
+    );
+    assert.equal(
+      ready4.dag!.find((n) => n.key === "monster_rig_gate")!.stale,
+      false,
+    );
 
     const intakeClaim2 = claimDagNode(x.core, {
       projectId: x.project.id,
@@ -761,7 +851,9 @@ test("负向安全回归（绝不误放 409）：Gate 1 awaiting_review 期间�
       nodeKey: "monster_intake",
       agentId: "intake-agent",
     });
-    const intakeLease2 = intakeClaim2.dag!.find((n) => n.key === "monster_intake")!.lease!;
+    const intakeLease2 = intakeClaim2.dag!.find(
+      (n) => n.key === "monster_intake",
+    )!.lease!;
     const afterIntakeConfigOnly = submitDagNodeOutput(x.core, {
       projectId: x.project.id,
       runId: run0.id,
@@ -772,12 +864,21 @@ test("负向安全回归（绝不误放 409）：Gate 1 awaiting_review 期间�
       revisionIds: [glbC.id],
       payload: { archetype: "winged" },
     });
-    assertGate1StaleAndBlocked409(afterIntakeConfigOnly, "monster_intake 修改原型配置");
+    assertGate1StaleAndBlocked409(
+      afterIntakeConfigOnly,
+      "monster_intake 修改原型配置",
+    );
 
     // 5) Re-skin -> Gate 1 ready -> upstream re-claimed (running, not yet completed) -> MUST stale=true & 409!
     const ready5 = x.claimAndSubmitSkin(run0.id, "guard-skin-5");
-    assert.equal(ready5.dag!.find((n) => n.key === "monster_rig_gate")!.status, "awaiting_review");
-    assert.equal(ready5.dag!.find((n) => n.key === "monster_rig_gate")!.stale, false);
+    assert.equal(
+      ready5.dag!.find((n) => n.key === "monster_rig_gate")!.status,
+      "awaiting_review",
+    );
+    assert.equal(
+      ready5.dag!.find((n) => n.key === "monster_rig_gate")!.stale,
+      false,
+    );
 
     const whileRerunning = claimDagNode(x.core, {
       projectId: x.project.id,
@@ -788,7 +889,9 @@ test("负向安全回归（绝不误放 409）：Gate 1 awaiting_review 期间�
     assertGate1StaleAndBlocked409(whileRerunning, "上游蒙皮重跑未完成");
 
     // Finish that in-flight re-run cleanly -> Gate 1 becomes awaiting_review & stale=false -> accept succeeds!
-    const runningLease = whileRerunning.dag!.find((n) => n.key === "monster_rig_skinning")!.lease!;
+    const runningLease = whileRerunning.dag!.find(
+      (n) => n.key === "monster_rig_skinning",
+    )!.lease!;
     const ready6 = submitDagNodeOutput(
       x.core,
       {
@@ -901,7 +1004,9 @@ test("多父依赖审核门（character_whole candidates_gate）返修：仅单�
       nodeKey: "head_candidates",
       revisionIds: [head2.id],
     });
-    const gateAfterHeadOnly = afterHeadOnly.dag!.find((n) => n.key === "candidates_gate")!;
+    const gateAfterHeadOnly = afterHeadOnly.dag!.find(
+      (n) => n.key === "candidates_gate",
+    )!;
     assert.equal(gateAfterHeadOnly.status, "pending");
     assert.equal(gateAfterHeadOnly.stale, true);
     assert.throws(
@@ -967,8 +1072,14 @@ test("Round 1 P0：显式传回同 sourceModelRevisionId 且改 topologySpec 时
       expectedRevision: wSkin1.revision,
     });
     const wSkin2 = x.claimAndSubmitSkin(runWaiting.id, "p0-w-2");
-    assert.equal(wSkin2.dag!.find((n) => n.key === "monster_rig_gate")!.status, "awaiting_review");
-    assert.equal(wSkin2.dag!.find((n) => n.key === "monster_rig_gate")!.stale, false);
+    assert.equal(
+      wSkin2.dag!.find((n) => n.key === "monster_rig_gate")!.status,
+      "awaiting_review",
+    );
+    assert.equal(
+      wSkin2.dag!.find((n) => n.key === "monster_rig_gate")!.stale,
+      false,
+    );
 
     // 同模型 ID + 同配置重复保存：无副作用，不标脏，不阻断审核
     const wNoop = updateMonsterConfig(x.core, {
@@ -979,10 +1090,22 @@ test("Round 1 P0：显式传回同 sourceModelRevisionId 且改 topologySpec 时
       topologySpec: { forwardAxis: "+Z", upAxis: "+Y" },
       expectedRevision: wSkin2.revision,
     });
-    assert.equal(wNoop.dag!.find((n) => n.key === "monster_rig_skinning")!.status, "succeeded");
-    assert.equal(wNoop.dag!.find((n) => n.key === "monster_rig_skinning")!.stale, false);
-    assert.equal(wNoop.dag!.find((n) => n.key === "monster_rig_gate")!.status, "awaiting_review");
-    assert.equal(wNoop.dag!.find((n) => n.key === "monster_rig_gate")!.stale, false);
+    assert.equal(
+      wNoop.dag!.find((n) => n.key === "monster_rig_skinning")!.status,
+      "succeeded",
+    );
+    assert.equal(
+      wNoop.dag!.find((n) => n.key === "monster_rig_skinning")!.stale,
+      false,
+    );
+    assert.equal(
+      wNoop.dag!.find((n) => n.key === "monster_rig_gate")!.status,
+      "awaiting_review",
+    );
+    assert.equal(
+      wNoop.dag!.find((n) => n.key === "monster_rig_gate")!.stale,
+      false,
+    );
 
     // 同模型 ID + 改 topologySpec.forwardAxis -> 必须失效旧蒙皮与 Gate 1 并 409
     const wChanged = updateMonsterConfig(x.core, {
@@ -993,10 +1116,22 @@ test("Round 1 P0：显式传回同 sourceModelRevisionId 且改 topologySpec 时
       expectedRevision: wNoop.revision,
     });
     assert.equal(wChanged.dagState!.monster!.topologySpec?.forwardAxis, "-Y");
-    assert.equal(wChanged.dag!.find((n) => n.key === "monster_rig_skinning")!.stale, true);
-    assert.equal(wChanged.dag!.find((n) => n.key === "monster_rig_skinning")!.status, "awaiting_agent");
-    assert.equal(wChanged.dag!.find((n) => n.key === "monster_rig_gate")!.status, "pending");
-    assert.equal(wChanged.dag!.find((n) => n.key === "monster_rig_gate")!.stale, true);
+    assert.equal(
+      wChanged.dag!.find((n) => n.key === "monster_rig_skinning")!.stale,
+      true,
+    );
+    assert.equal(
+      wChanged.dag!.find((n) => n.key === "monster_rig_skinning")!.status,
+      "awaiting_agent",
+    );
+    assert.equal(
+      wChanged.dag!.find((n) => n.key === "monster_rig_gate")!.status,
+      "pending",
+    );
+    assert.equal(
+      wChanged.dag!.find((n) => n.key === "monster_rig_gate")!.stale,
+      true,
+    );
     assert.throws(
       () =>
         decideDagGate(x.core, {
@@ -1018,7 +1153,10 @@ test("Round 1 P0：显式传回同 sourceModelRevisionId 且改 topologySpec 时
       comment: "新朝向重绑通过",
       expectedRevision: wSkin3.revision,
     });
-    assert.equal(wAccepted.dag!.find((n) => n.key === "monster_rig_gate")!.status, "succeeded");
+    assert.equal(
+      wAccepted.dag!.find((n) => n.key === "monster_rig_gate")!.status,
+      "succeeded",
+    );
 
     // 2) 时点②：返修认领在途（提交前）传相同 modelM + 改 forwardAxis -> 撤销在途租约，旧令牌提交 409，Gate 1 409
     const runInflight = createStandaloneCharacterRun(x.core, {
@@ -1043,8 +1181,14 @@ test("Round 1 P0：显式传回同 sourceModelRevisionId 且改 topologySpec 时
       nodeKey: "monster_rig_skinning",
       agentId: "local-monster-runner",
     });
-    const infLease = infClaim.dag!.find((n) => n.key === "monster_rig_skinning")!.lease!;
-    const oldTopologyEntries = x.makeSkinEntries(runInflight.id, infLease.attemptId!, "old-topology");
+    const infLease = infClaim.dag!.find(
+      (n) => n.key === "monster_rig_skinning",
+    )!.lease!;
+    const oldTopologyEntries = x.makeSkinEntries(
+      runInflight.id,
+      infLease.attemptId!,
+      "old-topology",
+    );
 
     // 同模型 ID + 同配置重复保存不撤销在途租约
     const infNoop = updateMonsterConfig(x.core, {
@@ -1054,8 +1198,15 @@ test("Round 1 P0：显式传回同 sourceModelRevisionId 且改 topologySpec 时
       topologySpec: { forwardAxis: "+Z" },
       expectedRevision: infClaim.revision,
     });
-    assert.equal(infNoop.dag!.find((n) => n.key === "monster_rig_skinning")!.status, "running");
-    assert.equal(infNoop.dag!.find((n) => n.key === "monster_rig_skinning")!.lease?.attemptId, infLease.attemptId);
+    assert.equal(
+      infNoop.dag!.find((n) => n.key === "monster_rig_skinning")!.status,
+      "running",
+    );
+    assert.equal(
+      infNoop.dag!.find((n) => n.key === "monster_rig_skinning")!.lease
+        ?.attemptId,
+      infLease.attemptId,
+    );
 
     // 同模型 ID + 改 forwardAxis 必须撤销在途租约
     const infChanged = updateMonsterConfig(x.core, {
@@ -1065,10 +1216,22 @@ test("Round 1 P0：显式传回同 sourceModelRevisionId 且改 topologySpec 时
       topologySpec: { forwardAxis: "-Y" },
       expectedRevision: infNoop.revision,
     });
-    assert.equal(infChanged.dag!.find((n) => n.key === "monster_rig_skinning")!.lease, undefined);
-    assert.equal(infChanged.dag!.find((n) => n.key === "monster_rig_skinning")!.status, "awaiting_agent");
-    assert.equal(infChanged.dag!.find((n) => n.key === "monster_rig_skinning")!.stale, true);
-    assert.equal(infChanged.dag!.find((n) => n.key === "monster_rig_gate")!.stale, true);
+    assert.equal(
+      infChanged.dag!.find((n) => n.key === "monster_rig_skinning")!.lease,
+      undefined,
+    );
+    assert.equal(
+      infChanged.dag!.find((n) => n.key === "monster_rig_skinning")!.status,
+      "awaiting_agent",
+    );
+    assert.equal(
+      infChanged.dag!.find((n) => n.key === "monster_rig_skinning")!.stale,
+      true,
+    );
+    assert.equal(
+      infChanged.dag!.find((n) => n.key === "monster_rig_gate")!.stale,
+      true,
+    );
 
     // 旧在途租约即使省略 expectedRevision 也必须 409 拒绝
     assert.throws(
@@ -1117,7 +1280,10 @@ test("Round 1 P0：显式传回同 sourceModelRevisionId 且改 topologySpec 时
       comment: "通过 Gate 1",
       expectedRevision: accSkin1.revision,
     });
-    assert.equal(accG1.dag!.find((n) => n.key === "monster_rig_gate")!.status, "succeeded");
+    assert.equal(
+      accG1.dag!.find((n) => n.key === "monster_rig_gate")!.status,
+      "succeeded",
+    );
 
     const accChanged = updateMonsterConfig(x.core, {
       projectId: x.project.id,
@@ -1126,9 +1292,18 @@ test("Round 1 P0：显式传回同 sourceModelRevisionId 且改 topologySpec 时
       topologySpec: { forwardAxis: "-Y" },
       expectedRevision: accG1.revision,
     });
-    assert.equal(accChanged.dag!.find((n) => n.key === "monster_rig_skinning")!.stale, true);
-    assert.equal(accChanged.dag!.find((n) => n.key === "monster_rig_gate")!.status, "pending");
-    assert.equal(accChanged.dag!.find((n) => n.key === "monster_rig_gate")!.stale, true);
+    assert.equal(
+      accChanged.dag!.find((n) => n.key === "monster_rig_skinning")!.stale,
+      true,
+    );
+    assert.equal(
+      accChanged.dag!.find((n) => n.key === "monster_rig_gate")!.status,
+      "pending",
+    );
+    assert.equal(
+      accChanged.dag!.find((n) => n.key === "monster_rig_gate")!.stale,
+      true,
+    );
     assert.throws(
       () =>
         decideDagGate(x.core, {
@@ -1191,7 +1366,9 @@ test("Round 1 P0：显式传回同 sourceModelRevisionId 且改 topologySpec 时
       runId: runG2.id,
       nodeKey: "monster_10gate_audit",
       revisionIds: [g2Baked.id],
-      payload: { gate10Summary: makeValidGate10Summary(g2Baked.sha256, "quadruped") },
+      payload: {
+        gate10Summary: makeValidGate10Summary(g2Baked.sha256, "quadruped"),
+      },
     });
 
     // 同模型 ID + 同配置重复保存不破坏 Gate 2 与 gate10Summary
@@ -1202,8 +1379,14 @@ test("Round 1 P0：显式传回同 sourceModelRevisionId 且改 topologySpec 时
       topologySpec: { forwardAxis: "+Z" },
       expectedRevision: atG2.revision,
     });
-    assert.equal(g2Noop.dag!.find((n) => n.key === "monster_delivery_gate")!.status, "awaiting_review");
-    assert.equal(g2Noop.dag!.find((n) => n.key === "monster_delivery_gate")!.stale, false);
+    assert.equal(
+      g2Noop.dag!.find((n) => n.key === "monster_delivery_gate")!.status,
+      "awaiting_review",
+    );
+    assert.equal(
+      g2Noop.dag!.find((n) => n.key === "monster_delivery_gate")!.stale,
+      false,
+    );
     assert.ok(g2Noop.dagState!.monster!.gate10Summary);
 
     // 同模型 ID + 改 topologySpec -> Gate 1/2 标脏重置且 Gate 2 accept 严格返回 409（绝不落入 400）
@@ -1214,10 +1397,22 @@ test("Round 1 P0：显式传回同 sourceModelRevisionId 且改 topologySpec 时
       topologySpec: { forwardAxis: "-Y" },
       expectedRevision: g2Noop.revision,
     });
-    assert.equal(g2Changed.dag!.find((n) => n.key === "monster_rig_gate")!.status, "pending");
-    assert.equal(g2Changed.dag!.find((n) => n.key === "monster_rig_gate")!.stale, true);
-    assert.equal(g2Changed.dag!.find((n) => n.key === "monster_delivery_gate")!.status, "pending");
-    assert.equal(g2Changed.dag!.find((n) => n.key === "monster_delivery_gate")!.stale, true);
+    assert.equal(
+      g2Changed.dag!.find((n) => n.key === "monster_rig_gate")!.status,
+      "pending",
+    );
+    assert.equal(
+      g2Changed.dag!.find((n) => n.key === "monster_rig_gate")!.stale,
+      true,
+    );
+    assert.equal(
+      g2Changed.dag!.find((n) => n.key === "monster_delivery_gate")!.status,
+      "pending",
+    );
+    assert.equal(
+      g2Changed.dag!.find((n) => n.key === "monster_delivery_gate")!.stale,
+      true,
+    );
     assert.equal(g2Changed.dagState!.monster!.gate10Summary, undefined);
     assert.throws(
       () =>
@@ -1257,9 +1452,18 @@ test("Round 1 P1：Gate 1 初次返修后首轮双轨 A/B 并行提交可正常�
       comment: "返修权重",
       expectedRevision: skin1.revision,
     });
-    assert.equal(rejected1.dag!.find((n) => n.key === "monster_track_retarget")!.stale, false);
-    assert.equal(rejected1.dag!.find((n) => n.key === "monster_track_video_recon")!.stale, false);
-    assert.equal(rejected1.dag!.find((n) => n.key === "monster_delivery_gate")!.stale, false);
+    assert.equal(
+      rejected1.dag!.find((n) => n.key === "monster_track_retarget")!.stale,
+      false,
+    );
+    assert.equal(
+      rejected1.dag!.find((n) => n.key === "monster_track_video_recon")!.stale,
+      false,
+    );
+    assert.equal(
+      rejected1.dag!.find((n) => n.key === "monster_delivery_gate")!.stale,
+      false,
+    );
 
     // 重新蒙皮并 accept Gate 1
     const skin2 = x.claimAndSubmitSkin(run0.id, "p1-skin-2");
@@ -1271,8 +1475,14 @@ test("Round 1 P1：Gate 1 初次返修后首轮双轨 A/B 并行提交可正常�
       comment: "返修通过，开始双轨制作",
       expectedRevision: skin2.revision,
     });
-    assert.equal(accepted1.dag!.find((n) => n.key === "monster_track_retarget")!.stale, false);
-    assert.equal(accepted1.dag!.find((n) => n.key === "monster_track_video_recon")!.stale, false);
+    assert.equal(
+      accepted1.dag!.find((n) => n.key === "monster_track_retarget")!.stale,
+      false,
+    );
+    assert.equal(
+      accepted1.dag!.find((n) => n.key === "monster_track_video_recon")!.stale,
+      false,
+    );
 
     // 并行认领 Track A 与 Track B
     const claimA = claimDagNode(x.core, {
@@ -1282,7 +1492,9 @@ test("Round 1 P1：Gate 1 初次返修后首轮双轨 A/B 并行提交可正常�
       agentId: "agent-track-a",
       agentName: "Track A",
     });
-    const leaseA = claimA.dag!.find((n) => n.key === "monster_track_retarget")!.lease!;
+    const leaseA = claimA.dag!.find(
+      (n) => n.key === "monster_track_retarget",
+    )!.lease!;
     const claimB = claimDagNode(x.core, {
       projectId: x.project.id,
       runId: run0.id,
@@ -1290,10 +1502,18 @@ test("Round 1 P1：Gate 1 初次返修后首轮双轨 A/B 并行提交可正常�
       agentId: "agent-track-b",
       agentName: "Track B",
     });
-    const leaseB = claimB.dag!.find((n) => n.key === "monster_track_video_recon")!.lease!;
+    const leaseB = claimB.dag!.find(
+      (n) => n.key === "monster_track_video_recon",
+    )!.lease!;
     const revWhenBClaimed = claimB.revision;
-    assert.equal(claimB.dag!.find((n) => n.key === "monster_track_retarget")!.stale, false);
-    assert.equal(claimB.dag!.find((n) => n.key === "monster_track_video_recon")!.stale, false);
+    assert.equal(
+      claimB.dag!.find((n) => n.key === "monster_track_retarget")!.stale,
+      false,
+    );
+    assert.equal(
+      claimB.dag!.find((n) => n.key === "monster_track_video_recon")!.stale,
+      false,
+    );
 
     // A 先提交升版，B 携认领期 expectedRevision 与有效令牌并行提交必须合并成功（无 409）
     const revA = x.importGlb("p1_track_a_v1.glb");
@@ -1319,8 +1539,14 @@ test("Round 1 P1：Gate 1 初次返修后首轮双轨 A/B 并行提交可正常�
       expectedRevision: revWhenBClaimed,
       revisionIds: [revB.id],
     });
-    assert.equal(afterB.dag!.find((n) => n.key === "monster_track_retarget")!.status, "succeeded");
-    assert.equal(afterB.dag!.find((n) => n.key === "monster_track_video_recon")!.status, "succeeded");
+    assert.equal(
+      afterB.dag!.find((n) => n.key === "monster_track_retarget")!.status,
+      "succeeded",
+    );
+    assert.equal(
+      afterB.dag!.find((n) => n.key === "monster_track_video_recon")!.status,
+      "succeeded",
+    );
     assert.ok(afterB.dagState!.monster!.motionRevisionIds.includes(revA.id));
     assert.ok(afterB.dagState!.monster!.motionRevisionIds.includes(revB.id));
 
@@ -1331,7 +1557,9 @@ test("Round 1 P1：Gate 1 初次返修后首轮双轨 A/B 并行提交可正常�
       nodeKey: "monster_spatiotemporal_solve",
       agentId: "solver-agent",
     });
-    const solveLease = solveClaim.dag!.find((n) => n.key === "monster_spatiotemporal_solve")!.lease!;
+    const solveLease = solveClaim.dag!.find(
+      (n) => n.key === "monster_spatiotemporal_solve",
+    )!.lease!;
     assert.throws(
       () =>
         submitDagNodeOutput(x.core, {
@@ -1357,12 +1585,39 @@ test("Round 1 P1：Gate 1 初次返修后首轮双轨 A/B 并行提交可正常�
       comment: "发现绑定问题，作废已有双轨产物",
       expectedRevision: solveClaim.revision,
     });
-    assert.equal(rejectedAfterTracks.dag!.find((n) => n.key === "monster_track_retarget")!.stale, true);
-    assert.equal(rejectedAfterTracks.dag!.find((n) => n.key === "monster_track_video_recon")!.stale, true);
-    assert.equal(rejectedAfterTracks.dag!.find((n) => n.key === "monster_spatiotemporal_solve")!.lease, undefined);
-    assert.equal(rejectedAfterTracks.dag!.find((n) => n.key === "monster_spatiotemporal_solve")!.stale, false);
-    assert.equal(rejectedAfterTracks.dag!.find((n) => n.key === "monster_10gate_audit")!.stale, false);
-    assert.equal(rejectedAfterTracks.dag!.find((n) => n.key === "monster_delivery_gate")!.stale, false);
+    assert.equal(
+      rejectedAfterTracks.dag!.find((n) => n.key === "monster_track_retarget")!
+        .stale,
+      true,
+    );
+    assert.equal(
+      rejectedAfterTracks.dag!.find(
+        (n) => n.key === "monster_track_video_recon",
+      )!.stale,
+      true,
+    );
+    assert.equal(
+      rejectedAfterTracks.dag!.find(
+        (n) => n.key === "monster_spatiotemporal_solve",
+      )!.lease,
+      undefined,
+    );
+    assert.equal(
+      rejectedAfterTracks.dag!.find(
+        (n) => n.key === "monster_spatiotemporal_solve",
+      )!.stale,
+      false,
+    );
+    assert.equal(
+      rejectedAfterTracks.dag!.find((n) => n.key === "monster_10gate_audit")!
+        .stale,
+      false,
+    );
+    assert.equal(
+      rejectedAfterTracks.dag!.find((n) => n.key === "monster_delivery_gate")!
+        .stale,
+      false,
+    );
   } finally {
     x.clean();
   }

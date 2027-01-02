@@ -1,12 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import {
-  Bone,
-  Grid2X2,
-  Pause,
-  Play,
-  RotateCcw,
-  Upload,
-} from "lucide-react";
+import { Bone, Grid2X2, Pause, Play, RotateCcw, Upload } from "lucide-react";
 import type { StageSettings, StageStatus, VrmStage } from "./vrm-stage";
 import { TEST_DURATION, TEST_MOTIONS } from "./vrm-test-motion";
 import { PreviewState } from "./PreviewState";

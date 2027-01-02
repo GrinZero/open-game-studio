@@ -64,18 +64,23 @@ test("工作区匹配最近的登记目录，排除前缀碰撞、归档、失�
       ]),
       undefined,
     );
-    const opened = dispatch(core, "studio_open", { workspaceRoot: sub }) as any;
+    const opened = dispatch(core, "studio_open", { workspaceRoot: sub }) as {
+      project: { project: { id: string } };
+    };
     assert.equal(opened.project.project.id, nested.id);
     assert.equal(
       (
         dispatch(core, "studio_open", {
           projectId: parent.id,
           workspaceRoot: sub,
-        }) as any
+        }) as { project: { project: { id: string } } }
       ).project.project.id,
       parent.id,
     );
-    assert.equal((dispatch(core, "studio_open", {}) as any).project, undefined);
+    assert.equal(
+      (dispatch(core, "studio_open", {}) as { project?: unknown }).project,
+      undefined,
+    );
   } finally {
     core.close();
     rmSync(dir, { recursive: true, force: true });
@@ -99,7 +104,7 @@ test("studio_open 返回指定画布深链接并拒绝无效、跨项目和归�
     const opened = dispatch(core, "studio_open", {
       projectId: project.id,
       canvasId: canvas.id,
-    }) as any;
+    }) as { canvasId: string; url: string };
     assert.equal(opened.canvasId, canvas.id);
     assert.equal(new URL(opened.url).searchParams.get("canvasId"), canvas.id);
     assert.equal(new URL(opened.url).searchParams.get("projectId"), project.id);
@@ -108,7 +113,7 @@ test("studio_open 返回指定画布深链接并拒绝无效、跨项目和归�
         dispatch(core, "studio_open", {
           workspaceRoot: project.root,
           canvasId: canvas.id,
-        }) as any
+        }) as { canvasId: string }
       ).canvasId,
       canvas.id,
     );

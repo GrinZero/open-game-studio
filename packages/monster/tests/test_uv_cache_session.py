@@ -63,9 +63,16 @@ class UVCacheSessionTests(unittest.TestCase):
                 info = tarfile.TarInfo("uv/../../escape")
                 info.size = 1
                 tar.addfile(info, io.BytesIO(b"x"))
-            (store / "latest.json").write_text(json.dumps({"archive": archive.name,
-                "bytes": archive.stat().st_size, "sha256": cache_session.digest(archive),
-                "fingerprint": "unused"}))
+            (store / "latest.json").write_text(
+                json.dumps(
+                    {
+                        "archive": archive.name,
+                        "bytes": archive.stat().st_size,
+                        "sha256": cache_session.digest(archive),
+                        "fingerprint": "unused",
+                    }
+                )
+            )
             local = root / "local/uv"
             local.parent.mkdir()
             self.assertEqual(cache_session.restore(local, store)["status"], "cache_miss")

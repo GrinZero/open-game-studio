@@ -29,7 +29,6 @@ from bone_taxonomy import (  # noqa: E402
     classify_rig_bones,
     clean_uv_short_gaps_hampel,
     reconstruct_frames_with_kind_solvers,
-    savgol_smooth_array,
     whittaker_smooth_trajectory,
 )
 from pose_features import (  # noqa: E402
@@ -122,13 +121,15 @@ def run_latest_solver(
         dr_raw = np.asarray(observations.get("depth_right_all", np.zeros_like(ds_raw)), dtype=np.float64)
         vr_raw = np.asarray(observations.get("visibility_right_all", np.ones_like(vs_raw)), dtype=np.float64)
         lvr_raw = np.asarray(observations.get("logvar_right_all", np.zeros_like(lvs_raw)), dtype=np.float64)
-        stage1_raw_obs.update({
-            "uv_right": uv_r_raw,
-            "conf_right": cr_raw,
-            "depth_right": dr_raw,
-            "visibility_right": vr_raw,
-            "logvar_right": lvr_raw,
-        })
+        stage1_raw_obs.update(
+            {
+                "uv_right": uv_r_raw,
+                "conf_right": cr_raw,
+                "depth_right": dr_raw,
+                "visibility_right": vr_raw,
+                "logvar_right": lvr_raw,
+            }
+        )
     else:
         uv_r_raw = cr_raw = dr_raw = vr_raw = lvr_raw = None
 
@@ -193,13 +194,15 @@ def run_latest_solver(
         **drift_diag,
     }
     if has_right and uv_r_clean is not None and cr_gated is not None:
-        stage2_cleaned_2d.update({
-            "uv_right_clean": uv_r_clean,
-            "conf_right_gated": cr_gated,
-            "epipolar_dv_fr_px": epipolar_dv_fr_px,
-            "epipolar_gate_fr": epipolar_gate_fr,
-            "replaced_right_mask": replaced_r_mask,
-        })
+        stage2_cleaned_2d.update(
+            {
+                "uv_right_clean": uv_r_clean,
+                "conf_right_gated": cr_gated,
+                "epipolar_dv_fr_px": epipolar_dv_fr_px,
+                "epipolar_gate_fr": epipolar_gate_fr,
+                "replaced_right_mask": replaced_r_mask,
+            }
+        )
 
     # Stage 3: 3D Triangulation & Whittaker Smoothing
     pts_3d_raw, trust_raw = fuse_depth_visibility(
@@ -222,9 +225,7 @@ def run_latest_solver(
     )
     pts_3d_raw = np.asarray(pts_3d_raw, dtype=np.float64)
     trust_raw = np.asarray(trust_raw, dtype=np.float64)
-    pts_3d_smoothed = whittaker_smooth_trajectory(
-        pts_3d_raw, weights=trust_raw ** 2, lam_accel=4.0, lam_jerk=10.0
-    )
+    pts_3d_smoothed = whittaker_smooth_trajectory(pts_3d_raw, weights=trust_raw**2, lam_accel=4.0, lam_jerk=10.0)
 
     stage3_triangulation = {
         "pts_3d_raw": pts_3d_raw,
@@ -235,15 +236,17 @@ def run_latest_solver(
     # Stage 4: Layer 2 + Layer 3 Kinematic Reconstruction (+ optional Dense Surface LBS Refinement)
     rig_skinning = studio_rig_meta.get("rig_skinning") or observations.get("rig_skinning")
     dense_corrs = observations.get("dense_correspondences")
-    if dense_corrs is None and dense_surface_enabled() and rig_skinning is not None and "dense_views_all" in observations:
+    if (
+        dense_corrs is None
+        and dense_surface_enabled()
+        and rig_skinning is not None
+        and "dense_views_all" in observations
+    ):
         dv_all = observations["dense_views_all"]
         if isinstance(dv_all, dict):
             dense_corrs = match_dense_surface_correspondences(dv_all, rig_skinning, calib)
         else:
-            dense_corrs = [
-                match_dense_surface_correspondences(dv, rig_skinning, calib)[0]
-                for dv in dv_all
-            ]
+            dense_corrs = [match_dense_surface_correspondences(dv, rig_skinning, calib)[0] for dv in dv_all]
     frames_pred, stage4_diag = reconstruct_frames_with_kind_solvers(
         pts_3d=pts_3d_smoothed,
         trust=trust_raw,

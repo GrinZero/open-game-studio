@@ -246,7 +246,8 @@ const en = {
   "cover.help":
     "Supports PNG, JPG, WebP, GIF. Uploaded images are added to project assets and saved as the cover.",
   "cover.loadingImages": "Loading project images…",
-  "cover.emptyImages": "No images available yet. Upload one as the project cover.",
+  "cover.emptyImages":
+    "No images available yet. Upload one as the project cover.",
   "cover.remove": "Remove Cover",
   "cover.save": "Save Cover",
 
@@ -263,16 +264,13 @@ const en = {
   "resource.choice.text.label": "Text",
   "resource.choice.text.detail": "Reusable prompts and sticky notes",
   "resource.choice.image.label": "Image",
-  "resource.choice.image.detail":
-    "Generate images from prompts and references",
+  "resource.choice.image.detail": "Generate images from prompts and references",
   "resource.choice.video.label": "Video",
-  "resource.choice.video.detail":
-    "Generate videos from prompts and references",
+  "resource.choice.video.detail": "Generate videos from prompts and references",
   "resource.choice.model.label": "3D Model",
   "resource.choice.model.detail": "Create 3D models from text or images",
   "resource.choice.animation.label": "3D Animation",
-  "resource.choice.animation.detail":
-    "Rig characters and add motion clips",
+  "resource.choice.animation.detail": "Rig characters and add motion clips",
   "resource.choice.audio.label": "Audio",
   "resource.choice.audio.detail": "Create music, SFX, or voice clips",
   "resource.choice.source.label": "Source File",
@@ -283,8 +281,7 @@ const en = {
   "resource.choice.upload.label": "Upload",
   "resource.choice.upload.detail": "Import files from your computer",
   "resource.choice.library.label": "Add from Library",
-  "resource.choice.library.detail":
-    "Reuse pinned versions of project assets",
+  "resource.choice.library.detail": "Reuse pinned versions of project assets",
   "resource.node.defaultHeading": "Asset Production",
   "resource.node.loadingTask": "Loading task…",
   "resource.doc.readFailed": "Unable to read document",
@@ -337,8 +334,7 @@ const en = {
   "dialog.gen.pinnedVersion": "Pinned v{version}",
   "dialog.gen.referencesHint":
     "Add reference images, documents, or notes first, or generate directly from the prompt.",
-  "dialog.gen.animationNeedsModel":
-    "Select a 3D model as the animation input.",
+  "dialog.gen.animationNeedsModel": "Select a 3D model as the animation input.",
   "dialog.gen.codexHint":
     "Produced via local Codex and configured tools. Prompt, settings, and pinned references are saved; tool login, billing, and capabilities are checked by the provider.",
   "dialog.gen.codexUnavailable":
@@ -403,8 +399,7 @@ const en = {
   "codex.handoff.clipboardError":
     "Clipboard access is restricted. The reference is selected—press ⌘C or Ctrl+C to copy, then paste into Codex.",
   "codex.handoff.statusCopied": "Reference copied — ready to paste into chat",
-  "codex.handoff.statusDirect":
-    "Will be sent with your next message to Codex",
+  "codex.handoff.statusDirect": "Will be sent with your next message to Codex",
   "codex.handoff.statusCopy": "Copy and paste to reference in chat",
   "codex.handoff.copiedButton": "Copied",
   "codex.handoff.copyButton": "Copy Reference",

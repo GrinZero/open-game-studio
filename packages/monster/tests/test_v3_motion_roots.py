@@ -1,12 +1,12 @@
 """Weighted hierarchy roots and saved poses through redundant organization chains."""
 
-from copy import deepcopy
-from pathlib import Path
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from copy import deepcopy
+from pathlib import Path
 
 import numpy as np
 from scipy.spatial.transform import Rotation
@@ -21,14 +21,9 @@ def nested_rig():
     for i, name in enumerate(("Root", "Org", "Hips", "Spine1", "Rigid1")):
         head = np.array([0.03 * i, 0.02 * i, 0.2 + 0.3 * i])
         tail = head + [0.02, -0.04, 0.25]
-        rotation = (
-            aligned_rest_rotation(head, tail)
-            @ Rotation.from_euler("y", 0.11 * i).as_matrix()
-        )
+        rotation = aligned_rest_rotation(head, tail) @ Rotation.from_euler("y", 0.11 * i).as_matrix()
         basis = np.eye(4)
-        basis[:3, :3] = Rotation.from_euler(
-            "xyz", [0.08 * (i + 1), -0.03 * i, 0.05]
-        ).as_matrix()
+        basis[:3, :3] = Rotation.from_euler("xyz", [0.08 * (i + 1), -0.03 * i, 0.05]).as_matrix()
         if i < 2 or i == 4:
             basis[:3, 3] = [0.03, -0.02, 0.01]
         meta[name] = dict(
@@ -45,9 +40,7 @@ def nested_rig():
     skin = dict(
         bone_names=names,
         rest_verts=np.array([[0, 0, 0], [0, 0, 2], [0.1, 0, 1], [-0.1, 0, 1]]),
-        skin_indices=np.array(
-            [[names.index(n)] for n in ("Hips", "Spine1", "Spine1", "Rigid1")]
-        ),
+        skin_indices=np.array([[names.index(n)] for n in ("Hips", "Spine1", "Spine1", "Rigid1")]),
         skin_weights=np.ones((4, 1)),
         height=2.0,
     )
@@ -58,13 +51,17 @@ class MotionRootTests(unittest.TestCase):
     def test_small_weighted_digits_keep_channels_below_global_mass_cutoff(self):
         meta, skin = nested_rig()
         meta["Finger2_1.L"] = dict(
-            parent="Spine1", kind="digit", rest_head_world=[.2, 0, 1.3],
-            rest_tail_world=[.3, 0, 1.3], limits_rad=[[-1, 1], [0, 0], [-.2, .2]])
+            parent="Spine1",
+            kind="digit",
+            rest_head_world=[0.2, 0, 1.3],
+            rest_tail_world=[0.3, 0, 1.3],
+            limits_rad=[[-1, 1], [0, 0], [-0.2, 0.2]],
+        )
         skin["bone_names"].append("Finger2_1.L")
         # One small but real skin influence, below 0.4% of the full model.
         skin["skin_indices"] = np.vstack([skin["skin_indices"], [[len(skin["bone_names"]) - 1]]])
-        skin["skin_weights"] = np.vstack([skin["skin_weights"], [[.001]]])
-        skin["rest_verts"] = np.vstack([skin["rest_verts"], [[.3, 0, 1.3]]])
+        skin["skin_weights"] = np.vstack([skin["skin_weights"], [[0.001]]])
+        skin["rest_verts"] = np.vstack([skin["rest_verts"], [[0.3, 0, 1.3]]])
         rig = RigModel(meta, skin=skin)
         self.assertIn("Finger2_1.L", rig.slices)
         self.assertEqual(len(rig.slices["Finger2_1.L"][0]), 2)
@@ -85,9 +82,7 @@ class MotionRootTests(unittest.TestCase):
         expected = start_pose_matrices(meta)
         for name in meta:
             np.testing.assert_allclose(heads[name], expected[name][:3, 3], atol=1e-12)
-            np.testing.assert_allclose(
-                rotations[name], expected[name][:3, :3], atol=1e-12
-            )
+            np.testing.assert_allclose(rotations[name], expected[name][:3, :3], atol=1e-12)
         epsilon = 1e-6
         numeric = np.stack(
             [
@@ -99,9 +94,7 @@ class MotionRootTests(unittest.TestCase):
         np.testing.assert_allclose(jac, numeric, atol=1e-8)
         self.assertTrue(np.isfinite(points).all())
         for name in meta:
-            vector, analytic = rig.vector_jacobian(
-                params, rotations, name, [0.2, 0.3, 0.1]
-            )
+            vector, analytic = rig.vector_jacobian(params, rotations, name, [0.2, 0.3, 0.1])
             numeric = np.stack(
                 [
                     (
@@ -128,9 +121,7 @@ class MotionRootTests(unittest.TestCase):
         moved[rig.slices["Root"].start + 3] += 0.1
         before, after = rig.fk(params)[1], rig.fk(moved)[1]
         for name in meta:
-            np.testing.assert_allclose(
-                after[name] - before[name], [0.1, 0, 0], atol=1e-12
-            )
+            np.testing.assert_allclose(after[name] - before[name], [0.1, 0, 0], atol=1e-12)
 
     def test_even_small_direct_ancestor_weight_prevents_promotion(self):
         meta, skin = nested_rig()

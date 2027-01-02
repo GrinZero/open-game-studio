@@ -12,7 +12,10 @@
   },
   "scripts": {
     "dev": "tsx src/server/http.ts",
+    "prepare": "husky",
     "monster:check": "npm run check --workspace=@open-game-studio/monster",
+    "monster:lint": "npm run lint --workspace=@open-game-studio/monster",
+    "monster:format:check": "npm run format:check --workspace=@open-game-studio/monster",
     "monster:formal-gate": "npm run formal-gate --workspace=@open-game-studio/monster --",
     "monster:package": "npm run package --workspace=@open-game-studio/monster",
     "monster:call": "npm run call --workspace=@open-game-studio/monster --",
@@ -29,8 +32,24 @@
     "demo": "tsx scripts/demo.ts",
     "test:ui": "node scripts/browser-smoke.mjs",
     "test:mcp-ui": "node scripts/build-mcp-ui.mjs && node scripts/mcp-ui-smoke.mjs",
-    "format": "prettier --write src tests scripts docs *.json *.ts",
+    "lint": "eslint --max-warnings 0 src tests scripts vite.config.ts eslint.config.mjs",
+    "lint:fix": "eslint --fix --max-warnings 0 src tests scripts vite.config.ts eslint.config.mjs",
+    "format": "prettier --write src tests scripts docs *.json *.ts *.mjs .prettierrc.json",
+    "format:check": "prettier --check src tests scripts docs *.json *.ts *.mjs .prettierrc.json",
     "check:docs": "node scripts/check-docs.mjs"
+  },
+  "lint-staged": {
+    "*.{ts,tsx,js,mjs,cjs}": [
+      "eslint --max-warnings 0 --no-warn-ignored",
+      "prettier --check"
+    ],
+    "*.{json,md}": [
+      "prettier --check"
+    ],
+    "packages/monster/**/*.py": [
+      "ruff check --config packages/monster/pyproject.toml",
+      "ruff format --check --config packages/monster/pyproject.toml"
+    ]
   },
   "dependencies": {
     "@google/model-viewer": "4.3.1",
@@ -51,6 +70,7 @@
     "zod": "3.25.76"
   },
   "devDependencies": {
+    "@eslint/js": "^9.39.5",
     "@playwright/test": "1.58.0",
     "@types/express": "5.0.3",
     "@types/multer": "2.0.0",
@@ -60,9 +80,16 @@
     "@types/three": "0.183.1",
     "@vitejs/plugin-react": "5.0.3",
     "esbuild": "0.25.12",
+    "eslint": "^9.39.5",
+    "eslint-config-prettier": "^10.3.0",
+    "eslint-plugin-react-hooks": "^5.2.0",
+    "globals": "^16.5.0",
+    "husky": "^9.1.7",
+    "lint-staged": "^15.5.2",
     "prettier": "3.6.2",
     "tsx": "4.20.5",
     "typescript": "5.9.2",
+    "typescript-eslint": "^8.79.0",
     "vite": "7.1.3"
   }
 }

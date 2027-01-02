@@ -1,11 +1,11 @@
 """CPU-only unit tests for Monster vNext engine (Phase 1–3):
-  1. Intrinsic Geodesic Laplacian skinning + Continuous Top-4 soft-threshold projection.
-  2. Unified PyTorch Differentiable Spatio-Temporal Motion Solver (loop closure, Swing-Twist, floor, collision).
-  3. Track A Topology-Aware Cross-Morphology Retargeting.
-  4. Track B Zero-Train Analysis-by-Synthesis visual prep & synthetic 3D recovery.
-  5. Clean GLB Binary TRS Channel Sanitizer + 10-Gate Production Auditor.
-  6. Colab Guard TTL lease expiration & nested candidate path detection.
-  7. Non-blocking async job endpoints (submit_job / poll_job / cancel_job) + MonsterClient contract.
+1. Intrinsic Geodesic Laplacian skinning + Continuous Top-4 soft-threshold projection.
+2. Unified PyTorch Differentiable Spatio-Temporal Motion Solver (loop closure, Swing-Twist, floor, collision).
+3. Track A Topology-Aware Cross-Morphology Retargeting.
+4. Track B Zero-Train Analysis-by-Synthesis visual prep & synthetic 3D recovery.
+5. Clean GLB Binary TRS Channel Sanitizer + 10-Gate Production Auditor.
+6. Colab Guard TTL lease expiration & nested candidate path detection.
+7. Non-blocking async job endpoints (submit_job / poll_job / cancel_job) + MonsterClient contract.
 """
 
 from __future__ import annotations
@@ -193,35 +193,41 @@ class VNextSkinningTests(unittest.TestCase):
         import vnext_skinning as vs
 
         names = ["Root", "Tail4", "Tail5", "TinyZero", "Prop_Quiver", "Prop_Arrow1"]
-        heads = np.array([
-            [0.0, 0.0, 0.0],
-            [0.077, 1.267, 1.219],
-            [0.077, 1.267, 1.219],  # exact duplicate of Tail4
-            [0.0, 0.5, 0.5],        # zero length
-            [0.17, 0.24, 1.60],
-            [0.17, 0.24, 1.60],     # prop bones must NOT be deduplicated!
-        ])
-        tails = np.array([
-            [0.0, 0.1, 0.0],
-            [0.101, 1.434, 1.207],
-            [0.101, 1.434, 1.207],
-            [0.0, 0.5, 0.5],
-            [0.17, 0.24, 1.90],
-            [0.17, 0.24, 1.90],
-        ])
+        heads = np.array(
+            [
+                [0.0, 0.0, 0.0],
+                [0.077, 1.267, 1.219],
+                [0.077, 1.267, 1.219],  # exact duplicate of Tail4
+                [0.0, 0.5, 0.5],  # zero length
+                [0.17, 0.24, 1.60],
+                [0.17, 0.24, 1.60],  # prop bones must NOT be deduplicated!
+            ]
+        )
+        tails = np.array(
+            [
+                [0.0, 0.1, 0.0],
+                [0.101, 1.434, 1.207],
+                [0.101, 1.434, 1.207],
+                [0.0, 0.5, 0.5],
+                [0.17, 0.24, 1.90],
+                [0.17, 0.24, 1.90],
+            ]
+        )
         res = vs.detect_duplicate_and_zero_length_bones(names, heads, tails, eps=1e-4, protect_props=True)
         self.assertEqual(res["zero_length_bones"], ["TinyZero"])
         self.assertEqual(res["duplicate_bones"], {"Tail5": "Tail4"})
 
         # Near-ground clusters ignore airborne vertices at z=0.55m!
-        pts = np.vstack([
-            np.tile([0.5, 0.6, 0.01], (6, 1)),    # FL
-            np.tile([-0.5, 0.6, 0.01], (6, 1)),   # FR
-            np.tile([0.4, -1.2, 0.005], (6, 1)),  # HL
-            np.tile([-0.4, -1.2, 0.005], (6, 1)), # HR
-            np.tile([0.3, -0.9, 0.56], (20, 1)),  # airborne Hand — ignored!
-            np.array([[0.0, 0.0, 2.4]]),          # top of head
-        ])
+        pts = np.vstack(
+            [
+                np.tile([0.5, 0.6, 0.01], (6, 1)),  # FL
+                np.tile([-0.5, 0.6, 0.01], (6, 1)),  # FR
+                np.tile([0.4, -1.2, 0.005], (6, 1)),  # HL
+                np.tile([-0.4, -1.2, 0.005], (6, 1)),  # HR
+                np.tile([0.3, -0.9, 0.56], (20, 1)),  # airborne Hand — ignored!
+                np.array([[0.0, 0.0, 2.4]]),  # top of head
+            ]
+        )
         clusters = vs.detect_ground_clusters_by_quadrant(pts, archetype="quadruped", max_z_ratio=0.05)
         self.assertEqual(set(clusters.keys()), {"FL", "FR", "HL", "HR"})
         for c in clusters.values():
@@ -443,6 +449,7 @@ class VNextSolverAndRetargetTests(unittest.TestCase):
 class VNextDeliveryAndGuardTests(unittest.TestCase):
     def test_glb_channel_sanitizer_and_10_gate_auditor(self):
         import vnext_glb_delivery as vgd
+
         from evals.vnext_gates import audit_glb_binary_hygiene, evaluate_vnext_delivery_report
 
         gltf = {
@@ -462,7 +469,7 @@ class VNextDeliveryAndGuardTests(unittest.TestCase):
                         {"sampler": 1, "target": {"node": 0, "path": "rotation"}},
                         {"sampler": 2, "target": {"node": 1, "path": "translation"}},  # phantom child T
                         {"sampler": 3, "target": {"node": 1, "path": "rotation"}},
-                        {"sampler": 4, "target": {"node": 2, "path": "scale"}},        # phantom scale
+                        {"sampler": 4, "target": {"node": 2, "path": "scale"}},  # phantom scale
                         {"sampler": 5, "target": {"node": 2, "path": "rotation"}},
                         {"sampler": 6, "target": {"node": 3, "path": "translation"}},  # Prop_ non-root T MUST fail G01!
                     ],
@@ -564,7 +571,11 @@ class VNextDeliveryAndGuardTests(unittest.TestCase):
         # Missing solver evidence MUST FAIL G08-G10 (no N/A -> PASS!)
         res_no_sm = evaluate_vnext_delivery_report(rt_ok, is_loop=True, root_motion_mode="root_motion")
         self.assertFalse(res_no_sm["all_passed"])
-        for gk in ("G08_full_body_self_collision", "G09_swing_twist_anatomical_limits", "G10_stance_ground_contact_precision"):
+        for gk in (
+            "G08_full_body_self_collision",
+            "G09_swing_twist_anatomical_limits",
+            "G10_stance_ground_contact_precision",
+        ):
             self.assertFalse(res_no_sm["gates"][gk]["pass"])
             self.assertEqual(res_no_sm["gates"][gk]["status"], "unknown")
 
@@ -582,7 +593,9 @@ class VNextDeliveryAndGuardTests(unittest.TestCase):
                 "complete": False,
             },
         }
-        res_mf = evaluate_vnext_delivery_report(rt_ok, solver_metrics=sm_missing_front, is_loop=True, archetype="quadruped")
+        res_mf = evaluate_vnext_delivery_report(
+            rt_ok, solver_metrics=sm_missing_front, is_loop=True, archetype="quadruped"
+        )
         self.assertFalse(res_mf["all_passed"])
         self.assertFalse(res_mf["gates"]["G10_stance_ground_contact_precision"]["pass"])
 
@@ -592,27 +605,41 @@ class VNextDeliveryAndGuardTests(unittest.TestCase):
             "stance_sample_count": 100,
             "per_pad_stance_frames": {"FL": 0, "FR": 0, "HL": 49, "HR": 51},
         }
-        res_contra = evaluate_vnext_delivery_report(rt_ok, solver_metrics=sm_contra, is_loop=True, archetype="quadruped")
+        res_contra = evaluate_vnext_delivery_report(
+            rt_ok, solver_metrics=sm_contra, is_loop=True, archetype="quadruped"
+        )
         self.assertFalse(res_contra["gates"]["G10_stance_ground_contact_precision"]["pass"])
 
         # Cross-asset provenance mismatch (Hunter solver JSON fed to Spirit GLB) MUST FAIL G08-G10!
         sm_wrong_asset = {
             **sm_ok,
-            "provenance": {**sm_ok["provenance"], "motion_npz_sha256": "other_hunter_sha", "bone_names_sha256": "other_bones"},
+            "provenance": {
+                **sm_ok["provenance"],
+                "motion_npz_sha256": "other_hunter_sha",
+                "bone_names_sha256": "other_bones",
+            },
         }
-        res_cross = evaluate_vnext_delivery_report(rt_ok, solver_metrics=sm_wrong_asset, is_loop=True, archetype="quadruped")
+        res_cross = evaluate_vnext_delivery_report(
+            rt_ok, solver_metrics=sm_wrong_asset, is_loop=True, archetype="quadruped"
+        )
         self.assertFalse(res_cross["all_passed"])
         self.assertFalse(res_cross["gates"]["G08_full_body_self_collision"]["pass"])
 
         # Unknown archetype MUST FAIL G10!
-        res_unk = evaluate_vnext_delivery_report(rt_ok, solver_metrics={**sm_ok, "archetype": "mystery_blob"}, is_loop=True, archetype="mystery_blob")
+        res_unk = evaluate_vnext_delivery_report(
+            rt_ok, solver_metrics={**sm_ok, "archetype": "mystery_blob"}, is_loop=True, archetype="mystery_blob"
+        )
         self.assertFalse(res_unk["gates"]["G10_stance_ground_contact_precision"]["pass"])
 
         # Zero col_pairs_count AND deleted col_pairs_count MUST BOTH FAIL G08!
-        res_zero_col = evaluate_vnext_delivery_report(rt_ok, solver_metrics={**sm_ok, "col_pairs_count": 0}, is_loop=True, archetype="quadruped")
+        res_zero_col = evaluate_vnext_delivery_report(
+            rt_ok, solver_metrics={**sm_ok, "col_pairs_count": 0}, is_loop=True, archetype="quadruped"
+        )
         self.assertFalse(res_zero_col["gates"]["G08_full_body_self_collision"]["pass"])
         sm_no_col = {k: v for k, v in sm_ok.items() if k != "col_pairs_count"}
-        res_no_col = evaluate_vnext_delivery_report(rt_ok, solver_metrics=sm_no_col, is_loop=True, archetype="quadruped")
+        res_no_col = evaluate_vnext_delivery_report(
+            rt_ok, solver_metrics=sm_no_col, is_loop=True, archetype="quadruped"
+        )
         self.assertFalse(res_no_col["gates"]["G08_full_body_self_collision"]["pass"])
 
         # Deleted provenance.motion_npz_sha256 MUST FAIL G08-G10 (no bypass by key deletion!)
@@ -620,13 +647,21 @@ class VNextDeliveryAndGuardTests(unittest.TestCase):
             **sm_ok,
             "provenance": {k: v for k, v in sm_ok["provenance"].items() if k != "motion_npz_sha256"},
         }
-        res_no_msha = evaluate_vnext_delivery_report(rt_ok, solver_metrics=sm_no_msha, is_loop=True, archetype="quadruped")
+        res_no_msha = evaluate_vnext_delivery_report(
+            rt_ok, solver_metrics=sm_no_msha, is_loop=True, archetype="quadruped"
+        )
         self.assertFalse(res_no_msha["all_passed"])
-        for gk in ("G08_full_body_self_collision", "G09_swing_twist_anatomical_limits", "G10_stance_ground_contact_precision"):
+        for gk in (
+            "G08_full_body_self_collision",
+            "G09_swing_twist_anatomical_limits",
+            "G10_stance_ground_contact_precision",
+        ):
             self.assertFalse(res_no_msha["gates"][gk]["pass"])
 
         # Unanchored detached rigid prop MUST FAIL G06!
-        res_unanchored = evaluate_vnext_delivery_report({**rt_ok, "unanchored_prop_meshes": ["Bow_Mesh"]}, solver_metrics=sm_ok, is_loop=True, archetype="quadruped")
+        res_unanchored = evaluate_vnext_delivery_report(
+            {**rt_ok, "unanchored_prop_meshes": ["Bow_Mesh"]}, solver_metrics=sm_ok, is_loop=True, archetype="quadruped"
+        )
         self.assertFalse(res_unanchored["gates"]["G06_real_full_mesh_floor_penetration"]["pass"])
 
         # Zero stance samples MUST FAIL G10!
@@ -634,7 +669,14 @@ class VNextDeliveryAndGuardTests(unittest.TestCase):
             **sm_ok,
             "stance_sample_count": 0,
             "per_pad_stance_frames": {},
-            "contact_pad_coverage": {"archetype": "quadruped", "required": ["FL", "FR", "HL", "HR"], "present": [], "missing": ["FL", "FR", "HL", "HR"], "stance_sample_count": 0, "complete": False},
+            "contact_pad_coverage": {
+                "archetype": "quadruped",
+                "required": ["FL", "FR", "HL", "HR"],
+                "present": [],
+                "missing": ["FL", "FR", "HL", "HR"],
+                "stance_sample_count": 0,
+                "complete": False,
+            },
         }
         res_zero = evaluate_vnext_delivery_report(rt_ok, solver_metrics=sm_zero, is_loop=True, archetype="quadruped")
         self.assertFalse(res_zero["gates"]["G10_stance_ground_contact_precision"]["pass"])
@@ -651,12 +693,16 @@ class VNextDeliveryAndGuardTests(unittest.TestCase):
 
         # 750 mm lateral root jump across loop seam MUST FAIL G07!
         rt_jump750 = {**rt_ok, "wrap_root_acc_mm": 756.09, "interior_root_acc_p95_mm": 4.0}
-        res_jump750 = evaluate_vnext_delivery_report(rt_jump750, solver_metrics=sm_ok, is_loop=True, archetype="quadruped")
+        res_jump750 = evaluate_vnext_delivery_report(
+            rt_jump750, solver_metrics=sm_ok, is_loop=True, archetype="quadruped"
+        )
         self.assertFalse(res_jump750["gates"]["G07_loop_closure_c1_contract"]["pass"])
 
         # Missing wrap metrics on :loop MUST FAIL G07!
         rt_no_wrap = {k: v for k, v in rt_ok.items() if k not in ("wrap_rot_step_max_deg", "wrap_root_acc_mm")}
-        res_no_wrap = evaluate_vnext_delivery_report(rt_no_wrap, solver_metrics=sm_ok, is_loop=True, archetype="quadruped")
+        res_no_wrap = evaluate_vnext_delivery_report(
+            rt_no_wrap, solver_metrics=sm_ok, is_loop=True, archetype="quadruped"
+        )
         self.assertFalse(res_no_wrap["gates"]["G07_loop_closure_c1_contract"]["pass"])
 
         # Full audit.json wrapper payload accepted by evals/vnext_gates.py
@@ -665,7 +711,9 @@ class VNextDeliveryAndGuardTests(unittest.TestCase):
         self.assertTrue(res_wrap_ok["all_passed"])
 
         rt_bad = {**rt_ok, "real_mesh_max_floor_pen_mm": 76.0}
-        res_bad = evaluate_vnext_delivery_report(rt_bad, solver_metrics=sm_ok, is_loop=True, root_motion_mode="root_motion")
+        res_bad = evaluate_vnext_delivery_report(
+            rt_bad, solver_metrics=sm_ok, is_loop=True, root_motion_mode="root_motion"
+        )
         self.assertFalse(res_bad["all_passed"])
         self.assertFalse(res_bad["gates"]["G06_real_full_mesh_floor_penetration"]["pass"])
 
@@ -707,7 +755,10 @@ class VNextDeliveryAndGuardTests(unittest.TestCase):
             for idx in range(4):
                 (cand_dir / f"candidate_{idx}.glb").write_bytes(b"glb")
                 (drive_cand_dir / f"candidate_{idx}.glb").write_bytes(b"glb")
-            with patch.object(guard, "REPO_ROOT", root / "repo"), patch.dict("os.environ", {"MONSTER_SKIP_PS_SCAN": "1"}):
+            with (
+                patch.object(guard, "REPO_ROOT", root / "repo"),
+                patch.dict("os.environ", {"MONSTER_SKIP_PS_SCAN": "1"}),
+            ):
                 eval_res = guard.evaluate_safe_shutdown(
                     "m1",
                     "stage1_candidates_fetched",
@@ -724,7 +775,10 @@ class VNextAsyncWorkerTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as server_tmp:
             s_root = Path(server_tmp)
-            with patch.object(server, "DRIVE_ROOT", s_root / "drive"), patch.object(server, "WORK_ROOT", s_root / "work"):
+            with (
+                patch.object(server, "DRIVE_ROOT", s_root / "drive"),
+                patch.object(server, "WORK_ROOT", s_root / "work"),
+            ):
                 sub = json.loads(server.api_submit_job("noop", "wolf_01", json.dumps({"hello": "vnext"})))
                 self.assertIn("job_id", sub)
                 jid = sub["job_id"]
@@ -799,7 +853,9 @@ class VNextRound1HardeningTests(unittest.TestCase):
                 load_npz_strict(p_nan)
 
             p_ok = Path(tmp) / "ok.npz"
-            np.savez(p_ok, bone_names=np.array(["Root", "Hips"], dtype=str), vals=np.array([1.0, 2.0], dtype=np.float32))
+            np.savez(
+                p_ok, bone_names=np.array(["Root", "Hips"], dtype=str), vals=np.array([1.0, 2.0], dtype=np.float32)
+            )
             data = load_npz_strict(p_ok, required_keys=("bone_names", "vals"))
             self.assertEqual(list(data["bone_names"]), ["Root", "Hips"])
 
@@ -819,8 +875,12 @@ class VNextRound1HardeningTests(unittest.TestCase):
 
         # 2.0 m tall model with ONLY two hind feet at y in [-1.04, -0.96] (span 0.08m << 0.12*2.0=0.24m)
         rng = np.random.default_rng(7)
-        left_hind = np.column_stack([rng.uniform(-0.35, -0.25, 40), rng.uniform(-1.04, -0.96, 40), rng.uniform(0.0, 0.04, 40)])
-        right_hind = np.column_stack([rng.uniform(0.25, 0.35, 40), rng.uniform(-1.04, -0.96, 40), rng.uniform(0.0, 0.04, 40)])
+        left_hind = np.column_stack(
+            [rng.uniform(-0.35, -0.25, 40), rng.uniform(-1.04, -0.96, 40), rng.uniform(0.0, 0.04, 40)]
+        )
+        right_hind = np.column_stack(
+            [rng.uniform(0.25, 0.35, 40), rng.uniform(-1.04, -0.96, 40), rng.uniform(0.0, 0.04, 40)]
+        )
         body_top = np.array([[0.0, 0.0, 2.0], [0.0, 0.8, 1.4], [0.0, -0.9, 1.2]])
         verts = np.vstack([left_hind, right_hind, body_top]).astype(np.float64)
 
@@ -831,10 +891,16 @@ class VNextRound1HardeningTests(unittest.TestCase):
         self.assertIn("HR", quads)
 
         # Forward axis -Y flips front/back AND left/right (right-handed Z-up: x<0 is FR, x>0 is FL)
-        front_neg_y_right = np.column_stack([rng.uniform(-0.35, -0.25, 30), rng.uniform(-1.05, -0.95, 30), rng.uniform(0.0, 0.04, 30)])
-        front_neg_y_left = np.column_stack([rng.uniform(0.25, 0.35, 30), rng.uniform(-1.05, -0.95, 30), rng.uniform(0.0, 0.04, 30)])
+        front_neg_y_right = np.column_stack(
+            [rng.uniform(-0.35, -0.25, 30), rng.uniform(-1.05, -0.95, 30), rng.uniform(0.0, 0.04, 30)]
+        )
+        front_neg_y_left = np.column_stack(
+            [rng.uniform(0.25, 0.35, 30), rng.uniform(-1.05, -0.95, 30), rng.uniform(0.0, 0.04, 30)]
+        )
         verts_neg = np.vstack([front_neg_y_right, front_neg_y_left, body_top]).astype(np.float64)
-        quads_neg = detect_ground_clusters_by_quadrant(verts_neg, archetype="quadruped", forward_y_sign=-1.0, body_y_mid=0.0)
+        quads_neg = detect_ground_clusters_by_quadrant(
+            verts_neg, archetype="quadruped", forward_y_sign=-1.0, body_y_mid=0.0
+        )
         self.assertIn("FL", quads_neg)
         self.assertIn("FR", quads_neg)
         self.assertNotIn("HL", quads_neg)
@@ -861,7 +927,9 @@ class VNextRound1HardeningTests(unittest.TestCase):
                 contacts=contacts,
                 pad_names=["Leg.L", "Leg.R"],
             )
-            loaded = load_npz_strict(p, required_keys=("bone_names", "local_quats", "joint_omega", "fps", "contacts", "pad_names"))
+            loaded = load_npz_strict(
+                p, required_keys=("bone_names", "local_quats", "joint_omega", "fps", "contacts", "pad_names")
+            )
             self.assertAlmostEqual(float(np.asarray(loaded["fps"]).reshape(-1)[0]), 30.0, places=4)
             # is_loop=True appends frame 0 as the closure frame -> 12 + 1 = 13
             self.assertEqual(tuple(loaded["contacts"].shape), (13, 2))

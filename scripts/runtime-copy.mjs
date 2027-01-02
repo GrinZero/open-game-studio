@@ -28,7 +28,9 @@ export function isExcludedRuntimeSegment(part, entry = "") {
  * drift checks, backup, and rollback so protected user files never leak into skills.
  */
 export function isIgnoredSkillEntry(name) {
-  return name === ".package-skill.json" || isExcludedRuntimeSegment(name, "skills");
+  return (
+    name === ".package-skill.json" || isExcludedRuntimeSegment(name, "skills")
+  );
 }
 
 // Python environments, caches, registries, project data and cloud credentials belong to
@@ -44,7 +46,9 @@ export function runtimeCopyFilter(entry, source, baseDir = process.cwd()) {
 }
 
 export function isProtectedRuntimeRelativePath(relPath) {
-  const normalized = String(relPath || "").replaceAll("\\", "/").replace(/^\/+/, "");
+  const normalized = String(relPath || "")
+    .replaceAll("\\", "/")
+    .replace(/^\/+/, "");
   if (!normalized) return false;
   const parts = normalized.split("/").filter(Boolean);
   const entry = parts[0];
@@ -75,7 +79,11 @@ export function assertNonRootPath(rawPath, label = "路径") {
  * Validate target path, its parent chain up to `allowedBase` (and root), and nearest
  * existing ancestor realpath. Rejects any symlink segment or path escape outside `allowedBase`.
  */
-export function assertSafePathWithin(targetPath, allowedBase, label = "目标路径") {
+export function assertSafePathWithin(
+  targetPath,
+  allowedBase,
+  label = "目标路径",
+) {
   const absTarget = assertNonRootPath(targetPath, label);
   const absBase = allowedBase
     ? assertNonRootPath(allowedBase, `${label}允许根目录`)
@@ -83,7 +91,9 @@ export function assertSafePathWithin(targetPath, allowedBase, label = "目标路
 
   const relCheck = path.relative(absBase, absTarget);
   if (relCheck.startsWith("..") || path.isAbsolute(relCheck)) {
-    throw new Error(`${label} 越界，不在允许根目录内: ${absTarget} outside ${absBase}`);
+    throw new Error(
+      `${label} 越界，不在允许根目录内: ${absTarget} outside ${absBase}`,
+    );
   }
 
   // Check every existing segment along target -> base for symlinks

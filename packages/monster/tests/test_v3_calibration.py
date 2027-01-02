@@ -1,11 +1,12 @@
 """Known rigid geometry tests for camera alignment and far-limb confidence selection."""
 
-from dataclasses import replace
 import copy
 import json
-from pathlib import Path
 import sys
 import unittest
+from dataclasses import replace
+from pathlib import Path
+
 import cv2
 import numpy as np
 
@@ -16,7 +17,6 @@ from reading_pipeline import (
 )
 from reprojection_solver import RigModel, exp_so3
 from studio_camera import Camera, cameras_from_calibration, triangulate
-
 
 POINTS = np.array(
     [
@@ -108,21 +108,15 @@ class CameraAlignmentTests(unittest.TestCase):
                     170,
                 )
                 E = exp_so3([0.035, -0.025, 0.045])
-                target = replace(
-                    camera, R=E @ camera.R, t=E @ camera.t + [0.06, -0.035, 0.045]
-                )
+                target = replace(camera, R=E @ camera.R, t=E @ camera.t + [0.06, -0.035, 0.045])
                 mask = silhouette(target)
-                fitted, report = align_frame0_camera_chamfer(
-                    camera, POINTS, mask, FACES, maxiter=20
-                )
+                fitted, report = align_frame0_camera_chamfer(camera, POINTS, mask, FACES, maxiter=20)
                 self.assertTrue(report["accepted"])
                 self.assertLess(report["silhouette_iou_before"], 0.7)
                 self.assertGreater(report["silhouette_iou_after"], 0.99)
                 self.assertLess(report["chamfer_px_after"], 0.1)
                 self.assertLess(
-                    np.linalg.norm(
-                        fitted.project(POINTS) - target.project(POINTS), axis=-1
-                    ).mean(),
+                    np.linalg.norm(fitted.project(POINTS) - target.project(POINTS), axis=-1).mean(),
                     1,
                 )
                 if kind == "ortho":
@@ -134,15 +128,11 @@ class CameraAlignmentTests(unittest.TestCase):
                 json.dumps(report, allow_nan=False)
 
     def test_already_aligned_and_unobservable_ortho_depth_do_not_drift(self):
-        camera = Camera(
-            exp_so3([0.15, -0.1, 0.08]), [-0.03, 0.04, 3], 128, 128, "ortho", 2.5
-        )
+        camera = Camera(exp_so3([0.15, -0.1, 0.08]), [-0.03, 0.04, 3], 128, 128, "ortho", 2.5)
         mask = silhouette(camera)
         deeper = replace(camera, t=camera.t + [0, 0, 7])
         np.testing.assert_array_equal(mask, silhouette(deeper))
-        fitted, report = align_frame0_camera_chamfer(
-            deeper, POINTS, mask, FACES, maxiter=5
-        )
+        fitted, report = align_frame0_camera_chamfer(deeper, POINTS, mask, FACES, maxiter=5)
         self.assertIs(fitted, deeper)
         self.assertFalse(report["accepted"])
         self.assertEqual(report["before"], 0)
@@ -151,13 +141,9 @@ class CameraAlignmentTests(unittest.TestCase):
             align_frame0_camera_chamfer(camera, POINTS, np.zeros_like(mask), FACES)
 
     def test_more_than_5000_faces_remain_filled_silhouettes(self):
-        camera = Camera(
-            exp_so3([0.15, -0.1, 0.08]), [-0.03, 0.04, 3], 128, 128, "ortho", 2.5
-        )
+        camera = Camera(exp_so3([0.15, -0.1, 0.08]), [-0.03, 0.04, 3], 128, 128, "ortho", 2.5)
         faces = np.tile(FACES, (418, 1))
-        fitted, report = align_frame0_camera_chamfer(
-            camera, POINTS, silhouette(camera), faces, maxiter=1
-        )
+        fitted, report = align_frame0_camera_chamfer(camera, POINTS, silhouette(camera), faces, maxiter=1)
         self.assertIs(fitted, camera)
         self.assertEqual(report["rasterized_faces"], 5016)
         self.assertEqual(report["silhouette_iou_before"], 1)
@@ -182,9 +168,7 @@ class FarLimbSelectionTests(unittest.TestCase):
         expected[0, 1, far] = 0.04
         np.testing.assert_allclose(result, expected)
         np.testing.assert_array_equal(conf, saved)
-        self.assertFalse(
-            np.array_equal(uv, original)
-        )  # fixture contains actual conflicting pixels
+        self.assertFalse(np.array_equal(uv, original))  # fixture contains actual conflicting pixels
 
     def test_confidence_and_twelve_percent_boundary_preserve_valid_readings(self):
         rig, cameras, base = limb_fixture()
@@ -203,9 +187,7 @@ class FarLimbSelectionTests(unittest.TestCase):
                 # Weighted orthographic ray intersection gives this exact shared-axis residual.
                 uv[0, 1, point, 1] += residual_share * H * (1 + (side / front) ** 2)
                 X = triangulate(cameras, uv[0], conf[0])
-                actual = (
-                    np.linalg.norm(cameras[1].project(X)[point] - uv[0, 1, point]) / H
-                )
+                actual = np.linalg.norm(cameras[1].project(X)[point] - uv[0, 1, point]) / H
                 self.assertAlmostEqual(actual, residual_share, places=12)
                 result = downweight_contradicting_far_limb(rig, cameras, uv, conf, H)
                 self.assertAlmostEqual(result[0, 1, point], side * expected_factor)
@@ -220,16 +202,12 @@ class FarLimbSelectionTests(unittest.TestCase):
             point = 2 * rig.index[name] + 1
             uv[0, 1, point, 1] += 90
             conf[0, 1, point] = 0.4
-        result = downweight_contradicting_far_limb(
-            rig, cameras, uv, conf, rig.height_px(cameras[1])
-        )
+        result = downweight_contradicting_far_limb(rig, cameras, uv, conf, rig.height_px(cameras[1]))
         self.assertAlmostEqual(result[0, 1, 2 * rig.index["Foot.L"] + 1], 0.04)
         self.assertAlmostEqual(result[0, 1, 2 * rig.index["Foot.R"] + 1], 0.4)
         conf[:, 0] = 0.3
         np.testing.assert_array_equal(
-            downweight_contradicting_far_limb(
-                rig, cameras, uv, conf, rig.height_px(cameras[1])
-            ),
+            downweight_contradicting_far_limb(rig, cameras, uv, conf, rig.height_px(cameras[1])),
             conf,
         )
 
@@ -237,9 +215,7 @@ class FarLimbSelectionTests(unittest.TestCase):
         rig, cameras, _ = limb_fixture()
         c = replace(cameras[0], type="persp", focal_px=500)
         height = rig.height_px(c)
-        shifted = replace(
-            c, t=c.t + [0, 0, float(c.depth(rig.fk(rig.zero())[0].mean(0)))]
-        )
+        shifted = replace(c, t=c.t + [0, 0, float(c.depth(rig.fk(rig.zero())[0].mean(0)))])
         self.assertAlmostEqual(rig.height_px(shifted), height / 2)
         meta = copy.deepcopy(rig.meta)
         meta["Prop_remote"] = dict(

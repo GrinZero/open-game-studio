@@ -33,14 +33,15 @@ if str(ROOT) not in sys.path:
 
 import vnext_glb_delivery as vgd  # noqa: E402
 
-
 # ---------------------------------------------------------------------------
 # Helpers for B1 synthetic multi-view fixtures
 # ---------------------------------------------------------------------------
 
+
 def _build_synthetic_rig_and_proxy(n_verts_grid: int = 8):
     """Build a small quadruped DifferentiableRig and subdivided proxy mesh."""
     import vnext_motion_solver as vms
+
     from tests.test_vnext_engine import _build_synthetic_quadruped_rig_dict
 
     rig_data, pads = _build_synthetic_quadruped_rig_dict()
@@ -134,6 +135,7 @@ def _baseline_recompute_flow_vis(rig, wR_m, wt_m, views, u_verts, u_tris, u_bidx
 # Helpers for B2 synthetic mesh fixtures
 # ---------------------------------------------------------------------------
 
+
 class _MockVertex:
     __slots__ = ("co",)
 
@@ -223,7 +225,14 @@ def _reference_mesh_sequence_eval(
         for spec, b_eval in zip(body_specs, fdata["bodies"]):
             coords = b_eval["coords"]
             M = b_eval["matrix_world"]
-            pv = np.array([_ref_transform_matrix_point(M, coords[i], float32_sim=float32_sim) for i in range(len(coords))], dtype=np.float64) if len(coords) else np.zeros((0, 3), dtype=np.float64)
+            pv = (
+                np.array(
+                    [_ref_transform_matrix_point(M, coords[i], float32_sim=float32_sim) for i in range(len(coords))],
+                    dtype=np.float64,
+                )
+                if len(coords)
+                else np.zeros((0, 3), dtype=np.float64)
+            )
             frame_body_verts.append(pv)
             if len(pv):
                 mz = float(pv[:, 2].min())
@@ -238,7 +247,11 @@ def _reference_mesh_sequence_eval(
                 in_b = (ve[:, 0] < len(pv)) & (ve[:, 1] < len(pv))
                 e = ve[in_b]
                 if len(e):
-                    rlen = spec["ref_valid_rest_len"][in_b] if "ref_valid_rest_len" in spec else spec["valid_rest_len"][in_b]
+                    rlen = (
+                        spec["ref_valid_rest_len"][in_b]
+                        if "ref_valid_rest_len" in spec
+                        else spec["valid_rest_len"][in_b]
+                    )
                     plen = np.linalg.norm(pv[e[:, 0]] - pv[e[:, 1]], axis=1)
                     rat = plen / rlen
                     frame_ratios.append(rat)
@@ -268,7 +281,14 @@ def _reference_mesh_sequence_eval(
         for pspec, p_eval in zip(prop_specs, fdata["props"]):
             coords = p_eval["coords"]
             M = p_eval["matrix_world"]
-            pv = np.array([_ref_transform_matrix_point(M, coords[i], float32_sim=float32_sim) for i in range(len(coords))], dtype=np.float64) if len(coords) else np.zeros((0, 3), dtype=np.float64)
+            pv = (
+                np.array(
+                    [_ref_transform_matrix_point(M, coords[i], float32_sim=float32_sim) for i in range(len(coords))],
+                    dtype=np.float64,
+                )
+                if len(coords)
+                else np.zeros((0, 3), dtype=np.float64)
+            )
             if len(pv):
                 min_all_z = min(min_all_z, float(pv[:, 2].min()))
             bn = pspec["anchor_bone"]
@@ -278,12 +298,18 @@ def _reference_mesh_sequence_eval(
                 s_idx = s_idx[s_idx < len(pv)]
                 if len(s_idx):
                     pts_sub = pv[s_idx]
-                    local_pts = np.array([_ref_transform_matrix_point(bm_inv, pt, float32_sim=float32_sim) for pt in pts_sub], dtype=np.float64)
+                    local_pts = np.array(
+                        [_ref_transform_matrix_point(bm_inv, pt, float32_sim=float32_sim) for pt in pts_sub],
+                        dtype=np.float64,
+                    )
                     if prop_rest_local[pspec["name"]] is None:
                         prop_rest_local[pspec["name"]] = local_pts
                     else:
                         n_c = min(len(local_pts), len(prop_rest_local[pspec["name"]]))
-                        drift = float(np.linalg.norm(local_pts[:n_c] - prop_rest_local[pspec["name"]][:n_c], axis=1).max() * 1000.0)
+                        drift = float(
+                            np.linalg.norm(local_pts[:n_c] - prop_rest_local[pspec["name"]][:n_c], axis=1).max()
+                            * 1000.0
+                        )
                         if drift > max_prop_drift:
                             max_prop_drift = drift
                             worst_prop_name = pspec["name"]
@@ -315,6 +341,7 @@ def _reference_mesh_sequence_eval(
 # ---------------------------------------------------------------------------
 # B1 Tests
 # ---------------------------------------------------------------------------
+
 
 class Stage3B1SharedLbsTests(unittest.TestCase):
     def _require_b1_deps(self):
@@ -350,28 +377,32 @@ class Stage3B1SharedLbsTests(unittest.TestCase):
             )
             anchor_ids = np.where(vis0)[0][::2].astype(np.int64)
             self.assertGreater(len(anchor_ids), 0)
-            views.append({
-                "K_np": cam["K"],
-                "R_np": cam["R_cw"],
-                "t_np": cam["t_cw"],
-                "W": cam["W"],
-                "H": cam["H"],
-                "T": T,
-                "anchor_ids": anchor_ids,
-                "flow_vis": torch.ones((T - 1, len(anchor_ids)), dtype=torch.float32),
-            })
+            views.append(
+                {
+                    "K_np": cam["K"],
+                    "R_np": cam["R_cw"],
+                    "t_np": cam["t_cw"],
+                    "W": cam["W"],
+                    "H": cam["H"],
+                    "T": T,
+                    "anchor_ids": anchor_ids,
+                    "flow_vis": torch.ones((T - 1, len(anchor_ids)), dtype=torch.float32),
+                }
+            )
 
         if include_empty_view:
-            views.append({
-                "K_np": cam0["K"],
-                "R_np": cam0["R_cw"],
-                "t_np": cam0["t_cw"],
-                "W": cam0["W"],
-                "H": cam0["H"],
-                "T": T,
-                "anchor_ids": np.zeros((0,), dtype=np.int64),
-                "flow_vis": torch.ones((T - 1, 0), dtype=torch.float32),
-            })
+            views.append(
+                {
+                    "K_np": cam0["K"],
+                    "R_np": cam0["R_cw"],
+                    "t_np": cam0["t_cw"],
+                    "W": cam0["W"],
+                    "H": cam0["H"],
+                    "T": T,
+                    "anchor_ids": np.zeros((0,), dtype=np.int64),
+                    "flow_vis": torch.ones((T - 1, 0), dtype=torch.float32),
+                }
+            )
 
         return T, wR, wt, views
 
@@ -445,7 +476,17 @@ class Stage3B1SharedLbsTests(unittest.TestCase):
         # Single active view
         single_views = [copy.deepcopy(views_with_empty[0])]
         stats_single = vz.recompute_multiview_flow_visibility(
-            rig, wR, wt, single_views, u_verts, u_tris, u_bidx, u_bw, num_frames=T, rerasterize_stride=4, lbs_chunk_size=8
+            rig,
+            wR,
+            wt,
+            single_views,
+            u_verts,
+            u_tris,
+            u_bidx,
+            u_bw,
+            num_frames=T,
+            rerasterize_stride=4,
+            lbs_chunk_size=8,
         )
         self.assertEqual(stats_single["effective_views"], 1)
         self.assertEqual(stats_single["lbs_batch_calls"], 3)
@@ -455,7 +496,17 @@ class Stage3B1SharedLbsTests(unittest.TestCase):
         # 2 active views + 1 zero-anchor view: skipped_zero_anchor_views == 1, rasterize still 48
         mixed_views = copy.deepcopy(views_with_empty)
         stats_mixed = vz.recompute_multiview_flow_visibility(
-            rig, wR, wt, mixed_views, u_verts, u_tris, u_bidx, u_bw, num_frames=T, rerasterize_stride=4, lbs_chunk_size=8
+            rig,
+            wR,
+            wt,
+            mixed_views,
+            u_verts,
+            u_tris,
+            u_bidx,
+            u_bw,
+            num_frames=T,
+            rerasterize_stride=4,
+            lbs_chunk_size=8,
         )
         self.assertEqual(stats_mixed["effective_views"], 2)
         self.assertEqual(stats_mixed["skipped_zero_anchor_views"], 1)
@@ -533,7 +584,17 @@ class Stage3B1SharedLbsTests(unittest.TestCase):
 
         with patch.object(rig, "lbs_transform", side_effect=_oom_on_large_chunk):
             stats_oom = vz.recompute_multiview_flow_visibility(
-                rig, wR, wt, oom_views, u_verts, u_tris, u_bidx, u_bw, num_frames=T, rerasterize_stride=4, lbs_chunk_size=8
+                rig,
+                wR,
+                wt,
+                oom_views,
+                u_verts,
+                u_tris,
+                u_bidx,
+                u_bw,
+                num_frames=T,
+                rerasterize_stride=4,
+                lbs_chunk_size=8,
             )
         self.assertEqual(stats_oom["oom_fallbacks"], 2)  # 8 -> 4 -> 2
         self.assertEqual(stats_oom["effective_lbs_chunk_size"], 2)
@@ -555,7 +616,9 @@ class Stage3B1SharedLbsTests(unittest.TestCase):
         rig, u_verts, u_tris, u_bidx, u_bw = _build_synthetic_rig_and_proxy(n_verts_grid=6)
         T = 18
         cam0 = _look_at_camera(np.array([1.7, -2.1, 2.85]), np.array([0.0, 0.2, 0.85]), width=72, height=72, focal=95.0)
-        cam1 = _look_at_camera(np.array([-1.7, -2.0, 2.85]), np.array([0.0, 0.2, 0.85]), width=72, height=72, focal=95.0)
+        cam1 = _look_at_camera(
+            np.array([-1.7, -2.0, 2.85]), np.array([0.0, 0.2, 0.85]), width=72, height=72, focal=95.0
+        )
 
         # Render synthetic multi-view frames with large visible motion so foreground silhouettes,
         # optical flow (fvalid), and silhouette IoU are strictly non-zero on both views.
@@ -584,10 +647,17 @@ class Stage3B1SharedLbsTests(unittest.TestCase):
                 img = np.full((cam["H"], cam["W"], 3), 225, dtype=np.uint8)
                 img[mask > 0] = (55, 85, 145)
                 frames.append(img)
-            view_specs.append({
-                "camera": {"K": cam["K"].tolist(), "R_cw": cam["R_cw"].tolist(), "t_cw": cam["t_cw"].tolist(), "fps": 24.0},
-                "frames": frames,
-            })
+            view_specs.append(
+                {
+                    "camera": {
+                        "K": cam["K"].tolist(),
+                        "R_cw": cam["R_cw"].tolist(),
+                        "t_cw": cam["t_cw"].tolist(),
+                        "fps": 24.0,
+                    },
+                    "frames": frames,
+                }
+            )
 
         proxy = {"u_verts": u_verts, "u_tris": u_tris, "u_bidx": u_bidx, "u_bw": u_bw}
 
@@ -609,8 +679,16 @@ class Stage3B1SharedLbsTests(unittest.TestCase):
 
             def _baseline_rerast(rig_arg, wR_m, wt_m, views_arg, uv_arg, ut_arg, ubi_arg, ubw_arg, **kw):
                 lbs_c, rast_c = _baseline_recompute_flow_vis(
-                    rig_arg, wR_m, wt_m, views_arg, uv_arg, ut_arg, ubi_arg, ubw_arg,
-                    num_frames=int(kw["num_frames"]), stride=int(kw.get("rerasterize_stride", 4)),
+                    rig_arg,
+                    wR_m,
+                    wt_m,
+                    views_arg,
+                    uv_arg,
+                    ut_arg,
+                    ubi_arg,
+                    ubw_arg,
+                    num_frames=int(kw["num_frames"]),
+                    stride=int(kw.get("rerasterize_stride", 4)),
                 )
                 return {"lbs_batch_calls": lbs_c, "rasterize_calls": rast_c}
 
@@ -625,15 +703,25 @@ class Stage3B1SharedLbsTests(unittest.TestCase):
                 if len(patches) == 3:
                     with patches[2]:
                         rp, jo, rep = vz.solve_zero_train_video_to_motion(
-                            rig, proxy, view_specs,
-                            stage1_adam_steps=4, stage2_adam_steps=4, lbfgs_steps=0,
-                            rerasterize_stride=2, lbs_chunk_size=lbs_chunk_size,
+                            rig,
+                            proxy,
+                            view_specs,
+                            stage1_adam_steps=4,
+                            stage2_adam_steps=4,
+                            lbfgs_steps=0,
+                            rerasterize_stride=2,
+                            lbs_chunk_size=lbs_chunk_size,
                         )
                 else:
                     rp, jo, rep = vz.solve_zero_train_video_to_motion(
-                        rig, proxy, view_specs,
-                        stage1_adam_steps=4, stage2_adam_steps=4, lbfgs_steps=0,
-                        rerasterize_stride=2, lbs_chunk_size=lbs_chunk_size,
+                        rig,
+                        proxy,
+                        view_specs,
+                        stage1_adam_steps=4,
+                        stage2_adam_steps=4,
+                        lbfgs_steps=0,
+                        rerasterize_stride=2,
+                        lbs_chunk_size=lbs_chunk_size,
                     )
             return rp, jo, rep, torch.stack(pre_clip_grads), bundles
 
@@ -687,6 +775,7 @@ class Stage3B1SharedLbsTests(unittest.TestCase):
 # B2 Tests
 # ---------------------------------------------------------------------------
 
+
 class Stage3B2BatchedGlbMetricsTests(unittest.TestCase):
     def test_transform_world_chunked_row_col_neg_scale_and_projective(self):
         rng = np.random.default_rng(2026)
@@ -694,11 +783,14 @@ class Stage3B2BatchedGlbMetricsTests(unittest.TestCase):
 
         # Affine matrix with rotation + non-uniform negative scale (mirror reflection, det < 0) + translation
         ang = 0.73
-        R = np.array([
-            [np.cos(ang), -np.sin(ang), 0.2],
-            [np.sin(ang), np.cos(ang), -0.15],
-            [-0.1, 0.25, 1.0],
-        ], dtype=np.float64)
+        R = np.array(
+            [
+                [np.cos(ang), -np.sin(ang), 0.2],
+                [np.sin(ang), np.cos(ang), -0.15],
+                [-0.1, 0.25, 1.0],
+            ],
+            dtype=np.float64,
+        )
         S_neg = np.diag([-1.4, 0.85, 1.2])
         M = np.eye(4, dtype=np.float64)
         M[:3, :3] = R @ S_neg
@@ -763,13 +855,15 @@ class Stage3B2BatchedGlbMetricsTests(unittest.TestCase):
 
         # Rigid prop anchored to Hand.R
         prop_local_rest = rng.uniform(-0.1, 0.1, size=(120, 3))
-        prop_specs = [{
-            "name": "Prop_Sword",
-            "anchor_bone": "Hand.R",
-            "is_flexible": False,
-            "sample_idx": np.arange(0, 120, 2, dtype=np.int64),
-            "rest_local_pts": None,
-        }]
+        prop_specs = [
+            {
+                "name": "Prop_Sword",
+                "anchor_bone": "Hand.R",
+                "is_flexible": False,
+                "sample_idx": np.arange(0, 120, 2, dtype=np.int64),
+                "rest_local_pts": None,
+            }
+        ]
 
         # Build 6 frames including varying vertex counts & deliberate prop drift on frame 4 & floor dip on frame 5
         frames_data = []
@@ -804,14 +898,16 @@ class Stage3B2BatchedGlbMetricsTests(unittest.TestCase):
             if f == 4:
                 prop_world[:, 0] += 0.0032  # 3.2 mm drift on frame 4
 
-            frames_data.append({
-                "bodies": [
-                    {"coords": c0, "matrix_world": M0},
-                    {"coords": c1, "matrix_world": M1},
-                ],
-                "props": [{"coords": prop_world, "matrix_world": np.eye(4, dtype=np.float64)}],
-                "bmats": {"Hand.R": bm_hand},
-            })
+            frames_data.append(
+                {
+                    "bodies": [
+                        {"coords": c0, "matrix_world": M0},
+                        {"coords": c1, "matrix_world": M1},
+                    ],
+                    "props": [{"coords": prop_world, "matrix_world": np.eye(4, dtype=np.float64)}],
+                    "bmats": {"Hand.R": bm_hand},
+                }
+            )
 
         z_floor = 0.0
         ref = _reference_mesh_sequence_eval(body_specs, prop_specs, frames_data, z_floor=z_floor)
@@ -827,6 +923,7 @@ class Stage3B2BatchedGlbMetricsTests(unittest.TestCase):
                 def _rel():
                     nonlocal releases
                     releases += 1
+
                 return {
                     "acquire_mesh": lambda it=item: _MockMesh(it["coords"]),
                     "release_mesh": _rel,
@@ -889,11 +986,13 @@ class Stage3B2BatchedGlbMetricsTests(unittest.TestCase):
                 rel_on_err += 1
 
             return (
-                [{
-                    "acquire_mesh": lambda: _MockMesh(rest_b0),
-                    "release_mesh": _rel,
-                    "matrix_world": np.zeros((3, 3)),  # Invalid shape -> raises ValueError inside try
-                }],
+                [
+                    {
+                        "acquire_mesh": lambda: _MockMesh(rest_b0),
+                        "release_mesh": _rel,
+                        "matrix_world": np.zeros((3, 3)),  # Invalid shape -> raises ValueError inside try
+                    }
+                ],
                 [],
                 {},
             )
@@ -905,12 +1004,15 @@ class Stage3B2BatchedGlbMetricsTests(unittest.TestCase):
     def test_boundary_precision_guard_zero_gate_flip_g04_g05_g06(self):
         """Adversarial float32-vs-float64 boundary test right on G04 (1.35), G05 (1.8/0.45), G06 (3.0mm/5.0mm)."""
         # Matrix with irrational rotation/translation where float32 matmul differs slightly (~1e-7) from float64
-        M = np.array([
-            [0.81234567, -0.58317654, 0.0, 1.1234567],
-            [0.58317654, 0.81234567, 0.0, -2.7654321],
-            [0.0, 0.0, 1.0, 0.33333333],
-            [0.0, 0.0, 0.0, 1.0],
-        ], dtype=np.float64)
+        M = np.array(
+            [
+                [0.81234567, -0.58317654, 0.0, 1.1234567],
+                [0.58317654, 0.81234567, 0.0, -2.7654321],
+                [0.0, 0.0, 1.0, 0.33333333],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            dtype=np.float64,
+        )
 
         # Build 1000 disjoint edges so we can place ratios directly on 1.35 and 1.80 boundaries
         n_edges = 1000
@@ -922,7 +1024,9 @@ class Stage3B2BatchedGlbMetricsTests(unittest.TestCase):
             edges[i] = [2 * i, 2 * i + 1]
 
         rv_f64 = vgd.transform_vertices_world_chunked(rest_coords, M)
-        rv_f32_ref = np.array([_ref_transform_matrix_point(M, p, float32_sim=True) for p in rest_coords], dtype=np.float64)
+        rv_f32_ref = np.array(
+            [_ref_transform_matrix_point(M, p, float32_sim=True) for p in rest_coords], dtype=np.float64
+        )
         rlen_f64 = np.linalg.norm(rv_f64[edges[:, 0]] - rv_f64[edges[:, 1]], axis=1)
         rlen_f32_ref = np.linalg.norm(rv_f32_ref[edges[:, 0]] - rv_f32_ref[edges[:, 1]], axis=1)
 
@@ -940,20 +1044,24 @@ class Stage3B2BatchedGlbMetricsTests(unittest.TestCase):
         prop_coords_f1 = prop_coords_f0.copy()
         prop_coords_f1[:, 0] += 0.00500002  # right across 5.0 mm prop drift boundary
 
-        body_specs = [{
-            "name": "BoundaryBody",
-            "valid_edges": edges,
-            "valid_rest_len": rlen_f64,
-            "ref_valid_rest_len": rlen_f32_ref,
-            "ref_rest_len_fn": lambda eids: rlen_f32_ref[eids],
-        }]
-        prop_specs = [{
-            "name": "Prop_Boundary",
-            "anchor_bone": "Root",
-            "is_flexible": False,
-            "sample_idx": np.array([0, 1], dtype=np.int64),
-            "rest_local_pts": None,
-        }]
+        body_specs = [
+            {
+                "name": "BoundaryBody",
+                "valid_edges": edges,
+                "valid_rest_len": rlen_f64,
+                "ref_valid_rest_len": rlen_f32_ref,
+                "ref_rest_len_fn": lambda eids: rlen_f32_ref[eids],
+            }
+        ]
+        prop_specs = [
+            {
+                "name": "Prop_Boundary",
+                "anchor_bone": "Root",
+                "is_flexible": False,
+                "sample_idx": np.array([0, 1], dtype=np.int64),
+                "rest_local_pts": None,
+            }
+        ]
         frames_data = [
             {
                 "bodies": [{"coords": rest_coords, "matrix_world": M}],
@@ -978,23 +1086,29 @@ class Stage3B2BatchedGlbMetricsTests(unittest.TestCase):
         def _ref_local_fn_factory(em, mw, bm_inv, s_idx):
             vs = em.vertices
             pts_w = [_ref_transform_matrix_point(mw, vs[int(vi)].co, float32_sim=True) for vi in s_idx]
-            return np.array([_ref_transform_matrix_point(bm_inv, pt, float32_sim=True) for pt in pts_w], dtype=np.float64)
+            return np.array(
+                [_ref_transform_matrix_point(bm_inv, pt, float32_sim=True) for pt in pts_w], dtype=np.float64
+            )
 
         def _frame_eval(f: int):
             fd = frames_data[f]
             return (
-                [{
-                    "acquire_mesh": lambda c=fd["bodies"][0]["coords"]: _MockMesh(c),
-                    "release_mesh": lambda: None,
-                    "matrix_world": fd["bodies"][0]["matrix_world"],
-                    "ref_vertex_fn_factory": _ref_vertex_fn_factory,
-                }],
-                [{
-                    "acquire_mesh": lambda c=fd["props"][0]["coords"]: _MockMesh(c),
-                    "release_mesh": lambda: None,
-                    "matrix_world": fd["props"][0]["matrix_world"],
-                    "ref_local_fn_factory": _ref_local_fn_factory,
-                }],
+                [
+                    {
+                        "acquire_mesh": lambda c=fd["bodies"][0]["coords"]: _MockMesh(c),
+                        "release_mesh": lambda: None,
+                        "matrix_world": fd["bodies"][0]["matrix_world"],
+                        "ref_vertex_fn_factory": _ref_vertex_fn_factory,
+                    }
+                ],
+                [
+                    {
+                        "acquire_mesh": lambda c=fd["props"][0]["coords"]: _MockMesh(c),
+                        "release_mesh": lambda: None,
+                        "matrix_world": fd["props"][0]["matrix_world"],
+                        "ref_local_fn_factory": _ref_local_fn_factory,
+                    }
+                ],
                 fd["bmats"],
             )
 
@@ -1019,7 +1133,12 @@ class Stage3B2BatchedGlbMetricsTests(unittest.TestCase):
 
         def _to_verify_rec(res):
             return {
-                "binary_channels": {"animations_count": 1, "non_root_translation_channels": 0, "root_translation_channels": 1, "scale_channels": 0},
+                "binary_channels": {
+                    "animations_count": 1,
+                    "non_root_translation_channels": 0,
+                    "root_translation_channels": 1,
+                    "scale_channels": 0,
+                },
                 "has_deformable_skin": True,
                 "vertices": len(rest_coords),
                 "max_influences_per_vert": 4,
@@ -1048,20 +1167,24 @@ class Stage3B2BatchedGlbMetricsTests(unittest.TestCase):
         M = np.eye(4, dtype=np.float64)
         M[:3, 3] = [0.1, -0.2, 0.3]
 
-        body_specs = [{
-            "name": "Body_100k",
-            "valid_edges": np.zeros((0, 2), dtype=np.int64),
-            "valid_rest_len": np.zeros((0,), dtype=np.float64),
-        }]
+        body_specs = [
+            {
+                "name": "Body_100k",
+                "valid_edges": np.zeros((0, 2), dtype=np.int64),
+                "valid_rest_len": np.zeros((0,), dtype=np.float64),
+            }
+        ]
         scratch = vgd.VertexTransformBuffer()
 
         def _frame_eval(f: int):
             return (
-                [{
-                    "acquire_mesh": lambda: mock_mesh,
-                    "release_mesh": lambda: None,
-                    "matrix_world": M,
-                }],
+                [
+                    {
+                        "acquire_mesh": lambda: mock_mesh,
+                        "release_mesh": lambda: None,
+                        "matrix_world": M,
+                    }
+                ],
                 [],
                 {},
             )
@@ -1118,31 +1241,53 @@ class Stage3B2BatchedGlbMetricsTests(unittest.TestCase):
             {"name": "Body_A", "rest_vert_count": 3, "valid_edges": edges_tri, "valid_rest_len": tri_rlen},
             {"name": "Body_Masked", "rest_vert_count": 3, "valid_edges": edges_tri, "valid_rest_len": tri_rlen},
         ]
-        prop_specs = [{
-            "name": "Prop_Dynamic",
-            "anchor_bone": "Root",
-            "is_flexible": False,
-            "sample_idx": np.array([0, 1], dtype=np.int64),
-            "rest_vert_count": 2,
-            "rest_local_pts": None,
-        }]
+        prop_specs = [
+            {
+                "name": "Prop_Dynamic",
+                "anchor_bone": "Root",
+                "is_flexible": False,
+                "sample_idx": np.array([0, 1], dtype=np.int64),
+                "rest_vert_count": 2,
+                "rest_local_pts": None,
+            }
+        ]
         eye = np.eye(4, dtype=np.float64)
 
         def _ref_v_factory(em, mw):
             vs = em.vertices
-            return lambda vids: np.array([_ref_transform_matrix_point(mw, vs[int(i)].co) for i in vids], dtype=np.float64)
+            return lambda vids: np.array(
+                [_ref_transform_matrix_point(mw, vs[int(i)].co) for i in vids], dtype=np.float64
+            )
 
         def _dyn_frame_eval(f: int):
             body_a_pts = tri if f == 0 else tri * 1.35
             body_b_pts = tri if f == 0 else np.zeros((0, 3), dtype=np.float64)
-            prop_pts = np.array([[0.0, 0.0, 0.5], [0.1, 0.0, 0.5]], dtype=np.float64) if f == 0 else np.array([[0.0, 0.0, 0.5]], dtype=np.float64)
+            prop_pts = (
+                np.array([[0.0, 0.0, 0.5], [0.1, 0.0, 0.5]], dtype=np.float64)
+                if f == 0
+                else np.array([[0.0, 0.0, 0.5]], dtype=np.float64)
+            )
             return (
                 [
-                    {"acquire_mesh": lambda c=body_a_pts: _MockMesh(c), "release_mesh": lambda: None, "matrix_world": eye, "ref_vertex_fn_factory": _ref_v_factory},
-                    {"acquire_mesh": lambda c=body_b_pts: _MockMesh(c), "release_mesh": lambda: None, "matrix_world": eye, "ref_vertex_fn_factory": _ref_v_factory},
+                    {
+                        "acquire_mesh": lambda c=body_a_pts: _MockMesh(c),
+                        "release_mesh": lambda: None,
+                        "matrix_world": eye,
+                        "ref_vertex_fn_factory": _ref_v_factory,
+                    },
+                    {
+                        "acquire_mesh": lambda c=body_b_pts: _MockMesh(c),
+                        "release_mesh": lambda: None,
+                        "matrix_world": eye,
+                        "ref_vertex_fn_factory": _ref_v_factory,
+                    },
                 ],
                 [
-                    {"acquire_mesh": lambda c=prop_pts: _MockMesh(c), "release_mesh": lambda: None, "matrix_world": eye},
+                    {
+                        "acquire_mesh": lambda c=prop_pts: _MockMesh(c),
+                        "release_mesh": lambda: None,
+                        "matrix_world": eye,
+                    },
                 ],
                 {"Root": eye},
             )
@@ -1162,7 +1307,12 @@ class Stage3B2BatchedGlbMetricsTests(unittest.TestCase):
         self.assertGreaterEqual(res_dyn["boundary_recomputes"]["loop_snapshot"], 2)
 
         verify_rec = {
-            "binary_channels": {"animations_count": 1, "non_root_translation_channels": 0, "root_translation_channels": 1, "scale_channels": 0},
+            "binary_channels": {
+                "animations_count": 1,
+                "non_root_translation_channels": 0,
+                "root_translation_channels": 1,
+                "scale_channels": 0,
+            },
             "has_deformable_skin": True,
             "vertices": 6,
             "max_influences_per_vert": 4,
@@ -1497,9 +1647,18 @@ print("BLENDER_5_COUNTEREXAMPLES_AND_DYNAMIC_OK")
             }
             proc = subprocess.run(
                 [
-                    blender_bin, "-b", "--factory-startup", "-t", "2",
-                    "--python-exit-code", "1", "-P", str(script_path),
-                    "--", str(ROOT / "worker"), str(tmp_path),
+                    blender_bin,
+                    "-b",
+                    "--factory-startup",
+                    "-t",
+                    "2",
+                    "--python-exit-code",
+                    "1",
+                    "-P",
+                    str(script_path),
+                    "--",
+                    str(ROOT / "worker"),
+                    str(tmp_path),
                 ],
                 env=env,
                 capture_output=True,

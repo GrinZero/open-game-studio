@@ -22,7 +22,6 @@ def build_html_review_page(
     all_b = strat["all_bones"]
     s1 = report["stages"]["stage1_perception_2d"]
     s3 = report["stages"]["stage3_triangulation_3d"]
-    s4 = report["stages"]["stage4_kinematic_fk"]
     temp = report["temporal_quality"]
     golden = report["golden_frames"]
 
@@ -62,7 +61,7 @@ def build_html_review_page(
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>Monster Studio Eval — {html.escape(report['benchmark_id'])}</title>
+  <title>Monster Studio Eval — {html.escape(report["benchmark_id"])}</title>
   <style>
     body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0f141c; color: #e6edf3; margin: 0; padding: 24px; }}
     .container {{ max-width: 1180px; margin: 0 auto; }}
@@ -81,28 +80,28 @@ def build_html_review_page(
 </head>
 <body>
   <div class="container">
-    <h1>Monster Studio Eval — <code>{html.escape(report['benchmark_id'])}</code></h1>
-    <p class="metric-sub">Solver: <code>{html.escape(report['solver_name'])}</code> | Tier: <code>{html.escape(report['tier'])}</code> | Created: <code>{html.escape(report['created_at'])}</code></p>
+    <h1>Monster Studio Eval — <code>{html.escape(report["benchmark_id"])}</code></h1>
+    <p class="metric-sub">Solver: <code>{html.escape(report["solver_name"])}</code> | Tier: <code>{html.escape(report["tier"])}</code> | Created: <code>{html.escape(report["created_at"])}</code></p>
     <div class="grid">
       <div class="card">
         <div>Primary Bones Direction Error</div>
-        <div class="metric-val">{pri['direction_mean_deg']:.3f}°</div>
-        <div class="metric-sub">{pri['count']} Primary Bones | All 77 Bones: {all_b['direction_mean_deg']:.3f}°</div>
+        <div class="metric-val">{pri["direction_mean_deg"]:.3f}°</div>
+        <div class="metric-sub">{pri["count"]} Primary Bones | All 77 Bones: {all_b["direction_mean_deg"]:.3f}°</div>
       </div>
       <div class="card">
         <div>Primary Non-Leaf SO(3) Error</div>
-        <div class="metric-val">{pri['nonleaf_rot_mean_deg']:.3f}°</div>
-        <div class="metric-sub">Full Primary Rot: {pri['full_rot_mean_deg']:.3f}° | All Non-Leaf: {all_b['nonleaf_rot_mean_deg']:.3f}°</div>
+        <div class="metric-val">{pri["nonleaf_rot_mean_deg"]:.3f}°</div>
+        <div class="metric-sub">Full Primary Rot: {pri["full_rot_mean_deg"]:.3f}° | All Non-Leaf: {all_b["nonleaf_rot_mean_deg"]:.3f}°</div>
       </div>
       <div class="card">
         <div>2D Perception UV MAE (2K)</div>
-        <div class="metric-val">{s1['overall_uv_mae_px']:.2f} px</div>
-        <div class="metric-sub">PCK@8px: {s1['pck_at_8px']:.1f}% | PCK@16px: {s1['pck_at_16px']:.1f}%</div>
+        <div class="metric-val">{s1["overall_uv_mae_px"]:.2f} px</div>
+        <div class="metric-sub">PCK@8px: {s1["pck_at_8px"]:.1f}% | PCK@16px: {s1["pck_at_16px"]:.1f}%</div>
       </div>
       <div class="card">
         <div>Temporal Jitter Reduction</div>
-        <div class="metric-val">{temp['total_accel_jitter_reduction_pct']:.1f}%</div>
-        <div class="metric-sub">Raw Accel {s3['raw_accel_jitter']:.4f} → FK {temp['fk_3d_accel_mean']:.4f} | Lag: {temp['estimated_primary_lag_frames']:.2f}f</div>
+        <div class="metric-val">{temp["total_accel_jitter_reduction_pct"]:.1f}%</div>
+        <div class="metric-sub">Raw Accel {s3["raw_accel_jitter"]:.4f} → FK {temp["fk_3d_accel_mean"]:.4f} | Lag: {temp["estimated_primary_lag_frames"]:.2f}f</div>
       </div>
     </div>
     {video_section}

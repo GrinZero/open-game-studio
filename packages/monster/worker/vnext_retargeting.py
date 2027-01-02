@@ -17,7 +17,6 @@ from typing import Any
 import numpy as np
 import torch
 import torch.nn.functional as F
-
 from vnext_motion_solver import (
     AdaptiveConvergenceController,
     DifferentiableRig,
@@ -273,7 +272,9 @@ def build_procedural_pounce_slash(
 
     windup_l = _smooth_pulse(u, 0.34, 0.07)
     set_rot("Shoulder.L", -0.25 * windup_l + 0.30 * slash_l, z0, 0.20 * windup_l - 0.18 * slash_l)
-    set_rot("Arm.L", -0.55 * windup_l + 0.72 * slash_l - 0.22 * crouch, 0.18 * slash_l, 0.35 * windup_l - 0.30 * slash_l)
+    set_rot(
+        "Arm.L", -0.55 * windup_l + 0.72 * slash_l - 0.22 * crouch, 0.18 * slash_l, 0.35 * windup_l - 0.30 * slash_l
+    )
     set_rot("LowerArm.L", 0.65 * windup_l - 0.25 * slash_l + 0.35 * crouch + 0.30 * land_dip, z0, z0)
     set_rot("Hand.L", -0.35 * windup_l + 0.35 * slash_l, z0, z0)
 
@@ -346,12 +347,15 @@ def _detect_weapon_hands(rig: DifferentiableRig) -> set[str]:
 def _quat_mul_np(q1: np.ndarray, q2: np.ndarray) -> np.ndarray:
     w1, x1, y1, z1 = q1[..., 0], q1[..., 1], q1[..., 2], q1[..., 3]
     w2, x2, y2, z2 = q2[..., 0], q2[..., 1], q2[..., 2], q2[..., 3]
-    return np.stack([
-        w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
-        w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
-        w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
-        w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
-    ], axis=-1)
+    return np.stack(
+        [
+            w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+            w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+            w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+            w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+        ],
+        axis=-1,
+    )
 
 
 def _axis_angle_to_quat_np(axis: np.ndarray, angle: np.ndarray | float) -> np.ndarray:
@@ -391,7 +395,11 @@ def _biped_empty_arm_omega(
     Only applies static drop when rest upper arm is nearly horizontal (T-pose). Never adds wrong-axis
     local-Y twist to a sideways bone.
     """
-    arm_name = f"Arm.{side}" if f"Arm.{side}" in rig.bone_idx else (f"UpperArm.{side}" if f"UpperArm.{side}" in rig.bone_idx else None)
+    arm_name = (
+        f"Arm.{side}"
+        if f"Arm.{side}" in rig.bone_idx
+        else (f"UpperArm.{side}" if f"UpperArm.{side}" in rig.bone_idx else None)
+    )
     if arm_name is None:
         return None, None
     bi = rig.bone_idx[arm_name]
@@ -402,7 +410,6 @@ def _biped_empty_arm_omega(
         return None, None
     a = a / a_norm
 
-    T = ph_leg.shape[0]
     ph_np = ph_leg.detach().cpu().numpy().astype(np.float64)
 
     # Check if rest upper arm is nearly horizontal T-pose (|z| < 0.45)
@@ -433,13 +440,17 @@ def _biped_empty_arm_omega(
     arm_omega = torch.tensor(_quat_to_axis_angle_np(q_tot), dtype=torch.float32)
 
     # Subtle elbow hinge flex around its local X bend axis (plus small swing follow-through)
-    elbow_name = f"LowerArm.{side}" if f"LowerArm.{side}" in rig.bone_idx else (f"Forearm.{side}" if f"Forearm.{side}" in rig.bone_idx else None)
+    elbow_name = (
+        f"LowerArm.{side}"
+        if f"LowerArm.{side}" in rig.bone_idx
+        else (f"Forearm.{side}" if f"Forearm.{side}" in rig.bone_idx else None)
+    )
     elbow_omega = None
     if elbow_name is not None:
         e_bi = rig.bone_idx[elbow_name]
         Re = rig.rest_world[e_bi, :3, :3].detach().cpu().numpy().astype(np.float64)
         e_axis_loc = Re.T @ np.array([1.0, 0.0, 0.0], dtype=np.float64)
-            # Positive forward bend keeps forearm naturally bent forward (subtle follow-through)
+        # Positive forward bend keeps forearm naturally bent forward (subtle follow-through)
         e_ang = fwd_sgn * (float(elbow_flex) + 0.05 * np.cos(ph_np))
         elbow_omega = torch.tensor(
             _quat_to_axis_angle_np(_axis_angle_to_quat_np(e_axis_loc, e_ang)),
@@ -510,12 +521,21 @@ def build_procedural_biped_walk(
 
     # Upright pelvis & gentle torso counter-rotation
     lean = 0.09 if is_run else 0.03
-    set_rot("Hips", 0.02 * dyn_scale * torch.cos(2.0 * phase), 0.03 * torch.sin(phase), -0.055 * dyn_scale * torch.sin(phase))
+    set_rot(
+        "Hips",
+        0.02 * dyn_scale * torch.cos(2.0 * phase),
+        0.03 * torch.sin(phase),
+        -0.055 * dyn_scale * torch.sin(phase),
+    )
     spine_ids = [idx for idx, r in enumerate(rig.roles) if r == "spine"]
     n_sp = max(1, len(spine_ids))
     for bi in spine_ids:
         omega[:, bi] = torch.stack(
-            [lean * fwd_sgn * torch.ones(T) / n_sp, -0.025 * torch.sin(phase) / n_sp, 0.075 * dyn_scale * torch.sin(phase) / n_sp],
+            [
+                lean * fwd_sgn * torch.ones(T) / n_sp,
+                -0.025 * torch.sin(phase) / n_sp,
+                0.075 * dyn_scale * torch.sin(phase) / n_sp,
+            ],
             dim=-1,
         )
     for bi in [idx for idx, r in enumerate(rig.roles) if r == "neck"]:
@@ -533,7 +553,9 @@ def build_procedural_biped_walk(
             el_n = f"LowerArm.{side}" if f"LowerArm.{side}" in rig.bone_idx else f"Forearm.{side}"
             if arm_n in rig.bone_idx:
                 sgn_s = 1.0 if side == "L" else -1.0
-                set_rot(arm_n, 0.05 * torch.sin(ph_leg + math.pi), 0.28 * sgn_s * torch.ones(T), 0.04 * torch.cos(ph_leg))
+                set_rot(
+                    arm_n, 0.05 * torch.sin(ph_leg + math.pi), 0.28 * sgn_s * torch.ones(T), 0.04 * torch.cos(ph_leg)
+                )
             if el_n in rig.bone_idx:
                 sgn_s = 1.0 if side == "L" else -1.0
                 set_rot(el_n, z0, 0.10 * sgn_s * torch.ones(T), 0.14 * sgn_s * torch.ones(T))
@@ -807,7 +829,7 @@ def retarget_normalized_clip_to_rig(
         Phi_pinv = torch.linalg.pinv(Phi)
         t_frac = torch.linspace(0.0, 1.0, T + 1, device=device)[:-1].unsqueeze(-1)
         lin_stride = t_frac * stride_vec.unsqueeze(0) if stride_vec is not None else torch.zeros((T, 3), device=device)
-        k_orders = [0.0] + [float(k ** 4) for k in range(1, K + 1) for _ in range(2)]
+        k_orders = [0.0] + [float(k**4) for k in range(1, K + 1) for _ in range(2)]
         k4_w = torch.tensor(k_orders, dtype=torch.float32, device=device)
         k4_r = k4_w[:, None]
         k4_j = k4_w[:, None, None]
@@ -843,7 +865,13 @@ def retarget_normalized_clip_to_rig(
             opt_params = [c_root, c_joint]
 
         def decode() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-            if split_fourier and c_root_lo is not None and c_root_hi is not None and c_joint_lo is not None and c_joint_hi is not None:
+            if (
+                split_fourier
+                and c_root_lo is not None
+                and c_root_hi is not None
+                and c_joint_lo is not None
+                and c_joint_hi is not None
+            ):
                 c_r = torch.cat([c_root_lo, c_root_hi], dim=0)
                 c_j = torch.cat([c_joint_lo, c_joint_hi], dim=0)
             else:
@@ -853,7 +881,9 @@ def retarget_normalized_clip_to_rig(
     else:
         if cache_hit and cached_entry is not None:
             c_root = cached_entry["c_root"].to(device=device, dtype=torch.float32).clone().detach().requires_grad_(True)
-            c_joint = cached_entry["c_joint"].to(device=device, dtype=torch.float32).clone().detach().requires_grad_(True)
+            c_joint = (
+                cached_entry["c_joint"].to(device=device, dtype=torch.float32).clone().detach().requires_grad_(True)
+            )
         else:
             c_root = init_root.clone().detach().requires_grad_(True)
             c_joint = init_omega.clone().detach().requires_grad_(True)
@@ -886,7 +916,11 @@ def retarget_normalized_clip_to_rig(
             fps_ref=fps,
         )
 
-        l_axial = F.huber_loss(jo[:, axial_mask], init_omega_axial, delta=0.10) if (has_axial and init_omega_axial is not None) else zero_scalar
+        l_axial = (
+            F.huber_loss(jo[:, axial_mask], init_omega_axial, delta=0.10)
+            if (has_axial and init_omega_axial is not None)
+            else zero_scalar
+        )
         l_root_z = F.huber_loss(rp[:, 2], init_root_z, delta=0.05) + 2.0 * rp[:, 0].pow(2).mean()
         l_limb_reg = 0.15 * jo[:, non_axial_mask].pow(2).mean() if has_non_axial else zero_scalar
 
@@ -917,7 +951,11 @@ def retarget_normalized_clip_to_rig(
             + 10.0 * (rj.pow(2).mean() + qj.pow(2).mean())
         )
 
-        pen_hull = F.relu(rig.z_floor - fg[..., 2]).pow(2).sum(dim=-1).mean() if (fg is not None and fg.shape[1] > 0) else zero_scalar
+        pen_hull = (
+            F.relu(rig.z_floor - fg[..., 2]).pow(2).sum(dim=-1).mean()
+            if (fg is not None and fg.shape[1] > 0)
+            else zero_scalar
+        )
         pen_bones = F.relu(rig.z_floor - wt[:, 1:, 2]).pow(2).sum(dim=-1).mean()
         if has_col and col_p is not None and col_q is not None and col_min_dists_u0 is not None:
             dists = batch_segment_distance(wt[:, col_p], wtail[:, col_p], wt[:, col_q], wtail[:, col_q])
@@ -949,7 +987,9 @@ def retarget_normalized_clip_to_rig(
                     z_candidates.append(float(fg[..., 2].min().item()))
                 min_z = min(z_candidates) if z_candidates else rig.z_floor
                 max_floor_pen_mm = max(0.0, (rig.z_floor - min_z) * 1000.0)
-                max_col_mm = float(pen_col_t.max().item() * 1000.0) if (pen_col_t is not None and pen_col_t.numel() > 0) else 0.0
+                max_col_mm = (
+                    float(pen_col_t.max().item() * 1000.0) if (pen_col_t is not None and pen_col_t.numel() > 0) else 0.0
+                )
                 if sw_ex.numel() > 0:
                     max_anat_deg = float(max(sw_ex.max().item(), tw_ex.max().item()) * 180.0 / math.pi)
                 else:
@@ -979,8 +1019,12 @@ def retarget_normalized_clip_to_rig(
                 last_evidence = ev
 
         return (
-            18.0 * l_ee + 12.0 * l_axial + 6.0 * l_root_z + l_limb_reg
-            + l_sm + l_sp
+            18.0 * l_ee
+            + 12.0 * l_axial
+            + 6.0 * l_root_z
+            + l_limb_reg
+            + l_sm
+            + l_sp
             + 3000.0 * (pen_hull + pen_pads + pen_bones)
             + 700.0 * stance_z
             + 4500.0 * slip
@@ -988,7 +1032,9 @@ def retarget_normalized_clip_to_rig(
             + l_anat
         )
 
-    min_full_adam_steps = max(30, int(round(0.22 * n_adam_steps))) if not cache_hit else max(15, int(round(0.10 * n_adam_steps)))
+    min_full_adam_steps = (
+        max(30, int(round(0.22 * n_adam_steps))) if not cache_hit else max(15, int(round(0.10 * n_adam_steps)))
+    )
     controller = AdaptiveConvergenceController(
         enabled=adaptive_budget,
         total_steps=n_adam_steps,
@@ -1002,7 +1048,9 @@ def retarget_normalized_clip_to_rig(
     adam_steps_run = 0
     high_modes_active = not split_fourier
 
-    def _promote_high_modes(opt_ref: torch.optim.Optimizer, sched_ref: torch.optim.lr_scheduler.CosineAnnealingLR, step_mark: int) -> None:
+    def _promote_high_modes(
+        opt_ref: torch.optim.Optimizer, sched_ref: torch.optim.lr_scheduler.CosineAnnealingLR, step_mark: int
+    ) -> None:
         nonlocal high_modes_active, promoted_step
         if high_modes_active:
             return
@@ -1050,7 +1098,13 @@ def retarget_normalized_clip_to_rig(
         if split_fourier and not high_modes_active:
             _promote_high_modes(opt, sched, adam_steps_run)
 
-    if split_fourier and c_root_lo is not None and c_root_hi is not None and c_joint_lo is not None and c_joint_hi is not None:
+    if (
+        split_fourier
+        and c_root_lo is not None
+        and c_root_hi is not None
+        and c_joint_lo is not None
+        and c_joint_hi is not None
+    ):
         c_root = torch.cat([c_root_lo.detach(), c_root_hi.detach()], dim=0).requires_grad_(True)
         c_joint = torch.cat([c_joint_lo.detach(), c_joint_hi.detach()], dim=0).requires_grad_(True)
         split_fourier = False
@@ -1102,14 +1156,22 @@ def retarget_normalized_clip_to_rig(
                 abs_imp = prev_lbfgs_loss - cur_lbfgs_loss
                 rel_imp = abs_imp / max(abs(prev_lbfgs_loss), 1e-6)
                 prev_lbfgs_loss = cur_lbfgs_loss
-                if bool(last_evidence.get("passed", False)) and math.isfinite(cur_lbfgs_loss) and (rel_imp < 0.01 or abs_imp < 5.0e-4):
+                if (
+                    bool(last_evidence.get("passed", False))
+                    and math.isfinite(cur_lbfgs_loss)
+                    and (rel_imp < 0.01 or abs_imp < 5.0e-4)
+                ):
                     lbfgs_early_stopped = lbfgs_iters_done < n_lbfgs_steps
                     break
 
     with torch.no_grad():
         final_loss = float(compute_loss(collect_evidence=True).item())
 
-    if adaptive_budget and (controller.early_stopped or lbfgs_early_stopped) and not bool(last_evidence.get("passed", False)):
+    if (
+        adaptive_budget
+        and (controller.early_stopped or lbfgs_early_stopped)
+        and not bool(last_evidence.get("passed", False))
+    ):
         rem_adam = n_adam_steps - adam_steps_run
         if rem_adam > 0:
             opt_rem = torch.optim.Adam(opt_params, lr=0.015)
@@ -1182,9 +1244,7 @@ def retarget_normalized_clip_to_rig(
         "lbfgs_steps_budget": int(n_lbfgs_steps),
         "lbfgs_evals_executed": int(lbfgs_evals_run),
         "lbfgs_early_stopped": bool(lbfgs_early_stopped),
-        "fallback_to_full_budget": bool(
-            adaptive_budget and not controller.early_stopped and not lbfgs_early_stopped
-        ),
+        "fallback_to_full_budget": bool(adaptive_budget and not controller.early_stopped and not lbfgs_early_stopped),
         "physics_evidence": dict(last_evidence),
         "cache_hit": bool(cache_hit),
         "cache_stored": bool(cache_stored),

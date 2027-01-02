@@ -1,7 +1,7 @@
 import os
-from pathlib import Path
 import sys
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
@@ -11,16 +11,15 @@ import torch.nn as nn
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "worker"))
 
-from dinov2_pose_trainer import MonsterDINOv2PoseProbe
-from pose_features import (
+from dinov2_pose_trainer import MonsterDINOv2PoseProbe  # noqa: E402
+from pose_features import (  # noqa: E402
     backbone_mode,
     pipeline_feature_flags,
     reader_crops_enabled,
     reader_dense_enabled,
 )
-from pose_finetuning import configure_backbone, load_probe_weights
-from reader_v3 import (
-    ReaderHeads,
+from pose_finetuning import load_probe_weights  # noqa: E402
+from reader_v3 import (  # noqa: E402
     Video2RigReaderNet,
     corrupt_context,
     crop_sides,
@@ -28,34 +27,29 @@ from reader_v3 import (
     end_groups,
     joints_from_dense_fields,
     rasterize_dense_fields,
-    read_crops,
-    reader_losses,
-    sample_maps,
     sight_depth_targets,
     smear_limbs_capsules_gpu,
 )
-from reading_pipeline import (
+from reading_pipeline import (  # noqa: E402
     downweight_contradicting_far_limb,
     downweight_flipped_limbs,
     downweight_overlapping_twins,
-    fix_twins_viterbi,
     jump_pass_constant_velocity,
 )
-from reprojection_solver import (
+from reprojection_solver import (  # noqa: E402
     RigModel,
-    _apply_body_picture_weights,
     axis_roles,
     find_hinges,
     fit_clip_2d_reprojection,
     robust_cauchy_loss,
 )
-from software_rasterizer import (
+from software_rasterizer import (  # noqa: E402
     rasterize_triangles_torch,
     render_fast_review_frames,
     render_mesh_software,
     vertex_normals,
 )
-from studio_camera import cameras_from_calibration
+from studio_camera import cameras_from_calibration  # noqa: E402
 
 
 def _test_cameras(width=512, height=512, scale=2.2, center=(0.0, 0.0, 0.8)):
@@ -78,9 +72,7 @@ class _DummyDINOv2Small(nn.Module):
         super().__init__()
         self.embed_dim = embed_dim
         self.embeddings = nn.Conv2d(3, embed_dim, kernel_size=14, stride=14)
-        self.blocks = nn.ModuleList(
-            [nn.Linear(embed_dim, embed_dim) for _ in range(depth)]
-        )
+        self.blocks = nn.ModuleList([nn.Linear(embed_dim, embed_dim) for _ in range(depth)])
         self.norm = nn.LayerNorm(embed_dim)
 
     def forward_features(self, x: torch.Tensor):
@@ -341,9 +333,7 @@ class Video2RigAbsorptionTests(unittest.TestCase):
             "rest_lengths": np.array([0.4]),
             "height": 2.0,
         }
-        dense_fields = rasterize_dense_fields(
-            verts, skin, cam, grid=64, local_norm="height"
-        )
+        dense_fields = rasterize_dense_fields(verts, skin, cam, grid=64, local_norm="height")
         part = dense_fields["part"]
         local = dense_fields["local"]
         depth = dense_fields["depth"]
@@ -492,9 +482,7 @@ class Video2RigAbsorptionTests(unittest.TestCase):
         # Displace Foot.R.head in left-side view (view 1, where right leg is far) at t=4 with conf < 0.5
         conf_far[3:6, 1, f_rh] = 0.45
         uv_far[4, 1, f_rh] += np.array([0.0, -120.0])
-        c_far = downweight_contradicting_far_limb(
-            rig, cameras, uv_far, conf_far, window_expand=True
-        )
+        c_far = downweight_contradicting_far_limb(rig, cameras, uv_far, conf_far, window_expand=True)
         self.assertLess(float(c_far[4, 1, f_rh]), 0.1)
         self.assertLess(float(c_far[3, 1, f_rh]), 0.1)
         self.assertLess(float(c_far[5, 1, f_rh]), 0.1)
@@ -533,7 +521,7 @@ class Video2RigAbsorptionTests(unittest.TestCase):
 
         shin_w = _bone_weights("Shin.L")
         self.assertIn(60.0, shin_w.values())  # non-bend hinge axis
-        self.assertIn(2.0, shin_w.values())   # primary bend axis
+        self.assertIn(2.0, shin_w.values())  # primary bend axis
 
         # Check robust_cauchy_loss callable & finite-difference derivatives
         loss_fn = robust_cauchy_loss(np.array([6.0, 12.0]), n_robust=2)
@@ -624,9 +612,7 @@ class Video2RigAbsorptionTests(unittest.TestCase):
         }
         panel_frames = [[rgb.copy(), rgb.copy()]]
         params = np.vstack([rig.start_params(), rig.start_params()])
-        review = render_fast_review_frames(
-            rig, [cam], params, skin=skin, video_panels=panel_frames
-        )
+        review = render_fast_review_frames(rig, [cam], params, skin=skin, video_panels=panel_frames)
         self.assertEqual(len(review["frames"]), 2)
         # 4 columns of width 64 -> total width 256
         self.assertEqual(review["frames"][0].shape, (64, 256, 3))

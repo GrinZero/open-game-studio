@@ -1,4 +1,5 @@
 """Unpack a Monster deployment into an isolated version directory."""
+
 from __future__ import annotations
 
 import hashlib
@@ -8,19 +9,20 @@ import tarfile
 import tempfile
 from pathlib import Path, PurePosixPath
 
-
-EXCLUDED_RUNTIME_SEGMENTS = frozenset({
-    ".venv",
-    ".blender-venv",
-    "__pycache__",
-    "var",
-    ".game-studio",
-    "endpoint_registry.json",
-    "runtime-update.json",
-    "scratch",
-    "node_modules",
-    ".DS_Store",
-})
+EXCLUDED_RUNTIME_SEGMENTS = frozenset(
+    {
+        ".venv",
+        ".blender-venv",
+        "__pycache__",
+        "var",
+        ".game-studio",
+        "endpoint_registry.json",
+        "runtime-update.json",
+        "scratch",
+        "node_modules",
+        ".DS_Store",
+    }
+)
 
 
 def _is_excluded_part(part: str) -> bool:
@@ -72,9 +74,7 @@ def verify_package(package, expected_release_id: str = "", expected_source_diges
         raise ValueError("Release file manifest does not match unpacked contents")
 
     if expected_release_id and manifest.get("release_id") != expected_release_id:
-        raise ValueError(
-            f"Release ID mismatch: expected {expected_release_id}, got {manifest.get('release_id')}"
-        )
+        raise ValueError(f"Release ID mismatch: expected {expected_release_id}, got {manifest.get('release_id')}")
     if expected_source_digest and manifest.get("source_digest") != expected_source_digest:
         raise ValueError(
             f"Release source digest mismatch: expected {expected_source_digest}, got {manifest.get('source_digest')}"
@@ -98,8 +98,13 @@ def install_release(archive, releases_root, expected_release_id: str = "", expec
                 raise ValueError("Deployment archive exceeds 32 MiB")
             for member in members:
                 name = PurePosixPath(member.name)
-                if (not member.isfile() or name.is_absolute() or ".." in name.parts
-                        or not name.parts or name.parts[0] != "monster"):
+                if (
+                    not member.isfile()
+                    or name.is_absolute()
+                    or ".." in name.parts
+                    or not name.parts
+                    or name.parts[0] != "monster"
+                ):
                     raise ValueError("Invalid archive entry")
             tar.extractall(staging, members=members, filter="data")
         manifest = verify_package(

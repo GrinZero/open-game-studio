@@ -16,7 +16,6 @@ Enforces:
 from __future__ import annotations
 
 import argparse
-import html
 import json
 import math
 import os
@@ -31,17 +30,20 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from sop_gate import (  # noqa: E402
-    MONSTER_ROOT,
     WORKER_DIR,
     assert_gate,
-    resolve_g1_candidate_files,
     load_ledger,
     mark_awaiting_review,
     now_taipei_iso,
+    resolve_g1_candidate_files,
     save_ledger,
     sha256_file,
     sha256_json,
 )
+
+if str(WORKER_DIR) not in sys.path:
+    sys.path.insert(0, str(WORKER_DIR))
+
 import numpy as np  # noqa: E402
 from bone_taxonomy import (  # noqa: E402
     JOINT_LIMITS_SCHEMA,
@@ -50,11 +52,10 @@ from bone_taxonomy import (  # noqa: E402
     audit_pose_dataset_coverage,
     classify_rig_bones,
     euler_xyz_to_matrix_numpy,
-    probe_rig_joint_limits,
     inspect_pose_boundary_utilization,
+    probe_rig_joint_limits,
     sample_boundary_exploration_pose_euler_dict,
     sample_root_translation_offset,
-    sample_stratified_pose_euler_dict,
     validate_canonical_rig_bone_names,
 )
 from pose_features import (  # noqa: E402
@@ -75,8 +76,12 @@ def compute_posed_bone_endpoints_fk(
 ) -> dict[str, dict[str, list[float]]]:
     """Forward kinematics evaluation of 3D bone `(head_3d, tail_3d)` under sampled local Euler deltas."""
     order = sorted(classified_bones.keys(), key=lambda b: int(classified_bones[b].get("depth", 0)))
-    rest_H = {b: np.asarray(classified_bones[b].get("rest_head_world", [0.0, 0.0, 0.5]), dtype=np.float64) for b in order}
-    rest_T = {b: np.asarray(classified_bones[b].get("rest_tail_world", [0.0, 0.0, 0.6]), dtype=np.float64) for b in order}
+    rest_H = {
+        b: np.asarray(classified_bones[b].get("rest_head_world", [0.0, 0.0, 0.5]), dtype=np.float64) for b in order
+    }
+    rest_T = {
+        b: np.asarray(classified_bones[b].get("rest_tail_world", [0.0, 0.0, 0.6]), dtype=np.float64) for b in order
+    }
     rest_R: dict[str, np.ndarray] = {}
     for b in order:
         rmat = classified_bones[b].get("rest_rot_mat_world")
@@ -167,15 +172,17 @@ def render_pose_raw_and_overlay(
             uv = np.asarray(reader_points[view]["uv"], dtype=float)
             if uv.shape != (len(slots), 2) or not np.isfinite(uv).all():
                 raise ValueError(f"V3 G2 invalid Reader point slots for {view}")
-            offset = np.array([0, i * calib["panel_height"]] if calib.get("layout") == "stacked" else [i * calib["panel_width"], 0])
+            offset = np.array(
+                [0, i * calib["panel_height"]] if calib.get("layout") == "stacked" else [i * calib["panel_width"], 0]
+            )
             for bone in classified_bones:
                 a, b = (uv[slots[f"{bone}.{end}"]] for end in ("head", "tail"))
                 labels.setdefault(bone, {}).update({f"{view}_uv_head": a.tolist(), f"{view}_uv_tail": b.tolist()})
                 draw.line([tuple(a + offset), tuple(b + offset)], fill=(56, 189, 248), width=3)
             for point in uv:
                 x, y = point + offset
-                draw.ellipse((x-2, y-2, x+2, y+2), fill=(250,204,21))
-            draw.text(tuple(offset + [14,12]), f"{pose_id} | {view.upper()} | {regime}", fill=(240,246,255))
+                draw.ellipse((x - 2, y - 2, x + 2, y + 2), fill=(250, 204, 21))
+            draw.text(tuple(offset + [14, 12]), f"{pose_id} | {view.upper()} | {regime}", fill=(240, 246, 255))
         image.save(overlay_png_path)
         return labels
 
@@ -287,7 +294,11 @@ def _ensure_pose_view_crops_and_bounds(
             raw_im = Image.open(raw_path)
             b_map["all"] = _compute_image_foreground_bounds(raw_im)
             for idx, v in enumerate(views):
-                box = (0, idx * ph, pw, (idx + 1) * ph) if calib.get('layout') == 'stacked' else (idx * pw, 0, (idx + 1) * pw, ph)
+                box = (
+                    (0, idx * ph, pw, (idx + 1) * ph)
+                    if calib.get("layout") == "stacked"
+                    else (idx * pw, 0, (idx + 1) * pw, ph)
+                )
                 crop_im = raw_im.crop(box)
                 crop_path = out_dir / f"{pid}_{v}.png"
                 crop_im.save(crop_path)
@@ -301,7 +312,11 @@ def _ensure_pose_view_crops_and_bounds(
             ov_im = Image.open(ov_path)
             for idx, v in enumerate(views):
                 ov_crop_path = out_dir / f"{pid}_overlay_{v}.png"
-                box = (0, idx * ph, pw, (idx + 1) * ph) if calib.get('layout') == 'stacked' else (idx * pw, 0, (idx + 1) * pw, ph)
+                box = (
+                    (0, idx * ph, pw, (idx + 1) * ph)
+                    if calib.get("layout") == "stacked"
+                    else (idx * pw, 0, (idx + 1) * pw, ph)
+                )
                 ov_im.crop(box).save(ov_crop_path)
 
         rec["bounds"] = b_map
@@ -339,29 +354,29 @@ def build_g2_review_html(
             joints_deg = r["joints_deg"]
         else:
             joints_deg = {
-                k: [round(math.degrees(float(x)), 1) for x in v]
-                for k, v in (r.get("joints_rad") or {}).items()
+                k: [round(math.degrees(float(x)), 1) for x in v] for k, v in (r.get("joints_rad") or {}).items()
             }
         b_joints = r.get("boundary_joints") or r.get("boundary", {}).get("boundary_joints") or []
         normalized_boundary = []
         for item in b_joints:
             if all(key in item for key in ("value", "lo", "hi")):
                 value, lo, hi = (float(item[key]) for key in ("value", "lo", "hi"))
-                lower = value <= .5 * (lo + hi)
-                normalized_boundary.append({
-                    **item, "axis": ("rx", "ry", "rz")[int(item["axis"])],
-                    "deg": round(math.degrees(value), 1),
-                    "bound": "lo" if lower else "hi",
-                    "limit_deg": round(math.degrees(lo if lower else hi), 1),
-                    "utilization": min(1.0, abs(2 * value - lo - hi) / max(hi - lo, 1e-10)),
-                })
+                lower = value <= 0.5 * (lo + hi)
+                normalized_boundary.append(
+                    {
+                        **item,
+                        "axis": ("rx", "ry", "rz")[int(item["axis"])],
+                        "deg": round(math.degrees(value), 1),
+                        "bound": "lo" if lower else "hi",
+                        "limit_deg": round(math.degrees(lo if lower else hi), 1),
+                        "utilization": min(1.0, abs(2 * value - lo - hi) / max(hi - lo, 1e-10)),
+                    }
+                )
             else:
                 normalized_boundary.append(item)
         b_joints = normalized_boundary
         b_count = int(
-            r.get("boundary_joint_count")
-            or r.get("boundary", {}).get("boundary_joint_count")
-            or len(b_joints)
+            r.get("boundary_joint_count") or r.get("boundary", {}).get("boundary_joint_count") or len(b_joints)
         )
         max_util = round(
             float(r.get("max_utilization", r.get("boundary", {}).get("max_utilization", 0.0))),
@@ -374,12 +389,8 @@ def build_g2_review_html(
         flex_m = raw_m.get("flexible_connections") if isinstance(raw_m.get("flexible_connections"), dict) else {}
         metrics = {
             "bad_edge_ratio": round(float(whole_m.get("bad_edge_ratio", raw_m.get("bad_edge_ratio", 0.0))), 5),
-            "flex_bad_edge_ratio": round(
-                float(flex_m.get("bad_edge_ratio", raw_m.get("flex_bad_edge_ratio", 0.0))), 5
-            ),
-            "max_stretch_ratio": round(
-                float(whole_m.get("max_stretch_ratio", raw_m.get("max_stretch_ratio", 1.0))), 3
-            ),
+            "flex_bad_edge_ratio": round(float(flex_m.get("bad_edge_ratio", raw_m.get("flex_bad_edge_ratio", 0.0))), 5),
+            "max_stretch_ratio": round(float(whole_m.get("max_stretch_ratio", raw_m.get("max_stretch_ratio", 1.0))), 3),
             "new_hard_intersection_pairs": int(raw_m.get("new_hard_intersection_pairs", 0)),
             "new_flexible_intersection_pairs": int(
                 raw_m.get("new_flexible_intersection_pairs", r.get("new_intersection_pairs", 0))
@@ -387,26 +398,26 @@ def build_g2_review_html(
             "chest_rigid_fit_max_m": round(float(raw_m.get("chest_rigid_fit_max_m", 0.0)), 6),
             "chest_fit_available": raw_m.get("chest_rigid_fit_max_m") is not None,
         }
-        poses_payload.append({
-            "pose_id": pid,
-            "sampling_regime": regime,
-            "raw_rel": r.get("raw_rel", f"{pid}.png"),
-            "overlay_rel": r.get("overlay_rel", f"{pid}_overlay.png"),
-            "root_offset": [round(float(x), 4) for x in r.get("root_offset", [0.0, 0.0, 0.0])],
-            "joints_deg": joints_deg,
-            "boundary_joint_count": b_count,
-            "boundary_joints": b_joints,
-            "max_utilization": max_util,
-            "metrics": metrics,
-            "metrics_available": bool(r.get('metrics')) if r.get('reader_points') is not None else True,
-            "bounds": r.get("bounds", {}),
-            "uv_labels": r.get("uv_labels", {}),
-        })
+        poses_payload.append(
+            {
+                "pose_id": pid,
+                "sampling_regime": regime,
+                "raw_rel": r.get("raw_rel", f"{pid}.png"),
+                "overlay_rel": r.get("overlay_rel", f"{pid}_overlay.png"),
+                "root_offset": [round(float(x), 4) for x in r.get("root_offset", [0.0, 0.0, 0.0])],
+                "joints_deg": joints_deg,
+                "boundary_joint_count": b_count,
+                "boundary_joints": b_joints,
+                "max_utilization": max_util,
+                "metrics": metrics,
+                "metrics_available": bool(r.get("metrics")) if r.get("reader_points") is not None else True,
+                "bounds": r.get("bounds", {}),
+                "uv_labels": r.get("uv_labels", {}),
+            }
+        )
 
     views = list(
-        calib.get("view_order")
-        or summary.get("render_receipt", {}).get("view_order")
-        or ["left", "front", "right"]
+        calib.get("view_order") or summary.get("render_receipt", {}).get("view_order") or ["left", "front", "right"]
     )
     comp_w = int(calib.get("composite_width") or (calib.get("resolution") or [1344, 768])[0])
     comp_h = int(calib.get("composite_height") or (calib.get("resolution") or [1344, 768])[1])
@@ -442,10 +453,7 @@ def build_g2_review_html(
         if cov.get("both_bounds_coverage_ratio") is not None
         else b_audit.get("dual_boundary_touch_rate", 0.0)
     )
-    both_covered = int(
-        cov.get("both_bounds_covered_count")
-        or round(dual_rate * active_dofs)
-    )
+    both_covered = int(cov.get("both_bounds_covered_count") or round(dual_rate * active_dofs))
 
     summary_payload = {
         "monster_id": monster_id,
@@ -454,10 +462,12 @@ def build_g2_review_html(
         "num_poses": len(poses_payload),
         "generated_at": summary.get("generated_at", ""),
         "user_decision": summary.get("user_decision", "awaiting_pose_review"),
-        "sampler_policy": summary.get("sampler_policy") or (
-            "固定 seed；本批实际采样体制计数：" + "、".join(
-                f"{name}={count}" for name, count in cov.get("regime_counts", {}).items() if count)
-            + "。完整关节范围采样；硬部件新增相交与全网格拉伸不合格时记录并重抽。"),
+        "sampler_policy": summary.get("sampler_policy")
+        or (
+            "固定 seed；本批实际采样体制计数："
+            + "、".join(f"{name}={count}" for name, count in cov.get("regime_counts", {}).items() if count)
+            + "。完整关节范围采样；硬部件新增相交与全网格拉伸不合格时记录并重抽。"
+        ),
         "render_receipt": receipt,
         "coverage_audit": {
             "passed": bool(cov.get("passed", True)),
@@ -474,10 +484,8 @@ def build_g2_review_html(
     }
 
     template_text = G2_REVIEW_TEMPLATE_PATH.read_text(encoding="utf-8")
-    doc = (
-        template_text
-        .replace("__POSE_DATA__", json.dumps(poses_payload, ensure_ascii=False))
-        .replace("__SUMMARY_DATA__", json.dumps(summary_payload, ensure_ascii=False))
+    doc = template_text.replace("__POSE_DATA__", json.dumps(poses_payload, ensure_ascii=False)).replace(
+        "__SUMMARY_DATA__", json.dumps(summary_payload, ensure_ascii=False)
     )
     out_html_path.write_text(doc, encoding="utf-8")
     return out_html_path
@@ -534,11 +542,13 @@ def build_g2_review_pack(
     )
     classified = apply_joint_limits_profile(classified, joint_limits_profile)
     from rig_skinning_artifact import load_probe_skinning
+
     measured_skin = load_probe_skinning(joint_limits_profile, blend_path, classified)
     if rig_meta.get("reader_contract") == "monster-reader-v3" and measured_skin is None:
         raise ValueError("V3 G2 requires measured rig skinning; rerun joint-limits probe")
     formal_gate = verify_rig_formal_gate(
-        classified, joint_limits_profile, rig_skinning=measured_skin, assert_passed=True)
+        classified, joint_limits_profile, rig_skinning=measured_skin, assert_passed=True
+    )
     (dirs["checks_dir"] / "formal_gate_rig.json").write_text(
         json.dumps(formal_gate, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
@@ -587,41 +597,54 @@ def build_g2_review_pack(
         from pose_features import dataset_signature
         from pose_sampling_v3 import SAMPLING_CONTRACT
         from rig_pose import START_POSE_CONTRACT
+
         actual_data = json.loads((g2_dir / "keypoints_gt.json").read_text())
-        if (actual_data.get("reader_contract") != "monster-reader-v3"
+        if (
+            actual_data.get("reader_contract") != "monster-reader-v3"
             or actual_data.get("sampling_contract") != SAMPLING_CONTRACT
             or actual_data.get("start_pose_contract") != START_POSE_CONTRACT
             or set(actual_data.get("bone_names", ())) != set(classified)
             or len(actual_data.get("samples", ())) != num_poses
-            or actual_data.get("signature") != dataset_signature(blend_path, meta_path, num_poses, seed)):
+            or actual_data.get("signature") != dataset_signature(blend_path, meta_path, num_poses, seed)
+        ):
             raise ValueError("V3 G2 labels do not match the selected rig, sampling contract, seed or pose count")
         calib = actual_data["training_calibration"]
-        if not calib.get("cameras") or not actual_data.get("coverage_audit", {}).get("boundary_exploration_audit", {}).get("passed"):
-            raise ValueError(f"V3 G2 requires actual cameras and a passed pose audit: {actual_data.get('coverage_audit', {}).get('boundary_exploration_audit', {}).get('failures')}")
-        with np.load(g2_dir/'rig_skinning.npz') as archive:
+        if not calib.get("cameras") or not actual_data.get("coverage_audit", {}).get(
+            "boundary_exploration_audit", {}
+        ).get("passed"):
+            raise ValueError(
+                f"V3 G2 requires actual cameras and a passed pose audit: {actual_data.get('coverage_audit', {}).get('boundary_exploration_audit', {}).get('failures')}"
+            )
+        with np.load(g2_dir / "rig_skinning.npz") as archive:
             actual_skin = {name: archive[name] for name in archive.files}
-        actual_skin['bone_names'] = actual_data['bone_names']
-        formal_gate = verify_rig_formal_gate(actual_data['bones'],joint_limits_profile,rig_skinning=actual_skin,assert_passed=True)
-        (dirs['checks_dir']/'formal_gate_rig.json').write_text(json.dumps(formal_gate,indent=2)+'\n')
+        actual_skin["bone_names"] = actual_data["bone_names"]
+        formal_gate = verify_rig_formal_gate(
+            actual_data["bones"], joint_limits_profile, rig_skinning=actual_skin, assert_passed=True
+        )
+        (dirs["checks_dir"] / "formal_gate_rig.json").write_text(json.dumps(formal_gate, indent=2) + "\n")
 
     rng = random.Random(int(seed))
     pose_records: list[dict[str, Any]] = []
     audit_samples: list[dict[str, Any]] = []
-    rejection_redraw_log: list[dict[str, Any]] = list(actual_data.get("rejection_redraw_log", [])) if actual_data else []
+    rejection_redraw_log: list[dict[str, Any]] = (
+        list(actual_data.get("rejection_redraw_log", [])) if actual_data else []
+    )
     overlay_paths: list[Path] = []
 
     for idx in range(int(num_poses)):
         pose_id = f"pose_{idx + 1:03d}"
-        native_record = actual_data['samples'][idx] if actual_data else None
+        native_record = actual_data["samples"][idx] if actual_data else None
         if native_record is not None:
             from pose_sampling_v3 import sampling_audit_inputs
-            eulers = {n: b['euler_xyz'] for n, b in native_record['joints'].items()}
-            regime = native_record['sampling_regime']
+
+            eulers = {n: b["euler_xyz"] for n, b in native_record["joints"].items()}
+            regime = native_record["sampling_regime"]
             audit_pose, fitted_meta = sampling_audit_inputs([native_record], classified)
             boundary_info = inspect_pose_boundary_utilization(
-                {n: b['euler_xyz'] for n, b in audit_pose[0]['joints'].items()}, fitted_meta)
-            root_off = native_record['v3_sampling']['translation']
-            endpoints = native_record['joints']
+                {n: b["euler_xyz"] for n, b in audit_pose[0]["joints"].items()}, fitted_meta
+            )
+            root_off = native_record["v3_sampling"]["translation"]
+            endpoints = native_record["joints"]
         else:
             eulers, regime, boundary_info = sample_boundary_exploration_pose_euler_dict(
                 classified,
@@ -643,8 +666,9 @@ def build_g2_review_pack(
         ov_png = g2_dir / f"{pose_id}_overlay.png"
         if native_record is not None:
             from PIL import Image
-            with Image.open(g2_dir / 'images' / native_record['image']) as native_image:
-                native_image.convert('RGB').save(raw_png)
+
+            with Image.open(g2_dir / "images" / native_record["image"]) as native_image:
+                native_image.convert("RGB").save(raw_png)
         uv_labels = render_pose_raw_and_overlay(
             pose_id=pose_id,
             regime=regime,
@@ -653,52 +677,82 @@ def build_g2_review_pack(
             calib=calib,
             raw_png_path=raw_png,
             overlay_png_path=ov_png,
-            reader_points=native_record['reader_points'] if native_record else None,
-            keypoint_names=actual_data['keypoint_names'] if actual_data else None,
+            reader_points=native_record["reader_points"] if native_record else None,
+            keypoint_names=actual_data["keypoint_names"] if actual_data else None,
         )
         overlay_paths.append(ov_png)
         audit_samples.append(native_record if native_record else {"sampling_regime": regime, "joints": eulers})
-        pose_records.append({
-            "pose_id": pose_id,
-            "sampling_regime": regime,
-            "raw_rel": raw_png.name,
-            "overlay_rel": ov_png.name,
-            "root_offset": [round(float(x), 4) for x in root_off],
-            "boundary_joints": boundary_info.get("boundary_joints", []),
-            "max_utilization": boundary_info.get("max_utilization", 0.0),
-            "joints_rad": {k: [round(float(x), 5) for x in v] for k, v in eulers.items()},
-            "uv_labels": uv_labels,
-            **({"reader_points": native_record['reader_points'], "v3_sampling": native_record['v3_sampling'],
-                **({"metrics": native_record["metrics"]} if "metrics" in native_record else {})} if native_record else {}),
-        })
+        pose_records.append(
+            {
+                "pose_id": pose_id,
+                "sampling_regime": regime,
+                "raw_rel": raw_png.name,
+                "overlay_rel": ov_png.name,
+                "root_offset": [round(float(x), 4) for x in root_off],
+                "boundary_joints": boundary_info.get("boundary_joints", []),
+                "max_utilization": boundary_info.get("max_utilization", 0.0),
+                "joints_rad": {k: [round(float(x), 5) for x in v] for k, v in eulers.items()},
+                "uv_labels": uv_labels,
+                **(
+                    {
+                        "reader_points": native_record["reader_points"],
+                        "v3_sampling": native_record["v3_sampling"],
+                        **({"metrics": native_record["metrics"]} if "metrics" in native_record else {}),
+                    }
+                    if native_record
+                    else {}
+                ),
+            }
+        )
 
     overview_jpg = g2_dir / "g2_50_overview.jpg"
     build_g2_overview_grid(overlay_paths, overview_jpg)
 
     from pose_sampling_v3 import sampling_audit_inputs
+
     audit_samples, audit_meta = sampling_audit_inputs(audit_samples, classified)
     coverage_audit = audit_pose_dataset_coverage(audit_samples, audit_meta, enforce_anatomical_floor=not reader_v3)
     boundary_audit = audit_boundary_exploration_coverage(audit_samples, audit_meta)
-    if reader_v3 and (not coverage_audit['passed'] or not boundary_audit['passed']):
-        raise RuntimeError(f"V3 G2 actual pose coverage failed: {coverage_audit.get('failures')} {boundary_audit.get('failures')}")
+    if reader_v3 and (not coverage_audit["passed"] or not boundary_audit["passed"]):
+        raise RuntimeError(
+            f"V3 G2 actual pose coverage failed: {coverage_audit.get('failures')} {boundary_audit.get('failures')}"
+        )
     coverage_audit["boundary_exploration_audit"] = boundary_audit
     redraw_log_path = g2_dir / "rejection_redraw_log.json"
     redraw_log_path.write_text(json.dumps(rejection_redraw_log, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     jl_sha = sha256_file(limits_path)
-    sampler_sig = sha256_json({
-        "seed": int(seed),
-        "num_poses": int(num_poses),
-        "selected_candidate_id": selected_cid,
-        "joint_limits_sha256": jl_sha,
-        "limits": {b: classified[b].get("limits_rad") for b in sorted(classified)},
-        **({"reader_contract": actual_data['reader_contract'], "sampling_contract": actual_data['sampling_contract'], "actual_labels_sha256": sha256_file(g2_dir/'keypoints_gt.json'), "calibration": calib} if actual_data else {}),
-    })[:16]
+    sampler_sig = sha256_json(
+        {
+            "seed": int(seed),
+            "num_poses": int(num_poses),
+            "selected_candidate_id": selected_cid,
+            "joint_limits_sha256": jl_sha,
+            "limits": {b: classified[b].get("limits_rad") for b in sorted(classified)},
+            **(
+                {
+                    "reader_contract": actual_data["reader_contract"],
+                    "sampling_contract": actual_data["sampling_contract"],
+                    "actual_labels_sha256": sha256_file(g2_dir / "keypoints_gt.json"),
+                    "calibration": calib,
+                }
+                if actual_data
+                else {}
+            ),
+        }
+    )[:16]
 
     summary = {
-        "sampler_policy": 'video2rig 起始姿态采样：G2 与训练共用分布；30% 概率将幅度缩至 0.4，非铰链轴围绕保存的 p0 高斯采样，肘膝主轴在合法范围内均匀采样。保留小概率全身转向、俯仰、接触与位移；双侧极限覆盖率仅报告，不作为通过阈值。保留越限、非有限值、意外冻结、固定比例联动与网格安全检查。',
-        **({"reader_contract":actual_data['reader_contract'], "sampling_contract":actual_data['sampling_contract'],
-            "actual_labels_sha256":sha256_file(g2_dir/'keypoints_gt.json')} if actual_data else {}),
+        "sampler_policy": "video2rig 起始姿态采样：G2 与训练共用分布；30% 概率将幅度缩至 0.4，非铰链轴围绕保存的 p0 高斯采样，肘膝主轴在合法范围内均匀采样。保留小概率全身转向、俯仰、接触与位移；双侧极限覆盖率仅报告，不作为通过阈值。保留越限、非有限值、意外冻结、固定比例联动与网格安全检查。",
+        **(
+            {
+                "reader_contract": actual_data["reader_contract"],
+                "sampling_contract": actual_data["sampling_contract"],
+                "actual_labels_sha256": sha256_file(g2_dir / "keypoints_gt.json"),
+            }
+            if actual_data
+            else {}
+        ),
         "monster_id": monster_id,
         "selected_candidate_id": selected_cid,
         "seed": int(seed),
@@ -746,10 +800,23 @@ def build_g2_review_pack(
         "G2",
         review_pack_path=str(html_path),
         materials={
-            **({"reader_contract": actual_data['reader_contract'], "native_labels_json": str(g2_dir/'keypoints_gt.json'),
-                "pose_records_json":str(records_path), "calibration_json":str(calib_path),
-                "pose_images":[str(g2_dir/r[k]) for r in pose_records for k in ('raw_rel','overlay_rel')]
-                    + [str(g2_dir/f"{r['pose_id']}{prefix}_{view}.png") for r in pose_records for prefix in ('','_overlay') for view in calib['view_order']]} if actual_data else {}),
+            **(
+                {
+                    "reader_contract": actual_data["reader_contract"],
+                    "native_labels_json": str(g2_dir / "keypoints_gt.json"),
+                    "pose_records_json": str(records_path),
+                    "calibration_json": str(calib_path),
+                    "pose_images": [str(g2_dir / r[k]) for r in pose_records for k in ("raw_rel", "overlay_rel")]
+                    + [
+                        str(g2_dir / f"{r['pose_id']}{prefix}_{view}.png")
+                        for r in pose_records
+                        for prefix in ("", "_overlay")
+                        for view in calib["view_order"]
+                    ],
+                }
+                if actual_data
+                else {}
+            ),
             "selected_candidate_id": selected_cid,
             "seed": int(seed),
             "num_poses": int(num_poses),

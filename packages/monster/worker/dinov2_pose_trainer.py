@@ -17,36 +17,22 @@ Implements:
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import math
 import os
 import shutil
-import subprocess
 import time
-from types import MethodType
-from contextlib import nullcontext
-from pose_finetuning import TrainingConfig, split_pose_indices, configure_backbone, load_probe_weights
 import warnings
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from datetime import datetime
+from pathlib import Path
+from types import MethodType
+from typing import Any
 from zoneinfo import ZoneInfo
-from pose_features import (
-    decode_mode,
-    features_enabled,
-    dense_surface_enabled,
-    dense_grid_shape,
-    match_dense_surface_correspondences,
-    pipeline_feature_flags,
-    rig_contract_v3_enabled,
-    solver_mode,
-    DATASET_SCHEMA,
-    FEATURE_VERSION,
-    validate_enhanced_dataset,
-    video_domain_degrade,
-    fuse_depth_visibility,
-    dinov2_panel_padding,
-)
+
+import numpy as np
 from bone_taxonomy import (
     BONE_TAXONOMY_SCHEMA,
     _build_default_rest_rot_matrix,
@@ -56,21 +42,40 @@ from bone_taxonomy import (
     compute_stratified_motion_metrics,
     reconstruct_frames_with_kind_solvers,
     resolve_joint_limits_profile_from_paths,
-    savgol_smooth_array,
     short_gap_fill_1d_or_nd,
     whittaker_smooth_trajectory,
 )
-from pathlib import Path
-from typing import Any
+from pose_features import (
+    DATASET_SCHEMA,
+    FEATURE_VERSION,
+    decode_mode,
+    dense_surface_enabled,
+    dinov2_panel_padding,
+    features_enabled,
+    fuse_depth_visibility,
+    match_dense_surface_correspondences,
+    pipeline_feature_flags,
+    rig_contract_v3_enabled,
+    solver_mode,
+    validate_enhanced_dataset,
+    video_domain_degrade,
+)
+from pose_finetuning import TrainingConfig, configure_backbone, load_probe_weights, split_pose_indices
 from task_progress import (
     PROGRESS_SCHEMA_VERSION,
+)
+from task_progress import (
     dedupe_paths_preserve_order as _dedupe_paths_preserve_order,
+)
+from task_progress import (
     format_eta as _format_eta,
+)
+from task_progress import (
     sample_gpu_telemetry as _sample_gpu_telemetry,
+)
+from task_progress import (
     write_progress_files as _write_progress_files,
 )
-
-import numpy as np
 
 try:
     from PIL import Image, ImageEnhance, ImageFilter
@@ -91,9 +96,7 @@ except ImportError:
 
 def require_torch() -> None:
     if not HAS_TORCH:
-        raise RuntimeError(
-            "PyTorch (`torch`) is required for DINOv2 probe training and GPU inference on Colab G4."
-        )
+        raise RuntimeError("PyTorch (`torch`) is required for DINOv2 probe training and GPU inference on Colab G4.")
 
 
 def configure_torch_gpu_acceleration() -> None:
@@ -143,6 +146,7 @@ def enable_backbone_sdpa_attention(backbone: Any) -> int:
 # 0. Framework-Agnostic (NumPy + PyTorch) 2D DSNT Soft-Argmax & Heatmap Math
 # ==============================================================================
 
+
 def dsnt_soft_argmax_numpy(logits: np.ndarray, beta: float = 12.0) -> tuple[np.ndarray, np.ndarray]:
     """NumPy reference implementation of 2D Differentiable Spatial-to-Numerical Transform (DSNT)
     with shift-invariant 5x5 local peak probability concentration confidence.
@@ -173,9 +177,7 @@ def dsnt_soft_argmax_numpy(logits: np.ndarray, beta: float = 12.0) -> tuple[np.n
 
 if HAS_TORCH:
 
-    def resolve_checkpoint_backbone_name(
-        checkpoint: dict[str, Any] | None, default: str | None = None
-    ) -> str:
+    def resolve_checkpoint_backbone_name(checkpoint: dict[str, Any] | None, default: str | None = None) -> str:
         from pose_features import backbone_mode
 
         if isinstance(checkpoint, dict):
@@ -221,6 +223,7 @@ if HAS_TORCH:
             self.reader_v3 = reader_v3
             if reader_v3:
                 from reader_v3 import ReaderHeads
+
                 nb = int(num_bones) if num_bones is not None else num_keypoints
                 self.reader_heads = ReaderHeads(nb, num_keypoints)
             if custom_backbone is not None:
@@ -267,14 +270,16 @@ if HAS_TORCH:
                 nn.Conv2d(128, num_keypoints, kernel_size=1),
             )
             if self.enable_depth_visibility:
-                self.aux_head = nn.ModuleDict({
-                    "keypoint_embedding": nn.Embedding(num_keypoints, 16),
-                    "readout": nn.Sequential(
-                        nn.Linear(embed_dim * 2 + 16 + self.num_views, 256),
-                        nn.GELU(),
-                        nn.Linear(256, 3),
-                    ),
-                })
+                self.aux_head = nn.ModuleDict(
+                    {
+                        "keypoint_embedding": nn.Embedding(num_keypoints, 16),
+                        "readout": nn.Sequential(
+                            nn.Linear(embed_dim * 2 + 16 + self.num_views, 256),
+                            nn.GELU(),
+                            nn.Linear(256, 3),
+                        ),
+                    }
+                )
             if self.enable_dense_surface:
                 gn_groups = 16 if embed_dim % 16 == 0 else (8 if embed_dim % 8 == 0 else 1)
                 self.dino_multi_fuse = nn.Sequential(
@@ -305,7 +310,7 @@ if HAS_TORCH:
             B, _, H, W = x.shape
             h_p, w_p = H // 14, W // 14
             n_tokens = h_p * w_p
-            with (nullcontext() if any(p.requires_grad for p in self.backbone.parameters()) else torch.no_grad()):
+            with nullcontext() if any(p.requires_grad for p in self.backbone.parameters()) else torch.no_grad():
                 if hasattr(self.backbone, "forward_features"):
                     feats = self.backbone.forward_features(x)["x_norm_patchtokens"]
                 elif hasattr(self.backbone, "embeddings") and hasattr(self.backbone, "encoder"):
@@ -380,11 +385,7 @@ if HAS_TORCH:
             exp_u = torch.sum(probs * grid_x, dim=(-2, -1))
             exp_v = torch.sum(probs * grid_y, dim=(-2, -1))
             coords_norm = torch.stack([exp_u, exp_v], dim=-1)
-            if (
-                not logits.requires_grad
-                and decode_mode() == "parabola"
-                and bool(torch.isfinite(logits).all())
-            ):
+            if not logits.requires_grad and decode_mode() == "parabola" and bool(torch.isfinite(logits).all()):
                 from reader_v3 import decode_heatmap_parabola_torch
 
                 p_coords, p_conf = decode_heatmap_parabola_torch(logits)
@@ -394,9 +395,7 @@ if HAS_TORCH:
 
         def forward_from_features(self, patch_grid: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
             logits = self.head(patch_grid)
-            coords_norm, conf = self._decode_logits_dsnt(
-                logits, peak_height_confidence=self.reader_v3
-            )
+            coords_norm, conf = self._decode_logits_dsnt(logits, peak_height_confidence=self.reader_v3)
             return coords_norm, conf, logits
 
         def forward(self, x: torch.Tensor, view_ids=None, return_aux: bool = False, context=None):
@@ -411,30 +410,24 @@ if HAS_TORCH:
                     rgb_cue = F.interpolate(rgb_cue, size=trunk_128.shape[-2:], mode="bilinear", align_corners=False)
                 fused_192 = torch.cat([trunk_128, rgb_cue], dim=1)
                 logits = base_logits + self.rgb_kp_refine(fused_192)
-                coords, conf = self._decode_logits_dsnt(
-                    logits, peak_height_confidence=self.reader_v3
-                )
+                coords, conf = self._decode_logits_dsnt(logits, peak_height_confidence=self.reader_v3)
                 if self.reader_v3:
-                    reader_logits, reader_aux = self.reader_heads(
-                        fused_192, context
-                    )
+                    reader_logits, reader_aux = self.reader_heads(fused_192, context)
                     logits = logits + reader_logits
-                    coords, conf = self._decode_logits_dsnt(
-                        logits, peak_height_confidence=True
-                    )
+                    coords, conf = self._decode_logits_dsnt(logits, peak_height_confidence=True)
                     if "relative_depth" in reader_aux:
                         from reader_v3 import sample_maps
 
-                        reader_aux["point_depth"] = sample_maps(
-                            reader_aux["relative_depth"], coords, normalized=True
-                        )
+                        reader_aux["point_depth"] = sample_maps(reader_aux["relative_depth"], coords, normalized=True)
                     dense_out.update(reader_aux)
                 dense_raw = self.dense_head(fused_192)
-                dense_out.update({
-                    "dense_mask_logits": dense_raw[:, 0:1],
-                    "dense_rest_xyz": torch.sigmoid(dense_raw[:, 1:4]),
-                    "dense_logvar": dense_raw[:, 4:5].clamp(-6.0, 3.0),
-                })
+                dense_out.update(
+                    {
+                        "dense_mask_logits": dense_raw[:, 0:1],
+                        "dense_rest_xyz": torch.sigmoid(dense_raw[:, 1:4]),
+                        "dense_logvar": dense_raw[:, 4:5].clamp(-6.0, 3.0),
+                    }
+                )
             else:
                 patch_grid = self.extract_patch_grid(x)
                 coords, conf, logits = self.forward_from_features(patch_grid)
@@ -445,23 +438,30 @@ if HAS_TORCH:
             aux_dict: dict[str, torch.Tensor] = dict(dense_out)
             if self.enable_depth_visibility:
                 if view_ids is None:
-                    raise ValueError("Auxiliary depth/visibility predictions require front=0 / side=1 / right=2 view IDs")
+                    raise ValueError(
+                        "Auxiliary depth/visibility predictions require front=0 / side=1 / right=2 view IDs"
+                    )
                 B, C, H, W = patch_grid.shape
                 weights = F.interpolate(logits.float(), size=(H, W), mode="bilinear", align_corners=False)
                 weights = F.softmax(weights.flatten(2) * 12.0, dim=-1)
                 local = torch.einsum("bkn,bcn->bkc", weights, patch_grid.float().flatten(2))
                 global_features = patch_grid.float().mean(dim=(2, 3))[:, None, :].expand(-1, self.num_keypoints, -1)
-                view = F.one_hot(view_ids.long(), num_classes=self.num_views).float()[:, None, :].expand(-1, self.num_keypoints, -1)
+                view = (
+                    F.one_hot(view_ids.long(), num_classes=self.num_views)
+                    .float()[:, None, :]
+                    .expand(-1, self.num_keypoints, -1)
+                )
                 ids = torch.arange(self.num_keypoints, device=x.device)
                 identities = self.aux_head["keypoint_embedding"](ids)[None].expand(B, -1, -1)
                 aux = self.aux_head["readout"](torch.cat((local, global_features, view, identities), dim=-1))
-                aux_dict.update({
-                    "depth": aux[..., 0],
-                    "depth_logvar": aux[..., 1].clamp(-6, 3),
-                    "visibility_logits": aux[..., 2],
-                })
+                aux_dict.update(
+                    {
+                        "depth": aux[..., 0],
+                        "depth_logvar": aux[..., 1].clamp(-6, 3),
+                        "visibility_logits": aux[..., 2],
+                    }
+                )
             return coords, conf, logits, aux_dict
-
 
 
 # ==============================================================================
@@ -476,9 +476,11 @@ def random_bool(p: float) -> bool:
     return float(np.random.rand()) < p
 
 
-def preprocess_panel_crop_numpy(pil_img: Image.Image, augment: bool = False, enhanced: bool | None = None) -> np.ndarray:
+def preprocess_panel_crop_numpy(
+    pil_img: Image.Image, augment: bool = False, enhanced: bool | None = None
+) -> np.ndarray:
     if augment:
-        if (features_enabled() if enhanced is None else enhanced):
+        if features_enabled() if enhanced is None else enhanced:
             pil_img = video_domain_degrade(pil_img)
         if random_bool(0.6):
             pil_img = ImageEnhance.Brightness(pil_img).enhance(np.random.uniform(0.75, 1.25))
@@ -516,9 +518,8 @@ if HAS_TORCH:
             with open(self.synth_dir / "keypoints_gt.json", "r", encoding="utf-8") as f:
                 data = json.load(f)
             self.enhanced = features_enabled() if enhanced is None else enhanced
-            self.dense_surface = (
-                (dense_surface_enabled() if dense_surface is None else bool(dense_surface))
-                and bool(data.get("dense_surface_enabled", False))
+            self.dense_surface = (dense_surface_enabled() if dense_surface is None else bool(dense_surface)) and bool(
+                data.get("dense_surface_enabled", False)
             )
             if self.enhanced:
                 validate_enhanced_dataset(data, bone_names)
@@ -577,10 +578,15 @@ if HAS_TORCH:
             gt_uv = torch.tensor(uv_list, dtype=torch.float32)
             if not self.enhanced:
                 return inp, gt_uv
-            labels = [item["joints"][bone][f"{aux_view}_{endpoint}_aux"]
-                      for bone in self.bone_names for endpoint in ("head", "tail")]
-            extra = {field: torch.tensor([label[field] for label in labels], dtype=torch.float32)
-                     for field in ("depth_relative", "visibility_ratio", "visibility_valid", "in_frame", "label_valid")}
+            labels = [
+                item["joints"][bone][f"{aux_view}_{endpoint}_aux"]
+                for bone in self.bone_names
+                for endpoint in ("head", "tail")
+            ]
+            extra = {
+                field: torch.tensor([label[field] for label in labels], dtype=torch.float32)
+                for field in ("depth_relative", "visibility_ratio", "visibility_valid", "in_frame", "label_valid")
+            }
             extra["view_id"] = torch.tensor(view_id, dtype=torch.long)
             if self.dense_surface and item.get("dense_map"):
                 dense_path = self.synth_dir / "dense" / str(item["dense_map"])
@@ -610,21 +616,25 @@ if HAS_TORCH:
 
 def masked_mean(values, valid):
     valid = valid.to(values.dtype)
-    return (values*valid).sum()/valid.sum().clamp_min(1.0)
+    return (values * valid).sum() / valid.sum().clamp_min(1.0)
 
 
 def enhanced_pose_losses(pred_uv, logits, aux, gt_uv, labels):
     gt_hm = build_gaussian_target_heatmaps(gt_uv, logits.shape[2], logits.shape[3])
-    uv_valid = labels["in_frame"]*labels["label_valid"]
+    uv_valid = labels["in_frame"] * labels["label_valid"]
     uv_loss = masked_mean(F.smooth_l1_loss(pred_uv.float(), gt_uv, beta=0.01, reduction="none").mean(-1), uv_valid)
     hm_weight = 1.0 + 19.0 * gt_hm
     hm_loss = masked_mean(((torch.sigmoid(logits.float()) - gt_hm).square() * hm_weight).mean((-1, -2)), uv_valid)
     # Hidden but valid joints retain depth/coordinate supervision.
-    residual = aux["depth"].float()-labels["depth_relative"]
+    residual = aux["depth"].float() - labels["depth_relative"]
     lv = aux["depth_logvar"].float()
-    depth_loss = masked_mean(0.5*(torch.exp(-lv)*residual.square()+lv), labels["label_valid"])
-    vis_loss = masked_mean(F.binary_cross_entropy_with_logits(aux["visibility_logits"].float(),
-                            labels["visibility_ratio"], reduction="none"), labels["visibility_valid"])
+    depth_loss = masked_mean(0.5 * (torch.exp(-lv) * residual.square() + lv), labels["label_valid"])
+    vis_loss = masked_mean(
+        F.binary_cross_entropy_with_logits(
+            aux["visibility_logits"].float(), labels["visibility_ratio"], reduction="none"
+        ),
+        labels["visibility_valid"],
+    )
     total_loss = 10.0 * uv_loss + hm_loss + 0.25 * depth_loss + 0.25 * vis_loss
     out = {
         "uv": uv_loss,
@@ -753,11 +763,12 @@ def train_monster_dinov2_probe(
             bbox_max=meta.get("bbox_max"),
         )
     bone_names = sorted(meta["bones"])
-    num_keypoints = len(bone_names)*2
+    num_keypoints = len(bone_names) * 2
     enhanced = features_enabled()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     non_blocking = device.type == "cuda"
-    from reader_v3 import ReaderDataset, READER_CONTRACT, resolve_temporal_context_contract
+    from reader_v3 import READER_CONTRACT, ReaderDataset, resolve_temporal_context_contract
+
     reader_v3 = rig_contract_v3_enabled()
     if synth_dir and Path(synth_dir).exists():
         kgt_path = Path(synth_dir) / "keypoints_gt.json"
@@ -771,10 +782,13 @@ def train_monster_dinov2_probe(
         else:
             reader_v3 = False
     DatasetClass = ReaderDataset if reader_v3 else DualPanelMonsterDataset
-    if reader_v3 and not enhanced: raise ValueError('V3 Reader requires depth/visibility enabled')
+    if reader_v3 and not enhanced:
+        raise ValueError("V3 Reader requires depth/visibility enabled")
     ds = DatasetClass(synth_dir, bone_names, augment=True, enhanced=enhanced)
     num_keypoints = len(ds.keypoint_names) if reader_v3 else num_keypoints
-    train_indices, val_indices = split_pose_indices(len(ds.samples), ds.num_views, config.validation_fraction, config.seed)
+    train_indices, val_indices = split_pose_indices(
+        len(ds.samples), ds.num_views, config.validation_fraction, config.seed
+    )
     validation_ds = DatasetClass(synth_dir, bone_names, augment=False, enhanced=enhanced)
     default_workers = min(8, max(2, (os.cpu_count() or 4) // 2)) if device.type == "cuda" else 0
     num_workers = int(os.environ.get("MONSTER_DATALOADER_WORKERS", str(default_workers)))
@@ -788,8 +802,9 @@ def train_monster_dinov2_probe(
         loader_kwargs["persistent_workers"] = True
         loader_kwargs["prefetch_factor"] = 2
     loader = DataLoader(torch.utils.data.Subset(ds, train_indices), **loader_kwargs)
-    validation_loader = DataLoader(torch.utils.data.Subset(validation_ds, val_indices),
-                                   batch_size=batch_size, num_workers=0)
+    validation_loader = DataLoader(
+        torch.utils.data.Subset(validation_ds, val_indices), batch_size=batch_size, num_workers=0
+    )
     dense_enabled = bool(ds.dense_surface)
     initial = None
     initialized_adapted = False
@@ -815,12 +830,17 @@ def train_monster_dinov2_probe(
         probe_kwargs["backbone_name"] = active_backbone
     model = MonsterDINOv2PoseProbe(**probe_kwargs).to(device)
     if initial is not None:
-        if (initial["bone_names"] != bone_names or initial["calibration"] != ds.calib
-                or bool(initial.get("depth_visibility_enabled")) != enhanced
-                or bool(initial.get("dense_surface_enabled")) != dense_enabled):
+        if (
+            initial["bone_names"] != bone_names
+            or initial["calibration"] != ds.calib
+            or bool(initial.get("depth_visibility_enabled")) != enhanced
+            or bool(initial.get("dense_surface_enabled")) != dense_enabled
+        ):
             raise ValueError("Initial checkpoint rig, calibration, or heads do not match the dataset")
         if reader_v3 and resolve_temporal_context_contract(initial) != ds.temporal_context_contract:
-            raise ValueError("Initial checkpoint uses different temporal context channels; retrain from existing labels without old weights")
+            raise ValueError(
+                "Initial checkpoint uses different temporal context channels; retrain from existing labels without old weights"
+            )
         load_probe_weights(model, initial)
         initialized_adapted = "backbone_state_dict" in initial
         del initial
@@ -830,35 +850,65 @@ def train_monster_dinov2_probe(
     if backbone_params:
         groups.append({"params": backbone_params, "lr": config.backbone_lr})
     optimizer = torch.optim.AdamW(groups, weight_decay=1e-4)
-    training_record = {**config.as_dict(), "batch_size": batch_size, "head_lr": lr,
-                       "train_pose_indices": sorted({i // ds.num_views for i in train_indices}),
-                       "validation_pose_indices": sorted({i // ds.num_views for i in val_indices}),
-                       "trainable_backbone_parameters": sum(p.numel() for p in backbone_params),
-                       "initial_checkpoint": init_checkpoint, "initial_checkpoint_sha256": initial_sha256,
-                       "labels_sha256": hashlib.sha256((Path(synth_dir) / "keypoints_gt.json").read_bytes()).hexdigest()}
+    training_record = {
+        **config.as_dict(),
+        "batch_size": batch_size,
+        "head_lr": lr,
+        "train_pose_indices": sorted({i // ds.num_views for i in train_indices}),
+        "validation_pose_indices": sorted({i // ds.num_views for i in val_indices}),
+        "trainable_backbone_parameters": sum(p.numel() for p in backbone_params),
+        "initial_checkpoint": init_checkpoint,
+        "initial_checkpoint_sha256": initial_sha256,
+        "labels_sha256": hashlib.sha256((Path(synth_dir) / "keypoints_gt.json").read_bytes()).hexdigest(),
+    }
     target = Path(out_ckpt)
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_suffix(".pt.tmp")
     best_validation = float("inf")
 
     def checkpoint_payload():
-        payload = {"bone_names": bone_names, "bones_meta": meta["bones"], "num_keypoints": num_keypoints,
-                   "joint_limits_profile": joint_limits_profile, "calibration": ds.calib,
-                   "num_views": ds.num_views, "view_order": list(ds.view_order),
-                   "head_state_dict": model.head.state_dict(), "depth_visibility_enabled": enhanced,
-                   "dense_surface_enabled": dense_enabled, "feature_version": FEATURE_VERSION,
-                   "dataset_schema": DATASET_SCHEMA if enhanced else "legacy", "training_history": list(history),
-                   "training_config": training_record, "backbone_name": active_backbone,
-                   "reader_role": reader_role,
-                   "backbone_finetuned": bool(backbone_params) or initialized_adapted, "best_validation_loss": best_validation,
-                   "selected_epoch": ep}
+        payload = {
+            "bone_names": bone_names,
+            "bones_meta": meta["bones"],
+            "num_keypoints": num_keypoints,
+            "joint_limits_profile": joint_limits_profile,
+            "calibration": ds.calib,
+            "num_views": ds.num_views,
+            "view_order": list(ds.view_order),
+            "head_state_dict": model.head.state_dict(),
+            "depth_visibility_enabled": enhanced,
+            "dense_surface_enabled": dense_enabled,
+            "feature_version": FEATURE_VERSION,
+            "dataset_schema": DATASET_SCHEMA if enhanced else "legacy",
+            "training_history": list(history),
+            "training_config": training_record,
+            "backbone_name": active_backbone,
+            "reader_role": reader_role,
+            "backbone_finetuned": bool(backbone_params) or initialized_adapted,
+            "best_validation_loss": best_validation,
+            "selected_epoch": ep,
+        }
         if reader_v3:
-            payload.update(reader_contract=READER_CONTRACT, reader_window=ds.window, temporal_context_contract=ds.temporal_context_contract, start_pose_contract=ds.data["start_pose_contract"], context_geometry_contract=ds.data['context_geometry_contract'], sampling_contract=ds.data['sampling_contract'], keypoint_names=ds.keypoint_names,
-                           extra_points=ds.data["extra_points"], reader_heads_state_dict=model.reader_heads.state_dict())
-            with Image.open(Path(synth_dir)/ds.data['idle_reference']) as idle:
-                W,H=ds.calib['panel_width'],ds.calib['panel_height']
-                stacked=ds.calib.get('layout')=='stacked'
-                payload['frame0_reference']=[np.asarray(idle.crop((0,i*H,W,(i+1)*H) if stacked else (i*W,0,(i+1)*W,H)).convert('RGB')) for i in range(ds.num_views)]
+            payload.update(
+                reader_contract=READER_CONTRACT,
+                reader_window=ds.window,
+                temporal_context_contract=ds.temporal_context_contract,
+                start_pose_contract=ds.data["start_pose_contract"],
+                context_geometry_contract=ds.data["context_geometry_contract"],
+                sampling_contract=ds.data["sampling_contract"],
+                keypoint_names=ds.keypoint_names,
+                extra_points=ds.data["extra_points"],
+                reader_heads_state_dict=model.reader_heads.state_dict(),
+            )
+            with Image.open(Path(synth_dir) / ds.data["idle_reference"]) as idle:
+                W, H = ds.calib["panel_width"], ds.calib["panel_height"]
+                stacked = ds.calib.get("layout") == "stacked"
+                payload["frame0_reference"] = [
+                    np.asarray(
+                        idle.crop((0, i * H, W, (i + 1) * H) if stacked else (i * W, 0, (i + 1) * W, H)).convert("RGB")
+                    )
+                    for i in range(ds.num_views)
+                ]
         if backbone_params or initialized_adapted:
             payload["backbone_state_dict"] = model.backbone.state_dict()
         if enhanced:
@@ -878,13 +928,14 @@ def train_monster_dinov2_probe(
                 labels = {key: value.to(device, non_blocking=non_blocking) for key, value in batch[2].items()}
                 if reader_v3:
                     from reader_v3 import (
-                        temporal_training_context,
-                        reader_losses,
                         dense_reader_losses,
-                        smear_limbs_gpu,
-                        smear_limbs_capsules_gpu,
                         inject_contact_shadow_gpu,
+                        reader_losses,
+                        smear_limbs_capsules_gpu,
+                        smear_limbs_gpu,
+                        temporal_training_context,
                     )
+
                     context = temporal_training_context(
                         gt_uv,
                         labels["visibility_ratio"] * labels["in_frame"],
@@ -895,14 +946,20 @@ def train_monster_dinov2_probe(
                         anti_copy=model.training,
                     )
                     if model.training:
-                        limb_ids=[i for i,n in enumerate(bone_names) if meta['bones'][n].get('kind') in ('limb','digit','wing')]
+                        limb_ids = [
+                            i
+                            for i, n in enumerate(bone_names)
+                            if meta["bones"][n].get("kind") in ("limb", "digit", "wing")
+                        ]
                         if limb_ids:
-                            masks=torch.stack([(labels['part']==i+1).float() for i in limb_ids],dim=1)
-                            masks=F.interpolate(masks,size=imgs.shape[-2:],mode='nearest')
-                            directions=torch.stack([gt_uv[:,2*i+1]-gt_uv[:,2*i] for i in limb_ids],dim=1)
-                            imgs=smear_limbs_gpu(imgs,masks,directions,body_height=labels['body_height'])
+                            masks = torch.stack([(labels["part"] == i + 1).float() for i in limb_ids], dim=1)
+                            masks = F.interpolate(masks, size=imgs.shape[-2:], mode="nearest")
+                            directions = torch.stack([gt_uv[:, 2 * i + 1] - gt_uv[:, 2 * i] for i in limb_ids], dim=1)
+                            imgs = smear_limbs_gpu(imgs, masks, directions, body_height=labels["body_height"])
                         imgs = smear_limbs_capsules_gpu(imgs, gt_uv, labels["visibility_ratio"] * labels["in_frame"])
-                        imgs = inject_contact_shadow_gpu(imgs,labels['feet'],labels['foot_valid'],labels['body_height'])
+                        imgs = inject_contact_shadow_gpu(
+                            imgs, labels["feet"], labels["foot_valid"], labels["body_height"]
+                        )
                     _, _, logits, aux = model(imgs, labels["view_id"], return_aux=True, context=context)
                     if reader_role == "dense":
                         return dense_reader_losses(
@@ -911,33 +968,37 @@ def train_monster_dinov2_probe(
                             labels["part"],
                             labels["local"],
                         )
-                    losses=reader_losses(logits, aux, gt_uv, labels)
-                    if model.training and bool(torch.rand(())<.25):
-                        small=F.interpolate(imgs,size=(224,224),mode='bilinear',align_corners=False)
-                        _,_,crop_logits,crop_aux=model(small,labels['view_id'],return_aux=True,context=context)
-                        crop_loss=reader_losses(crop_logits,crop_aux,gt_uv,labels)['total']
-                        losses['crop_reader']=crop_loss; losses['total']=losses['total']+.5*crop_loss
+                    losses = reader_losses(logits, aux, gt_uv, labels)
+                    if model.training and bool(torch.rand(()) < 0.25):
+                        small = F.interpolate(imgs, size=(224, 224), mode="bilinear", align_corners=False)
+                        _, _, crop_logits, crop_aux = model(small, labels["view_id"], return_aux=True, context=context)
+                        crop_loss = reader_losses(crop_logits, crop_aux, gt_uv, labels)["total"]
+                        losses["crop_reader"] = crop_loss
+                        losses["total"] = losses["total"] + 0.5 * crop_loss
                     return losses
                 pred_uv, _, logits, aux = model(imgs, labels["view_id"], return_aux=True)
                 return enhanced_pose_losses(pred_uv, logits, aux, gt_uv, labels)
             pred_uv, _, logits = model(imgs)
             gt_hm = build_gaussian_target_heatmaps(gt_uv, logits.shape[2], logits.shape[3])
             hm_w = 1.0 + 19.0 * gt_hm
-            return {"total": 10.0 * F.smooth_l1_loss(pred_uv, gt_uv, beta=0.01)
-                    + ((torch.sigmoid(logits) - gt_hm).square() * hm_w).mean()}
+            return {
+                "total": 10.0 * F.smooth_l1_loss(pred_uv, gt_uv, beta=0.01)
+                + ((torch.sigmoid(logits) - gt_hm).square() * hm_w).mean()
+            }
+
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
     history = []
     targets = _build_trainer_progress_targets(progress_file, out_ckpt, synth_dir, include_drive_or_global=False)
 
-    resolved_monster_id = (
-        str(monster_id or os.environ.get("MONSTER_ACTIVE_MONSTER_ID") or Path(out_ckpt).parent.name or "").strip()
-    )
+    resolved_monster_id = str(
+        monster_id or os.environ.get("MONSTER_ACTIVE_MONSTER_ID") or Path(out_ckpt).parent.name or ""
+    ).strip()
     resolved_job_id = str(job_id or os.environ.get("MONSTER_ACTIVE_JOB_ID") or "").strip()
     resolved_job_type = str(os.environ.get("MONSTER_ACTIVE_JOB_TYPE") or "train_monster_probe").strip()
     resolved_boot_id = str(os.environ.get("MONSTER_WORKER_BOOT_ID") or "").strip()
 
     total_start_time = time.time()
-    for ep in range(1, epochs+1):
+    for ep in range(1, epochs + 1):
         epoch_start_time = time.time()
         model.train()
         model.backbone.eval()
@@ -945,7 +1006,7 @@ def train_monster_dinov2_probe(
         for param in backbone_params:
             param.requires_grad_(adapting)
         if adapting:
-            for block in list(model.backbone.blocks)[-config.unfreeze_last_blocks:]:
+            for block in list(model.backbone.blocks)[-config.unfreeze_last_blocks :]:
                 block.train()
         optimizer.zero_grad(set_to_none=True)
         totals_gpu: dict[str, torch.Tensor] = {}
@@ -1015,7 +1076,7 @@ def train_monster_dinov2_probe(
             raise RuntimeError("Non-finite pose loss; checkpoint was not replaced")
         totals = {key: float(value.item()) for key, value in totals_gpu.items()}
         scheduler.step()
-        epoch_summary = {"epoch": ep, **{key: value/max(1, len(loader)) for key, value in totals.items()}}
+        epoch_summary = {"epoch": ep, **{key: value / max(1, len(loader)) for key, value in totals.items()}}
         model.eval()
         val_total, val_count = 0.0, 0
         with torch.inference_mode():
@@ -1076,8 +1137,12 @@ def train_monster_dinov2_probe(
         stamp = datetime.now(ZoneInfo("Asia/Taipei")).strftime("%Y%m%d%H%M%S%f")
         shutil.copy2(target, target.with_name(f"{target.stem}.before_{stamp}.pt"))
     temporary.replace(target)
-    report = {"training_config": training_record, "history": history,
-              "best_validation_loss": best_validation, "checkpoint": str(target)}
+    report = {
+        "training_config": training_record,
+        "history": history,
+        "best_validation_loss": best_validation,
+        "checkpoint": str(target),
+    }
     target.with_suffix(".training.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     progress_payload.update(
         stage="stage3_dinov2_done",
@@ -1100,6 +1165,7 @@ def train_monster_dinov2_probe(
 # 3. Dual-View Video Inference, Epipolar Consistency Gate & 3D Triangulation
 # ==============================================================================
 
+
 def clean_2d_trajectories_hampel(
     uv_front_all: np.ndarray,
     uv_side_all: np.ndarray,
@@ -1120,7 +1186,6 @@ def clean_2d_trajectories_hampel(
         return uv_f.astype(np.float32), uv_s.astype(np.float32), cf.astype(np.float32), cs.astype(np.float32)
 
     epi_thresh_px = 24.0 * (float(spike_thresh_px) / 22.0)
-    t_idx = np.arange(T)
     for k in range(K):
         uf, vf = uv_f[:, k, 0], uv_f[:, k, 1]
         us, vs = uv_s[:, k, 0], uv_s[:, k, 1]
@@ -1396,7 +1461,12 @@ def evaluate_epipolar_consistency_and_triangulate(
                 b_map[b_name]["visibility_side"] = visibility_side_all[t, endpoints].tolist()
                 b_map[b_name]["depth_std_front"] = np.exp(0.5 * logvar_front_all[t, endpoints]).tolist()
                 b_map[b_name]["depth_std_side"] = np.exp(0.5 * logvar_side_all[t, endpoints]).tolist()
-                if has_right and depth_right_all is not None and visibility_right_all is not None and logvar_right_all is not None:
+                if (
+                    has_right
+                    and depth_right_all is not None
+                    and visibility_right_all is not None
+                    and logvar_right_all is not None
+                ):
                     b_map[b_name]["depth_right_relative"] = depth_right_all[t, endpoints].tolist()
                     b_map[b_name]["visibility_right"] = visibility_right_all[t, endpoints].tolist()
                     b_map[b_name]["depth_std_right"] = np.exp(0.5 * logvar_right_all[t, endpoints]).tolist()
@@ -1454,7 +1524,12 @@ def evaluate_epipolar_consistency_and_triangulate(
                 b_map[b_name]["visibility_side"] = visibility_side_all[t, endpoints].tolist()
                 b_map[b_name]["depth_std_front"] = np.exp(0.5 * logvar_front_all[t, endpoints]).tolist()
                 b_map[b_name]["depth_std_side"] = np.exp(0.5 * logvar_side_all[t, endpoints]).tolist()
-                if has_right and depth_right_all is not None and visibility_right_all is not None and logvar_right_all is not None:
+                if (
+                    has_right
+                    and depth_right_all is not None
+                    and visibility_right_all is not None
+                    and logvar_right_all is not None
+                ):
                     b_map[b_name]["depth_right_relative"] = depth_right_all[t, endpoints].tolist()
                     b_map[b_name]["visibility_right"] = visibility_right_all[t, endpoints].tolist()
                     b_map[b_name]["depth_std_right"] = np.exp(0.5 * logvar_right_all[t, endpoints]).tolist()
@@ -1478,9 +1553,7 @@ def evaluate_epipolar_consistency_and_triangulate(
     }
 
 
-def infer_dual_view_frames(
-    ckpt_path: str, frame_paths: list[Path], custom_backbone: Any = None
-) -> dict[str, Any]:
+def infer_dual_view_frames(ckpt_path: str, frame_paths: list[Path], custom_backbone: Any = None) -> dict[str, Any]:
     """Runs DINOv2 probe on a sequence of split-screen frames (`1344x768`, `2560x1440`, or `2688x1440`) using
     batched `torch.inference_mode()` + multi-threaded CPU frame decoding to maximize GPU throughput.
     Supports both 2-view (`[Front | Side]`) and 3-view (`[Left | Front | Right]`) studio calibrations.
@@ -1535,11 +1608,14 @@ def infer_dual_view_frames(
     rig_skinning = ckpt.get("rig_skinning") if dense_enabled else None
     is_v3_ckpt = ckpt.get("reader_contract") == "monster-reader-v3"
     model = MonsterDINOv2PoseProbe(
-        num_keypoints=ckpt["num_keypoints"], custom_backbone=custom_backbone,
+        num_keypoints=ckpt["num_keypoints"],
+        custom_backbone=custom_backbone,
         backbone_name=ckpt.get("backbone_name", "dinov2_vitb14_reg"),
-        enable_depth_visibility=enhanced, num_views=num_views,
+        enable_depth_visibility=enhanced,
+        num_views=num_views,
         enable_dense_surface=dense_enabled or is_v3_ckpt,
-        reader_v3=is_v3_ckpt, num_bones=len(bone_names),
+        reader_v3=is_v3_ckpt,
+        num_bones=len(bone_names),
     ).to(device)
     load_probe_weights(model, ckpt)
     model.eval()
@@ -1553,14 +1629,19 @@ def infer_dual_view_frames(
     uv_right_all = np.zeros((T, K, 2), dtype=np.float32) if num_views == 3 else None
     conf_right_all = np.zeros((T, K), dtype=np.float32) if num_views == 3 else None
     aux_keys = [
-        "depth_front_all", "depth_side_all",
-        "visibility_front_all", "visibility_side_all",
-        "logvar_front_all", "logvar_side_all",
+        "depth_front_all",
+        "depth_side_all",
+        "visibility_front_all",
+        "visibility_side_all",
+        "logvar_front_all",
+        "logvar_side_all",
     ]
     if num_views == 3:
         aux_keys.extend(["depth_right_all", "visibility_right_all", "logvar_right_all"])
     aux_arrays = {key: np.zeros((T, K), dtype=np.float32) for key in aux_keys} if enhanced else {}
-    dense_correspondences: list[dict[str, np.ndarray]] | None = [] if (dense_enabled and rig_skinning is not None) else None
+    dense_correspondences: list[dict[str, np.ndarray]] | None = (
+        [] if (dense_enabled and rig_skinning is not None) else None
+    )
 
     def _load_frame_panels(fp: Path) -> tuple[Any, ...]:
         with Image.open(fp) as raw_im:
@@ -1592,7 +1673,11 @@ def infer_dual_view_frames(
                 if enhanced:
                     view_ids = torch.tensor(panel_view_ids * chunk_len, device=device, dtype=torch.long)
                     coords_norm, conf, _, auxiliary = model(batch, view_ids, return_aux=True)
-                    for prefix, key in (("depth", "depth"), ("visibility", "visibility_logits"), ("logvar", "depth_logvar")):
+                    for prefix, key in (
+                        ("depth", "depth"),
+                        ("visibility", "visibility_logits"),
+                        ("logvar", "depth_logvar"),
+                    ):
                         values = auxiliary[key].float()
                         if prefix == "visibility":
                             values = torch.sigmoid(values)
@@ -1600,16 +1685,30 @@ def infer_dual_view_frames(
                         for p_idx, v_name in enumerate(view_order):
                             target_view = "side" if v_name == "left" else v_name
                             aux_arrays[f"{prefix}_{target_view}_all"][start_t:end_t] = vals_np[:, p_idx, :]
-                    if dense_correspondences is not None and rig_skinning is not None and "dense_mask_logits" in auxiliary:
-                        H_hm, W_hm = int(auxiliary["dense_mask_logits"].shape[-2]), int(auxiliary["dense_mask_logits"].shape[-1])
-                        d_mask_np = torch.sigmoid(auxiliary["dense_mask_logits"].float()).cpu().numpy().reshape(
-                            chunk_len, num_views, H_hm, W_hm
+                    if (
+                        dense_correspondences is not None
+                        and rig_skinning is not None
+                        and "dense_mask_logits" in auxiliary
+                    ):
+                        H_hm, W_hm = (
+                            int(auxiliary["dense_mask_logits"].shape[-2]),
+                            int(auxiliary["dense_mask_logits"].shape[-1]),
                         )
-                        d_xyz_np = auxiliary["dense_rest_xyz"].float().cpu().numpy().reshape(
-                            chunk_len, num_views, 3, H_hm, W_hm
+                        d_mask_np = (
+                            torch.sigmoid(auxiliary["dense_mask_logits"].float())
+                            .cpu()
+                            .numpy()
+                            .reshape(chunk_len, num_views, H_hm, W_hm)
                         )
-                        d_logvar_np = auxiliary["dense_logvar"].float().cpu().numpy().reshape(
-                            chunk_len, num_views, H_hm, W_hm
+                        d_xyz_np = (
+                            auxiliary["dense_rest_xyz"]
+                            .float()
+                            .cpu()
+                            .numpy()
+                            .reshape(chunk_len, num_views, 3, H_hm, W_hm)
+                        )
+                        d_logvar_np = (
+                            auxiliary["dense_logvar"].float().cpu().numpy().reshape(chunk_len, num_views, H_hm, W_hm)
                         )
                         chunk_dense_views = {
                             v_name: {
@@ -1869,11 +1968,7 @@ def evaluate_stage4_studio_exam(ckpt_path: str, exam_dir: str, out_report: str) 
 
     auxiliary_depth_errors = []
     calib_pred = pred_res.get("calibration") or {}
-    if (
-        pred_res.get("depth_visibility_enabled")
-        and "center" in calib_pred
-        and "depth_scale" in calib_pred
-    ):
+    if pred_res.get("depth_visibility_enabled") and "center" in calib_pred and "depth_scale" in calib_pred:
         cx, cy, _ = calib_pred["center"]
         depth_scale = float(calib_pred["depth_scale"])
         for f_gt, f_pred in zip(gt_data["frames"], pred_res["frames"]):
@@ -1883,12 +1978,15 @@ def evaluate_stage4_studio_exam(ckpt_path: str, exam_dir: str, out_report: str) 
                     continue
                 for endpoint_index, endpoint in enumerate(("head", "tail")):
                     x, y, _ = gt_bone[f"{endpoint}_3d"]
-                    auxiliary_depth_errors.extend((
-                        abs(predicted["depth_front_relative"][endpoint_index]-(y-cy)/depth_scale),
-                        abs(predicted["depth_side_relative"][endpoint_index]-(cx-x)/depth_scale)))
+                    auxiliary_depth_errors.extend(
+                        (
+                            abs(predicted["depth_front_relative"][endpoint_index] - (y - cy) / depth_scale),
+                            abs(predicted["depth_side_relative"][endpoint_index] - (cx - x) / depth_scale),
+                        )
+                    )
                     if "depth_right_relative" in predicted:
                         auxiliary_depth_errors.append(
-                            abs(predicted["depth_right_relative"][endpoint_index]-(x-cx)/depth_scale)
+                            abs(predicted["depth_right_relative"][endpoint_index] - (x - cx) / depth_scale)
                         )
     stratified = compute_stratified_motion_metrics(pred_res["frames"], gt_data["frames"], ckpt_meta or {})
     primary_stats = stratified.get("primary_bones", {})
@@ -1934,10 +2032,14 @@ def main() -> None:
     parser.add_argument("--exam_dir", help="Stage 4 exam sequence directory")
     parser.add_argument("--video_frames_dir", help="Directory of extracted video frames for Stage 5/6")
     parser.add_argument("--out_json", help="Output JSON report or 3D trajectory file")
-    parser.add_argument("--contact_events", help="Reviewed action-scoped contact event JSON; bound to the exact input trajectory")
+    parser.add_argument(
+        "--contact_events", help="Reviewed action-scoped contact event JSON; bound to the exact input trajectory"
+    )
     parser.add_argument("--epochs", type=int, default=15)
     parser.add_argument("--training_config", help="JSON object overriding MONSTER_* training settings")
-    parser.add_argument("--init_checkpoint", help="Optional compatible head or fine-tuned checkpoint to initialize from")
+    parser.add_argument(
+        "--init_checkpoint", help="Optional compatible head or fine-tuned checkpoint to initialize from"
+    )
     parser.add_argument("--batch_size", type=int, help="Micro-batch size; default 2")
     parser.add_argument("--progress_file", help="Path to write training progress JSON")
     parser.add_argument("--monster_id", help="Optional character/monster ID for scoped progress tracking")
@@ -1945,10 +2047,18 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.mode == "train":
-        train_monster_dinov2_probe(args.synth_dir, args.meta_path, args.ckpt_path, epochs=args.epochs, progress_file=args.progress_file,
-                                    batch_size=args.batch_size, init_checkpoint=args.init_checkpoint,
-                                    training_config=json.loads(args.training_config) if args.training_config else None,
-                                    monster_id=args.monster_id, job_id=args.job_id)
+        train_monster_dinov2_probe(
+            args.synth_dir,
+            args.meta_path,
+            args.ckpt_path,
+            epochs=args.epochs,
+            progress_file=args.progress_file,
+            batch_size=args.batch_size,
+            init_checkpoint=args.init_checkpoint,
+            training_config=json.loads(args.training_config) if args.training_config else None,
+            monster_id=args.monster_id,
+            job_id=args.job_id,
+        )
     elif args.mode == "exam":
         evaluate_stage4_studio_exam(args.ckpt_path, args.exam_dir, args.out_json)
     elif args.mode in ("infer", "triangulate_video"):

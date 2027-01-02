@@ -1,10 +1,10 @@
 """Native sampling and GLB roundtrip with a posed, rolled organization chain."""
 
-from pathlib import Path
 import json
 import math
 import random
 import sys
+from pathlib import Path
 from unittest.mock import patch
 
 repo = Path(__file__).resolve().parents[3]
@@ -18,25 +18,22 @@ sys.path.append(
         / "site-packages"
     )
 )
-import bpy
-import numpy as np
-from scipy.spatial.transform import Rotation
-from mathutils import Matrix
-from test_v3_motion_roots import nested_rig
-from reprojection_solver import RigModel
-from video2rig_blender import _evaluated_vertices_world
-from pose_sampling_v3 import posed_surface
-import studio_bpy_worker as worker
+import bpy  # noqa: E402
+import numpy as np  # noqa: E402
+import studio_bpy_worker as worker  # noqa: E402
+from mathutils import Matrix  # noqa: E402
+from pose_sampling_v3 import posed_surface  # noqa: E402
+from reprojection_solver import RigModel  # noqa: E402
+from scipy.spatial.transform import Rotation  # noqa: E402
+from test_v3_motion_roots import nested_rig  # noqa: E402
+from video2rig_blender import _evaluated_vertices_world  # noqa: E402
 
 out = Path(sys.argv[sys.argv.index("--") + 1])
 out.mkdir(parents=True, exist_ok=True)
 bpy.ops.wm.read_factory_settings(use_empty=True)
 meta, _ = nested_rig()
 rename = {"Org": "Spine0", "Spine1": "UpperArm.L"}
-meta = {
-    rename.get(n, n): {**b, "parent": rename.get(b["parent"], b["parent"])}
-    for n, b in meta.items()
-}
+meta = {rename.get(n, n): {**b, "parent": rename.get(b["parent"], b["parent"])} for n, b in meta.items()}
 meta["UpperArm.L"]["kind"] = "limb"
 arm = bpy.data.objects.new("NestedRig", bpy.data.armatures.new("NestedRig"))
 bpy.context.collection.objects.link(arm)
@@ -62,9 +59,7 @@ for name in ("Hips", "UpperArm.L", "Rigid1"):
     bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
     obj.parent = arm
     obj.matrix_world = arm.matrix_world.copy()
-    obj.vertex_groups.new(name=name).add(
-        list(range(len(obj.data.vertices))), 1, "REPLACE"
-    )
+    obj.vertex_groups.new(name=name).add(list(range(len(obj.data.vertices))), 1, "REPLACE")
     obj.modifiers.new("Armature", "ARMATURE").object = arm
     meshes.append(obj)
 for name, bone in meta.items():
@@ -119,9 +114,7 @@ def verify_pose(params, objects, actual_arm, tolerance=3e-5):
                 [
                     (
                         m.type,
-                        getattr(m, "object", None).name
-                        if getattr(m, "object", None)
-                        else None,
+                        getattr(m, "object", None).name if getattr(m, "object", None) else None,
                     )
                     for m in o.modifiers
                 ],
@@ -136,9 +129,7 @@ bpy.ops.wm.save_as_mainfile(filepath=str(out / "nested.blend"))
 report = {}
 seed_eulers = {n: [0.12, 0.07, -0.09] for n in meta}
 boundary_report = {}
-with patch.object(
-    worker, "sample_stratified_pose_euler_dict", return_value=(seed_eulers, "fixture")
-):
+with patch.object(worker, "sample_stratified_pose_euler_dict", return_value=(seed_eulers, "fixture")):
     boundary_sampled = worker.sample_in_limit_pose(
         arm,
         meta,
@@ -153,19 +144,13 @@ boundary_root = rig.slices["Hips"]
 boundary_params[boundary_root.start : boundary_root.start + 3] = Rotation.from_euler(
     "xyz", boundary_report["root_world_euler"]
 ).as_rotvec()
-boundary_params[boundary_root.start + 3 : boundary_root.stop] = boundary_report[
-    "translation"
-]
+boundary_params[boundary_root.start + 3 : boundary_root.stop] = boundary_report["translation"]
 ix, channels = rig.slices["UpperArm.L"]
 boundary_params[ix] = np.asarray(boundary_sampled["UpperArm.L"])[channels]
 verify_pose(boundary_params, meshes, arm)
 for name in ("Root", "Spine0", "Rigid1"):
-    np.testing.assert_allclose(
-        arm.pose.bones[name].matrix_basis, meta[name]["pose_basis"], atol=5e-6
-    )
-with patch.object(
-    worker, "sample_stratified_pose_euler_dict", return_value=(seed_eulers, "fixture")
-):
+    np.testing.assert_allclose(arm.pose.bones[name].matrix_basis, meta[name]["pose_basis"], atol=5e-6)
+with patch.object(worker, "sample_stratified_pose_euler_dict", return_value=(seed_eulers, "fixture")):
     sampled = worker.sample_in_limit_pose(
         arm,
         meta,
@@ -176,17 +161,13 @@ with patch.object(
     )
 p1 = rig.zero()
 root = rig.slices["Hips"]
-p1[root.start : root.start + 3] = Rotation.from_euler(
-    "xyz", report["root_world_euler"]
-).as_rotvec()
+p1[root.start : root.start + 3] = Rotation.from_euler("xyz", report["root_world_euler"]).as_rotvec()
 p1[root.start + 3 : root.stop] = report["translation"]
 indices, channels = rig.slices["UpperArm.L"]
 p1[indices] = np.array(sampled["UpperArm.L"])[channels]
 verify_pose(p1, meshes, arm)
 for name in ("Root", "Spine0", "Rigid1"):
-    np.testing.assert_allclose(
-        arm.pose.bones[name].matrix_basis, meta[name]["pose_basis"], atol=5e-6
-    )
+    np.testing.assert_allclose(arm.pose.bones[name].matrix_basis, meta[name]["pose_basis"], atol=5e-6)
 assert sampled.keys() == meta.keys()
 shutter_deltas = {}
 for mode in ("normal", "strike", "lunge"):
@@ -207,42 +188,26 @@ for mode in ("normal", "strike", "lunge"):
     for frame in (0, 2):
         bpy.context.scene.frame_set(frame)
         for name in ("Root", "Spine0", "Rigid1"):
-            np.testing.assert_allclose(
-                arm.pose.bones[name].matrix_basis, meta[name]["pose_basis"], atol=5e-6
-            )
-        ends.append(
-            {
-                name: np.array(arm.pose.bones[name].rotation_euler)
-                for name in ("Hips", "UpperArm.L")
-            }
-        )
+            np.testing.assert_allclose(arm.pose.bones[name].matrix_basis, meta[name]["pose_basis"], atol=5e-6)
+        ends.append({name: np.array(arm.pose.bones[name].rotation_euler) for name in ("Hips", "UpperArm.L")})
     shutter_deltas[mode] = {name: ends[1][name] - ends[0][name] for name in ends[0]}
 np.testing.assert_allclose(
     shutter_deltas["strike"]["UpperArm.L"],
     2.5 * shutter_deltas["normal"]["UpperArm.L"],
     atol=1e-6,
 )
-np.testing.assert_allclose(
-    shutter_deltas["lunge"]["Hips"], 2.5 * shutter_deltas["normal"]["Hips"], atol=1e-6
-)
+np.testing.assert_allclose(shutter_deltas["lunge"]["Hips"], 2.5 * shutter_deltas["normal"]["Hips"], atol=1e-6)
 assert np.linalg.norm(shutter_deltas["normal"]["UpperArm.L"]) > 0.01
 sequence = [p0, p1]
 frames = rig.frames(sequence, np.ones((2, 2, len(rig.point_names))))
 frames[1]["frame"] = 2.5
 trajectory = out / "trajectory.json"
-trajectory.write_text(
-    json.dumps(
-        dict(
-            reader_contract="monster-reader-v3", fps=24, frames=frames, bones_meta=meta
-        )
-    )
-)
+trajectory.write_text(json.dumps(dict(reader_contract="monster-reader-v3", fps=24, frames=frames, bones_meta=meta)))
 (out / "meta.json").write_text(json.dumps({"bones": meta}))
 profile = {
     "schema": "monster-joint-limits-v1",
     "bones": {
-        name: {"limits_rad": bone["limits_rad"], "fixed_local": bone["fixed_local"]}
-        for name, bone in meta.items()
+        name: {"limits_rad": bone["limits_rad"], "fixed_local": bone["fixed_local"]} for name, bone in meta.items()
     },
 }
 (out / "explicit-limits.json").write_text(json.dumps(profile))
@@ -264,8 +229,7 @@ objects, imported_arm = worker.load_glb_and_find_rig(str(out / "nested.glb"), fp
 objects = [
     o
     for o in bpy.context.scene.objects
-    if o.type == "MESH"
-    and any(m.type == "ARMATURE" and m.object == imported_arm for m in o.modifiers)
+    if o.type == "MESH" and any(m.type == "ARMATURE" and m.object == imported_arm for m in o.modifiers)
 ]
 for frame, params in zip((0, 2.5), sequence):
     bpy.context.scene.frame_set(math.floor(frame), subframe=frame % 1)

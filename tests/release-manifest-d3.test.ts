@@ -30,7 +30,10 @@ import {
 import { verifyDistribution } from "../scripts/check-distribution.mjs";
 import { syncRuntime } from "../scripts/sync-runtime.mjs";
 
-function createDistributionFixture(tmpRoot: string, versionMarker = "v0.1.14-20261231201500") {
+function createDistributionFixture(
+  tmpRoot: string,
+  versionMarker = "v0.1.14-20261231201500",
+) {
   const repo = path.join(tmpRoot, "repo");
   mkdirSync(path.join(repo, "src/shared"), { recursive: true });
   mkdirSync(path.join(repo, "src/server"), { recursive: true });
@@ -49,7 +52,8 @@ function createDistributionFixture(tmpRoot: string, versionMarker = "v0.1.14-202
 
   writeFileSync(
     path.join(repo, "package.json"),
-    JSON.stringify({ name: "codex-game-studio", version: "0.1.14" }, null, 2) + "\n",
+    JSON.stringify({ name: "codex-game-studio", version: "0.1.14" }, null, 2) +
+      "\n",
   );
   writeFileSync(
     path.join(repo, "plugin.json"),
@@ -71,7 +75,10 @@ function createDistributionFixture(tmpRoot: string, versionMarker = "v0.1.14-202
       2,
     ) + "\n",
   );
-  writeFileSync(path.join(repo, "mcp.json"), '{"mcpServers":{"game-studio":{}}}\n');
+  writeFileSync(
+    path.join(repo, "mcp.json"),
+    '{"mcpServers":{"game-studio":{}}}\n',
+  );
   writeFileSync(path.join(repo, "assets/icon.svg"), "<svg>icon-v1</svg>\n");
   writeFileSync(path.join(repo, "samples/brief.md"), "# Sample Brief v1\n");
   writeFileSync(
@@ -82,7 +89,10 @@ function createDistributionFixture(tmpRoot: string, versionMarker = "v0.1.14-202
     path.join(repo, "src/shared/build.ts"),
     'export const studioBuild = "codex-deep-links-2026-10-25";\n',
   );
-  writeFileSync(path.join(repo, "src/server/index.ts"), "export const v = 1;\n");
+  writeFileSync(
+    path.join(repo, "src/server/index.ts"),
+    "export const v = 1;\n",
+  );
   writeFileSync(path.join(repo, "scripts/noop.mjs"), "export default 1;\n");
 
   for (const name of EXPECTED_ROOT_SKILLS) {
@@ -93,12 +103,19 @@ function createDistributionFixture(tmpRoot: string, versionMarker = "v0.1.14-202
 
   writeFileSync(
     path.join(repo, "packages/monster/package.json"),
-    JSON.stringify({ name: "@open-game-studio/monster", version: "0.4.0" }, null, 2) + "\n",
+    JSON.stringify(
+      { name: "@open-game-studio/monster", version: "0.4.0" },
+      null,
+      2,
+    ) + "\n",
   );
   writeFileSync(path.join(repo, "packages/monster/README.md"), "# Monster\n");
   writeFileSync(path.join(repo, "packages/monster/LICENSE"), "AGPL\n");
   writeFileSync(path.join(repo, "packages/monster/LICENSING.md"), "AGPL\n");
-  writeFileSync(path.join(repo, "packages/monster/THIRD_PARTY.md"), "Third party\n");
+  writeFileSync(
+    path.join(repo, "packages/monster/THIRD_PARTY.md"),
+    "Third party\n",
+  );
   writeFileSync(
     path.join(repo, "packages/monster/contracts/protocol.json"),
     JSON.stringify({
@@ -134,7 +151,10 @@ function createDistributionFixture(tmpRoot: string, versionMarker = "v0.1.14-202
     path.join(repo, "dist/ui/index.html"),
     '<!doctype html><html><head><link rel="stylesheet" href="/assets/index-css1.css"></head><body><div id="root"></div><script type="module" src="/assets/app-new.js"></script></body></html>',
   );
-  writeFileSync(path.join(repo, "dist/ui/assets/index-css1.css"), "body{margin:0}");
+  writeFileSync(
+    path.join(repo, "dist/ui/assets/index-css1.css"),
+    "body{margin:0}",
+  );
   writeFileSync(
     path.join(repo, "dist/ui/assets/app-new.js"),
     `window.__MARKER__ = "${versionMarker}";`,
@@ -187,11 +207,31 @@ test("D3 P1#5: modifying assets/icon.svg, mcp.json, samples/brief.md, or package
     const baselineRootDigest = computeRootSourceDigest(repo).contentDigest;
     const baselineMonsterId = computeMonsterIdentity(repo)!.releaseId;
 
-    const cases: Array<{ rel: string; modified: string; affectsMonsterArchive: boolean }> = [
-      { rel: "assets/icon.svg", modified: "<svg>icon-v2</svg>\n", affectsMonsterArchive: false },
-      { rel: "mcp.json", modified: '{"mcpServers":{"game-studio":{"env":{"A":"1"}}}}\n', affectsMonsterArchive: false },
-      { rel: "samples/brief.md", modified: "# Sample Brief v2\n", affectsMonsterArchive: false },
-      { rel: "packages/monster/evals/cli.py", modified: "# eval cli v2\n", affectsMonsterArchive: false },
+    const cases: Array<{
+      rel: string;
+      modified: string;
+      affectsMonsterArchive: boolean;
+    }> = [
+      {
+        rel: "assets/icon.svg",
+        modified: "<svg>icon-v2</svg>\n",
+        affectsMonsterArchive: false,
+      },
+      {
+        rel: "mcp.json",
+        modified: '{"mcpServers":{"game-studio":{"env":{"A":"1"}}}}\n',
+        affectsMonsterArchive: false,
+      },
+      {
+        rel: "samples/brief.md",
+        modified: "# Sample Brief v2\n",
+        affectsMonsterArchive: false,
+      },
+      {
+        rel: "packages/monster/evals/cli.py",
+        modified: "# eval cli v2\n",
+        affectsMonsterArchive: false,
+      },
     ];
 
     for (const c of cases) {
@@ -200,7 +240,11 @@ test("D3 P1#5: modifying assets/icon.svg, mcp.json, samples/brief.md, or package
       writeFileSync(full, c.modified);
 
       const nextRootDigest = computeRootSourceDigest(repo).contentDigest;
-      assert.notEqual(nextRootDigest, baselineRootDigest, `root digest must change for ${c.rel}`);
+      assert.notEqual(
+        nextRootDigest,
+        baselineRootDigest,
+        `root digest must change for ${c.rel}`,
+      );
       assert.throws(
         () => verifyDistribution({ repo }),
         /Source content digest drifted/,
@@ -252,20 +296,29 @@ test("D3 P1#6: verifyDistribution rejects deleted CSS, deleted lazy JS chunk, re
     assert.equal(verifyDistribution({ repo }).ok, true);
 
     // 3. Rename skills/setup -> skills/replacement and re-export + rewrite manifest -> STILL REJECTED!
-    renameSync(path.join(repo, "skills/setup"), path.join(repo, "skills/replacement"));
+    renameSync(
+      path.join(repo, "skills/setup"),
+      path.join(repo, "skills/replacement"),
+    );
     exportPackageSkills(repo);
     writeReleaseManifest(repo);
     assert.throws(
       () => verifyDistribution({ repo }),
       /root skill set differs|onboardingSkill/i,
     );
-    renameSync(path.join(repo, "skills/replacement"), path.join(repo, "skills/setup"));
+    renameSync(
+      path.join(repo, "skills/replacement"),
+      path.join(repo, "skills/setup"),
+    );
     exportPackageSkills(repo);
     writeReleaseManifest(repo);
     assert.equal(verifyDistribution({ repo }).ok, true);
 
     // 4. Remove live package skill source while leaving stale exported skills/monster-workflow -> REJECTED!
-    const pkgSkillSrc = path.join(repo, "packages/monster/skills/monster-workflow");
+    const pkgSkillSrc = path.join(
+      repo,
+      "packages/monster/skills/monster-workflow",
+    );
     const pkgSkillBackup = path.join(tmp, "monster-workflow-src-backup");
     renameSync(pkgSkillSrc, pkgSkillBackup);
     writeReleaseManifest(repo);
@@ -285,18 +338,28 @@ test("D3 P1#6: verifyDistribution rejects deleted CSS, deleted lazy JS chunk, re
     const monsterCopyB = path.join(tmp, "monster-b");
     cpSync(realMonsterRoot, monsterCopyA, {
       recursive: true,
-      filter: (s) => !s.includes("__pycache__") && !s.includes(".venv") && !s.includes("/dist"),
+      filter: (s) =>
+        !s.includes("__pycache__") &&
+        !s.includes(".venv") &&
+        !s.includes("/dist"),
     });
     cpSync(monsterCopyA, monsterCopyB, { recursive: true });
 
     // Modify 1 line in B's worker/pipeline_runner.py under the SAME version 0.4.0
     const runnerB = path.join(monsterCopyB, "worker/pipeline_runner.py");
-    writeFileSync(runnerB, readFileSync(runnerB, "utf8") + "\n# archive B marker\n");
+    writeFileSync(
+      runnerB,
+      readFileSync(runnerB, "utf8") + "\n# archive B marker\n",
+    );
 
     const buildArchive = (monsterDir: string, outDir: string) => {
       const res = spawnSync(
         pythonBin,
-        [path.join(monsterDir, "scripts/package-release.py"), "--output", outDir],
+        [
+          path.join(monsterDir, "scripts/package-release.py"),
+          "--output",
+          outDir,
+        ],
         { encoding: "utf8" },
       );
       assert.equal(res.status, 0, res.stderr);
@@ -310,29 +373,52 @@ test("D3 P1#6: verifyDistribution rejects deleted CSS, deleted lazy JS chunk, re
     assert.notEqual(builtA.release_id, builtB.release_id);
 
     // Mount monsterCopyA into fixture repo so fixture's live monster identity == A
-    rmSync(path.join(repo, "packages/monster"), { recursive: true, force: true });
-    cpSync(monsterCopyA, path.join(repo, "packages/monster"), { recursive: true });
+    rmSync(path.join(repo, "packages/monster"), {
+      recursive: true,
+      force: true,
+    });
+    cpSync(monsterCopyA, path.join(repo, "packages/monster"), {
+      recursive: true,
+    });
     exportPackageSkills(repo);
     writeReleaseManifest(repo);
 
     // Matching archive A passes verifyMonsterArchive and verifyDistribution
-    const verifiedA = verifyMonsterArchive(builtA.archive, computeMonsterIdentity(repo));
+    const verifiedA = verifyMonsterArchive(
+      builtA.archive,
+      computeMonsterIdentity(repo),
+    );
     assert.equal(verifiedA.releaseId, builtA.release_id);
     assert.equal(verifiedA.notebookVerified, true);
 
     const repoMonsterDist = path.join(repo, "packages/monster/dist");
     mkdirSync(repoMonsterDist, { recursive: true });
-    cpSync(builtA.archive, path.join(repoMonsterDist, path.basename(builtA.archive)));
-    cpSync(builtA.notebook, path.join(repoMonsterDist, path.basename(builtA.notebook)));
+    cpSync(
+      builtA.archive,
+      path.join(repoMonsterDist, path.basename(builtA.archive)),
+    );
+    cpSync(
+      builtA.notebook,
+      path.join(repoMonsterDist, path.basename(builtA.notebook)),
+    );
     const distOk = verifyDistribution({ repo });
     assert.equal(distOk.verifiedMonsterArchives.length, 1);
-    assert.equal(distOk.verifiedMonsterArchives[0].releaseId, builtA.release_id);
+    assert.equal(
+      distOk.verifiedMonsterArchives[0].releaseId,
+      builtA.release_id,
+    );
 
     // Replace with mismatched same-version archive B in packages/monster/dist -> REJECTED!
     rmSync(repoMonsterDist, { recursive: true, force: true });
     mkdirSync(repoMonsterDist, { recursive: true });
-    cpSync(builtB.archive, path.join(repoMonsterDist, path.basename(builtB.archive)));
-    cpSync(builtB.notebook, path.join(repoMonsterDist, path.basename(builtB.notebook)));
+    cpSync(
+      builtB.archive,
+      path.join(repoMonsterDist, path.basename(builtB.archive)),
+    );
+    cpSync(
+      builtB.notebook,
+      path.join(repoMonsterDist, path.basename(builtB.notebook)),
+    );
     assert.throws(
       () => verifyDistribution({ repo }),
       /Monster archive release_id mismatch/,
@@ -386,10 +472,7 @@ test("D3: verifyDistribution rejects mismatched bundles, tampered MCP HTML, and 
     const tampered = JSON.parse(readFileSync(manifestPath, "utf8"));
     tampered.packageVersion = "9.9.9";
     writeFileSync(manifestPath, JSON.stringify(tampered, null, 2));
-    assert.throws(
-      () => verifyDistribution({ repo }),
-      /self-digest mismatch/,
-    );
+    assert.throws(() => verifyDistribution({ repo }), /self-digest mismatch/);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -402,14 +485,18 @@ test("D3: verifyReleaseSurfaces rejects refreshing only a new verification page 
     const repo = createDistributionFixture(tmp, marker);
     const manifest = buildReleaseManifest(repo);
 
-    const httpIndexSha = sha256Bytes(readFileSync(path.join(repo, "dist/ui/index.html")));
+    const httpIndexSha = sha256Bytes(
+      readFileSync(path.join(repo, "dist/ui/index.html")),
+    );
     const httpScriptSha = sha256Bytes(
       readFileSync(path.join(repo, "dist/ui/assets/app-new.js")),
     );
     const httpStyleSha = sha256Bytes(
       readFileSync(path.join(repo, "dist/ui/assets/index-css1.css")),
     );
-    const mcpSha = sha256Bytes(readFileSync(path.join(repo, "dist/mcp/index.html")));
+    const mcpSha = sha256Bytes(
+      readFileSync(path.join(repo, "dist/mcp/index.html")),
+    );
 
     const baseHttpMcp = {
       http: {
@@ -445,7 +532,9 @@ test("D3: verifyReleaseSurfaces rejects refreshing only a new verification page 
       { requireMainWindow: true },
     );
     assert.equal(onlyNewPage.ok, false);
-    assert.ok(onlyNewPage.errors.some((e) => /Main window is not verified/.test(e)));
+    assert.ok(
+      onlyNewPage.errors.some((e) => /Main window is not verified/.test(e)),
+    );
 
     const staleMainWindow = verifyReleaseSurfaces(
       manifest,
@@ -458,7 +547,9 @@ test("D3: verifyReleaseSurfaces rejects refreshing only a new verification page 
     );
     assert.equal(staleMainWindow.ok, false);
     assert.ok(
-      staleMainWindow.errors.some((e) => /Main window still displays stale build/.test(e)),
+      staleMainWindow.errors.some((e) =>
+        /Main window still displays stale build/.test(e),
+      ),
     );
 
     const allGood = verifyReleaseSurfaces(
@@ -489,7 +580,10 @@ test("D3 Round 2 P1#2: protected directories with valid extensions inside packag
     rmSync(repoMonster, { recursive: true, force: true });
     cpSync(realMonsterRoot, repoMonster, {
       recursive: true,
-      filter: (s) => !s.includes("__pycache__") && !s.includes(".venv") && !s.includes("/dist"),
+      filter: (s) =>
+        !s.includes("__pycache__") &&
+        !s.includes(".venv") &&
+        !s.includes("/dist"),
     });
     exportPackageSkills(repo);
     writeReleaseManifest(repo);
@@ -512,15 +606,28 @@ test("D3 Round 2 P1#2: protected directories with valid extensions inside packag
     }
 
     // 1. Neither root contentDigest nor Monster release_id drifts!
-    assert.equal(computeRootSourceDigest(repo).contentDigest, baselineRootDigest);
-    assert.equal(computeMonsterIdentity(repo)!.releaseId, baselineMonster.releaseId);
-    assert.equal(computeMonsterIdentity(repo)!.sourceDigest, baselineMonster.sourceDigest);
+    assert.equal(
+      computeRootSourceDigest(repo).contentDigest,
+      baselineRootDigest,
+    );
+    assert.equal(
+      computeMonsterIdentity(repo)!.releaseId,
+      baselineMonster.releaseId,
+    );
+    assert.equal(
+      computeMonsterIdentity(repo)!.sourceDigest,
+      baselineMonster.sourceDigest,
+    );
 
     // 2. Python package-release.py includes 0/4 of the planted protected files in tar.gz!
     const distDir = path.join(repoMonster, "dist");
     const pkgRes = spawnSync(
       pythonBin,
-      [path.join(repoMonster, "scripts/package-release.py"), "--output", distDir],
+      [
+        path.join(repoMonster, "scripts/package-release.py"),
+        "--output",
+        distDir,
+      ],
       { encoding: "utf8" },
     );
     assert.equal(pkgRes.status, 0, pkgRes.stderr);
@@ -589,7 +696,10 @@ test("D3 Round 2 P1#2: protected directories with valid extensions inside packag
 
     assert.equal(syncedManifest.monster.releaseId, baselineMonster.releaseId);
     assert.equal(runtimeMeta.release_id, syncedManifest.monster.releaseId);
-    assert.equal(runtimeMeta.source_digest, syncedManifest.monster.sourceDigest);
+    assert.equal(
+      runtimeMeta.source_digest,
+      syncedManifest.monster.sourceDigest,
+    );
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

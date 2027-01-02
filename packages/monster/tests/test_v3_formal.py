@@ -1,52 +1,47 @@
 """V3 formal gates must check world roots/p0 using the current FK and pixel solver."""
 
+import sys
+import unittest
 from copy import deepcopy
 from pathlib import Path
-import sys, unittest
 from unittest.mock import patch
+
 import numpy as np
 from scipy.spatial.transform import Rotation
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "worker"))
 sys.path.insert(0, str(ROOT / "skills/monster-workflow/scripts"))
-from test_v3_motion_roots import nested_rig
-from test_v3_reader_boundaries import point_rig
-from reprojection_solver import RigModel
-from bone_taxonomy import classify_rig_bones
-from sop_formal_gate import verify_rig_formal_gate, verify_trajectory_formal_gate
+from bone_taxonomy import classify_rig_bones  # noqa: E402
+from reprojection_solver import RigModel  # noqa: E402
+from sop_formal_gate import verify_rig_formal_gate, verify_trajectory_formal_gate  # noqa: E402
+from test_v3_motion_roots import nested_rig  # noqa: E402
+from test_v3_reader_boundaries import point_rig  # noqa: E402
 
 
 class V3FormalTests(unittest.TestCase):
     def test_v3_delivery_requires_nonempty_poses_and_actual_blender_readback(self):
-        import json, struct, tempfile
+        import json
+        import struct
+        import tempfile
+
         import sop_delivery
 
         meta, _, _, frames, context = self.posed()
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            raw = json.dumps(
-                {"asset": {"version": "2.0"}, "skins": [{}], "animations": [{}]}
-            ).encode()
+            raw = json.dumps({"asset": {"version": "2.0"}, "skins": [{}], "animations": [{}]}).encode()
             raw += b" " * ((-len(raw)) % 4)
             glb = base / "fixture.glb"
             glb.write_bytes(
-                struct.pack("<4sII", b"glTF", 2, 20 + len(raw))
-                + struct.pack("<I4s", len(raw), b"JSON")
-                + raw
+                struct.pack("<4sII", b"glTF", 2, 20 + len(raw)) + struct.pack("<I4s", len(raw), b"JSON") + raw
             )
             with self.assertRaisesRegex(ValueError, "actual reconstructed trajectory"):
-                sop_delivery.verify_animated_glb_and_loop_seam(
-                    glb, None, is_loop=False, rig_bones=meta
-                )
+                sop_delivery.verify_animated_glb_and_loop_seam(glb, None, is_loop=False, rig_bones=meta)
             trajectory = base / "trajectory.json"
-            trajectory.write_text(
-                json.dumps({**context, "frames": [], "gate_passed": True})
-            )
+            trajectory.write_text(json.dumps({**context, "frames": [], "gate_passed": True}))
             with self.assertRaisesRegex(ValueError, "nonempty v3 poses"):
-                sop_delivery.verify_animated_glb_and_loop_seam(
-                    glb, trajectory, is_loop=False, rig_bones=meta
-                )
+                sop_delivery.verify_animated_glb_and_loop_seam(glb, trajectory, is_loop=False, rig_bones=meta)
             trajectory.write_text(
                 json.dumps(
                     {
@@ -59,24 +54,18 @@ class V3FormalTests(unittest.TestCase):
                 )
             )
             with patch.object(sop_delivery, "_worker_command", return_value=None):
-                with self.assertRaisesRegex(
-                    RuntimeError, "actual Blender GLB verification"
-                ):
-                    sop_delivery.verify_animated_glb_and_loop_seam(
-                        glb, trajectory, is_loop=False, rig_bones=meta
-                    )
+                with self.assertRaisesRegex(RuntimeError, "actual Blender GLB verification"):
+                    sop_delivery.verify_animated_glb_and_loop_seam(glb, trajectory, is_loop=False, rig_bones=meta)
 
     def posed(self):
         meta, skin = nested_rig()
-        rename={'Org':'Spine2'}
-        meta={rename.get(n,n):{**b,'parent':rename.get(b['parent'],b['parent'])} for n,b in meta.items()}
-        skin['bone_names']=[rename.get(n,n) for n in skin['bone_names']]
+        rename = {"Org": "Spine2"}
+        meta = {rename.get(n, n): {**b, "parent": rename.get(b["parent"], b["parent"])} for n, b in meta.items()}
+        skin["bone_names"] = [rename.get(n, n) for n in skin["bone_names"]]
         for n, b in meta.items():
             b["anatomical_role"] = n
         rig = RigModel(meta, skin=skin)
-        frames = rig.frames(
-            np.array([rig.start_params()]), np.ones((1, 2, len(rig.point_names)))
-        )
+        frames = rig.frames(np.array([rig.start_params()]), np.ones((1, 2, len(rig.point_names))))
         context = {
             "reader_contract": "monster-reader-v3",
             "motion_structure": {
@@ -98,14 +87,8 @@ class V3FormalTests(unittest.TestCase):
         self.assertTrue(report["passed"])
         self.assertEqual(report["motion_structure"], context["motion_structure"])
         self.assertLess(report["v3_fk_camera"]["fk_jacobian_max_error"], 1e-6)
-        self.assertLess(
-            report["p2_oracle_completeness"]["neutral_hierarchy_max_mm"], 1e-5
-        )
-        self.assertTrue(
-            verify_trajectory_formal_gate(frames, meta, trajectory_meta=context)[
-                "passed"
-            ]
-        )
+        self.assertLess(report["p2_oracle_completeness"]["neutral_hierarchy_max_mm"], 1e-5)
+        self.assertTrue(verify_trajectory_formal_gate(frames, meta, trajectory_meta=context)["passed"])
 
     def test_fixed_root_basis_missing_pose_nan_tail_frame_and_limits_are_checked(self):
         meta, _, rig, frames, context = self.posed()
@@ -126,9 +109,7 @@ class V3FormalTests(unittest.TestCase):
         f = deepcopy(frames)
         b = f[0]["bones"]["Spine1"]
         v = np.array(b["tail_3d"]) - b["head_3d"]
-        b["tail_3d"] = (
-            np.array(b["head_3d"]) + Rotation.from_euler("z", 0.3).apply(v)
-        ).tolist()
+        b["tail_3d"] = (np.array(b["head_3d"]) + Rotation.from_euler("z", 0.3).apply(v)).tolist()
         variants.append((f, "P1_TAIL_FRAME"))
         f = deepcopy(frames)
         b = f[0]["bones"]["Spine1"]
@@ -136,20 +117,13 @@ class V3FormalTests(unittest.TestCase):
         base = parent @ rig.R["Hips"].T @ rig.R["Spine1"]
         r = base @ Rotation.from_euler("x", 2.0).as_matrix()
         b["rot_mat_world"] = r.tolist()
-        b["tail_3d"] = (
-            np.array(b["head_3d"])
-            + r @ rig.R["Spine1"].T @ (rig.t["Spine1"] - rig.h["Spine1"])
-        ).tolist()
+        b["tail_3d"] = (np.array(b["head_3d"]) + r @ rig.R["Spine1"].T @ (rig.t["Spine1"] - rig.h["Spine1"])).tolist()
         variants.append((f, "P1_LIMIT_BOX"))
         for f, kind in variants:
             with self.subTest(kind=kind):
-                report = verify_trajectory_formal_gate(
-                    f, meta, trajectory_meta=context, assert_passed=False
-                )
+                report = verify_trajectory_formal_gate(f, meta, trajectory_meta=context, assert_passed=False)
                 self.assertFalse(report["passed"])
-                self.assertTrue(
-                    any(v.startswith(kind) for v in report["violations"]), report
-                )
+                self.assertTrue(any(v.startswith(kind) for v in report["violations"]), report)
 
     def test_independent_prop_world_pose_is_free_and_structure_cannot_promote_a_limb(
         self,
@@ -168,11 +142,7 @@ class V3FormalTests(unittest.TestCase):
                 "motion_roots": sorted(rig.motion_roots),
             },
         }
-        self.assertTrue(
-            verify_trajectory_formal_gate(frames, rig.meta, trajectory_meta=context)[
-                "passed"
-            ]
-        )
+        self.assertTrue(verify_trajectory_formal_gate(frames, rig.meta, trajectory_meta=context)["passed"])
         invalid = deepcopy(context)
         invalid["motion_structure"]["motion_roots"].append("Hand.L")
         with self.assertRaises(ValueError):

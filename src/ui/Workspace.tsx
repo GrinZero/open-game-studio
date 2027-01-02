@@ -408,8 +408,12 @@ export function Workspace({
       setSaving(true);
       setSaveError(false);
       try {
-        const v = await call(name, args);
-        if (name === "job_control" && (args as any).action === "rerun")
+        const v = await call<{ id?: string }>(name, args);
+        if (
+          name === "job_control" &&
+          (args as { action?: string } | null)?.action === "rerun" &&
+          v?.id
+        )
           setRunId(v.id);
         await refresh();
         return v;
@@ -774,8 +778,16 @@ export function Workspace({
             <button
               key={v}
               className={view === v ? "side-item active" : "side-item"}
-              onPointerEnter={v === "character" ? () => void loadCharacterWorkflowPage().catch(() => {}) : undefined}
-              onFocus={v === "character" ? () => void loadCharacterWorkflowPage().catch(() => {}) : undefined}
+              onPointerEnter={
+                v === "character"
+                  ? () => void loadCharacterWorkflowPage().catch(() => {})
+                  : undefined
+              }
+              onFocus={
+                v === "character"
+                  ? () => void loadCharacterWorkflowPage().catch(() => {})
+                  : undefined
+              }
               onClick={() => navigate(v)}
             >
               {i}
@@ -1110,7 +1122,8 @@ export function Workspace({
                       <span>
                         <strong>{a.name}</strong>
                         <small>
-                          {getKindName(a.kind, locale)} · v{a.revisions[0]?.number}
+                          {getKindName(a.kind, locale)} · v
+                          {a.revisions[0]?.number}
                         </small>
                       </span>
                       <Grip size={13} style={{ color: "var(--text-muted)" }} />
@@ -1350,55 +1363,51 @@ export function Workspace({
                 </div>
               )}
             </div>
-            {assetId &&
-              selectedAsset &&
-              (c || s.canvases[0]) && (
-                <Inspector
-                  key={`assets-drawer:${selectedAsset.id}`}
-                  snapshot={s}
-                  asset={selectedAsset}
-                  addAsset={addAsset}
-                  mutate={mutate}
-                  patch={patch}
-                  notify={notify}
-                  selected={[]}
-                  onContext={() => {}}
-                  canvas={(c || s.canvases[0])!}
-                  onPreviewNote={() => {}}
-                  onImportVersion={(id) => {
-                    setImportPosition(undefined);
-                    setImportTarget(id);
-                    inputRef.current?.click();
-                  }}
-                  onImportPathVersion={(id) =>
-                    openPathImportModal(undefined, id)
+            {assetId && selectedAsset && (c || s.canvases[0]) && (
+              <Inspector
+                key={`assets-drawer:${selectedAsset.id}`}
+                snapshot={s}
+                asset={selectedAsset}
+                addAsset={addAsset}
+                mutate={mutate}
+                patch={patch}
+                notify={notify}
+                selected={[]}
+                onContext={() => {}}
+                canvas={(c || s.canvases[0])!}
+                onPreviewNote={() => {}}
+                onImportVersion={(id) => {
+                  setImportPosition(undefined);
+                  setImportTarget(id);
+                  inputRef.current?.click();
+                }}
+                onImportPathVersion={(id) => openPathImportModal(undefined, id)}
+                onClose={() => setAssetId(undefined)}
+                onViewInCanvas={(targetAsset) => {
+                  const hostCanvas =
+                    s.canvases.find((cv) =>
+                      cv.nodes.some((n) => n.data.assetId === targetAsset.id),
+                    ) || c;
+                  const hostNode = hostCanvas?.nodes.find(
+                    (n) => n.data.assetId === targetAsset.id,
+                  );
+                  if (hostCanvas) setCanvasId(hostCanvas.id);
+                  if (hostNode) {
+                    setSelected([hostNode.id]);
+                    setAssetId(undefined);
+                  } else {
+                    setSelected([]);
+                    setAssetId(targetAsset.id);
                   }
-                  onClose={() => setAssetId(undefined)}
-                  onViewInCanvas={(targetAsset) => {
-                    const hostCanvas =
-                      s.canvases.find((cv) =>
-                        cv.nodes.some((n) => n.data.assetId === targetAsset.id),
-                      ) || c;
-                    const hostNode = hostCanvas?.nodes.find(
-                      (n) => n.data.assetId === targetAsset.id,
-                    );
-                    if (hostCanvas) setCanvasId(hostCanvas.id);
-                    if (hostNode) {
-                      setSelected([hostNode.id]);
-                      setAssetId(undefined);
-                    } else {
-                      setSelected([]);
-                      setAssetId(targetAsset.id);
-                    }
-                    setInspector(true);
-                    setView("canvas");
-                  }}
-                  onOpenCharacterWorkflow={(targetRunId) => {
-                    if (targetRunId) setRunId(targetRunId);
-                    navigate("character");
-                  }}
-                />
-              )}
+                  setInspector(true);
+                  setView("canvas");
+                }}
+                onOpenCharacterWorkflow={(targetRunId) => {
+                  if (targetRunId) setRunId(targetRunId);
+                  navigate("character");
+                }}
+              />
+            )}
           </div>
         )}
         {view === "runs" && (
@@ -1425,7 +1434,8 @@ export function Workspace({
                     <div>
                       <h3>{t.name}</h3>
                       <p>
-                        {getGenerationLabel(t.kind, locale)} · {stamp(t.createdAt, locale)}
+                        {getGenerationLabel(t.kind, locale)} ·{" "}
+                        {stamp(t.createdAt, locale)}
                       </p>
                     </div>
                     <Badge tone={t.status === "succeeded" ? "green" : "amber"}>
@@ -1504,7 +1514,9 @@ export function Workspace({
                 <h1>{s.project.name}</h1>
                 <p>游戏工作台状态与制作产物摘要。</p>
               </div>
-              <Badge tone="blue">{getEngineName(s.project.engine, locale)}</Badge>
+              <Badge tone="blue">
+                {getEngineName(s.project.engine, locale)}
+              </Badge>
             </div>
             <div className="overview-stats">
               {[
@@ -1999,7 +2011,7 @@ export function Workspace({
               action: "create",
               name,
             });
-            if (c) {
+            if (c?.id) {
               setCanvasId(c.id);
               setView("canvas");
               setModal(null);
@@ -2264,34 +2276,33 @@ export function Workspace({
             />
           );
         })()}
-      {taskDetailsId &&
-        s.tasks?.find((t) => t.id === taskDetailsId) && (
-          <StableLazyView
-            key={`task-details:${taskDetailsId}`}
-            getLoaded={() => getLoadedResourceDialogs()?.GenerationDetails}
-            load={loadGenerationDetailsDefault}
-            fallback={
-              <ResourceDialog
-                title="正在加载任务详情…"
-                onClose={() => setTaskDetailsId(undefined)}
-              >
-                <div className="modal-body">
-                  <WorkbenchLoadingFallback label="正在加载任务详情…" />
-                </div>
-              </ResourceDialog>
-            }
-            errorTitle="无法加载任务详情"
-            compactError
-            onClose={() => setTaskDetailsId(undefined)}
-            componentProps={{
-              task: s.tasks.find((t) => t.id === taskDetailsId)!,
-              projectId: s.project.id,
-              assets: s.assets,
-              onClose: () => setTaskDetailsId(undefined),
-              onRefresh: refresh,
-            }}
-          />
-        )}
+      {taskDetailsId && s.tasks?.find((t) => t.id === taskDetailsId) && (
+        <StableLazyView
+          key={`task-details:${taskDetailsId}`}
+          getLoaded={() => getLoadedResourceDialogs()?.GenerationDetails}
+          load={loadGenerationDetailsDefault}
+          fallback={
+            <ResourceDialog
+              title="正在加载任务详情…"
+              onClose={() => setTaskDetailsId(undefined)}
+            >
+              <div className="modal-body">
+                <WorkbenchLoadingFallback label="正在加载任务详情…" />
+              </div>
+            </ResourceDialog>
+          }
+          errorTitle="无法加载任务详情"
+          compactError
+          onClose={() => setTaskDetailsId(undefined)}
+          componentProps={{
+            task: s.tasks.find((t) => t.id === taskDetailsId)!,
+            projectId: s.project.id,
+            assets: s.assets,
+            onClose: () => setTaskDetailsId(undefined),
+            onRefresh: refresh,
+          }}
+        />
+      )}
     </div>
   );
 }
@@ -2617,12 +2628,17 @@ function CanvasModelPreview({
 
 function AssetNode({ data, selected }: NodeProps) {
   const { locale } = useLocale();
-  const d = data as any;
+  const d = data as {
+    asset?: Asset;
+    revision?: AssetRevision;
+    projectId: string;
+    title?: string;
+  };
   return (
     <div className={`studio-node asset-node ${selected ? "is-selected" : ""}`}>
       <Handle type="target" position={Position.Left} />
       <div className="node-heading">
-        <span>{getKindName(d.asset?.kind, locale) || "资源"}</span>
+        <span>{getKindName(d.asset?.kind || "", locale) || "资源"}</span>
         <MoreHorizontal size={14} />
       </div>
       {d.asset && d.revision ? (
@@ -2630,27 +2646,27 @@ function AssetNode({ data, selected }: NodeProps) {
           {(preview) =>
             preview?.kind === "model" ? (
               <CanvasModelPreview
-                asset={d.asset}
+                asset={d.asset!}
                 projectId={d.projectId}
-                revision={d.revision}
+                revision={d.revision!}
               />
             ) : preview?.kind === "document" ? (
               <CanvasDocumentPreview
                 projectId={d.projectId}
-                revision={d.revision}
+                revision={d.revision!}
               />
             ) : preview && ["video", "audio"].includes(preview.kind) ? (
               <CanvasMediaPreview
                 projectId={d.projectId}
-                asset={d.asset}
-                revision={d.revision}
+                asset={d.asset!}
+                revision={d.revision!}
                 index={preview.index}
               />
             ) : (
               <AssetThumb
-                asset={d.asset}
+                asset={d.asset!}
                 projectId={d.projectId}
-                revision={d.revision}
+                revision={d.revision!}
                 large
               />
             )
@@ -2727,7 +2743,9 @@ function WorkflowNode({ data, selected }: NodeProps) {
           <strong>角色制作</strong>
           <small className="mono">8 阶段流水线</small>
         </div>
-        <Badge tone="blue">{run ? getStatusName(run.status, locale) : "未开始"}</Badge>
+        <Badge tone="blue">
+          {run ? getStatusName(run.status, locale) : "未开始"}
+        </Badge>
       </div>
       <div className="workflow-node-steps">
         {(
@@ -2884,7 +2902,7 @@ function CanvasBoard({
   selected: string[];
   focusNodeId?: string;
   onSelect: (ids: string[]) => void;
-  patch: (target: "graph" | "layout", ops: unknown[]) => Promise<any>;
+  patch: (target: "graph" | "layout", ops: unknown[]) => Promise<unknown>;
   saving: boolean;
   addAsset: (
     a: Asset,
@@ -3944,8 +3962,8 @@ function Inspector({
     r?: AssetRevision,
     position?: { x: number; y: number },
   ) => Promise<void>;
-  mutate: (name: string, a: unknown) => Promise<any>;
-  patch: (target: "graph" | "layout", ops: unknown[]) => Promise<any>;
+  mutate: (name: string, a: unknown) => Promise<unknown>;
+  patch: (target: "graph" | "layout", ops: unknown[]) => Promise<unknown>;
   notify: (s: string) => void;
   selected: string[];
   canvas: Canvas;
@@ -3965,8 +3983,11 @@ function Inspector({
   const [note, setNote] = useState(node?.data.text || "");
   const [noteTitle, setNoteTitle] = useState(node?.data.title || "制作便签");
 
+  const firstRevisionIdRef = useRef(asset?.revisions[0]?.id || "");
+  firstRevisionIdRef.current = asset?.revisions[0]?.id || "";
+
   useEffect(() => {
-    setPreviewRevisionId(fixedRevisionId || asset?.revisions[0]?.id || "");
+    setPreviewRevisionId(fixedRevisionId || firstRevisionIdRef.current);
     setTab("preview");
   }, [asset?.id, fixedRevisionId]);
 
@@ -4483,7 +4504,11 @@ function AssetFilePreview({
             onRetry={handleRetry}
           />
         ) : docState.phase === "empty" ? (
-          <PreviewState kind="empty" message="空文档" detail="此文档当前没有内容。" />
+          <PreviewState
+            kind="empty"
+            message="空文档"
+            detail="此文档当前没有内容。"
+          />
         ) : docState.phase === "ready" ? (
           <Markdown text={docState.text} />
         ) : (
@@ -4635,7 +4660,7 @@ function WorkflowInspector({
   run?: WorkflowRun;
   instanceId?: string;
   canvas: Canvas;
-  mutate: (n: string, a: unknown) => Promise<any>;
+  mutate: (n: string, a: unknown) => Promise<unknown>;
   notify: (s: string) => void;
   onOpenCharacterWorkflow?: (runId?: string) => void;
 }) {
@@ -5263,7 +5288,7 @@ function ProjectSettings({
 }: {
   project: Project;
   refresh: () => Promise<void>;
-  mutate: (n: string, a: unknown) => Promise<any>;
+  mutate: (n: string, a: unknown) => Promise<unknown>;
   onBack: () => void;
   notify: (s: string) => void;
   canvases: Canvas[];
@@ -5434,7 +5459,9 @@ function ProjectSettings({
               <small className="muted" style={{ marginLeft: 8 }}>
                 {capabilities.kinds
                   .map((k) =>
-                    ["image", "video", "model", "animation", "audio"].includes(k)
+                    ["image", "video", "model", "animation", "audio"].includes(
+                      k,
+                    )
                       ? getGenerationLabel(
                           k as import("../shared/types").GenerationKind,
                           locale,
@@ -5464,7 +5491,8 @@ function ProjectSettings({
         <div className="settings-developer-body">
           <p className="muted">
             供开发者与外部自动化工具（Codex、Claude Code、Blender MCP Worker 或
-            Tripo Worker）通过 HTTP 接口或 MCP 工具并发认领就绪节点、续期租约并回填不可变版本。
+            Tripo Worker）通过 HTTP 接口或 MCP
+            工具并发认领就绪节点、续期租约并回填不可变版本。
           </p>
           <div className="char-protocol-grid">
             <div className="char-protocol-box">
@@ -5558,6 +5586,5 @@ function ProjectSettings({
     </div>
   );
 }
-
 
 export default Workspace;

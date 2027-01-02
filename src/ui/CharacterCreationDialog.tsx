@@ -274,15 +274,11 @@ export function CharacterSourceDialog({
       );
   }
   return (
-    <ResourceDialog
-      title="更换原画"
-      dismissible={!busy}
-      onClose={onClose}
-      wide
-    >
+    <ResourceDialog title="更换原画" dismissible={!busy} onClose={onClose} wide>
       <div className="modal-body character-source-dialog">
         <p>
-          为「{run.dagState?.characterName}」选择原画，或在 Codex 会话中生成并自动更新到这里。
+          为「{run.dagState?.characterName}」选择原画，或在 Codex
+          会话中生成并自动更新到这里。
         </p>
         <div
           className="character-source-tabs"

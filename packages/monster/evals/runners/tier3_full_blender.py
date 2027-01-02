@@ -272,7 +272,9 @@ def execute_tier3_full_blender(
         )
         (run_dir / "blender_bake.log").write_text(proc.stdout, encoding="utf-8")
         if proc.returncode != 0:
-            raise RuntimeError(f"Headless Blender GLB roundtrip failed (exit {proc.returncode}). See {run_dir / 'blender_bake.log'}")
+            raise RuntimeError(
+                f"Headless Blender GLB roundtrip failed (exit {proc.returncode}). See {run_dir / 'blender_bake.log'}"
+            )
 
     bake_report = json.loads(bake_report_path.read_text(encoding="utf-8"))
 

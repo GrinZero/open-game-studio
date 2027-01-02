@@ -51,9 +51,7 @@ def render_eval_summary_markdown(
         "",
         "| Metric | Primary Bones (Excl. Digits) | vs Baseline | All Bones (77 Bones) | vs Baseline |",
         "| :--- | :---: | :---: | :---: | :---: |",
-        (
-            f"| **Bone Count** | `{pri_b['count']}` | — | `{all_b['count']}` | — |"
-        ),
+        (f"| **Bone Count** | `{pri_b['count']}` | — | `{all_b['count']}` | — |"),
         (
             f"| **Mean Direction Error** | **`{pri_b['direction_mean_deg']:.3f}°`** | "
             f"{_fmt_delta(pri_b['direction_mean_deg'], base_pri.get('direction_mean_deg'), '°')} | "
@@ -111,7 +109,7 @@ def render_eval_summary_markdown(
             f"Limit Violation: `{s4['joint_limit_max_violation_deg']:.5f}°`, Rigid Local Drift: `{s4['rigid_local_drift_max_deg']:.5f}°` ({s4['solver_elapsed_ms']:.1f} ms) |"
         ),
         (
-            f"| **Stage 5** | GLB Export & Skinning Roundtrip | "
+            "| **Stage 5** | GLB Export & Skinning Roundtrip | "
             + (
                 f"Executed: `True`, Max Skin Roundtrip Error: `{s5['skin_roundtrip_max']:.6f}`, Source Unchanged: `{s5['source_unchanged']}` |"
                 if s5.get("executed")

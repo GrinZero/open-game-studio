@@ -18,7 +18,9 @@ export function CodexReferenceBar() {
         setError(
           translate("codex.ref.resetError", {
             message:
-              error instanceof Error ? error.message : translate("common.retry"),
+              error instanceof Error
+                ? error.message
+                : translate("common.retry"),
           }),
         ),
       );

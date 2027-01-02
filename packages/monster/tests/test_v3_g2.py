@@ -1,20 +1,26 @@
 """Actual v3 G2 boundary labels, camera panels, and reviewed revision binding."""
 
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
 from copy import deepcopy
-import json, os, subprocess, sys, tempfile, unittest
 from pathlib import Path
 from unittest.mock import patch
+
 import numpy as np
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "worker"))
 sys.path.insert(0, str(ROOT / "skills/monster-workflow/scripts"))
-import sop_g2_pack as g2
-import sop_gate as gate
-import sop_delivery
-from pose_sampling_v3 import sampling_audit_inputs
-from studio_camera import cameras_from_calibration
+import sop_delivery  # noqa: E402
+import sop_g2_pack as g2  # noqa: E402
+import sop_gate as gate  # noqa: E402
+from pose_sampling_v3 import sampling_audit_inputs  # noqa: E402
+from studio_camera import cameras_from_calibration  # noqa: E402
 
 
 class ActualG2Tests(unittest.TestCase):
@@ -89,12 +95,27 @@ class ActualG2Tests(unittest.TestCase):
 
         approved_metadata = (source / "studio_rig_meta.json").read_bytes()
         probe = subprocess.run(
-            [blender, "--background", "--factory-startup", "--python-exit-code", "1",
-             "--python", str(ROOT / "tests/fixture_v3_g2_worker.py"), "--",
-             "--mode", "probe_joint_limits", "--blend_path", str(source / "rig.blend"),
-             "--meta_path", str(source / "studio_rig_meta.json"),
-             "--limits_path", str(work / "joint_limits.json")],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            [
+                blender,
+                "--background",
+                "--factory-startup",
+                "--python-exit-code",
+                "1",
+                "--python",
+                str(ROOT / "tests/fixture_v3_g2_worker.py"),
+                "--",
+                "--mode",
+                "probe_joint_limits",
+                "--blend_path",
+                str(source / "rig.blend"),
+                "--meta_path",
+                str(source / "studio_rig_meta.json"),
+                "--limits_path",
+                str(work / "joint_limits.json"),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
         )
         self.assertEqual(probe.returncode, 0, probe.stdout[-16000:])
 
@@ -118,18 +139,14 @@ class ActualG2Tests(unittest.TestCase):
             patch.object(
                 g2,
                 "_project_ortho_panel",
-                side_effect=AssertionError(
-                    "Perspective review must consume calibrated labels"
-                ),
+                side_effect=AssertionError("Perspective review must consume calibrated labels"),
             ),
             patch.dict(
                 os.environ,
                 {"MONSTER_STUDIO_LAYOUT": "stacked", "MONSTER_CAMERA_LENS": "50"},
             ),
         ):
-            result = g2.build_g2_review_pack(
-                "native-g2", project_root=base, drive_root=base / "drive", num_poses=50
-            )
+            result = g2.build_g2_review_pack("native-g2", project_root=base, drive_root=base / "drive", num_poses=50)
         self.assertTrue(result["boundary_exploration_passed"])
         self.assertTrue(result["coverage_passed"])
         output = checks / "g2_review"
@@ -153,10 +170,7 @@ class ActualG2Tests(unittest.TestCase):
             record = records[index]
             self.assertEqual(
                 record["joints_rad"],
-                {
-                    n: [round(float(x), 5) for x in b["euler_xyz"]]
-                    for n, b in original["joints"].items()
-                },
+                {n: [round(float(x), 5) for x in b["euler_xyz"]] for n, b in original["joints"].items()},
             )
             self.assertEqual(record["reader_points"], original["reader_points"])
             for view, camera in cameras.items():
@@ -164,28 +178,18 @@ class ActualG2Tests(unittest.TestCase):
                     for end in ("head", "tail"):
                         uv = record["uv_labels"][n][f"{view}_uv_{end}"]
                         slot = data["keypoint_names"].index(n + "." + end)
-                        np.testing.assert_allclose(
-                            uv, original["reader_points"][view]["uv"][slot], atol=1e-10
-                        )
-                        np.testing.assert_allclose(
-                            uv, camera.project(bone[end + "_3d"]), atol=0.02
-                        )
+                        np.testing.assert_allclose(uv, original["reader_points"][view]["uv"][slot], atol=1e-10)
+                        np.testing.assert_allclose(uv, camera.project(bone[end + "_3d"]), atol=0.02)
         raw = np.asarray(Image.open(output / "pose_001.png"))
         pw, ph = (
             summary["calibration"]["panel_width"],
             summary["calibration"]["panel_height"],
         )
-        np.testing.assert_array_equal(
-            np.asarray(Image.open(output / "pose_001_top.png")), raw[ph : 2 * ph, :pw]
-        )
+        np.testing.assert_array_equal(np.asarray(Image.open(output / "pose_001_top.png")), raw[ph : 2 * ph, :pw])
         ledger = gate.load_ledger("native-g2", base, base / "drive")
         self.assertEqual(ledger["gates"]["G2"]["user_decision"], "pending")
-        self.assertEqual(
-            len(ledger["gates"]["G2"]["materials"]["g2_review_artifacts"]), 307
-        )
-        gate.record_user_decision(
-            ledger, "G2", decision="approved", user_quote="TEST FIXTURE ONLY", seed=42
-        )
+        self.assertEqual(len(ledger["gates"]["G2"]["materials"]["g2_review_artifacts"]), 307)
+        gate.record_user_decision(ledger, "G2", decision="approved", user_quote="TEST FIXTURE ONLY", seed=42)
         gate.assert_gate(ledger, "G2")
         crop = output / "pose_001_top.png"
         original_crop = crop.read_bytes()
@@ -211,10 +215,10 @@ class ActualG2Tests(unittest.TestCase):
         self.assertTrue(delivered["valid"])
         self.assertTrue(delivered["blender_roundtrip_verified"])
         self.assertIsNone(delivered["vertical_trajectory_corr"])
-        self.assertEqual(delivered['blender_readback']['trajectory_frames_checked'],3)
-        self.assertLess(delivered['blender_readback']['pose_max_head_error'],2e-4)
-        self.assertAlmostEqual(delivered['blender_readback']['frame_start'],0,places=5)
-        self.assertAlmostEqual(delivered['blender_readback']['frame_end'],1.25,places=5)
+        self.assertEqual(delivered["blender_readback"]["trajectory_frames_checked"], 3)
+        self.assertLess(delivered["blender_readback"]["pose_max_head_error"], 2e-4)
+        self.assertAlmostEqual(delivered["blender_readback"]["frame_start"], 0, places=5)
+        self.assertAlmostEqual(delivered["blender_readback"]["frame_end"], 1.25, places=5)
 
     def test_sampling_audit_preserves_labels_and_excludes_unfitted_organization(self):
         bones = {

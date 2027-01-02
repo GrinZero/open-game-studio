@@ -1,11 +1,14 @@
 import sys
 from pathlib import Path
+
 import bpy
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "worker"))
 from pose_mesh_guard import PoseMeshGuard
 
 bpy.ops.wm.read_factory_settings(use_empty=True)
+
+
 def cube(name, position, groups):
     bpy.ops.mesh.primitive_cube_add(size=1, location=position)
     obj = bpy.context.object
@@ -13,6 +16,7 @@ def cube(name, position, groups):
     for group in groups:
         obj.vertex_groups.new(name=group).add(list(range(8)), 1 / len(groups), "REPLACE")
     return obj
+
 
 a = cube("A", (0, 0, 0), ["Prop_a"])
 b = cube("B", (2, 0, 0), ["Prop_b"])

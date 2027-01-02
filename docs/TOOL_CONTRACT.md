@@ -10,16 +10,16 @@ HTTP 为 `POST /api/tools/<tool>`，JSON 参数。stdio MCP 注册相同 26 个�
 
 参数 schema 的事实源为 `src/server/operations.ts`；界面桥接为 `src/server/ui.ts`。
 
-| 类别 | 工具 |
-| --- | --- |
-| 工作台与项目 | `studio_open`, `project_manage`, `project_open` |
-| 资源 | `asset_search`, `asset_import`, `asset_manage`, `asset_inspect` |
-| 文档 | `document_save` |
-| 资源制作 | `generation_capabilities`, `generation_create`, `generation_get`, `generation_start`, `generation_control`, `generation_adopt`, `generation_complete` |
-| 画布与上下文 | `canvas_open`, `canvas_manage`, `canvas_patch`, `selection_context` |
-| 角色流程 | `workflow_prepare`, `workflow_start`, `workflow_get`, `workflow_decide`, `workflow_submit_artifact`, `job_control` |
-| 导出 | `export_bundle` |
-| 界面专用 | `studio_ui_request` |
+| 类别         | 工具                                                                                                                                                  |
+| ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 工作台与项目 | `studio_open`, `project_manage`, `project_open`                                                                                                       |
+| 资源         | `asset_search`, `asset_import`, `asset_manage`, `asset_inspect`                                                                                       |
+| 文档         | `document_save`                                                                                                                                       |
+| 资源制作     | `generation_capabilities`, `generation_create`, `generation_get`, `generation_start`, `generation_control`, `generation_adopt`, `generation_complete` |
+| 画布与上下文 | `canvas_open`, `canvas_manage`, `canvas_patch`, `selection_context`                                                                                   |
+| 角色流程     | `workflow_prepare`, `workflow_start`, `workflow_get`, `workflow_decide`, `workflow_submit_artifact`, `job_control`                                    |
+| 导出         | `export_bundle`                                                                                                                                       |
+| 界面专用     | `studio_ui_request`                                                                                                                                   |
 
 ## 画布
 

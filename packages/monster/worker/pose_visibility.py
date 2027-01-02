@@ -1,9 +1,9 @@
 """Skin-surface visibility proxy, deliberately not ray tests to internal bone centers."""
-import numpy as np
+
 import bpy
+from bpy_extras.object_utils import world_to_camera_view
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
-from bpy_extras.object_utils import world_to_camera_view
 
 
 class SurfaceVisibilitySampler:
@@ -91,10 +91,14 @@ class SurfaceVisibilitySampler:
         center = Vector(calibration["center"])
         ref_depth = world_to_camera_view(scene, camera, center).z
         in_frame = bool(projected.z > 0 and 0 <= projected.x <= 1 and 0 <= projected.y <= 1)
-        result = {"depth_camera": float(projected.z),
-                  "depth_relative": float((projected.z-ref_depth)/self.scale),
-                  "in_frame": in_frame, "label_valid": bool(projected.z > 0),
-                  "visibility_ratio": 0.0, "visibility_valid": False}
+        result = {
+            "depth_camera": float(projected.z),
+            "depth_relative": float((projected.z - ref_depth) / self.scale),
+            "in_frame": in_frame,
+            "label_valid": bool(projected.z > 0),
+            "visibility_ratio": 0.0,
+            "visibility_valid": False,
+        }
         if not in_frame:
             result["visibility_valid"] = True
             return result
@@ -102,19 +106,19 @@ class SurfaceVisibilitySampler:
         if not support or self.bvh is None:
             return result
         # A neighborhood on this bone's skin, never the internal joint itself.
-        support = sorted(support, key=lambda p: (p-point).length_squared)[:12]
+        support = sorted(support, key=lambda p: (p - point).length_squared)[:12]
         axis = (camera.matrix_world.to_3x3() @ Vector((0, 0, -1))).normalized()
         visible, known = 0, 0
         for surface in support:
             if camera.data.type == "ORTHO":
-                depth = (surface-camera.matrix_world.translation).dot(axis)
-                origin = surface-axis*depth
+                depth = (surface - camera.matrix_world.translation).dot(axis)
+                origin = surface - axis * depth
                 direction = axis
             else:
                 origin = camera.matrix_world.translation
-                direction = (surface-origin).normalized()
-            length = (surface-origin).length
-            hit, _, index, distance = self.bvh.ray_cast(origin, direction, length+self.scale*0.002)
+                direction = (surface - origin).normalized()
+            length = (surface - origin).length
+            hit, _, index, distance = self.bvh.ray_cast(origin, direction, length + self.scale * 0.002)
             if hit is None:
                 continue
             owner = self.owners[index]
@@ -125,7 +129,7 @@ class SurfaceVisibilitySampler:
                 known += 1
             # Unweighted surfaces / adjacent joint seams remain unknown.
         if known >= 3:
-            result["visibility_ratio"] = float(visible/known)
+            result["visibility_ratio"] = float(visible / known)
             result["visibility_valid"] = True
         return result
 
@@ -145,9 +149,14 @@ def randomize_studio_lighting(studio, rng):
         light.location = base + Vector(tuple(rng.uniform(-0.5, 0.5) for _ in range(3)))
         if center is not None:
             light.rotation_euler = (center - light.location).to_track_quat("-Z", "Y").to_euler()
-        light.data.energy = energy*rng.uniform(0.7, 1.3)
+        light.data.energy = energy * rng.uniform(0.7, 1.3)
         light.data.color = tuple(rng.uniform(0.85, 1.0) for _ in range(3))
-    return {name: {"energy": float(bpy.data.objects[name].data.energy),
-                    "color": list(bpy.data.objects[name].data.color),
-                    "location": list(bpy.data.objects[name].location)}
-            for name in ("KeyLight", "FillLight", "RimLight") if name in bpy.data.objects}
+    return {
+        name: {
+            "energy": float(bpy.data.objects[name].data.energy),
+            "color": list(bpy.data.objects[name].data.color),
+            "location": list(bpy.data.objects[name].location),
+        }
+        for name in ("KeyLight", "FillLight", "RimLight")
+        if name in bpy.data.objects
+    }
