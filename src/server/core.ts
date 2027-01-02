@@ -6,6 +6,7 @@ import {
   existsSync,
   fsyncSync,
   linkSync,
+  lstatSync,
   mkdirSync,
   openSync,
   promises as fsPromises,
@@ -60,6 +61,7 @@ import {
   selectSingleGlbFileFromRevision,
 } from "./glb-contract.js";
 import {
+  captureFileIdentityFromStat,
   copyFileStreamingVerified,
   identifyFilePath,
   ProjectFileDedupIndex,
@@ -1190,15 +1192,49 @@ export interface ProjectProjectionOptions {
   includeRevisions?: boolean;
   taskSummaryOnly?: boolean;
 }
+const MAX_EXTERNAL_STATE_IDENTITY_CACHE = 512;
+const COARSE_MTIME_SAFETY_WINDOW_MS = 1500;
+
+interface ExternalStateCacheEntry {
+  root: string;
+  identityKey: string;
+  sha256: string;
+  verifiedAt: number;
+}
+
+function statRegularStateIdentity(filePath: string):
+  | {
+      identity: FileIdentity;
+      key: string;
+      coarseSecondFs: boolean;
+      mtimeMs: number;
+    }
+  | undefined {
+  try {
+    const st = lstatSync(filePath, { bigint: true });
+    // Never trust symlinks, non-regular files, or filesystems with zero/unreliable inodes on the cache fast path.
+    if (!st.isFile() || st.ino === 0n) return undefined;
+    const identity = captureFileIdentityFromStat(st);
+    const coarseSecondFs =
+      st.mtimeNs % 1_000_000_000n === 0n && st.ctimeNs % 1_000_000_000n === 0n;
+    const latestNs = st.mtimeNs > st.ctimeNs ? st.mtimeNs : st.ctimeNs;
+    return {
+      identity,
+      key: serializeFileIdentity(identity),
+      coarseSecondFs,
+      mtimeMs: Number(latestNs / 1_000_000n),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 export class StudioCore {
   registry: DatabaseSync;
   readonly transfers = new AssetTransferManager();
   readonly uploadSessions = new BoundedUploadSessionManager();
   readonly dedupIndex = new ProjectFileDedupIndex();
-  private externalStateIdentityCache = new Map<
-    string,
-    { identityKey: string; sha256: string; verifiedAt: number }
-  >();
+  private externalStateIdentityCache = new Map<string, ExternalStateCacheEntry>();
   private projectExporters = new Map<string, ProjectExportSchedulerState>();
   private closing = false;
   private closePromise: Promise<void> | null = null;
@@ -1645,30 +1681,58 @@ export class StudioCore {
     }
     return project;
   }
+  private setExternalStateIdentityCache(
+    projectId: string,
+    entry: ExternalStateCacheEntry,
+  ): void {
+    this.externalStateIdentityCache.delete(projectId);
+    if (
+      this.externalStateIdentityCache.size >= MAX_EXTERNAL_STATE_IDENTITY_CACHE
+    ) {
+      const oldestKey = this.externalStateIdentityCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.externalStateIdentityCache.delete(oldestKey);
+      }
+    }
+    this.externalStateIdentityCache.set(projectId, entry);
+  }
   private cacheVerifiedStateFile(
     projectId: string | undefined,
+    root: string,
     stateFile: string,
     sha256: string,
     identityBefore?: string,
   ): void {
     if (!projectId) return;
     try {
-      if (!existsSync(stateFile)) {
+      const after = statRegularStateIdentity(stateFile);
+      if (!after) {
         this.externalStateIdentityCache.delete(projectId);
         return;
       }
-      const identityAfter = serializeFileIdentity(statFileIdentity(stateFile));
-      if (identityBefore !== undefined && identityBefore !== identityAfter) {
+      if (identityBefore !== undefined && identityBefore !== after.key) {
         // File changed concurrently while reading/hashing; do not cache a stale digest.
         this.externalStateIdentityCache.delete(projectId);
         return;
       }
-      this.externalStateIdentityCache.set(projectId, {
-        identityKey: identityAfter,
+      const verifiedAt = Date.now();
+      if (
+        after.coarseSecondFs &&
+        verifiedAt - after.mtimeMs < COARSE_MTIME_SAFETY_WINDOW_MS
+      ) {
+        // On 1-second-granularity filesystems, avoid caching a racily-clean file modified in the current second.
+        this.externalStateIdentityCache.delete(projectId);
+        return;
+      }
+      this.setExternalStateIdentityCache(projectId, {
+        root,
+        identityKey: after.key,
         sha256,
-        verifiedAt: Date.now(),
+        verifiedAt,
       });
-    } catch {}
+    } catch {
+      this.externalStateIdentityCache.delete(projectId);
+    }
   }
   private reconcileStateOnOpen(
     db: DatabaseSync,
@@ -1695,10 +1759,7 @@ export class StudioCore {
         if (project) this.externalStateIdentityCache.delete(project.id);
         return project;
       }
-      let identityBefore: string | undefined;
-      try {
-        identityBefore = serializeFileIdentity(statFileIdentity(stateFile));
-      } catch {}
+      const identityBefore = statRegularStateIdentity(stateFile)?.key;
       this.stateHooks?.onStateReconcileRead?.({
         projectId: project?.id,
         stateFile,
@@ -1715,7 +1776,8 @@ export class StudioCore {
         sha256,
       );
       this.cacheVerifiedStateFile(
-        hydrated?.id ?? project?.id ?? parsed.project.id,
+        project ? (hydrated?.id ?? project.id) : undefined,
+        root,
         stateFile,
         sha256,
         identityBefore,
@@ -1730,10 +1792,7 @@ export class StudioCore {
         ? this.projectExporters.get(project.id)?.inFlightExportSha
         : undefined;
       if (fileExists) {
-        let identityBefore: string | undefined;
-        try {
-          identityBefore = serializeFileIdentity(statFileIdentity(stateFile));
-        } catch {}
+        const identityBefore = statRegularStateIdentity(stateFile)?.key;
         this.stateHooks?.onStateReconcileRead?.({
           projectId: project?.id ?? storedId,
           stateFile,
@@ -1780,13 +1839,8 @@ export class StudioCore {
                     "STATE_SYNC_CONFLICT",
                   );
                 }
-                try {
-                  confirmedIdentityBefore = serializeFileIdentity(
-                    statFileIdentity(stateFile),
-                  );
-                } catch {
-                  confirmedIdentityBefore = undefined;
-                }
+                confirmedIdentityBefore =
+                  statRegularStateIdentity(stateFile)?.key;
                 const liveRaw = readFileSync(within(root, stateFile), "utf8");
                 const liveSha = createHash("sha256").update(liveRaw).digest("hex");
                 const freshPayload = this.buildPortableState(
@@ -1811,13 +1865,15 @@ export class StudioCore {
               });
             }
             this.cacheVerifiedStateFile(
-              project?.id ?? storedId,
+              project?.id,
+              root,
               stateFile,
               confirmedSha,
               confirmedIdentityBefore,
             );
             return project;
           }
+          if (project) this.externalStateIdentityCache.delete(project.id);
           fail(
             "项目状态冲突：本地数据库存在待发布提交，且 .game-studio/state.json 已被外部修改；已保留双方数据，禁止盲目覆盖或回灌。",
             409,
@@ -1825,7 +1881,8 @@ export class StudioCore {
           );
         }
         this.cacheVerifiedStateFile(
-          project?.id ?? storedId,
+          project?.id,
+          root,
           stateFile,
           fileSha,
           identityBefore,
@@ -1861,20 +1918,21 @@ export class StudioCore {
       if (project) this.externalStateIdentityCache.delete(project.id);
       return project;
     }
-    let currentIdentityKey: string | undefined;
-    try {
-      currentIdentityKey = serializeFileIdentity(statFileIdentity(stateFile));
-    } catch {
-      currentIdentityKey = undefined;
-    }
-    if (project && recordedSha && !options.strictRetry && currentIdentityKey) {
+    const currentStat = statRegularStateIdentity(stateFile);
+    const currentIdentityKey = currentStat?.key;
+    if (project && recordedSha && !options.strictRetry && currentStat) {
       const cached = this.externalStateIdentityCache.get(project.id);
       if (
         cached &&
-        cached.identityKey === currentIdentityKey &&
-        cached.sha256 === recordedSha
+        cached.root === root &&
+        cached.identityKey === currentStat.key &&
+        cached.sha256 === recordedSha &&
+        (!currentStat.coarseSecondFs ||
+          cached.verifiedAt - currentStat.mtimeMs >=
+            COARSE_MTIME_SAFETY_WINDOW_MS)
       ) {
-        cached.verifiedAt = Date.now();
+        // Refresh LRU recency WITHOUT mutating verifiedAt so periodic backstop verification stays intact.
+        this.setExternalStateIdentityCache(project.id, cached);
         this.stateHooks?.onStateReconcileRead?.({
           projectId: project.id,
           stateFile,
@@ -1883,6 +1941,7 @@ export class StudioCore {
         return project;
       }
     }
+    if (project) this.externalStateIdentityCache.delete(project.id);
     this.stateHooks?.onStateReconcileRead?.({
       projectId: project?.id ?? storedId,
       stateFile,
@@ -1892,7 +1951,8 @@ export class StudioCore {
     const sha256 = createHash("sha256").update(raw).digest("hex");
     if (recordedSha === sha256) {
       this.cacheVerifiedStateFile(
-        project?.id ?? storedId,
+        project?.id,
+        root,
         stateFile,
         sha256,
         currentIdentityKey,
@@ -1914,7 +1974,8 @@ export class StudioCore {
       },
     );
     this.cacheVerifiedStateFile(
-      hydrated?.id ?? project?.id ?? storedId,
+      project ? (hydrated?.id ?? project.id) : undefined,
+      root,
       stateFile,
       sha256,
       currentIdentityKey,
@@ -1969,10 +2030,7 @@ export class StudioCore {
       let expectedDiskSha: string | undefined;
 
       if (preFileExists) {
-        let preIdentityKey: string | undefined;
-        try {
-          preIdentityKey = serializeFileIdentity(statFileIdentity(stateFile));
-        } catch {}
+        const preIdentityKey = statRegularStateIdentity(stateFile)?.key;
         let diskRaw: string;
         try {
           diskRaw = await fsPromises.readFile(within(p.root, stateFile), "utf8");
@@ -2002,6 +2060,7 @@ export class StudioCore {
           });
           this.cacheVerifiedStateFile(
             p.id,
+            p.root,
             stateFile,
             payload.sha256,
             preIdentityKey,
@@ -2036,7 +2095,13 @@ export class StudioCore {
           exportedSeq >= targetSeq &&
           (!options.forceIfMissing || (recordedSha && diskSha === recordedSha))
         ) {
-          this.cacheVerifiedStateFile(p.id, stateFile, diskSha, preIdentityKey);
+          this.cacheVerifiedStateFile(
+            p.id,
+            p.root,
+            stateFile,
+            diskSha,
+            preIdentityKey,
+          );
           return;
         }
         if (
@@ -2045,7 +2110,13 @@ export class StudioCore {
           recordedSha &&
           diskSha === recordedSha
         ) {
-          this.cacheVerifiedStateFile(p.id, stateFile, diskSha, preIdentityKey);
+          this.cacheVerifiedStateFile(
+            p.id,
+            p.root,
+            stateFile,
+            diskSha,
+            preIdentityKey,
+          );
           return;
         }
       }
@@ -2060,6 +2131,7 @@ export class StudioCore {
       );
       let backupPreserved = false;
       let backupMatchesExpected = false;
+      let publishedTmpIdentity: FileIdentity | undefined;
       const exporterState = this.projectExporters.get(p.id);
       if (exporterState) {
         exporterState.inFlightExportSha = payload.sha256;
@@ -2076,6 +2148,7 @@ export class StudioCore {
           });
           // Write and fsync tmpFile completely BEFORE re-checking target stateFile.
           await writeAndFsyncTempFileAsync(tmpFile, payload.serialized);
+          publishedTmpIdentity = statRegularStateIdentity(tmpFile)?.identity;
 
           this.stateHooks?.onBeforeStateSwap?.({
             projectId: p.id,
@@ -2264,6 +2337,7 @@ export class StudioCore {
           );
         }
 
+        let confirmed = false;
         transaction(db, () => {
           const curExported = getMetaInt(db, "exportedSeq");
           const curSha = getMeta(db, "stateSha256");
@@ -2276,17 +2350,39 @@ export class StudioCore {
             }
             setMeta(db, "exportedSeq", String(effectiveSeq));
             setMeta(db, "stateSha256", payload.sha256);
+            confirmed = true;
           }
         });
         try {
-          if (await pathExistsAsync(stateFile)) {
-            this.externalStateIdentityCache.set(p.id, {
-              identityKey: serializeFileIdentity(statFileIdentity(stateFile)),
+          const liveStat =
+            confirmed && publishedTmpIdentity
+              ? statRegularStateIdentity(stateFile)
+              : undefined;
+          const verifiedAt = Date.now();
+          // Verify stateFile is still the exact inode/size/mtime we wrote & linked (link+unlink only changes ctime),
+          // so concurrent external edits between publish and confirm can NEVER poison the cache.
+          if (
+            liveStat &&
+            publishedTmpIdentity &&
+            liveStat.identity.dev === publishedTmpIdentity.dev &&
+            liveStat.identity.ino === publishedTmpIdentity.ino &&
+            liveStat.identity.size === publishedTmpIdentity.size &&
+            liveStat.identity.mtimeNs === publishedTmpIdentity.mtimeNs &&
+            (!liveStat.coarseSecondFs ||
+              verifiedAt - liveStat.mtimeMs >= COARSE_MTIME_SAFETY_WINDOW_MS)
+          ) {
+            this.setExternalStateIdentityCache(p.id, {
+              root: p.root,
+              identityKey: liveStat.key,
               sha256: payload.sha256,
-              verifiedAt: Date.now(),
+              verifiedAt,
             });
+          } else {
+            this.externalStateIdentityCache.delete(p.id);
           }
-        } catch {}
+        } catch {
+          this.externalStateIdentityCache.delete(p.id);
+        }
       } finally {
         if (exporterState && exporterState.inFlightExportSha === payload.sha256) {
           exporterState.inFlightExportSha = undefined;
@@ -2627,6 +2723,7 @@ export class StudioCore {
                   existingById.available = true;
                   existingById.updatedAt = now();
                   put(this.registry, "projects", existingById);
+                  this.externalStateIdentityCache.delete(existingById.id);
                 } else if (!existingById) {
                   const project: Project = {
                     id,
@@ -3115,20 +3212,23 @@ export class StudioCore {
     const nowMs = Date.now();
     const intervalMs = options.externalCheckIntervalMs ?? 10_000;
     let needsExternalVerify = Boolean(options.verifyExternalState) || !existsSync(dbFile);
-    let currentStateIdentity: string | undefined;
+    let forceStrictVerify = Boolean(options.verifyExternalState);
     if (existsSync(stateFile)) {
-      try {
-        currentStateIdentity = serializeFileIdentity(statFileIdentity(stateFile));
-        const cached = this.externalStateIdentityCache.get(projectId);
-        if (
-          !cached ||
-          cached.identityKey !== currentStateIdentity ||
-          nowMs - cached.verifiedAt >= intervalMs
-        ) {
-          needsExternalVerify = true;
-        }
-      } catch {
+      const currentStat = statRegularStateIdentity(stateFile);
+      const cached = this.externalStateIdentityCache.get(projectId);
+      if (
+        !currentStat ||
+        !cached ||
+        cached.root !== project.root ||
+        cached.identityKey !== currentStat.key ||
+        (currentStat.coarseSecondFs &&
+          cached.verifiedAt - currentStat.mtimeMs <
+            COARSE_MTIME_SAFETY_WINDOW_MS)
+      ) {
         needsExternalVerify = true;
+      } else if (nowMs - cached.verifiedAt >= intervalMs) {
+        needsExternalVerify = true;
+        forceStrictVerify = true;
       }
     } else if (this.externalStateIdentityCache.has(projectId)) {
       needsExternalVerify = true;
@@ -3137,7 +3237,7 @@ export class StudioCore {
     if (needsExternalVerify) {
       const { db, project: synced } = this.openProjectDb(projectId, {
         allowRepairExport: false,
-        strictRetry: Boolean(options.verifyExternalState),
+        strictRetry: forceStrictVerify,
       });
       try {
         const { cursor } = this.buildSyncCursor(db, synced);

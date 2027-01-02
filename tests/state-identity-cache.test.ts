@@ -1,10 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  cpSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
@@ -349,6 +352,142 @@ test("1,000 实体项目（数兆字节级 state.json）连续 200 次稳态 inP
       `200 steady-state snapshotDelta calls must perform 0 state.json reads, saw ${deltaDiskReads}`,
     );
     assert.equal(deltaCacheHits, 200);
+  } finally {
+    await fx.clean();
+  }
+});
+
+test("exportProjectState 发布后确认前若 state.json 被外部替换，绝不投毒缓存，后续 snapshot 必须水合外部修改", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "studio-state-id-race-"));
+  const readEvents: ReconcileReadEvent[] = [];
+  let injectExternalEdit = false;
+  let injected = false;
+  const core = new StudioCore(path.join(dir, "registry"), {
+    onStateReconcileRead: (ctx) => readEvents.push(ctx),
+    onStateExportAfterRenameBeforeConfirm: ({ stateFile }) => {
+      if (!injectExternalEdit || injected) return;
+      injected = true;
+      const current = JSON.parse(readFileSync(stateFile, "utf8"));
+      current.project.name = "Concurrent External Edit";
+      current.changeSeq = (current.changeSeq ?? 1) + 1;
+      const externalTmp = `${stateFile}.ext`;
+      writeFileSync(externalTmp, JSON.stringify(current, null, 2), "utf8");
+      renameSync(externalTmp, stateFile);
+    },
+  });
+  try {
+    const project = core.projectManage({
+      action: "create",
+      name: "Race Cache Test",
+      root: path.join(dir, "project"),
+    });
+    await core.flushProjectExports(project.id);
+
+    injectExternalEdit = true;
+    core.canvasManage({
+      projectId: project.id,
+      action: "create",
+      name: "Local Before Race",
+    });
+    await core.flushProjectExports(project.id);
+    assert.equal(injected, true);
+
+    readEvents.length = 0;
+    const snap = core.snapshot(project.id);
+    assert.equal(
+      snap.project.name,
+      "Concurrent External Edit",
+      "snapshot must observe concurrent external edit made between publish and confirm",
+    );
+    assert.ok(
+      readEvents.some((e) => !e.cacheHit),
+      "cache must not be poisoned by concurrent external edit during export confirm",
+    );
+  } finally {
+    await core.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("readSyncCursor 周期校验到期时必须真实读盘校验，且普通缓存命中不刷新 verifiedAt", async () => {
+  const fx = setupFixture();
+  try {
+    await fx.core.flushProjectExports(fx.project.id);
+    // Warm up cache
+    fx.core.snapshot(fx.project.id);
+
+    // Wait briefly and perform steady-state cache hits
+    await new Promise((r) => setTimeout(r, 30));
+    fx.readEvents.length = 0;
+    fx.core.snapshot(fx.project.id);
+    assert.equal(fx.readEvents.filter((e) => e.cacheHit).length, 1);
+    assert.equal(fx.readEvents.filter((e) => !e.cacheHit).length, 0);
+
+    // Because verifiedAt was NOT bumped by the cache hit above, an interval of 20ms is already expired
+    fx.readEvents.length = 0;
+    const cursor = fx.core.readSyncCursor(fx.project.id, {
+      externalCheckIntervalMs: 20,
+    });
+    assert.equal(cursor.externalStateVerified, true);
+    assert.equal(
+      fx.readEvents.filter((e) => !e.cacheHit).length,
+      1,
+      "expired externalCheckIntervalMs must perform a real disk SHA-256 verification",
+    );
+  } finally {
+    await fx.clean();
+  }
+});
+
+test("state.json 被替换为指向项目目录外的符号链接时绝不命中缓存并触发 403 越界拦截", async () => {
+  const fx = setupFixture();
+  try {
+    await fx.core.flushProjectExports(fx.project.id);
+    // Warm cache on valid state.json
+    fx.core.snapshot(fx.project.id);
+
+    // Move state.json outside project root and symlink back to it
+    const escapedPath = path.join(fx.dir, "escaped-state.json");
+    renameSync(fx.stateFile, escapedPath);
+    symlinkSync(escapedPath, fx.stateFile);
+
+    fx.readEvents.length = 0;
+    assert.throws(
+      () => fx.core.snapshot(fx.project.id),
+      (err: unknown) => err instanceof StudioError && err.status === 403,
+      "symlink pointing outside project root must be rejected with 403",
+    );
+    assert.equal(
+      fx.readEvents.filter((e) => e.cacheHit).length,
+      0,
+      "symlink state.json must never hit externalStateIdentityCache",
+    );
+  } finally {
+    await fx.clean();
+  }
+});
+
+test("discoverWorkspaces 扫描项目克隆目录时不污染已登记项目的缓存条目", async () => {
+  const fx = setupFixture();
+  try {
+    await fx.core.flushProjectExports(fx.project.id);
+    fx.core.snapshot(fx.project.id);
+
+    // Create a clone copy of the project in another directory
+    const cloneDir = path.join(fx.dir, "project-clone");
+    cpSync(fx.project.root, cloneDir, { recursive: true });
+
+    // Scanning the clone must NOT overwrite the registered project's cache entry
+    fx.core.discoverWorkspaces([cloneDir]);
+
+    fx.readEvents.length = 0;
+    fx.core.snapshot(fx.project.id);
+    assert.equal(
+      fx.readEvents.filter((e) => e.cacheHit).length,
+      1,
+      "registered project cache entry must remain intact after scanning a clone",
+    );
+    assert.equal(fx.readEvents.filter((e) => !e.cacheHit).length, 0);
   } finally {
     await fx.clean();
   }
