@@ -7,7 +7,7 @@ const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 const STYLE_CSS_PATH = path.join(REPO_ROOT, "src/ui/style.css");
 const UI_DIR = path.join(REPO_ROOT, "src/ui");
 
-const ALLOWED_DYNAMIC_VAR_PREFIXES = ["--cover-"];
+const ALLOWED_DYNAMIC_VAR_PREFIXES = ["--cover-", "--xy-"];
 
 // VRM / 3D preview studio stage intentionally uses a dark studio backdrop
 // to showcase lighting and materials across both light and dark themes.
@@ -51,6 +51,75 @@ function stripCssComments(css: string): string {
   return css.replace(/\/\*[\s\S]*?\*\//g, (match) =>
     match.replace(/[^\n]/g, " "),
   );
+}
+
+function stripTsComments(source: string): string {
+  let out = "";
+  let quote: '"' | "'" | "`" | null = null;
+  for (let i = 0; i < source.length; i += 1) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (quote) {
+      out += ch;
+      if (ch === "\\" && i + 1 < source.length) {
+        out += next;
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+      out += ch;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      out += "  ";
+      i += 1;
+      while (i + 1 < source.length && source[i + 1] !== "\n") {
+        out += " ";
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      out += "  ";
+      i += 1;
+      while (i + 1 < source.length) {
+        i += 1;
+        if (source[i] === "*" && source[i + 1] === "/") {
+          out += "  ";
+          i += 1;
+          break;
+        }
+        out += source[i] === "\n" ? "\n" : " ";
+      }
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function collectDeclaredCssVariables(
+  files: Array<{ file: string; content: string }>,
+): Set<string> {
+  const declared = new Set<string>();
+  for (const { file, content } of files) {
+    if (file.endsWith(".css")) {
+      const clean = stripCssComments(content);
+      for (const m of clean.matchAll(/(?:^|[;{\s])(--[a-z0-9-]+)\s*:/gim)) {
+        declared.add(m[1]);
+      }
+    } else {
+      const clean = stripTsComments(content);
+      for (const m of clean.matchAll(/["'](--[a-z0-9-]+)["']\s*:/gi)) {
+        declared.add(m[1]);
+      }
+    }
+  }
+  return declared;
 }
 
 function extractThemeBlock(css: string, selectorPattern: RegExp): ThemeBlock {
@@ -103,9 +172,15 @@ function findUndefinedCssVariables(
   files: Array<{ file: string; content: string }>,
   definedTokens: Set<string>,
 ): UndefinedVarViolation[] {
+  const allDefined = new Set([
+    ...definedTokens,
+    ...collectDeclaredCssVariables(files),
+  ]);
   const violations: UndefinedVarViolation[] = [];
   for (const { file, content } of files) {
-    const text = file.endsWith(".css") ? stripCssComments(content) : content;
+    const text = file.endsWith(".css")
+      ? stripCssComments(content)
+      : stripTsComments(content);
     const lines = text.split("\n");
     lines.forEach((line, idx) => {
       for (const match of line.matchAll(/var\(\s*(--[a-z0-9-]+)/gi)) {
@@ -117,7 +192,7 @@ function findUndefinedCssVariables(
         ) {
           continue;
         }
-        if (!definedTokens.has(variable)) {
+        if (!allDefined.has(variable)) {
           violations.push({ file, line: idx + 1, variable });
         }
       }
@@ -140,12 +215,31 @@ function findUnexemptedHexColors(
   // Track selector stack so nested @media / @container blocks preserve inner rule selectors.
   const selectorStack: string[] = [];
   let buffer = "";
+  let quote: '"' | "'" | null = null;
   let lineNumber = clean.slice(0, scanStartIndex).split("\n").length;
 
   for (let i = scanStartIndex; i < clean.length; i += 1) {
     const ch = clean[i];
     if (ch === "\n") {
       lineNumber += 1;
+    }
+
+    if (quote) {
+      buffer += ch;
+      if (ch === "\\" && i + 1 < clean.length) {
+        i += 1;
+        if (clean[i] === "\n") lineNumber += 1;
+        buffer += clean[i];
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      buffer += ch;
+      continue;
     }
 
     if (ch === "{") {
@@ -197,7 +291,10 @@ function checkDeclarationBuffer(
   if (colonIdx === -1) {
     return;
   }
-  const valuePart = declaration.slice(colonIdx + 1);
+  const valuePart = declaration
+    .slice(colonIdx + 1)
+    .replace(/url\([^)]*\)/gi, "")
+    .replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, "");
   const newlineCountAfter = (declaration.match(/\n/g) ?? []).length;
   const approxLine = Math.max(1, endLineNumber - newlineCountAfter);
 
@@ -338,15 +435,28 @@ test("static token validators accurately catch regressions and allow whitelisted
         content: [
           ".ok { background: var(--bg-surface-elevated); }",
           ".cover { color: var(--cover-text); }",
+          ".scoped { --card-gap: 8px; gap: var(--card-gap); }",
+          ".flow { color: var(--xy-node-color); }",
           ".broken { color: var(--nonexistent); }",
+        ].join("\n"),
+      },
+      {
+        file: "src/ui/example.tsx",
+        content: [
+          "// var(--comment-only) should be ignored",
+          "/* var(--block-comment-only) should be ignored */",
+          'const style = { "--local-step": "4px", gap: "var(--local-step)" };',
+          'const bad = "var(--missing-in-tsx)";',
         ].join("\n"),
       },
     ],
     defined,
   );
-  assert.equal(varViolations.length, 1);
+  assert.equal(varViolations.length, 2);
   assert.equal(varViolations[0].variable, "--nonexistent");
-  assert.equal(varViolations[0].line, 3);
+  assert.equal(varViolations[0].line, 5);
+  assert.equal(varViolations[1].variable, "--missing-in-tsx");
+  assert.equal(varViolations[1].line, 4);
 
   const sampleCss = `
 .vrm-preview-viewport {
@@ -354,6 +464,11 @@ test("static token validators accurately catch regressions and allow whitelisted
 }
 .button.danger:hover {
   color: #ffffff;
+}
+.svg-mask {
+  clip-path: url(#fade);
+  content: "keep; #beef";
+  background-image: url("data:image/svg+xml;utf8,<svg fill='%23ff0000'/>");
 }
 .rogue-badge {
   color: #ef4444;
