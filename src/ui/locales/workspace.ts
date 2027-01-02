@@ -412,6 +412,24 @@ export const workspaceEn = {
   "ws.import.uploadFailed": "Failed to upload and import files. Please retry.",
   "ws.expandChar.failed": "Failed to expand character production template. Please retry.",
   "ws.textModal.saveFailed": "Failed to save. Please retry.",
+
+  // Canvas node search
+  "canvasSearch.buttonAria": "Search canvas nodes",
+  "canvasSearch.buttonTitle": "Search canvas nodes (⌘F / Ctrl+F)",
+  "canvasSearch.panelAria": "Canvas node search",
+  "canvasSearch.placeholder":
+    "Search nodes by title, type, asset, note, or prompt…",
+  "canvasSearch.clear": "Clear search",
+  "canvasSearch.close": "Close search",
+  "canvasSearch.count": "{count} nodes",
+  "canvasSearch.matchCount": "{matched} / {total}",
+  "canvasSearch.emptyCanvas": "No nodes on this canvas yet",
+  "canvasSearch.noResults": "No matching nodes found",
+  "canvasSearch.hint": "↑↓ Navigate · Enter Jump · Esc Close",
+  "canvasSearch.nodeType.asset": "Asset",
+  "canvasSearch.nodeType.note": "Note",
+  "canvasSearch.nodeType.workflow": "Workflow",
+  "canvasSearch.nodeType.generation": "Generation",
 } as const satisfies Record<string, string>;
 
 export type WorkspaceTranslationKey = keyof typeof workspaceEn;
@@ -812,4 +830,21 @@ export const workspaceZhCN: Record<WorkspaceTranslationKey, string> = {
   "ws.import.uploadFailed": "文件上传导入失败，请重试",
   "ws.expandChar.failed": "展开角色制作模板失败，请重试",
   "ws.textModal.saveFailed": "保存失败，请重试",
+
+  // Canvas node search
+  "canvasSearch.buttonAria": "搜索画布节点",
+  "canvasSearch.buttonTitle": "搜索画布节点 (⌘F / Ctrl+F)",
+  "canvasSearch.panelAria": "画布节点搜索",
+  "canvasSearch.placeholder": "搜索节点标题、类型、资源、便签或提示词…",
+  "canvasSearch.clear": "清空搜索",
+  "canvasSearch.close": "关闭搜索",
+  "canvasSearch.count": "{count} 个节点",
+  "canvasSearch.matchCount": "{matched} / {total}",
+  "canvasSearch.emptyCanvas": "当前画布还没有节点",
+  "canvasSearch.noResults": "未找到匹配的节点",
+  "canvasSearch.hint": "↑↓ 切换 · Enter 跳转 · Esc 关闭",
+  "canvasSearch.nodeType.asset": "资源",
+  "canvasSearch.nodeType.note": "便签",
+  "canvasSearch.nodeType.workflow": "制作流程",
+  "canvasSearch.nodeType.generation": "生成任务",
 };

@@ -34,6 +34,10 @@ import {
   reconcileEnrichedNodes,
 } from "./canvas-nodes";
 import {
+  isEditableShortcutTarget,
+  searchCanvasNodes,
+} from "./canvas-node-search";
+import {
   ReactFlow,
   Background,
   Controls,
@@ -3115,6 +3119,12 @@ function CanvasBoard({
     height: string;
   }>();
   const [sizeError, setSizeError] = useState("");
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchActiveIndex, setSearchActiveIndex] = useState(0);
+  const canvasAreaRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const searchListRef = useRef<HTMLDivElement | null>(null);
   const [draggingImage, setDraggingImage] = useState(false);
   const [importingImage, setImportingImage] = useState(false);
   const imageDropPending = useRef(false);
@@ -3214,6 +3224,99 @@ function CanvasBoard({
     for (const n of c.nodes) map.set(n.id, n);
     return map;
   }, [c.nodes]);
+
+  const searchResults = useMemo(
+    () =>
+      searchOpen
+        ? searchCanvasNodes(c.nodes, searchQuery, {
+            assetIndex,
+            taskById,
+            instances: c.instances,
+            locale,
+          })
+        : [],
+    [searchOpen, c.nodes, searchQuery, assetIndex, taskById, c.instances, locale],
+  );
+  const effectiveSearchIndex =
+    searchResults.length === 0
+      ? -1
+      : Math.min(searchActiveIndex, searchResults.length - 1);
+
+  const openCanvasSearch = useCallback(() => {
+    setMenu(undefined);
+    setAddMenu(undefined);
+    setSearchOpen(true);
+    requestAnimationFrame(() => {
+      searchInputRef.current?.focus();
+      searchInputRef.current?.select();
+    });
+  }, []);
+
+  const closeCanvasSearch = useCallback((restoreFocus = true) => {
+    setSearchOpen(false);
+    if (restoreFocus) {
+      requestAnimationFrame(() => {
+        canvasAreaRef.current?.focus();
+      });
+    }
+  }, []);
+
+  const jumpToCanvasNode = useCallback(
+    (nodeId: string) => {
+      if (!nodeById.has(nodeId)) return;
+      onSelect([nodeId]);
+      void flow.current?.fitView({
+        nodes: [{ id: nodeId }],
+        padding: 0.4,
+        minZoom: 0.2,
+        maxZoom: 1,
+        duration: 250,
+      });
+    },
+    [nodeById, onSelect],
+  );
+
+  useEffect(() => {
+    setSearchActiveIndex(0);
+  }, [searchQuery]);
+
+  useEffect(() => {
+    if (!searchOpen || effectiveSearchIndex < 0) return;
+    const item = searchListRef.current?.querySelector<HTMLElement>(
+      `[data-search-index="${effectiveSearchIndex}"]`,
+    );
+    item?.scrollIntoView({ block: "nearest" });
+  }, [searchOpen, effectiveSearchIndex]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        !(event.metaKey || event.ctrlKey) ||
+        event.altKey ||
+        event.shiftKey ||
+        event.key.toLowerCase() !== "f"
+      ) {
+        return;
+      }
+      if (document.querySelector("dialog[open]")) return;
+      const target = event.target as HTMLElement | null;
+      const active = document.activeElement as HTMLElement | null;
+      const inOwnSearchInput =
+        searchOpen &&
+        (target === searchInputRef.current ||
+          active === searchInputRef.current);
+      if (
+        !inOwnSearchInput &&
+        (isEditableShortcutTarget(target) || isEditableShortcutTarget(active))
+      ) {
+        return;
+      }
+      event.preventDefault();
+      openCanvasSearch();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [openCanvasSearch, searchOpen]);
 
   const enrichContext = useMemo(
     () => ({
@@ -3610,6 +3713,7 @@ function CanvasBoard({
           ];
   return (
     <div
+      ref={canvasAreaRef}
       className={`canvas-area${panning ? " is-panning" : ""}`}
       tabIndex={-1}
       onDragOver={(e) => {
@@ -3691,6 +3795,163 @@ function CanvasBoard({
           <Redo2 size={14} />
         </IconButton>
       </div>
+      {searchOpen && (
+        <div
+          className="canvas-search-popover"
+          role="search"
+          aria-label={t("canvasSearch.panelAria")}
+        >
+          <div className="canvas-search-header">
+            <Search size={15} className="canvas-search-icon" aria-hidden="true" />
+            <input
+              ref={searchInputRef}
+              type="text"
+              className="canvas-search-input"
+              role="combobox"
+              aria-expanded={true}
+              aria-controls="canvas-node-search-list"
+              aria-activedescendant={
+                effectiveSearchIndex >= 0 && searchResults[effectiveSearchIndex]
+                  ? `canvas-search-option-${searchResults[effectiveSearchIndex].nodeId}`
+                  : undefined
+              }
+              aria-label={t("canvasSearch.panelAria")}
+              placeholder={t("canvasSearch.placeholder")}
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) {
+                  return;
+                }
+                if (e.key === "ArrowDown") {
+                  e.preventDefault();
+                  if (searchResults.length > 0) {
+                    setSearchActiveIndex(
+                      (prev) => (prev + 1) % searchResults.length,
+                    );
+                  }
+                  return;
+                }
+                if (e.key === "ArrowUp") {
+                  e.preventDefault();
+                  if (searchResults.length > 0) {
+                    setSearchActiveIndex(
+                      (prev) =>
+                        (prev - 1 + searchResults.length) %
+                        searchResults.length,
+                    );
+                  }
+                  return;
+                }
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  const activeResult =
+                    effectiveSearchIndex >= 0
+                      ? searchResults[effectiveSearchIndex]
+                      : undefined;
+                  if (activeResult) {
+                    jumpToCanvasNode(activeResult.nodeId);
+                  }
+                  return;
+                }
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  closeCanvasSearch(true);
+                }
+              }}
+            />
+            {c.nodes.length > 0 && (
+              <span className="canvas-search-count">
+                {searchQuery.trim()
+                  ? t("canvasSearch.matchCount", {
+                      matched: searchResults.length,
+                      total: c.nodes.length,
+                    })
+                  : t("canvasSearch.count", { count: c.nodes.length })}
+              </span>
+            )}
+            {searchQuery && (
+              <>
+                <button
+                  type="button"
+                  className="canvas-search-action"
+                  aria-label={t("canvasSearch.clear")}
+                  title={t("canvasSearch.clear")}
+                  onClick={() => {
+                    setSearchQuery("");
+                    searchInputRef.current?.focus();
+                  }}
+                >
+                  <RotateCcw size={12} />
+                </button>
+                <span className="canvas-search-divider" aria-hidden="true" />
+              </>
+            )}
+            <button
+              type="button"
+              className="canvas-search-action"
+              aria-label={t("canvasSearch.close")}
+              title={t("canvasSearch.close")}
+              onClick={() => closeCanvasSearch(true)}
+            >
+              <X size={14} />
+            </button>
+          </div>
+          <div
+            ref={searchListRef}
+            id="canvas-node-search-list"
+            className="canvas-search-results"
+            role="listbox"
+          >
+            {c.nodes.length === 0 ? (
+              <div className="canvas-search-empty">
+                {t("canvasSearch.emptyCanvas")}
+              </div>
+            ) : searchResults.length === 0 ? (
+              <div className="canvas-search-empty">
+                {t("canvasSearch.noResults")}
+              </div>
+            ) : (
+              searchResults.map((result, index) => {
+                const isActive = index === effectiveSearchIndex;
+                return (
+                  <button
+                    key={result.nodeId}
+                    id={`canvas-search-option-${result.nodeId}`}
+                    type="button"
+                    role="option"
+                    aria-selected={isActive}
+                    data-search-index={index}
+                    className={`canvas-search-item${isActive ? " is-active" : ""}`}
+                    onMouseEnter={() => setSearchActiveIndex(index)}
+                    onClick={() => {
+                      setSearchActiveIndex(index);
+                      jumpToCanvasNode(result.nodeId);
+                    }}
+                  >
+                    <div className="canvas-search-item-main">
+                      <span className="canvas-search-item-title">
+                        {result.title}
+                      </span>
+                      <span
+                        className={`canvas-search-type is-${result.nodeType}`}
+                      >
+                        {result.typeLabel}
+                      </span>
+                    </div>
+                    {result.snippet && (
+                      <span className="canvas-search-item-snippet">
+                        {result.snippet}
+                      </span>
+                    )}
+                  </button>
+                );
+              })
+            )}
+          </div>
+          <div className="canvas-search-footer">{t("canvasSearch.hint")}</div>
+        </div>
+      )}
       <div
         className="canvas-add-control"
         role="toolbar"
@@ -3751,6 +4012,22 @@ function CanvasBoard({
           }
         >
           <Maximize size={20} />
+        </button>
+        <button
+          type="button"
+          className="icon-button"
+          aria-label={t("canvasSearch.buttonAria")}
+          title={t("canvasSearch.buttonTitle")}
+          aria-pressed={searchOpen}
+          onClick={() => {
+            if (searchOpen) {
+              closeCanvasSearch(true);
+            } else {
+              openCanvasSearch();
+            }
+          }}
+        >
+          <Search size={19} />
         </button>
       </div>
       <ReactFlow
@@ -3886,7 +4163,9 @@ function CanvasBoard({
         selectionKeyCode={panning ? null : "Shift"}
         zoomOnDoubleClick={!panning}
         deleteKeyCode={
-          menu || sizeEditor || panning ? null : ["Backspace", "Delete"]
+          menu || sizeEditor || panning || searchOpen
+            ? null
+            : ["Backspace", "Delete"]
         }
         colorMode={resolvedTheme === "light" ? "light" : "dark"}
       >
