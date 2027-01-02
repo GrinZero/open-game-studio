@@ -283,3 +283,168 @@ test("Q8 P1-6：Workspace.tsx 已用 useCallback 固定 onNote 回调，模拟�
     `1,000 节点 5% 选中拖动 p95 应 < 16ms（实测 ${p95.toFixed(3)}ms）`,
   );
 });
+
+test("画布稳定化对账：模拟 applySnapshotDelta 全量克隆节点、saving 翻转与单节点移动，未变节点 Node 与 data 复用率 100%", () => {
+  const workspaceSrc = readFileSync("src/ui/Workspace.tsx", "utf8");
+  const composerSrc = readFileSync("src/ui/ResourceComposer.tsx", "utf8");
+  assert.match(workspaceSrc, /const CanvasSavingContext = createContext\(false\)/);
+  assert.match(workspaceSrc, /const AssetNode = memo\(/);
+  assert.match(workspaceSrc, /const NoteNode = memo\(/);
+  assert.match(workspaceSrc, /const WorkflowNode = memo\(/);
+  assert.match(workspaceSrc, /const SelectedNodeResizer = memo\(/);
+  assert.match(workspaceSrc, /const ResizableNode = memo\(/);
+  assert.match(workspaceSrc, /const CanvasZoomBadge = memo\(/);
+  assert.match(workspaceSrc, /useStore\(\(s\) => Math\.round\(s\.transform\[2\] \* 100\)\)/);
+  assert.match(workspaceSrc, /nodeColor=\{minimapNodeColor\}/);
+  assert.doesNotMatch(workspaceSrc, /setZoom\(/);
+  assert.match(composerSrc, /export const GenerationNode = memo\(/);
+
+  const N = 100;
+  const assets: Asset[] = [];
+  const tasks: GenerationTask[] = [];
+  const runs: WorkflowRun[] = [];
+  const baseNodes: StudioNode[] = [];
+
+  for (let i = 0; i < N; i++) {
+    const rev: AssetRevision = {
+      id: `rev_${i}`,
+      assetId: `a_${i}`,
+      projectId: "p1",
+      number: 1,
+      files: [],
+      parentRevisionIds: [],
+      provenance: { sourceRef: "test" },
+      createdAt: "2026-01-01T00:00:00.000Z",
+    };
+    assets.push({
+      id: `a_${i}`,
+      name: `Asset ${i}`,
+      kind: "image",
+      tags: [],
+      archived: false,
+      revision: 1,
+      latestRevisionId: rev.id,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      revisions: [rev],
+    });
+    const type: StudioNode["type"] =
+      i % 4 === 0
+        ? "note"
+        : i % 4 === 1
+          ? "asset"
+          : i % 4 === 2
+            ? "workflow"
+            : "generation";
+    baseNodes.push({
+      id: `n_${i}`,
+      type,
+      position: { x: (i % 10) * 260, y: Math.floor(i / 10) * 220 },
+      data: {
+        title: `Node ${i}`,
+        assetId: type === "asset" ? `a_${i}` : undefined,
+        revisionId: type === "asset" ? `rev_${i}` : undefined,
+        text: type === "note" ? `Note body ${i}` : undefined,
+      },
+    });
+  }
+
+  const assetIndex = buildAssetLookupIndex(assets);
+  const taskById = buildTaskMap(tasks);
+  const latestRunByInstanceId = buildLatestRunByInstanceMap(runs);
+  const stableResizeStart = () => {};
+  const stableResizeEnd = () => {};
+
+  const noteReads: Array<{ pos: { x: number; y: number }; node: StudioNode }> =
+    [];
+  const stableOnNote = (pos: { x: number; y: number }, node: StudioNode) => {
+    noteReads.push({ pos, node });
+  };
+  let latestNodeById = new Map(baseNodes.map((n) => [n.id, n]));
+  const stableOnReadNode = (id: string) => {
+    const node = latestNodeById.get(id);
+    if (node) stableOnNote(node.position, node);
+  };
+
+  const makeCtx = (saving: boolean, selectedIds: string[] = []) => ({
+    assetIndex,
+    taskById,
+    latestRunByInstanceId,
+    selectedSet: new Set(selectedIds),
+    projectId: "p1",
+    saving,
+    onResizeStart: stableResizeStart,
+    onResizeEnd: stableResizeEnd,
+    onNote: stableOnNote,
+    onReadNode: stableOnReadNode,
+  });
+
+  const initial = reconcileEnrichedNodes([], baseNodes, makeCtx(false, ["n_0"]));
+  assert.equal("saving" in initial[0].data, false);
+
+  // 1. 模拟 onMoveEnd：saving false -> true -> false + applySnapshotDelta 全量深拷贝 StudioNode
+  const afterSavingTrue = reconcileEnrichedNodes(
+    initial,
+    baseNodes,
+    makeCtx(true, ["n_0"]),
+  );
+  assert.equal(afterSavingTrue, initial);
+
+  const clonedNodes = baseNodes.map((n) => ({
+    ...n,
+    position: { ...n.position },
+    data: { ...n.data },
+  }));
+  latestNodeById = new Map(clonedNodes.map((n) => [n.id, n]));
+
+  const afterViewportRefresh = reconcileEnrichedNodes(
+    afterSavingTrue,
+    clonedNodes,
+    makeCtx(false, ["n_0"]),
+  );
+  assert.equal(afterViewportRefresh, initial);
+  for (let i = 0; i < N; i++) {
+    assert.equal(afterViewportRefresh[i], initial[i]);
+    assert.equal(afterViewportRefresh[i].data, initial[i].data);
+  }
+
+  // 2. 模拟单节点拖拽提交：全量克隆 StudioNode + 仅 n_0 位置变化 + saving 翻转
+  const movedNodes = clonedNodes.map((n) =>
+    n.id === "n_0"
+      ? {
+          ...n,
+          position: { x: 777, y: 888 },
+          data: { ...n.data },
+        }
+      : {
+          ...n,
+          position: { ...n.position },
+          data: { ...n.data },
+        },
+  );
+  latestNodeById = new Map(movedNodes.map((n) => [n.id, n]));
+
+  const afterSingleMove = reconcileEnrichedNodes(
+    afterViewportRefresh,
+    movedNodes,
+    makeCtx(false, ["n_0"]),
+  );
+  assert.notEqual(afterSingleMove, afterViewportRefresh);
+  assert.notEqual(afterSingleMove[0], afterViewportRefresh[0]);
+  assert.deepEqual(afterSingleMove[0].position, { x: 777, y: 888 });
+  // 通过 onReadNode 间接读取最新 StudioNode，未重建 data 也能读到最新位置
+  assert.equal(afterSingleMove[0].data, afterViewportRefresh[0].data);
+  (afterSingleMove[0].data.onRead as () => void)();
+  assert.equal(noteReads.length, 1);
+  assert.deepEqual(noteReads[0].pos, { x: 777, y: 888 });
+  assert.equal(noteReads[0].node.id, "n_0");
+
+  let unchangedNodeReuse = 0;
+  let unchangedDataReuse = 0;
+  for (let i = 1; i < N; i++) {
+    if (afterSingleMove[i] === afterViewportRefresh[i]) unchangedNodeReuse++;
+    if (afterSingleMove[i].data === afterViewportRefresh[i].data)
+      unchangedDataReuse++;
+  }
+  assert.equal(unchangedNodeReuse, N - 1);
+  assert.equal(unchangedDataReuse, N - 1);
+});

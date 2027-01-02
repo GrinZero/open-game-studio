@@ -52,7 +52,7 @@ export interface NodeEnrichContext {
   latestRunByInstanceId: Map<string, WorkflowRun>;
   selectedSet: Set<string>;
   projectId: string;
-  saving: boolean;
+  saving?: boolean;
   onResizeStart: () => void;
   onResizeEnd: (
     id: string,
@@ -63,13 +63,17 @@ export interface NodeEnrichContext {
     node: StudioNode,
     readOnly?: boolean,
   ) => void;
+  onReadNode?: (id: string) => void;
 }
 
 const sourceMetaByData = new WeakMap<
   Record<string, unknown>,
   {
-    node: StudioNode;
+    nodeId: string;
+    posX: number;
+    posY: number;
     onNote: NodeEnrichContext["onNote"];
+    onReadNode: NodeEnrichContext["onReadNode"];
   }
 >();
 
@@ -122,10 +126,19 @@ export function reconcileEnrichedNodes(
     let data: Record<string, unknown>;
     const prevData = prev?.data as Record<string, unknown> | undefined;
     const prevSourceMeta = prevData ? sourceMetaByData.get(prevData) : undefined;
+    const sameReadCallback = Boolean(
+      prevSourceMeta &&
+        prevSourceMeta.nodeId === n.id &&
+        prevSourceMeta.onNote === ctx.onNote &&
+        prevSourceMeta.onReadNode === ctx.onReadNode &&
+        (ctx.onReadNode !== undefined ||
+          n.type !== "note" ||
+          (prevSourceMeta.posX === n.position.x &&
+            prevSourceMeta.posY === n.position.y)),
+    );
     const canReuseData = Boolean(
       prevData &&
         sameNodeDataFields(prevData, n.data) &&
-        prevData.saving === ctx.saving &&
         prevData.customSize === customSize &&
         prevData.onResizeStart === ctx.onResizeStart &&
         prevData.onResizeEnd === ctx.onResizeEnd &&
@@ -134,11 +147,7 @@ export function reconcileEnrichedNodes(
         prevData.projectId === ctx.projectId &&
         prevData.task === task &&
         prevData.run === run &&
-        prevSourceMeta &&
-        prevSourceMeta.onNote === ctx.onNote &&
-        prevSourceMeta.node.position.x === n.position.x &&
-        prevSourceMeta.node.position.y === n.position.y &&
-        prevSourceMeta.node === n,
+        sameReadCallback,
     );
 
     if (canReuseData && prevData) {
@@ -146,15 +155,14 @@ export function reconcileEnrichedNodes(
     } else {
       const onRead =
         prevData &&
-        prevSourceMeta &&
-        prevSourceMeta.node === n &&
-        prevSourceMeta.onNote === ctx.onNote &&
+        sameReadCallback &&
         typeof prevData.onRead === "function"
           ? prevData.onRead
-          : () => ctx.onNote(n.position, n, true);
+          : ctx.onReadNode
+            ? () => ctx.onReadNode!(n.id)
+            : () => ctx.onNote(n.position, n, true);
       data = {
         ...n.data,
-        saving: ctx.saving,
         customSize,
         onResizeStart: ctx.onResizeStart,
         onResizeEnd: ctx.onResizeEnd,
@@ -165,7 +173,13 @@ export function reconcileEnrichedNodes(
         task,
         run,
       };
-      sourceMetaByData.set(data, { node: n, onNote: ctx.onNote });
+      sourceMetaByData.set(data, {
+        nodeId: n.id,
+        posX: n.position.x,
+        posY: n.position.y,
+        onNote: ctx.onNote,
+        onReadNode: ctx.onReadNode,
+      });
     }
 
     const prevStyle = prev?.style as
