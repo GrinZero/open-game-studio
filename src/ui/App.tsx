@@ -50,6 +50,7 @@ import {
   useResponsivePanel,
 } from "./ui-primitives";
 import { useLocale } from "./i18n";
+import { formatModalError, type PerformOptions } from "./modal-error";
 import {
   getLoadedProjectCoverModal,
   getLoadedWorkspace,
@@ -356,12 +357,17 @@ export function App() {
     };
   }, [projectId, launchEpoch, workspaceAttempt]);
 
-  async function perform(task: () => Promise<unknown>) {
+  async function perform(
+    task: () => Promise<unknown>,
+    options?: PerformOptions,
+  ) {
     try {
       await task();
       await refresh();
     } catch (e) {
-      setError((e as Error).message);
+      if (!options?.silentGlobalError) {
+        setError(formatModalError(e));
+      }
       throw e;
     }
   }
@@ -732,15 +738,11 @@ export function App() {
           mode={newProject}
           onClose={() => setNewProject(null)}
           onCreate={async (data) => {
-            try {
-              const p = await call<Project>("project_manage", data);
-              await refreshProjects();
-              setNewProject(null);
-              setProjectId(p.id);
-              notify(t("projects.createdToast"));
-            } catch (e) {
-              setError((e as Error).message);
-            }
+            const p = await call<Project>("project_manage", data);
+            await refreshProjects();
+            setNewProject(null);
+            setProjectId(p.id);
+            notify(t("projects.createdToast"));
           }}
         />
       )}
@@ -821,6 +823,7 @@ function ProjectModal({
   const [createSubdirectory, setCreateSubdirectory] = useState(false);
   const [picking, setPicking] = useState(false);
   const [pickerError, setPickerError] = useState("");
+  const [submitError, setSubmitError] = useState("");
   const [engine, setEngine] = useState("godot");
   const [collection, setCollection] = useState("");
   const [busy, setBusy] = useState(false);
@@ -845,14 +848,16 @@ function ProjectModal({
       );
       if (result.path) {
         setRoot(result.path);
+        setSubmitError("");
       }
     } catch (error) {
-      setPickerError((error as Error).message);
+      setPickerError(formatModalError(error));
     } finally {
       setPicking(false);
     }
   };
   const create = async () => {
+    setSubmitError("");
     setBusy(true);
     try {
       await onCreate({
@@ -862,6 +867,8 @@ function ProjectModal({
         engine,
         collection,
       });
+    } catch (error) {
+      setSubmitError(formatModalError(error));
     } finally {
       setBusy(false);
     }
@@ -875,6 +882,8 @@ function ProjectModal({
           : t("projectModal.titleLink")
       }
       dismissible={!(busy || picking)}
+      error={submitError}
+      onDismissError={() => setSubmitError("")}
       onClose={onClose}
     >
       <form
@@ -892,7 +901,10 @@ function ProjectModal({
             value={name}
             maxLength={120}
             disabled={busy || picking}
-            onChange={(e) => setName(e.target.value)}
+            onChange={(e) => {
+              setName(e.target.value);
+              if (submitError) setSubmitError("");
+            }}
             placeholder={t("projectModal.namePlaceholder")}
           />
         </label>
@@ -910,7 +922,10 @@ function ProjectModal({
               value={root}
               maxLength={4096}
               disabled={busy || picking}
-              onChange={(e) => setRoot(e.target.value)}
+              onChange={(e) => {
+                setRoot(e.target.value);
+                if (submitError) setSubmitError("");
+              }}
               placeholder={
                 mode === "create"
                   ? createSubdirectory
@@ -948,7 +963,10 @@ function ProjectModal({
                 type="checkbox"
                 checked={createSubdirectory}
                 disabled={busy || picking}
-                onChange={(e) => setCreateSubdirectory(e.target.checked)}
+                onChange={(e) => {
+                  setCreateSubdirectory(e.target.checked);
+                  if (submitError) setSubmitError("");
+                }}
               />
               {t("projectModal.createSubdir")}
             </label>
@@ -970,7 +988,13 @@ function ProjectModal({
         <div className="form-row">
           <label className="field">
             {t("projectModal.targetEngine")}
-            <select value={engine} onChange={(e) => setEngine(e.target.value)}>
+            <select
+              value={engine}
+              onChange={(e) => {
+                setEngine(e.target.value);
+                if (submitError) setSubmitError("");
+              }}
+            >
               {ENGINE_IDS.map((v) => (
                 <option key={v} value={v}>
                   {getEngineName(v, locale)}
@@ -982,7 +1006,10 @@ function ProjectModal({
             {t("projectModal.collectionOptional")}
             <input
               value={collection}
-              onChange={(e) => setCollection(e.target.value)}
+              onChange={(e) => {
+                setCollection(e.target.value);
+                if (submitError) setSubmitError("");
+              }}
               placeholder={t("projectModal.collectionPlaceholder")}
             />
           </label>
