@@ -644,7 +644,7 @@ dialog form,
 }
 
 .modal-error-dismiss:hover {
-  background: rgba(255, 255, 255, 0.08);
+  background: color-mix(in srgb, var(--accent-red) 14%, transparent);
 }
 
 .modal-footer {
