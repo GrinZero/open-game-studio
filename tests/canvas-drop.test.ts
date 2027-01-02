@@ -5,6 +5,7 @@ import {
   captureCanvasImageDrop,
   resolveCanvasImages,
 } from "../src/ui/canvas-drop.js";
+import { applyLocale, getCurrentLocale } from "../src/ui/i18n.js";
 
 test("recognizes native files, image HTML and internal references during protected dragover", () => {
   for (const type of [
@@ -46,8 +47,19 @@ test("falls back to native file items and rejects unsupported or excessive batch
     }),
     /PNG/,
   );
-  await assert.rejects(
-    resolveCanvasImages({ ...drop, files: [new File([], "empty.png")] }),
-    /空图片/,
-  );
+  const prev = getCurrentLocale();
+  try {
+    applyLocale("en");
+    await assert.rejects(
+      resolveCanvasImages({ ...drop, files: [new File([], "empty.png")] }),
+      /empty/i,
+    );
+    applyLocale("zh-CN");
+    await assert.rejects(
+      resolveCanvasImages({ ...drop, files: [new File([], "empty.png")] }),
+      /空图片/,
+    );
+  } finally {
+    applyLocale(prev);
+  }
 });

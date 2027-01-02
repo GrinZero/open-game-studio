@@ -2,21 +2,39 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { AssetRevision } from "../src/shared/types";
 import { assetPreviewOptions } from "../src/ui/asset-preview-options";
+import { applyLocale, getCurrentLocale } from "../src/ui/i18n";
 
 const revision = (mimes: string[]) =>
   ({ files: mimes.map((mime) => ({ mime })) }) as AssetRevision;
 
 test("image bundles expose MP4 playback ahead of their static cover", () => {
-  assert.deepEqual(
-    assetPreviewOptions(
-      "image",
-      revision(["image/png", "video/mp4", "application/octet-stream"]),
-    ),
-    [
-      { kind: "video", label: "视频", index: 1 },
-      { kind: "image", label: "图片", index: 0 },
-    ],
-  );
+  const prev = getCurrentLocale();
+  try {
+    applyLocale("en");
+    assert.deepEqual(
+      assetPreviewOptions(
+        "image",
+        revision(["image/png", "video/mp4", "application/octet-stream"]),
+      ),
+      [
+        { kind: "video", label: "Video", index: 1 },
+        { kind: "image", label: "Image", index: 0 },
+      ],
+    );
+    applyLocale("zh-CN");
+    assert.deepEqual(
+      assetPreviewOptions(
+        "image",
+        revision(["image/png", "video/mp4", "application/octet-stream"]),
+      ),
+      [
+        { kind: "video", label: "视频", index: 1 },
+        { kind: "image", label: "图片", index: 0 },
+      ],
+    );
+  } finally {
+    applyLocale(prev);
+  }
 });
 test("model bundles retain their GLB preview and expose attached video", () => {
   assert.deepEqual(

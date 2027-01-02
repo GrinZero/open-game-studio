@@ -1,13 +1,18 @@
+import { translate, type Locale, type TranslationKey } from "./i18n";
+
 /** Built-in diagnostic poses, sampled on the normalized VRM humanoid (radians). */
 export type TestMotion =
   | "walk_cycle_90f.vrma"
   | "idle_breathe.vrma"
   | "turn_180_skirt_test.vrma";
-export const TEST_MOTIONS: Record<TestMotion, string> = {
-  "walk_cycle_90f.vrma": "标准步行测试",
-  "idle_breathe.vrma": "待机呼吸测试",
-  "turn_180_skirt_test.vrma": "转身裙摆测试",
+export const TEST_MOTIONS: Record<TestMotion, TranslationKey> = {
+  "walk_cycle_90f.vrma": "vrm.motion.walk",
+  "idle_breathe.vrma": "vrm.motion.idle",
+  "turn_180_skirt_test.vrma": "vrm.motion.turnSkirt",
 };
+export function getTestMotionLabel(motion: TestMotion, locale?: Locale): string {
+  return translate(TEST_MOTIONS[motion], undefined, locale);
+}
 export const TEST_DURATION = 3;
 export type TestPose = {
   rotations: Record<string, [number, number, number]>;
