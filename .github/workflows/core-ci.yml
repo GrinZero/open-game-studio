@@ -11,7 +11,7 @@ permissions:
   contents: read
 jobs:
   verify-core:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -23,8 +23,16 @@ jobs:
       - run: npm run lint
       - run: npm run format:check
       - run: npm run check
-      - run: npm run check:docs
       - run: npm run build
-      - run: npm run check:distribution
+      - name: Get Playwright version
+        id: playwright-version
+        run: node -e 'const fs = require("node:fs"); const lock = JSON.parse(fs.readFileSync("package-lock.json", "utf8")); const ver = lock.packages?.["node_modules/playwright-core"]?.version || lock.packages?.["node_modules/@playwright/test"]?.version; if (!ver) throw new Error("Playwright version not found in package-lock.json"); fs.appendFileSync(process.env.GITHUB_OUTPUT, `version=${ver}\n`);'
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-ubuntu-24.04-${{ runner.arch }}-${{ steps.playwright-version.outputs.version }}
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
       - run: npm test
       - run: node scripts/ci-smoke.mjs

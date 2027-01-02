@@ -17,7 +17,6 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { once } from "node:events";
 import React, { Suspense, lazy } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { build as esbuild } from "esbuild";
@@ -600,22 +599,11 @@ test("D4: 源码入口边界、HTTP 首取 JS 体积守门（≥20% 降幅）与
   }
 });
 
-function hasPlaywrightChromium(): boolean {
-  try {
-    const executable = chromium.executablePath();
-    return Boolean(executable && existsSync(executable));
-  } catch {
-    return false;
-  }
-}
-
 test(
   "D4 Round 1 真实浏览器回归：P1-1 菜单视口/键盘、P1-2 切画布取消、P1-3 分包 404 恢复、P1-4 冷进角色页保草稿、P1-6 晚到 studio_open 不覆写新导航",
   {
     skip:
-      !existsSync("dist/ui/index.html") ||
-      !existsSync("dist/mcp/index.html") ||
-      !hasPlaywrightChromium(),
+      !existsSync("dist/ui/index.html") || !existsSync("dist/mcp/index.html"),
   },
   async () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "studio-d4-r1-browser-"));
@@ -641,20 +629,37 @@ test(
         { env, stdio: "pipe" },
       );
       await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(
-          () => reject(new Error("HTTP startup timeout")),
-          15000,
-        );
-        httpProc!.stdout?.on("data", (d) => {
-          if (String(d).includes("Open Game Studio →")) {
-            clearTimeout(timer);
+        const proc = httpProc!;
+        let stdoutBuf = "";
+        const cleanup = () => {
+          clearTimeout(timer);
+          proc.stdout?.off("data", onData);
+          proc.off("exit", onExit);
+          proc.off("error", onError);
+        };
+        const timer = setTimeout(() => {
+          cleanup();
+          reject(new Error("HTTP startup timeout"));
+        }, 15000);
+        timer.unref?.();
+        const onData = (d: Buffer) => {
+          stdoutBuf += String(d);
+          if (stdoutBuf.includes("Open Game Studio →")) {
+            cleanup();
             resolve();
           }
-        });
-        httpProc!.once("exit", (code) => {
-          clearTimeout(timer);
-          reject(new Error(`HTTP exited ${code}`));
-        });
+        };
+        const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+          cleanup();
+          reject(new Error(`HTTP exited ${code ?? signal}`));
+        };
+        const onError = (err: Error) => {
+          cleanup();
+          reject(err);
+        };
+        proc.stdout?.on("data", onData);
+        proc.once("exit", onExit);
+        proc.once("error", onError);
       });
 
       mcpClient = new Client({ name: "d4-r1-test", version: "1.0.0" });
@@ -1192,22 +1197,33 @@ iframe.srcdoc = await (await fetch("/resource")).text();
       }
     } finally {
       await browser?.close().catch(() => {});
-      if (hostServer)
+      if (hostServer) {
+        hostServer.closeAllConnections?.();
         await new Promise<void>((r) => hostServer!.close(() => r()));
+      }
       await mcpClient?.close().catch(() => {});
-      if (httpProc && httpProc.exitCode === null) {
-        httpProc.kill("SIGTERM");
-        await Promise.race([
-          once(httpProc, "exit").catch(() => {}),
-          new Promise<void>((resolve) =>
-            setTimeout(() => {
-              if (httpProc && httpProc.exitCode === null) {
-                httpProc.kill("SIGKILL");
-              }
-              resolve();
-            }, 3000),
-          ),
-        ]);
+      if (
+        httpProc &&
+        httpProc.exitCode === null &&
+        httpProc.signalCode === null
+      ) {
+        const proc = httpProc;
+        await new Promise<void>((resolve) => {
+          const finish = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+          const timer = setTimeout(() => {
+            proc.off("exit", finish);
+            if (proc.exitCode === null && proc.signalCode === null) {
+              proc.kill("SIGKILL");
+            }
+            resolve();
+          }, 3000);
+          timer.unref?.();
+          proc.once("exit", finish);
+          proc.kill("SIGTERM");
+        });
       }
       rmSync(dir, { recursive: true, force: true });
     }
