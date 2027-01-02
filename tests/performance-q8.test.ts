@@ -448,3 +448,91 @@ test("画布稳定化对账：模拟 applySnapshotDelta 全量克隆节点、sav
   assert.equal(unchangedNodeReuse, N - 1);
   assert.equal(unchangedDataReuse, N - 1);
 });
+
+test("reconcileEnrichedNodes 省略 onReadNode 回退路径：便签内容/尺寸/位置更新时重建 onRead 避免陈旧闭包，未变节点仍复用", () => {
+  const assetIndex = buildAssetLookupIndex([]);
+  const taskById = buildTaskMap([]);
+  const latestRunByInstanceId = buildLatestRunByInstanceMap([]);
+  const received: Array<{
+    pos: { x: number; y: number };
+    title: string;
+    text?: string;
+    width?: number;
+  }> = [];
+  const onNote = (pos: { x: number; y: number }, node: StudioNode) => {
+    received.push({
+      pos,
+      title: node.data.title,
+      text: node.data.text,
+      width: node.width,
+    });
+  };
+  const ctx = {
+    assetIndex,
+    taskById,
+    latestRunByInstanceId,
+    selectedSet: new Set<string>(),
+    projectId: "p1",
+    onResizeStart: () => {},
+    onResizeEnd: () => {},
+    onNote,
+  };
+
+  const noteV1: StudioNode = {
+    id: "note-1",
+    type: "note",
+    position: { x: 10, y: 20 },
+    data: { title: "V1", text: "Old body" },
+  };
+  const peerNote: StudioNode = {
+    id: "note-2",
+    type: "note",
+    position: { x: 300, y: 40 },
+    data: { title: "Peer", text: "Unchanged" },
+  };
+
+  const step1 = reconcileEnrichedNodes([], [noteV1, peerNote], ctx);
+
+  // 仅更新 note-1 的 title/text，位置不变；peerNote 深拷贝但字段未变
+  const noteV2: StudioNode = {
+    id: "note-1",
+    type: "note",
+    position: { x: 10, y: 20 },
+    data: { title: "V2", text: "New body" },
+  };
+  const peerClone: StudioNode = {
+    ...peerNote,
+    position: { ...peerNote.position },
+    data: { ...peerNote.data },
+  };
+  const step2 = reconcileEnrichedNodes(step1, [noteV2, peerClone], ctx);
+
+  assert.notEqual(step2[0].data.onRead, step1[0].data.onRead);
+  assert.equal(step2[1], step1[1]);
+  assert.equal(step2[1].data, step1[1].data);
+  (step2[0].data.onRead as () => void)();
+  assert.deepEqual(received[0], {
+    pos: { x: 10, y: 20 },
+    title: "V2",
+    text: "New body",
+    width: undefined,
+  });
+
+  // 更新 note-1 的尺寸与位置，同样不得复用旧闭包
+  const noteV3: StudioNode = {
+    ...noteV2,
+    width: 420,
+    height: 280,
+    position: { x: 90, y: 110 },
+    data: { ...noteV2.data },
+  };
+  const step3 = reconcileEnrichedNodes(step2, [noteV3, peerClone], ctx);
+  assert.notEqual(step3[0].data.onRead, step2[0].data.onRead);
+  (step3[0].data.onRead as () => void)();
+  assert.deepEqual(received[1], {
+    pos: { x: 90, y: 110 },
+    title: "V2",
+    text: "New body",
+    width: 420,
+  });
+});

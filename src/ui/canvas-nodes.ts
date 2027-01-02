@@ -126,6 +126,7 @@ export function reconcileEnrichedNodes(
     let data: Record<string, unknown>;
     const prevData = prev?.data as Record<string, unknown> | undefined;
     const prevSourceMeta = prevData ? sourceMetaByData.get(prevData) : undefined;
+    const sameFields = prevData ? sameNodeDataFields(prevData, n.data) : false;
     const sameReadCallback = Boolean(
       prevSourceMeta &&
         prevSourceMeta.nodeId === n.id &&
@@ -133,12 +134,15 @@ export function reconcileEnrichedNodes(
         prevSourceMeta.onReadNode === ctx.onReadNode &&
         (ctx.onReadNode !== undefined ||
           n.type !== "note" ||
-          (prevSourceMeta.posX === n.position.x &&
+          (sameFields &&
+            prev?.width === n.width &&
+            prev?.height === n.height &&
+            prevSourceMeta.posX === n.position.x &&
             prevSourceMeta.posY === n.position.y)),
     );
     const canReuseData = Boolean(
       prevData &&
-        sameNodeDataFields(prevData, n.data) &&
+        sameFields &&
         prevData.customSize === customSize &&
         prevData.onResizeStart === ctx.onResizeStart &&
         prevData.onResizeEnd === ctx.onResizeEnd &&
