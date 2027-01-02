@@ -418,6 +418,46 @@ const en = {
   "sync.reconnectingTitle": "Click to reconnect and refresh now",
   "sync.reconnectingAction": "Reconnecting · Retry",
   "sync.connecting": "Connecting live sync…",
+
+  // Starter templates gallery (Home & Empty Canvas)
+  "templates.sectionTitle": "Starter Templates",
+  "templates.sectionSubtitle":
+    "Start with bundled sample art, notes, and pre-wired workflows in one click—no manual folder setup needed.",
+  "templates.startFromTemplate": "Start from a Starter Template",
+  "templates.showGallery": "Show Templates",
+  "templates.hideGallery": "Hide Templates",
+  "templates.canvasCount": "{count} canvases",
+  "templates.canvasCountSingle": "1 canvas",
+  "templates.nodeCount": "{count} nodes",
+  "templates.useOneClick": "Use Template",
+  "templates.creating": "Creating project…",
+  "templates.customizePath": "Custom path",
+  "templates.customizePathAria": "Customize path and engine for {title}",
+  "templates.createdToast": 'Starter project "{name}" created and opened',
+  "templates.loadError": "Unable to load starter templates",
+  "templates.createError": "Failed to create project from template",
+
+  // Template customize modal
+  "templateModal.title": "Create from Template · {title}",
+  "templateModal.nameLabel": "Project Name",
+  "templateModal.rootLabel": "Project Folder (optional)",
+  "templateModal.rootPlaceholder":
+    "Leave empty to auto-create inside the default workspace folder",
+  "templateModal.rootHelp":
+    "Leave blank to automatically generate a unique local folder, or pick an empty game project directory.",
+  "templateModal.submit": "Create & Open",
+
+  // Empty canvas starter templates
+  "canvasEmpty.title": "This is your creative canvas",
+  "canvasEmpty.hintLine1":
+    'Drag assets from the left dock, or click "Note" above.',
+  "canvasEmpty.hintLine2":
+    'Select an asset and click "Create Character" to start production.',
+  "canvasEmpty.templatesHeading": "Or start with a built-in canvas template",
+  "canvasEmpty.applyButton": "Load into Canvas",
+  "canvasEmpty.applying": "Applying template…",
+  "canvasEmpty.appliedToast": 'Loaded template "{title}" into canvas',
+  "canvasEmpty.applyError": "Failed to apply template to canvas",
 } as const satisfies Record<string, string>;
 
 export type TranslationKey = keyof typeof en;
@@ -798,6 +838,43 @@ const zhCN: Record<TranslationKey, string> = {
   "sync.reconnectingTitle": "点击立即重连并刷新",
   "sync.reconnectingAction": "协作同步重连中 · 点击重试",
   "sync.connecting": "正在连接协作同步…",
+
+  // Starter templates gallery (Home & Empty Canvas)
+  "templates.sectionTitle": "新手模板画廊",
+  "templates.sectionSubtitle":
+    "一键载入内置示例素材、便签与预连线工作流，无需手动准备目录即可体验完整创作流程。",
+  "templates.startFromTemplate": "从模板开始",
+  "templates.showGallery": "展开模板",
+  "templates.hideGallery": "收起模板",
+  "templates.canvasCount": "{count} 个画布",
+  "templates.canvasCountSingle": "1 个画布",
+  "templates.nodeCount": "{count} 个节点",
+  "templates.useOneClick": "一键使用",
+  "templates.creating": "正在创建项目…",
+  "templates.customizePath": "自定义路径",
+  "templates.customizePathAria": "为「{title}」自定义保存路径与引擎",
+  "templates.createdToast": "已创建并打开模板项目「{name}」",
+  "templates.loadError": "无法加载内置新手模板",
+  "templates.createError": "从模板创建项目失败",
+
+  // Template customize modal
+  "templateModal.title": "自定义模板项目 · {title}",
+  "templateModal.nameLabel": "项目名称",
+  "templateModal.rootLabel": "项目目录（可选）",
+  "templateModal.rootPlaceholder": "留空则在默认工作区自动生成唯一目录",
+  "templateModal.rootHelp":
+    "留空将自动分配不冲突的本地文件夹；也可以通过目录选择器指定自己的游戏工程目录。",
+  "templateModal.submit": "创建并打开",
+
+  // Empty canvas starter templates
+  "canvasEmpty.title": "这是你的创作画布",
+  "canvasEmpty.hintLine1": "从资源栏拖入素材，或点击上方「便签」。",
+  "canvasEmpty.hintLine2": "选中素材后点击「制作角色」开始生产。",
+  "canvasEmpty.templatesHeading": "或一键载入内置画布模板",
+  "canvasEmpty.applyButton": "载入此画布",
+  "canvasEmpty.applying": "正在载入模板…",
+  "canvasEmpty.appliedToast": "已将模板「{title}」载入当前画布",
+  "canvasEmpty.applyError": "应用画布模板失败",
 };
 
 export const dictionaries: Record<Locale, Record<TranslationKey, string>> = {

@@ -32,8 +32,17 @@ import {
   Loader2,
   Sun,
   Moon,
+  Sparkles,
+  SlidersHorizontal,
+  ChevronDown,
+  Layers,
 } from "lucide-react";
-import type { Project, ProjectSnapshot } from "../shared/types";
+import type {
+  Engine,
+  Project,
+  ProjectSnapshot,
+  StarterTemplateSummary,
+} from "../shared/types";
 import { call, request, isEmbeddedApp, reloadWorkbench } from "./api";
 import { useTheme } from "./theme";
 import { projectPath } from "../shared/project-location";
@@ -155,6 +164,13 @@ export function App() {
   const [newProject, setNewProject] = useState<"create" | "link" | null>(null);
   const [relocateProject, setRelocateProject] = useState<Project>();
   const [coverProject, setCoverProject] = useState<Project>();
+  const [templates, setTemplates] = useState<StarterTemplateSummary[]>([]);
+  const [creatingTemplateId, setCreatingTemplateId] = useState<string | null>(
+    null,
+  );
+  const [customTemplate, setCustomTemplate] =
+    useState<StarterTemplateSummary | null>(null);
+  const [showTemplateGallery, setShowTemplateGallery] = useState(false);
   const [group, setGroup] = useState(ALL_PROJECTS_GROUP);
   const [query, setQuery] = useState("");
   const [archived, setArchived] = useState(false);
@@ -206,6 +222,57 @@ export function App() {
   const refreshProjects = useCallback(async () => {
     setProjects(await request<Project[]>("/api/projects"));
   }, []);
+
+  useEffect(() => {
+    let active = true;
+    request<{ templates: StarterTemplateSummary[] }>("/api/templates")
+      .then((res) => {
+        if (active && Array.isArray(res?.templates)) {
+          setTemplates(res.templates);
+        }
+      })
+      .catch(() => {
+        // Non-blocking: home screen remains usable even if templates fail to load.
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const createProjectFromTemplate = useCallback(
+    async (options: {
+      templateId: string;
+      name?: string;
+      root?: string;
+      engine?: Engine;
+      collection?: string;
+    }) => {
+      setError("");
+      setCreatingTemplateId(options.templateId);
+      try {
+        const res = await request<{
+          project: Project;
+          templateId: string;
+        }>("/api/projects/from-template", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            ...options,
+            locale,
+          }),
+        });
+        await refreshProjects();
+        setCustomTemplate(null);
+        setProjectId(res.project.id);
+        notify(t("templates.createdToast", { name: res.project.name }));
+      } catch (e) {
+        setError((e as Error).message || t("templates.createError"));
+      } finally {
+        setCreatingTemplateId(null);
+      }
+    },
+    [locale, notify, refreshProjects, t],
+  );
 
   const syncProject = useCallback(
     async (options?: { forceFull?: boolean; verifyExternal?: boolean }) => {
@@ -619,6 +686,61 @@ export function App() {
               </div>
             </header>
             <section className="projects-section">
+              {!projectsLoading &&
+                !archived &&
+                templates.length > 0 &&
+                projects.filter((p) => !p.archived).length === 0 && (
+                  <StarterTemplateGallery
+                    templates={templates}
+                    creatingTemplateId={creatingTemplateId}
+                    prominent
+                    onUseTemplate={(tpl) =>
+                      void createProjectFromTemplate({ templateId: tpl.id })
+                    }
+                    onCustomizeTemplate={(tpl) => setCustomTemplate(tpl)}
+                  />
+                )}
+              {!projectsLoading &&
+                !archived &&
+                templates.length > 0 &&
+                projects.filter((p) => !p.archived).length > 0 && (
+                  <div className="starter-collapse-bar">
+                    <div className="starter-collapse-header">
+                      <div className="starter-collapse-title">
+                        <Sparkles size={15} />
+                        <strong>{t("templates.startFromTemplate")}</strong>
+                        <span className="muted">
+                          {t("templates.sectionSubtitle")}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="button small"
+                        aria-expanded={showTemplateGallery}
+                        onClick={() => setShowTemplateGallery((v) => !v)}
+                      >
+                        {showTemplateGallery ? (
+                          <ChevronDown size={14} />
+                        ) : (
+                          <ChevronRight size={14} />
+                        )}
+                        {showTemplateGallery
+                          ? t("templates.hideGallery")
+                          : t("templates.showGallery")}
+                      </button>
+                    </div>
+                    {showTemplateGallery && (
+                      <StarterTemplateGallery
+                        templates={templates}
+                        creatingTemplateId={creatingTemplateId}
+                        onUseTemplate={(tpl) =>
+                          void createProjectFromTemplate({ templateId: tpl.id })
+                        }
+                        onCustomizeTemplate={(tpl) => setCustomTemplate(tpl)}
+                      />
+                    )}
+                  </div>
+                )}
               <div className="section-head">
                 <h2>
                   {currentGroupLabel}
@@ -742,6 +864,14 @@ export function App() {
               setError((e as Error).message);
             }
           }}
+        />
+      )}
+      {customTemplate && (
+        <TemplateCustomizeModal
+          template={customTemplate}
+          busy={creatingTemplateId === customTemplate.id}
+          onClose={() => setCustomTemplate(null)}
+          onSubmit={(opts) => createProjectFromTemplate(opts)}
         />
       )}
       {relocateProject && (
@@ -1146,6 +1276,309 @@ function RelocateProjectModal({
               <FolderOpen size={14} />
             )}{" "}
             {t("relocateModal.confirm")}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+function StarterTemplateGallery({
+  templates,
+  creatingTemplateId,
+  prominent = false,
+  onUseTemplate,
+  onCustomizeTemplate,
+}: {
+  templates: StarterTemplateSummary[];
+  creatingTemplateId: string | null;
+  prominent?: boolean;
+  onUseTemplate: (tpl: StarterTemplateSummary) => void;
+  onCustomizeTemplate: (tpl: StarterTemplateSummary) => void;
+}) {
+  const { locale, t } = useLocale();
+  const busy = creatingTemplateId !== null;
+  return (
+    <div
+      className={
+        prominent ? "starter-gallery prominent" : "starter-gallery compact"
+      }
+      data-testid="starter-template-gallery"
+    >
+      {prominent && (
+        <div className="starter-gallery-head">
+          <div>
+            <h2>
+              <Sparkles size={16} />
+              {t("templates.sectionTitle")}
+            </h2>
+            <p className="muted">{t("templates.sectionSubtitle")}</p>
+          </div>
+        </div>
+      )}
+      <div className="starter-grid">
+        {templates.map((tpl) => {
+          const isCreating = creatingTemplateId === tpl.id;
+          const title = tpl.titles[locale];
+          const description = tpl.descriptions[locale];
+          const tag = tpl.tags[locale];
+          const canvasLabel =
+            tpl.canvasCount === 1
+              ? t("templates.canvasCountSingle")
+              : t("templates.canvasCount", { count: tpl.canvasCount });
+          return (
+            <article
+              className="starter-card"
+              key={tpl.id}
+              data-template-id={tpl.id}
+            >
+              <button
+                type="button"
+                className="starter-card-launch"
+                disabled={busy}
+                onPointerEnter={() => {
+                  void loadWorkspace().catch(() => {});
+                }}
+                onFocus={() => {
+                  void loadWorkspace().catch(() => {});
+                }}
+                onClick={() => onUseTemplate(tpl)}
+              >
+                <div className="starter-card-preview">
+                  <img src={tpl.previewUrl} alt={title} loading="lazy" />
+                  <span className="starter-card-tag">{tag}</span>
+                </div>
+                <div className="starter-card-body">
+                  <div className="starter-card-meta">
+                    <Badge tone="blue">
+                      {getEngineName(tpl.defaultEngine, locale)}
+                    </Badge>
+                    <span className="starter-card-stat">
+                      <Layers size={12} />
+                      {canvasLabel}
+                    </span>
+                    <span className="starter-card-stat">
+                      {t("templates.nodeCount", { count: tpl.nodeCount })}
+                    </span>
+                  </div>
+                  <div className="starter-card-title">
+                    <h3>{title}</h3>
+                    {isCreating ? (
+                      <Loader2 size={15} className="spin" />
+                    ) : (
+                      <ArrowUpRight size={15} className="card-arrow" />
+                    )}
+                  </div>
+                  <p className="starter-card-desc">{description}</p>
+                </div>
+              </button>
+              <div className="starter-card-actions">
+                <button
+                  type="button"
+                  className="button small primary"
+                  disabled={busy}
+                  onClick={() => onUseTemplate(tpl)}
+                >
+                  {isCreating ? (
+                    <Loader2 size={13} className="spin" />
+                  ) : (
+                    <Sparkles size={13} />
+                  )}
+                  {isCreating
+                    ? t("templates.creating")
+                    : t("templates.useOneClick")}
+                </button>
+                <button
+                  type="button"
+                  className="button small"
+                  disabled={busy}
+                  aria-label={t("templates.customizePathAria", { title })}
+                  onClick={() => onCustomizeTemplate(tpl)}
+                >
+                  <SlidersHorizontal size={13} />
+                  {t("templates.customizePath")}
+                </button>
+              </div>
+            </article>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function TemplateCustomizeModal({
+  template,
+  busy,
+  onSubmit,
+  onClose,
+}: {
+  template: StarterTemplateSummary;
+  busy: boolean;
+  onSubmit: (options: {
+    templateId: string;
+    name?: string;
+    root?: string;
+    engine?: Engine;
+    collection?: string;
+  }) => Promise<void>;
+  onClose: () => void;
+}) {
+  const { locale, t } = useLocale();
+  const [name, setName] = useState(template.defaultNames[locale]);
+  const [root, setRoot] = useState("");
+  const [engine, setEngine] = useState<Engine>(template.defaultEngine);
+  const [collection, setCollection] = useState(
+    template.defaultCollection[locale],
+  );
+  const [picking, setPicking] = useState(false);
+  const [pickerError, setPickerError] = useState("");
+
+  const chooseDirectory = async () => {
+    setPickerError("");
+    setPicking(true);
+    try {
+      const result = await request<{ path: string | null }>(
+        "/api/directories/pick",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            mode: "create",
+            initialPath: root || undefined,
+          }),
+        },
+      );
+      if (result.path) {
+        setRoot(result.path);
+      }
+    } catch (error) {
+      setPickerError((error as Error).message);
+    } finally {
+      setPicking(false);
+    }
+  };
+
+  const submit = async () => {
+    if (busy || picking) return;
+    await onSubmit({
+      templateId: template.id,
+      name: name.trim() || undefined,
+      root: root.trim() || undefined,
+      engine,
+      collection: collection.trim(),
+    });
+  };
+
+  return (
+    <Modal
+      title={t("templateModal.title", { title: template.titles[locale] })}
+      dismissible={!(busy || picking)}
+      onClose={onClose}
+    >
+      <form
+        onSubmit={async (e) => {
+          e.preventDefault();
+          await submit();
+        }}
+      >
+        <label className="field">
+          {t("templateModal.nameLabel")}
+          <input
+            autoFocus
+            value={name}
+            maxLength={120}
+            disabled={busy || picking}
+            onChange={(e) => setName(e.target.value)}
+            placeholder={template.defaultNames[locale]}
+          />
+        </label>
+        <div className="field">
+          <label htmlFor="template-project-directory">
+            {t("templateModal.rootLabel")}
+          </label>
+          <div className="directory-input">
+            <input
+              id="template-project-directory"
+              aria-describedby="template-project-directory-help"
+              value={root}
+              maxLength={4096}
+              disabled={busy || picking}
+              onChange={(e) => setRoot(e.target.value)}
+              placeholder={t("templateModal.rootPlaceholder")}
+            />
+            <button
+              type="button"
+              className="button"
+              disabled={busy || picking}
+              onClick={chooseDirectory}
+            >
+              {picking ? (
+                <Loader2 size={14} className="spin" />
+              ) : (
+                <FolderOpen size={14} />
+              )}
+              {picking
+                ? t("projectModal.picking")
+                : t("projectModal.pickFolder")}
+            </button>
+          </div>
+          <small id="template-project-directory-help">
+            {t("templateModal.rootHelp")}
+          </small>
+          {pickerError && (
+            <p className="directory-error" role="alert">
+              {pickerError}
+            </p>
+          )}
+        </div>
+        <div className="field-row">
+          <label className="field">
+            {t("projectModal.targetEngine")}
+            <select
+              value={engine}
+              disabled={busy || picking}
+              onChange={(e) => setEngine(e.target.value as Engine)}
+            >
+              {ENGINE_IDS.map((id) => (
+                <option key={id} value={id}>
+                  {getEngineName(id, locale)}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="field">
+            {t("projectModal.collectionOptional")}
+            <input
+              value={collection}
+              maxLength={120}
+              disabled={busy || picking}
+              onChange={(e) => setCollection(e.target.value)}
+              placeholder={t("projectModal.collectionPlaceholder")}
+            />
+          </label>
+        </div>
+        <div className="modal-footer">
+          <button
+            type="button"
+            className="button small"
+            disabled={busy || picking}
+            onClick={onClose}
+          >
+            {t("common.cancel")}
+          </button>
+          <button
+            className="button small primary"
+            disabled={busy || picking}
+            type={isEmbeddedApp() ? "button" : "submit"}
+            onClick={isEmbeddedApp() ? submit : undefined}
+          >
+            {busy ? (
+              <Loader2 className="spin" size={14} />
+            ) : (
+              <Sparkles size={14} />
+            )}
+            {busy ? t("templates.creating") : t("templateModal.submit")}
           </button>
         </div>
       </form>

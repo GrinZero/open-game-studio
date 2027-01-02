@@ -99,6 +99,7 @@ import {
   Clipboard,
   Maximize,
   Unplug,
+  Sparkles,
 } from "lucide-react";
 import type {
   Asset,
@@ -107,6 +108,7 @@ import type {
   CanvasInputSnapshot,
   Project,
   ProjectSnapshot,
+  StarterTemplateSummary,
   StudioNode,
   WorkflowRun,
   WorkflowPlan,
@@ -350,7 +352,27 @@ export function Workspace({
   const [importName, setImportName] = useState("");
   const [importTarget, setImportTarget] = useState("");
   const [busy, setBusy] = useState(false);
+  const [starterTemplates, setStarterTemplates] = useState<
+    StarterTemplateSummary[]
+  >([]);
+  const [applyingTemplateId, setApplyingTemplateId] = useState<string | null>(
+    null,
+  );
   const imageImportPending = useRef(false);
+
+  useEffect(() => {
+    let active = true;
+    request<{ templates: StarterTemplateSummary[] }>("/api/templates")
+      .then((res) => {
+        if (active && Array.isArray(res?.templates)) {
+          setStarterTemplates(res.templates);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
   const inputRef = useRef<HTMLInputElement>(null);
   const sidebarToggleRef = useRef<HTMLButtonElement>(null);
   const sidebarCloseRef = useRef<HTMLButtonElement>(null);
@@ -379,6 +401,34 @@ export function Workspace({
   const c =
     s.canvases.find((c) => c.id === canvasId) ||
     s.canvases.find((c) => !c.archived);
+
+  const applyCanvasTemplate = useCallback(
+    async (tpl: StarterTemplateSummary) => {
+      if (!c || applyingTemplateId) return;
+      setApplyingTemplateId(tpl.id);
+      try {
+        await perform(async () => {
+          await request(
+            `/api/projects/${s.project.id}/canvases/${c.id}/apply-template`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                templateId: tpl.id,
+                expectedRevision: c.graphRevision,
+                locale,
+              }),
+            },
+          );
+          await refresh();
+          notify(t("canvasEmpty.appliedToast", { title: tpl.titles[locale] }));
+        });
+      } finally {
+        setApplyingTemplateId(null);
+      }
+    },
+    [applyingTemplateId, c, locale, notify, perform, refresh, s.project.id, t],
+  );
 
   const assets = s.assets.filter(
     (a) =>
@@ -1167,6 +1217,9 @@ export function Workspace({
                     setModal("template");
                   }
                 }}
+                starterTemplates={starterTemplates}
+                applyingTemplateId={applyingTemplateId}
+                onApplyTemplate={applyCanvasTemplate}
               />
               {inspector && (
                 <Inspector
@@ -2888,6 +2941,9 @@ function CanvasBoard({
   onResource,
   onTask,
   onContext,
+  starterTemplates,
+  applyingTemplateId,
+  onApplyTemplate,
 }: {
   canvas: Canvas;
   snapshot: ProjectSnapshot;
@@ -2924,8 +2980,11 @@ function CanvasBoard({
   ) => void;
   onTask: (id: string) => void;
   onContext: (nodeIds: string[]) => void;
+  starterTemplates: StarterTemplateSummary[];
+  applyingTemplateId: string | null;
+  onApplyTemplate: (tpl: StarterTemplateSummary) => Promise<void>;
 }) {
-  const { locale } = useLocale();
+  const { locale, t } = useLocale();
   const [sizeEditor, setSizeEditor] = useState<{
     id: string;
     width: string;
@@ -3900,14 +3959,69 @@ function CanvasBoard({
         />
       )}
       {!c.nodes.length && (
-        <div className="canvas-empty">
+        <div className="canvas-empty" data-testid="canvas-empty">
           <Layers size={28} />
-          <h3>这是你的创作画布</h3>
+          <h3>{t("canvasEmpty.title")}</h3>
           <p>
-            从资源栏拖入素材，或点击上方「便签」。
+            {t("canvasEmpty.hintLine1")}
             <br />
-            选中素材后点击「制作角色」开始生产。
+            {t("canvasEmpty.hintLine2")}
           </p>
+          {starterTemplates.length > 0 && (
+            <div
+              className="canvas-empty-templates"
+              data-testid="canvas-empty-templates"
+            >
+              <div className="canvas-empty-templates-head">
+                <Sparkles size={13} />
+                <span>{t("canvasEmpty.templatesHeading")}</span>
+              </div>
+              <div className="canvas-empty-template-grid">
+                {starterTemplates.slice(0, 3).map((tpl) => {
+                  const isApplying = applyingTemplateId === tpl.id;
+                  const title = tpl.titles[locale];
+                  return (
+                    <button
+                      type="button"
+                      key={tpl.id}
+                      className="canvas-empty-template-card"
+                      data-template-id={tpl.id}
+                      disabled={Boolean(applyingTemplateId) || saving}
+                      onClick={() => void onApplyTemplate(tpl)}
+                    >
+                      <div className="canvas-empty-template-thumb">
+                        <img src={tpl.previewUrl} alt={title} loading="lazy" />
+                      </div>
+                      <div className="canvas-empty-template-info">
+                        <strong>{title}</strong>
+                        <span>{tpl.descriptions[locale]}</span>
+                        <div className="canvas-empty-template-footer">
+                          <span className="canvas-empty-template-stat">
+                            {t("templates.nodeCount", {
+                              count: tpl.canvasNodeCount,
+                            })}
+                          </span>
+                          <span className="canvas-empty-template-cta">
+                            {isApplying ? (
+                              <>
+                                <Loader2 size={12} className="spin" />
+                                {t("canvasEmpty.applying")}
+                              </>
+                            ) : (
+                              <>
+                                <Sparkles size={12} />
+                                {t("canvasEmpty.applyButton")}
+                              </>
+                            )}
+                          </span>
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
       )}
       <div className="canvas-caption">

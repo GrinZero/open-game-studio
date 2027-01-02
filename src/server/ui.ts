@@ -13,6 +13,11 @@ import {
   openCharacterSession,
   projectChangeVersion,
 } from "./codex-collaboration.js";
+import {
+  applyStarterTemplateToCanvas,
+  createProjectFromStarterTemplate,
+  listStarterTemplates,
+} from "./starter-templates.js";
 
 function failUi(message: string, status = 400, code?: string): never {
   throw new StudioError(status, message, code);
@@ -44,6 +49,19 @@ export async function uiRequest(
     return pickDirectory(body);
   if (method === "POST" && route === "/api/files/pick") return pickFiles(body);
   if (method === "GET" && route === "/api/projects") return core.listProjects();
+  if (method === "GET" && route === "/api/templates")
+    return { templates: listStarterTemplates({ inlinePreview: true }) };
+  if (method === "POST" && route === "/api/projects/from-template")
+    return createProjectFromStarterTemplate(core, body);
+  const applyTemplateRoute = route.match(
+    /^\/api\/projects\/([\w-]+)\/canvases\/([\w-]+)\/apply-template$/,
+  );
+  if (method === "POST" && applyTemplateRoute)
+    return applyStarterTemplateToCanvas(core, {
+      ...(body && typeof body === "object" ? body : {}),
+      projectId: applyTemplateRoute[1],
+      canvasId: applyTemplateRoute[2],
+    });
   const version = route.match(/^\/api\/projects\/([\w-]+)\/change-version$/);
   if (method === "GET" && version)
     return projectChangeVersion(core, version[1], {
