@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { CodexReferenceStore } from "../src/ui/codex-references";
 import { formatCodexContext, type CodexContext } from "../src/ui/codex-context";
+import { applyLocale, getCurrentLocale, translate } from "../src/ui/i18n";
 
 function context(nodeId = "node-a"): CodexContext {
   return {
@@ -104,8 +105,18 @@ test("host rejection preserves references; later removals recover and clear host
   assert.equal(store.getSnapshot(), snapshot);
   await assert.rejects(store.add(context("node-b")), /host rejected/);
   assert.equal(store.getSnapshot(), snapshot);
-  reject = false;
-  await store.remove(snapshot[0].key);
-  assert.equal(store.getSnapshot().length, 0);
-  assert.ok(sent.includes("用户已移除全部工作台引用"));
+  const prev = getCurrentLocale();
+  try {
+    applyLocale("en");
+    reject = false;
+    await store.remove(snapshot[0].key);
+    assert.equal(store.getSnapshot().length, 0);
+    assert.equal(sent, translate("codex.ref.clearedNotice", undefined, "en"));
+
+    applyLocale("zh-CN");
+    await store.clear();
+    assert.ok(sent.includes("用户已移除全部工作台引用"));
+  } finally {
+    applyLocale(prev);
+  }
 });

@@ -14,6 +14,7 @@ import {
 } from "@pixiv/three-vrm-animation";
 import { sampleTestPose, TEST_DURATION } from "./vrm-test-motion";
 import { createVrmRenderController } from "./vrm-render-controller";
+import { translate, type Locale } from "./i18n";
 
 export type StageSettings = {
   motion: string;
@@ -84,7 +85,7 @@ export function createVrmStage(
   renderer.setPixelRatio(Math.min(dpr, 2));
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   host.append(renderer.domElement);
-  renderer.domElement.setAttribute("aria-label", "VRM 实时动作画面");
+  renderer.domElement.setAttribute("aria-label", translate("vrm.canvasAria"));
   const camera = new THREE.PerspectiveCamera(32, 1, 0.01, 1000);
   const controls = deps?.createControls
     ? deps.createControls(camera, renderer.domElement)
@@ -248,7 +249,7 @@ export function createVrmStage(
     event.preventDefault?.();
     if (disposed) return;
     contextLost = true;
-    status("error", "WebGL 上下文已丢失，请点击重试恢复预览");
+    status("error", translate("vrm.webglLost"));
   };
   const onContextRestored = () => {
     if (disposed) return;
@@ -300,7 +301,7 @@ export function createVrmStage(
       vrm = gltf.userData.vrm as VRM | undefined;
       if (!vrm) {
         VRMUtils.deepDispose(gltf.scene);
-        throw new Error("此文件没有可用的 VRM 人形骨架，无法执行动作测试");
+        throw new Error(translate("vrm.noHumanoid"));
       }
       VRMUtils.rotateVRM0(vrm);
       scene.add(vrm.scene);
@@ -346,7 +347,7 @@ export function createVrmStage(
     .catch((error) =>
       status(
         "error",
-        error instanceof Error ? error.message : "VRM 模型加载失败",
+        error instanceof Error ? error.message : translate("vrm.loadFailed"),
       ),
     );
 
@@ -398,8 +399,14 @@ export function createVrmStage(
       controller.requestRender({ poseDirty: true, settleFrames: 1 });
     },
     resetView,
+    setLocale(locale?: Locale) {
+      renderer.domElement.setAttribute(
+        "aria-label",
+        translate("vrm.canvasAria", undefined, locale),
+      );
+    },
     async loadVrma(file: File) {
-      if (!vrm) throw new Error("请等待 VRM 模型加载完成");
+      if (!vrm) throw new Error(translate("vrm.waitModelLoad"));
       const id = ++loadId;
       const animationLoader = new GLTFLoader();
       animationLoader.register(
@@ -414,7 +421,7 @@ export function createVrmStage(
         gltf.userData.vrmAnimations as VRMAnimation[] | undefined
       )?.[0];
       if (!animation || animation.duration <= 0)
-        throw new Error("此文件不包含可播放的 VRMA 人形动作");
+        throw new Error(translate("vrm.invalidVrma"));
       mixer?.stopAllAction();
       if (customClip) mixer?.uncacheClip(customClip);
       customClip = createVRMAnimationClip(animation, vrm);

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { X } from "lucide-react";
+import { AlertTriangle, X } from "lucide-react";
 import studioIcon from "../../assets/icon.svg";
 import {
   formatShortDate,
@@ -104,6 +104,8 @@ export function Modal({
   portal = false,
   stopPropagation = false,
   header,
+  error,
+  onDismissError,
 }: {
   title: string;
   children: ReactNode;
@@ -114,9 +116,12 @@ export function Modal({
   portal?: boolean;
   stopPropagation?: boolean;
   header?: ReactNode;
+  error?: string;
+  onDismissError?: () => void;
 }) {
   const { t } = useLocale();
   const ref = useRef<HTMLDialogElement>(null);
+  const errorRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const dialog = ref.current;
     if (dialog && !dialog.open) dialog.showModal();
@@ -124,6 +129,11 @@ export function Modal({
       if (dialog?.open) dialog.close();
     };
   }, []);
+  useEffect(() => {
+    if (error) {
+      errorRef.current?.scrollIntoView({ block: "nearest" });
+    }
+  }, [error]);
   const content = (
     <dialog
       ref={ref}
@@ -159,6 +169,22 @@ export function Modal({
           >
             <X size={16} />
           </IconButton>
+        </div>
+      )}
+      {error && (
+        <div ref={errorRef} className="modal-error" role="alert">
+          <AlertTriangle size={15} aria-hidden="true" />
+          <div className="modal-error-text">{error}</div>
+          {onDismissError && (
+            <button
+              type="button"
+              className="modal-error-dismiss"
+              onClick={onDismissError}
+              aria-label={t("projects.closeError")}
+            >
+              <X size={14} />
+            </button>
+          )}
         </div>
       )}
       {children}

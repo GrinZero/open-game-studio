@@ -4,7 +4,7 @@ import type { App } from "@modelcontextprotocol/ext-apps";
 import { AssetFileCache, type AssetFile } from "./asset-file-cache";
 import { CodexReferenceStore } from "./codex-references";
 import { validateWorkbenchHtml } from "../shared/workbench-html";
-import { translate } from "./i18n";
+import { getServerErrorMessage, translate } from "./i18n";
 
 let appTransport: App | undefined;
 export function installAppTransport(app?: App) {
@@ -247,15 +247,20 @@ export async function request<T>(url: string, init?: RequestInit): Promise<T> {
     }
   }
   if (!r.ok) {
-    if (
-      parsedJson &&
-      data &&
-      typeof data === "object" &&
-      "error" in data &&
-      typeof (data as { error?: unknown }).error === "string" &&
-      (data as { error: string }).error.trim()
-    ) {
-      throw new Error((data as { error: string }).error.trim());
+    if (parsedJson && data && typeof data === "object") {
+      const code =
+        "code" in data && typeof (data as { code?: unknown }).code === "string"
+          ? (data as { code: string }).code
+          : undefined;
+      const rawError =
+        "error" in data &&
+        typeof (data as { error?: unknown }).error === "string"
+          ? (data as { error: string }).error.trim()
+          : "";
+      const localized = getServerErrorMessage(code, rawError || undefined);
+      if (localized) {
+        throw new Error(localized);
+      }
     }
     const statusLabel = r.statusText
       ? translate("api.requestFailedWithText", {
