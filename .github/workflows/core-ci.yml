@@ -21,8 +21,55 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run check
-      - run: npm run check:docs
       - run: npm run build
       - run: npm run check:distribution
       - run: npm test
       - run: node scripts/ci-smoke.mjs
+
+  browser-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+      - run: npm ci
+      - name: Resolve Playwright version
+        id: playwright-version
+        run: |
+          VERSION=$(node -e 'const lock = JSON.parse(require("node:fs").readFileSync("package-lock.json", "utf8")); const v = lock.packages?.["node_modules/@playwright/test"]?.version; if (!v) { console.error("Missing @playwright/test version in package-lock.json"); process.exit(1); } console.log(v);')
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+      - name: Cache Playwright browsers
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-${{ steps.playwright-version.outputs.version }}
+      - name: Install Playwright Chromium
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: npx playwright install chromium
+      - name: Install Playwright Chromium system dependencies
+        if: runner.os == 'Linux'
+        run: npx playwright install-deps chromium
+      - run: npm run build
+      - run: npm run test:mcp-ui
+      - run: npm run test:ui:ci
+      - name: Run D4 real-browser regression tests
+        run: |
+          set -o pipefail
+          LOG_FILE=$(mktemp)
+          trap 'rm -f "$LOG_FILE"' EXIT
+          npx tsx --test tests/stage3-startup-d4.test.ts | tee "$LOG_FILE"
+          grep -Eq 'skipped 0$' "$LOG_FILE" || {
+            echo "Expected 0 skipped tests in tests/stage3-startup-d4.test.ts"
+            exit 1
+          }
+      - name: Upload browser smoke failure screenshots
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-smoke-failure-screenshots
+          path: var/qa/*.png
+          if-no-files-found: ignore

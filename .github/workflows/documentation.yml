@@ -15,9 +15,57 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Detect documentation changes
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            echo "Event is $EVENT_NAME; running full documentation check."
+            exit 0
+          fi
+
+          if [ -z "$BASE_SHA" ] || [ -z "$HEAD_SHA" ]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            echo "Missing PR base/head SHA; running full documentation check."
+            exit 0
+          fi
+
+          if ! CHANGED_FILES=$(git diff --name-only "$BASE_SHA...$HEAD_SHA" 2>/dev/null); then
+            if ! CHANGED_FILES=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA" 2>/dev/null); then
+              echo "should_run=true" >> "$GITHUB_OUTPUT"
+              echo "Unable to compute git diff; running full documentation check."
+              exit 0
+            fi
+          fi
+
+          MATCHED=false
+          while IFS= read -r file; do
+            [ -z "$file" ] && continue
+            case "$file" in
+              README*.md|docs/*|CONTRIBUTING.md|licenses/THIRD_PARTY.md|packages/monster/README.md|packages/monster/skills/*|skills/*|src/server/operations.ts|scripts/check-docs.mjs|scripts/export-package-skills.mjs)
+                MATCHED=true
+                echo "Matched documentation-checked path: $file"
+                break
+                ;;
+            esac
+          done <<< "$CHANGED_FILES"
+
+          echo "should_run=${MATCHED}" >> "$GITHUB_OUTPUT"
+      - name: Skip documentation check
+        if: steps.changes.outputs.should_run != 'true'
+        run: echo "No documentation-checked paths changed in this pull request; skipping npm ci and npm run check:docs."
       - uses: actions/setup-node@v4
+        if: steps.changes.outputs.should_run == 'true'
         with:
           node-version: "24"
           cache: npm
-      - run: npm ci
-      - run: npm run check:docs
+      - if: steps.changes.outputs.should_run == 'true'
+        run: npm ci
+      - if: steps.changes.outputs.should_run == 'true'
+        run: npm run check:docs

@@ -586,10 +586,23 @@ try {
           })
         ).structuredContent.result,
     });
-    await ui.locator(".asset-node").filter({ hasText: "内嵌参考图" }).click();
-    await ui.getByRole("button", { name: "制作角色", exact: true }).click();
+    await ui.locator(".note-node").first().click({ button: "right" });
+    await ui
+      .getByRole("menuitem", { name: "以所选节点制作角色", exact: true })
+      .click();
     await ui.getByRole("button", { name: "添加制作分组", exact: true }).click();
     await ui.locator(".workflow-node").first().waitFor();
+    await ui.getByRole("button", { name: "fit view" }).click();
+    await ui
+      .locator(".asset-node")
+      .filter({ hasText: "内嵌参考图" })
+      .locator(".react-flow__handle.source")
+      .click();
+    await ui
+      .locator(".workflow-node .react-flow__handle.target")
+      .first()
+      .click();
+    await page.waitForTimeout(500);
     await verifyCanvasInputs({
       page,
       ui,
