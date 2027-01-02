@@ -601,17 +601,37 @@ test(
         { env, stdio: "pipe" },
       );
       await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error("HTTP startup timeout")), 15000);
-        httpProc!.stdout?.on("data", (d) => {
-          if (String(d).includes("Open Game Studio →")) {
-            clearTimeout(timer);
+        const proc = httpProc!;
+        let stdoutBuf = "";
+        const cleanup = () => {
+          clearTimeout(timer);
+          proc.stdout?.off("data", onData);
+          proc.off("exit", onExit);
+          proc.off("error", onError);
+        };
+        const timer = setTimeout(() => {
+          cleanup();
+          reject(new Error("HTTP startup timeout"));
+        }, 15000);
+        timer.unref?.();
+        const onData = (d: Buffer) => {
+          stdoutBuf += String(d);
+          if (stdoutBuf.includes("Open Game Studio →")) {
+            cleanup();
             resolve();
           }
-        });
-        httpProc!.once("exit", (code) => {
-          clearTimeout(timer);
-          reject(new Error(`HTTP exited ${code}`));
-        });
+        };
+        const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+          cleanup();
+          reject(new Error(`HTTP exited ${code ?? signal}`));
+        };
+        const onError = (err: Error) => {
+          cleanup();
+          reject(err);
+        };
+        proc.stdout?.on("data", onData);
+        proc.once("exit", onExit);
+        proc.once("error", onError);
       });
 
       mcpClient = new Client({ name: "d4-r1-test", version: "1.0.0" });
@@ -1032,21 +1052,28 @@ iframe.srcdoc = await (await fetch("/resource")).text();
       }
     } finally {
       await browser?.close().catch(() => {});
-      if (hostServer) await new Promise<void>((r) => hostServer!.close(() => r()));
+      if (hostServer) {
+        hostServer.closeAllConnections?.();
+        await new Promise<void>((r) => hostServer!.close(() => r()));
+      }
       await mcpClient?.close().catch(() => {});
-      if (httpProc && httpProc.exitCode === null) {
-        httpProc.kill("SIGTERM");
+      if (httpProc && httpProc.exitCode === null && httpProc.signalCode === null) {
+        const proc = httpProc;
         await new Promise<void>((resolve) => {
+          const finish = () => {
+            clearTimeout(timer);
+            resolve();
+          };
           const timer = setTimeout(() => {
-            if (httpProc && httpProc.exitCode === null) {
-              httpProc.kill("SIGKILL");
+            proc.off("exit", finish);
+            if (proc.exitCode === null && proc.signalCode === null) {
+              proc.kill("SIGKILL");
             }
             resolve();
           }, 3000);
-          httpProc!.once("exit", () => {
-            clearTimeout(timer);
-            resolve();
-          });
+          timer.unref?.();
+          proc.once("exit", finish);
+          proc.kill("SIGTERM");
         });
       }
       rmSync(dir, { recursive: true, force: true });
