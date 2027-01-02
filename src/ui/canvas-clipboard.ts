@@ -1,4 +1,5 @@
 import type { Canvas, StudioNode, StudioEdge } from "../shared/types";
+import { translate, type Locale } from "./i18n";
 
 export interface CanvasClipboard {
   projectId: string;
@@ -12,13 +13,14 @@ export function copyCanvasSelection(
   canvas: Canvas,
   ids: string[],
   projectId: string,
+  locale?: Locale,
 ) {
   const nodes = canvas.nodes.filter((n) => ids.includes(n.id));
   if (
     !nodes.length ||
     nodes.some((n) => n.type === "workflow" || n.type === "generation")
   )
-    throw new Error("制作分组需新建，以保留独立运行记录");
+    throw new Error(translate("canvas.clipboard.groupError", undefined, locale));
   const keys = new Set(nodes.map((n) => n.id));
   const value = structuredClone({
     projectId,
@@ -33,9 +35,12 @@ export function pasteCanvasSelection(
   projectId: string,
   position: { x: number; y: number },
   newId: () => string,
+  locale?: Locale,
 ) {
   if (value.projectId !== projectId)
-    throw new Error("请在同一项目内粘贴资源引用");
+    throw new Error(
+      translate("canvas.clipboard.crossProjectError", undefined, locale),
+    );
   const x = Math.min(...value.nodes.map((n) => n.position.x));
   const y = Math.min(...value.nodes.map((n) => n.position.y));
   const ids = new Map(value.nodes.map((n) => [n.id, newId()]));

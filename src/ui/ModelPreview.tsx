@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Maximize2, X } from "lucide-react";
 import { PreviewState } from "./PreviewState";
 import { Modal } from "./ui-primitives";
+import { useLocale, type TranslationKey } from "./i18n";
 
 type ViewerElement = HTMLElement & {
   loaded?: boolean;
@@ -55,6 +56,7 @@ function ModelPreviewContent({
   detailed: boolean;
   onRetry: () => void;
 }) {
+  const { t } = useLocale();
   const [expanded, setExpanded] = useState(false);
   const [rotating, setRotating] = useState(true);
   const [playing, setPlaying] = useState(true);
@@ -62,9 +64,10 @@ function ModelPreviewContent({
   const [ready, setReady] = useState(!!customElements.get("model-viewer"));
   const [loaded, setLoaded] = useState(false);
   const [progress, setProgress] = useState(0);
-  const [error, setError] = useState("");
+  const [errorKey, setErrorKey] = useState<TranslationKey | "">("");
   const [clips, setClips] = useState<string[]>([]);
   const [clip, setClip] = useState("");
+  const error = errorKey ? t(errorKey) : "";
 
   useEffect(() => {
     if (ready) return;
@@ -74,7 +77,7 @@ function ModelPreviewContent({
         if (active) setReady(true);
       })
       .catch(() => {
-        if (active) setError("无法加载 3D 查看器");
+        if (active) setErrorKey("modelPreview.viewerLoadFailed");
       });
     return () => {
       active = false;
@@ -86,7 +89,7 @@ function ModelPreviewContent({
     if (!ready || !viewer) return;
     const onLoad = () => {
       setLoaded(true);
-      setError("");
+      setErrorKey("");
       setClips(viewer.availableAnimations || []);
     };
     const onProgress = (event: Event) => {
@@ -97,10 +100,10 @@ function ModelPreviewContent({
     };
     const onError = (event: Event) => {
       const type = (event as CustomEvent<{ type?: string }>).detail?.type;
-      setError(
+      setErrorKey(
         type === "webglcontextlost"
-          ? "3D 预览 WebGL 上下文已丢失，请点击重试恢复"
-          : "无法显示此模型，请检查 GLB 文件",
+          ? "modelPreview.webglLost"
+          : "modelPreview.loadFailed",
       );
     };
     viewer.addEventListener("load", onLoad);
@@ -142,8 +145,8 @@ function ModelPreviewContent({
       {!detailed && (
         <button
           className="model-preview-expand"
-          aria-label={`放大查看 ${name}`}
-          title="放大查看"
+          aria-label={t("modelPreview.expandAria", { name })}
+          title={t("modelPreview.expandTitle")}
           onClick={() => setExpanded(true)}
         >
           <Maximize2 size={16} />
@@ -151,7 +154,7 @@ function ModelPreviewContent({
       )}
       {expanded && (
         <Modal
-          title={`模型预览 ${name}`}
+          title={t("modelPreview.modalTitle", { name })}
           className="model-preview-dialog"
           portal
           stopPropagation
@@ -160,7 +163,7 @@ function ModelPreviewContent({
             <header>
               <strong>{name}</strong>
               <button
-                aria-label="关闭模型预览"
+                aria-label={t("modelPreview.closeAria")}
                 onClick={() => setExpanded(false)}
               >
                 <X size={20} />
@@ -177,7 +180,11 @@ function ModelPreviewContent({
             aria-pressed={rotating}
             onClick={() => setRotating(!rotating)}
           >
-            自动旋转{rotating ? "：开" : "：关"}
+            {t("modelPreview.autoRotate", {
+              state: rotating
+                ? t("modelPreview.stateOn")
+                : t("modelPreview.stateOff"),
+            })}
           </button>
           <button
             disabled={!clips.length}
@@ -192,7 +199,9 @@ function ModelPreviewContent({
               else viewer?.play();
             }}
           >
-            {playing ? "暂停动画" : "播放动画"}
+            {playing
+              ? t("modelPreview.pauseAnimation")
+              : t("modelPreview.playAnimation")}
           </button>
           <button
             onClick={() => {
@@ -204,7 +213,7 @@ function ModelPreviewContent({
               }
             }}
           >
-            重置视角
+            {t("modelPreview.resetView")}
           </button>
         </div>
       )}
@@ -217,10 +226,12 @@ function ModelPreviewContent({
           message={
             error ||
             (!ready
-              ? "正在加载 3D 查看器…"
+              ? t("modelPreview.loadingViewer")
               : progress > 0
-                ? `正在加载模型 ${Math.round(progress * 100)}%`
-                : "正在加载模型…")
+                ? t("modelPreview.loadingProgress", {
+                    percent: Math.round(progress * 100),
+                  })
+                : t("modelPreview.loadingModel"))
           }
           onRetry={error ? onRetry : undefined}
         />
@@ -228,12 +239,14 @@ function ModelPreviewContent({
       {loaded && !error && (
         <>
           <span className="model-preview-hint">
-            {interactive ? "拖动旋转 · 滚轮缩放" : "点击查看 · 自动旋转"}
+            {interactive
+              ? t("modelPreview.hintInteractive")
+              : t("modelPreview.hintPassive")}
           </span>
           {clips.length > 1 && (
             <select
               className="model-preview-clips nodrag nowheel nopan"
-              aria-label={`${name} 动画`}
+              aria-label={t("modelPreview.clipsAria", { name })}
               value={clip || clips[0]}
               onPointerDown={(event) => event.stopPropagation()}
               onClick={(event) => event.stopPropagation()}

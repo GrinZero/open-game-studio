@@ -1,4 +1,5 @@
 import type { AssetKind, AssetRevision } from "../shared/types";
+import { translate, type Locale } from "./i18n";
 
 export interface PreviewOption {
   kind: AssetKind;
@@ -11,6 +12,7 @@ export interface PreviewOption {
 export function assetPreviewOptions(
   kind: AssetKind,
   revision: AssetRevision,
+  locale?: Locale,
 ): PreviewOption[] {
   const options: PreviewOption[] = [];
   const add = (
@@ -22,12 +24,26 @@ export function assetPreviewOptions(
     if (index >= 0) options.push({ kind, label, index });
   };
   if (kind === "model")
-    add("model", "3D 模型", (mime) => mime === "model/gltf-binary");
+    add(
+      "model",
+      translate("kind.model", undefined, locale),
+      (mime) => mime === "model/gltf-binary",
+    );
   if (kind === "document")
-    add("document", "文档", (mime) => mime === "text/plain");
-  add("video", "视频", (mime) => mime.startsWith("video/"));
+    add(
+      "document",
+      translate("kind.document", undefined, locale),
+      (mime) => mime === "text/plain",
+    );
+  add("video", translate("kind.video", undefined, locale), (mime) =>
+    mime.startsWith("video/"),
+  );
   if (kind === "audio")
-    add("audio", "音频", (mime) => mime.startsWith("audio/"));
-  add("image", "图片", (mime) => mime.startsWith("image/"));
+    add("audio", translate("kind.audio", undefined, locale), (mime) =>
+      mime.startsWith("audio/"),
+    );
+  add("image", translate("kind.image", undefined, locale), (mime) =>
+    mime.startsWith("image/"),
+  );
   return options;
 }

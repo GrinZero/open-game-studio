@@ -1,11 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import {
   LOCALE_STORAGE_KEY,
   SUPPORTED_LOCALES,
   applyLocale,
   detectBrowserLocale,
   dictionaries,
+  domainDictionaries,
   formatShortDate,
   getAssetCategoryLabel,
   getCurrentLocale,
@@ -22,6 +25,15 @@ import {
   assetCategories,
   assetCategoryTags,
 } from "../src/shared/asset-categories";
+import type { AssetRevision, Canvas } from "../src/shared/types";
+import { assetPreviewOptions } from "../src/ui/asset-preview-options";
+import { getTestMotionLabel } from "../src/ui/vrm-test-motion";
+import { resolveCanvasImages } from "../src/ui/canvas-drop";
+import {
+  copyCanvasSelection,
+  pasteCanvasSelection,
+} from "../src/ui/canvas-clipboard";
+import { CodexReferenceStore } from "../src/ui/codex-references";
 
 function withGlobals(
   overrides: {
@@ -236,4 +248,203 @@ test("engine, kind, and status helpers return localized labels for both locales"
   assert.equal(getEngineName("other", "zh-CN"), "通用");
   assert.equal(getKindName("image", "en"), "Image");
   assert.equal(getKindName("image", "zh-CN"), "图片");
+});
+
+test("domainDictionaries have per-namespace key parity, non-empty values, and no cross-namespace key collisions", () => {
+  const seenKeys = new Map<string, string>();
+  for (const [namespace, pair] of Object.entries(domainDictionaries)) {
+    const enKeys = Object.keys(pair.en).sort();
+    const zhKeys = Object.keys(pair["zh-CN"]).sort();
+    assert.deepEqual(
+      enKeys,
+      zhKeys,
+      `Namespace "${namespace}" has mismatched keys between en and zh-CN`,
+    );
+    assert.ok(enKeys.length > 0, `Namespace "${namespace}" should not be empty`);
+    for (const key of enKeys) {
+      assert.ok(
+        !seenKeys.has(key),
+        `Duplicate translation key "${key}" in "${namespace}" and "${seenKeys.get(key)}"`,
+      );
+      seenKeys.set(key, namespace);
+      const enVal = (pair.en as Record<string, string>)[key];
+      const zhVal = (pair["zh-CN"] as Record<string, string>)[key];
+      assert.ok(enVal.trim().length > 0, `Empty en value for ${namespace}.${key}`);
+      assert.ok(
+        zhVal.trim().length > 0,
+        `Empty zh-CN value for ${namespace}.${key}`,
+      );
+    }
+  }
+  assert.equal(seenKeys.size, Object.keys(dictionaries.en).length);
+});
+
+test("every translation key has identical interpolation placeholders across en and zh-CN", () => {
+  const extractPlaceholders = (text: string): string[] => {
+    const matches = text.match(/\{[a-zA-Z0-9_]+\}/g) ?? [];
+    return [...new Set(matches)].sort();
+  };
+  for (const key of Object.keys(dictionaries.en) as TranslationKey[]) {
+    const enVars = extractPlaceholders(dictionaries.en[key]);
+    const zhVars = extractPlaceholders(dictionaries["zh-CN"][key]);
+    assert.deepEqual(
+      enVars,
+      zhVars,
+      `Placeholder mismatch for "${key}": en=${JSON.stringify(enVars)} vs zh-CN=${JSON.stringify(zhVars)}`,
+    );
+  }
+});
+
+test("projects.missingDirectoryError uses productized copy without MCP/project_manage jargon", () => {
+  for (const locale of SUPPORTED_LOCALES) {
+    const copy = dictionaries[locale]["projects.missingDirectoryError"];
+    assert.ok(copy.trim().length > 0);
+    assert.doesNotMatch(
+      copy,
+      /\bMCP\b/i,
+      `projects.missingDirectoryError (${locale}) must not mention MCP`,
+    );
+    assert.doesNotMatch(
+      copy,
+      /project_manage/i,
+      `projects.missingDirectoryError (${locale}) must not mention project_manage`,
+    );
+  }
+});
+
+test("static scan: no hardcoded Chinese strings remain in src/ui outside allowlisted files", () => {
+  const uiRoot = path.resolve(process.cwd(), "src/ui");
+  const walk = (dir: string): string[] => {
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    const out: string[] = [];
+    for (const entry of entries) {
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        out.push(...walk(fullPath));
+      } else if (/\.(ts|tsx)$/.test(entry.name)) {
+        out.push(fullPath);
+      }
+    }
+    return out;
+  };
+
+  const violations: string[] = [];
+  for (const fullPath of walk(uiRoot)) {
+    const relPath = path.relative(process.cwd(), fullPath).replace(/\\/g, "/");
+    if (relPath.startsWith("src/ui/locales/") || relPath === "src/ui/i18n.ts") {
+      continue;
+    }
+    const lines = fs.readFileSync(fullPath, "utf8").split(/\r?\n/);
+    lines.forEach((line, index) => {
+      if (!/[\u4e00-\u9fff]/.test(line)) return;
+      // Explicit allowlist: backend error-matching regex in src/ui/api.ts
+      if (
+        relPath === "src/ui/api.ts" &&
+        /发生变化\|已过期\|句柄无效\|长度不一致/.test(line)
+      ) {
+        return;
+      }
+      violations.push(`${relPath}:${index + 1}: ${line.trim()}`);
+    });
+  }
+
+  assert.equal(
+    violations.length,
+    0,
+    `Hardcoded Chinese characters found in src/ui:\n${violations.join("\n")}`,
+  );
+});
+
+test("non-React helper modules resolve localized copy dynamically on locale switch", async () => {
+  const prevLocale = getCurrentLocale();
+  try {
+    const sampleRev = {
+      files: [{ mime: "image/png" }, { mime: "video/mp4" }],
+    } as AssetRevision;
+    const sampleCanvas = {
+      nodes: [
+        {
+          id: "flow",
+          type: "workflow",
+          position: { x: 0, y: 0 },
+          data: { title: "Flow", instanceId: "inst-1" },
+        },
+        {
+          id: "note",
+          type: "note",
+          position: { x: 10, y: 10 },
+          data: { title: "Note", text: "Hi" },
+        },
+      ],
+      edges: [],
+    } as unknown as Canvas;
+
+    // English
+    applyLocale("en");
+    assert.deepEqual(
+      assetPreviewOptions("image", sampleRev).map((o) => o.label),
+      ["Video", "Image"],
+    );
+    assert.equal(getTestMotionLabel("walk_cycle_90f.vrma"), "Standard Walk Test");
+    await assert.rejects(
+      resolveCanvasImages({
+        files: [new File([], "empty.png")],
+        html: "",
+        uriList: "",
+        text: "",
+      }),
+      /empty/i,
+    );
+    assert.throws(
+      () => copyCanvasSelection(sampleCanvas, ["flow"], "proj-1"),
+      /run history/i,
+    );
+    const copiedEn = copyCanvasSelection(sampleCanvas, ["note"], "proj-1");
+    assert.throws(
+      () => pasteCanvasSelection(copiedEn, "proj-2", { x: 0, y: 0 }, () => "id"),
+      /same project/i,
+    );
+    let publishedEn = "";
+    const storeEn = new CodexReferenceStore(async (text) => {
+      publishedEn = text;
+    });
+    await storeEn.clear();
+    assert.equal(publishedEn, translate("codex.ref.clearedNotice", undefined, "en"));
+
+    // Simplified Chinese
+    applyLocale("zh-CN");
+    assert.deepEqual(
+      assetPreviewOptions("image", sampleRev).map((o) => o.label),
+      ["视频", "图片"],
+    );
+    assert.equal(getTestMotionLabel("walk_cycle_90f.vrma"), "标准步行测试");
+    await assert.rejects(
+      resolveCanvasImages({
+        files: [new File([], "empty.png")],
+        html: "",
+        uriList: "",
+        text: "",
+      }),
+      /空图片/,
+    );
+    assert.throws(
+      () => copyCanvasSelection(sampleCanvas, ["flow"], "proj-1"),
+      /运行记录/,
+    );
+    assert.throws(
+      () => pasteCanvasSelection(copiedEn, "proj-2", { x: 0, y: 0 }, () => "id"),
+      /同一项目/,
+    );
+    let publishedZh = "";
+    const storeZh = new CodexReferenceStore(async (text) => {
+      publishedZh = text;
+    });
+    await storeZh.clear();
+    assert.equal(
+      publishedZh,
+      translate("codex.ref.clearedNotice", undefined, "zh-CN"),
+    );
+  } finally {
+    applyLocale(prevLocale);
+  }
 });

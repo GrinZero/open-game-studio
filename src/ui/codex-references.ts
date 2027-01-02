@@ -1,4 +1,5 @@
 import { formatCodexContext, type CodexContext } from "./codex-context";
+import { translate } from "./i18n";
 
 export interface CodexReference {
   key: string;
@@ -34,7 +35,7 @@ export class CodexReferenceStore {
           ? next
               .map((reference) => formatCodexContext(reference.context))
               .join("\n\n")
-          : "Open Game Studio：用户已移除全部工作台引用。后续消息不再默认引用先前所选素材。",
+          : translate("codex.ref.clearedNotice"),
       );
       this.references = next;
       this.listeners.forEach((listener) => listener());
