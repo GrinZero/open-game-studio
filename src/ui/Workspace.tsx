@@ -24,6 +24,7 @@ import {
 } from "./ResourceComposer";
 import type { CharacterCreateDraft } from "./CharacterWorkflowPage";
 import { VersionBadge } from "./VersionBadge";
+import { formatModalError, type PerformOptions } from "./modal-error";
 import { ProjectLiveSync } from "./ProjectLiveSync";
 import {
   applyCanvasNodeChanges,
@@ -233,7 +234,10 @@ export function Workspace({
   snapshot: ProjectSnapshot;
   refresh: () => Promise<void>;
   onBack: () => void;
-  perform: (f: () => Promise<unknown>) => Promise<void>;
+  perform: (
+    f: () => Promise<unknown>,
+    options?: PerformOptions,
+  ) => Promise<void>;
   notify: (s: string) => void;
   resolvedTheme: "dark" | "light";
   toggleTheme: () => void;
@@ -351,6 +355,9 @@ export function Workspace({
   const [pickingFiles, setPickingFiles] = useState(false);
   const [importName, setImportName] = useState("");
   const [importTarget, setImportTarget] = useState("");
+  const [uploadImportError, setUploadImportError] = useState("");
+  const [pathImportError, setPathImportError] = useState("");
+  const [templateError, setTemplateError] = useState("");
   const [busy, setBusy] = useState(false);
   const [starterTemplates, setStarterTemplates] = useState<
     StarterTemplateSummary[]
@@ -358,6 +365,10 @@ export function Workspace({
   const [applyingTemplateId, setApplyingTemplateId] = useState<string | null>(
     null,
   );
+
+  useEffect(() => {
+    if (modal !== "template") setTemplateError("");
+  }, [modal]);
   const imageImportPending = useRef(false);
 
   useEffect(() => {
@@ -454,7 +465,7 @@ export function Workspace({
   const pending = s.runs.filter((r) => r.status === "active");
 
   const mutate = useCallback(
-    async (name: string, args: unknown) => {
+    async (name: string, args: unknown, options?: PerformOptions) => {
       setSaving(true);
       setSaveError(false);
       try {
@@ -465,7 +476,7 @@ export function Workspace({
         return v;
       } catch (e) {
         setSaveError(true);
-        await perform(() => Promise.reject(e));
+        await perform(() => Promise.reject(e), options);
       } finally {
         setSaving(false);
       }
@@ -474,17 +485,25 @@ export function Workspace({
   );
 
   const patch = useCallback(
-    async (target: "graph" | "layout", ops: unknown[]) => {
+    async (
+      target: "graph" | "layout",
+      ops: unknown[],
+      options?: PerformOptions,
+    ) => {
       const cv = latest.current.canvases.find((x) => x.id === canvasId);
       if (!cv) return;
-      return mutate("canvas_patch", {
-        projectId: s.project.id,
-        canvasId: cv.id,
-        target,
-        expectedRevision:
-          target === "graph" ? cv.graphRevision : cv.layoutRevision,
-        ops,
-      });
+      return mutate(
+        "canvas_patch",
+        {
+          projectId: s.project.id,
+          canvasId: cv.id,
+          target,
+          expectedRevision:
+            target === "graph" ? cv.graphRevision : cv.layoutRevision,
+          ops,
+        },
+        options,
+      );
     },
     [canvasId, mutate, s.project.id],
   );
@@ -518,6 +537,7 @@ export function Workspace({
     setImportName("");
     setPathQuery("");
     setManualPath("");
+    setPathImportError("");
     setPathModalOpen(true);
     request<{
       files: { relativePath: string; name: string; sizeBytes: number }[];
@@ -566,6 +586,7 @@ export function Workspace({
   };
 
   async function pickLocalFiles() {
+    setPathImportError("");
     setPickingFiles(true);
     try {
       const res = await request<{
@@ -573,6 +594,7 @@ export function Workspace({
         paths: string[] | null;
       }>("/api/files/pick", {
         method: "POST",
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ initialPath: s.project.root }),
       });
       if (!res.cancelled && res.paths?.length) {
@@ -583,7 +605,10 @@ export function Workspace({
           setImportName(base.replace(/\.[^.]+$/, ""));
         }
       }
-    } catch {
+    } catch (error) {
+      setPathImportError(
+        formatModalError(error, "无法打开本机文件选择器，请重试"),
+      );
     } finally {
       setPickingFiles(false);
     }
@@ -591,45 +616,58 @@ export function Workspace({
 
   async function submitPathImport() {
     if (!pendingPaths.length) return;
+    setPathImportError("");
     setBusy(true);
     try {
-      await perform(async () => {
-        const revision = await request<AssetRevision>(
-          `/api/projects/${s.project.id}/import-paths`,
-          {
-            method: "POST",
-            body: JSON.stringify({
-              fileRefs: pendingPaths,
-              name: importName || undefined,
-              assetId: importTarget || undefined,
-            }),
-          },
-        );
-        if (importPosition) {
-          const fallbackTitle = (
-            pendingPaths[0].split(/[\\/]/).pop() || ""
-          ).replace(/\.[^.]+$/, "");
-          const node: StudioNode = {
-            id: uuid(),
-            type: "asset",
-            position: importPosition,
-            data: {
-              title: importName || fallbackTitle || "资源",
-              assetId: revision.assetId,
-              revisionId: revision.id,
+      await perform(
+        async () => {
+          const revision = await request<AssetRevision>(
+            `/api/projects/${s.project.id}/import-paths`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                fileRefs: pendingPaths,
+                name: importName || undefined,
+                assetId: importTarget || undefined,
+              }),
             },
-          };
-          await patch("graph", [{ op: "add", node }]);
-          chooseNodes([node.id]);
-        }
-      });
+          );
+          if (importPosition) {
+            const fallbackTitle = (
+              pendingPaths[0].split(/[\\/]/).pop() || ""
+            ).replace(/\.[^.]+$/, "");
+            const node: StudioNode = {
+              id: uuid(),
+              type: "asset",
+              position: importPosition,
+              data: {
+                title: importName || fallbackTitle || "资源",
+                assetId: revision.assetId,
+                revisionId: revision.id,
+              },
+            };
+            await patch(
+              "graph",
+              [{ op: "add", node }],
+              { silentGlobalError: true },
+            );
+            chooseNodes([node.id]);
+          }
+        },
+        { silentGlobalError: true },
+      );
       setPathModalOpen(false);
       setPendingPaths([]);
       setImportName("");
       setImportTarget("");
       setImportPosition(undefined);
+      setPathImportError("");
       notify("已引用路径并登记版本");
-    } catch {
+    } catch (error) {
+      setPathImportError(
+        formatModalError(error, "引用本地路径失败，请检查路径后重试"),
+      );
     } finally {
       setBusy(false);
     }
@@ -637,38 +675,51 @@ export function Workspace({
 
   async function uploadFiles() {
     if (!pendingFiles.length) return;
+    setUploadImportError("");
     setBusy(true);
     try {
       const fd = new FormData();
       pendingFiles.forEach((f) => fd.append("files", f));
       if (importName) fd.append("name", importName);
       if (importTarget) fd.append("assetId", importTarget);
-      await perform(async () => {
-        const revision = await request<AssetRevision>(
-          `/api/projects/${s.project.id}/import`,
-          { method: "POST", body: fd },
-        );
-        if (importPosition) {
-          const node: StudioNode = {
-            id: uuid(),
-            type: "asset",
-            position: importPosition,
-            data: {
-              title: importName || pendingFiles[0].name.replace(/\.[^.]+$/, ""),
-              assetId: revision.assetId,
-              revisionId: revision.id,
-            },
-          };
-          await patch("graph", [{ op: "add", node }]);
-          chooseNodes([node.id]);
-        }
-      });
+      await perform(
+        async () => {
+          const revision = await request<AssetRevision>(
+            `/api/projects/${s.project.id}/import`,
+            { method: "POST", body: fd },
+          );
+          if (importPosition) {
+            const node: StudioNode = {
+              id: uuid(),
+              type: "asset",
+              position: importPosition,
+              data: {
+                title:
+                  importName || pendingFiles[0].name.replace(/\.[^.]+$/, ""),
+                assetId: revision.assetId,
+                revisionId: revision.id,
+              },
+            };
+            await patch(
+              "graph",
+              [{ op: "add", node }],
+              { silentGlobalError: true },
+            );
+            chooseNodes([node.id]);
+          }
+        },
+        { silentGlobalError: true },
+      );
       setPendingFiles([]);
       setImportName("");
       setImportTarget("");
       setImportPosition(undefined);
+      setUploadImportError("");
       notify("已导入并登记版本");
-    } catch {
+    } catch (error) {
+      setUploadImportError(
+        formatModalError(error, "文件上传导入失败，请重试"),
+      );
     } finally {
       setBusy(false);
     }
@@ -1641,6 +1692,7 @@ export function Workspace({
         onChange={(e) => {
           const files = Array.from(e.target.files || []);
           if (files.length) {
+            setUploadImportError("");
             setPendingFiles(files);
             setImportName(
               files.length === 1 ? files[0].name.replace(/\.[^.]+$/, "") : "",
@@ -1652,10 +1704,13 @@ export function Workspace({
       {pendingFiles.length > 0 && (
         <Modal
           title="导入资源"
+          error={uploadImportError}
+          onDismissError={() => setUploadImportError("")}
           onClose={() => {
             setPendingFiles([]);
             setImportTarget("");
             setImportPosition(undefined);
+            setUploadImportError("");
           }}
         >
           <div className="modal-body" style={{ padding: 0 }}>
@@ -1704,7 +1759,10 @@ export function Workspace({
               <input
                 required
                 value={importName}
-                onChange={(e) => setImportName(e.target.value)}
+                onChange={(e) => {
+                  setImportName(e.target.value);
+                  if (uploadImportError) setUploadImportError("");
+                }}
                 placeholder="例如：巡林者 · 角色模型"
               />
             </label>
@@ -1712,7 +1770,10 @@ export function Workspace({
               版本归属
               <select
                 value={importTarget}
-                onChange={(e) => setImportTarget(e.target.value)}
+                onChange={(e) => {
+                  setImportTarget(e.target.value);
+                  if (uploadImportError) setUploadImportError("");
+                }}
               >
                 <option value="">新建独立资源</option>
                 {s.assets
@@ -1731,6 +1792,7 @@ export function Workspace({
                   const pos = importPosition;
                   const target = importTarget;
                   setPendingFiles([]);
+                  setUploadImportError("");
                   openPathImportModal(pos, target);
                 }}
               >
@@ -1743,6 +1805,7 @@ export function Workspace({
                   setPendingFiles([]);
                   setImportTarget("");
                   setImportPosition(undefined);
+                  setUploadImportError("");
                 }}
               >
                 取消
@@ -1766,11 +1829,14 @@ export function Workspace({
       {pathModalOpen && (
         <Modal
           title="引用本地文件路径"
+          error={pathImportError}
+          onDismissError={() => setPathImportError("")}
           onClose={() => {
             setPathModalOpen(false);
             setPendingPaths([]);
             setImportTarget("");
             setImportPosition(undefined);
+            setPathImportError("");
           }}
         >
           <div className="modal-body" style={{ padding: 0 }}>
@@ -1802,7 +1868,10 @@ export function Workspace({
               </button>
               <input
                 value={manualPath}
-                onChange={(e) => setManualPath(e.target.value)}
+                onChange={(e) => {
+                  setManualPath(e.target.value);
+                  if (pathImportError) setPathImportError("");
+                }}
                 placeholder="输入项目内相对路径（如 sprites/hero.png）或绝对路径"
                 aria-label="文件路径"
                 style={{ flex: 1 }}
@@ -1813,6 +1882,7 @@ export function Workspace({
                     const next = Array.from(new Set([...pendingPaths, p]));
                     setPendingPaths(next);
                     setManualPath("");
+                    if (pathImportError) setPathImportError("");
                     if (!importName.trim()) {
                       const base = p.split(/[\\/]/).pop() || "";
                       setImportName(base.replace(/\.[^.]+$/, ""));
@@ -1830,6 +1900,7 @@ export function Workspace({
                   const next = Array.from(new Set([...pendingPaths, p]));
                   setPendingPaths(next);
                   setManualPath("");
+                  if (pathImportError) setPathImportError("");
                   if (!importName.trim()) {
                     const base = p.split(/[\\/]/).pop() || "";
                     setImportName(base.replace(/\.[^.]+$/, ""));
@@ -1879,26 +1950,17 @@ export function Workspace({
                               ? pendingPaths.filter((p) => p !== f.relativePath)
                               : [...pendingPaths, f.relativePath];
                             setPendingPaths(next);
+                            if (pathImportError) setPathImportError("");
                             if (!importName.trim() && next.length === 1) {
                               const base = next[0].split(/[\\/]/).pop() || "";
                               setImportName(base.replace(/\.[^.]+$/, ""));
                             }
                           }}
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            gap: "8px",
-                            padding: "5px 8px",
-                            background: checked
-                              ? "var(--bg-elevated)"
-                              : "transparent",
-                            border: "none",
-                            borderRadius: "4px",
-                            textAlign: "left",
-                            cursor: "pointer",
-                            fontSize: "12px",
-                            color: "var(--text-primary)",
-                          }}
+                          className={
+                            checked
+                              ? "local-path-import-row is-checked"
+                              : "local-path-import-row"
+                          }
                         >
                           <Check
                             size={13}
@@ -1960,9 +2022,10 @@ export function Workspace({
                       type="button"
                       className="icon-button"
                       aria-label={`移除 ${p}`}
-                      onClick={() =>
-                        setPendingPaths(pendingPaths.filter((x) => x !== p))
-                      }
+                      onClick={() => {
+                        setPendingPaths(pendingPaths.filter((x) => x !== p));
+                        if (pathImportError) setPathImportError("");
+                      }}
                     >
                       <X size={13} />
                     </button>
@@ -1975,7 +2038,10 @@ export function Workspace({
               <input
                 required
                 value={importName}
-                onChange={(e) => setImportName(e.target.value)}
+                onChange={(e) => {
+                  setImportName(e.target.value);
+                  if (pathImportError) setPathImportError("");
+                }}
                 placeholder="例如：巡林者 · 角色模型"
               />
             </label>
@@ -1983,7 +2049,10 @@ export function Workspace({
               版本归属
               <select
                 value={importTarget}
-                onChange={(e) => setImportTarget(e.target.value)}
+                onChange={(e) => {
+                  setImportTarget(e.target.value);
+                  if (pathImportError) setPathImportError("");
+                }}
               >
                 <option value="">新建独立资源</option>
                 {s.assets
@@ -2003,6 +2072,7 @@ export function Workspace({
                   setPendingPaths([]);
                   setImportTarget("");
                   setImportPosition(undefined);
+                  setPathImportError("");
                 }}
               >
                 取消
@@ -2057,11 +2127,15 @@ export function Workspace({
           placeholder="例如：角色探索"
           onClose={() => setModal(null)}
           onSave={async (name) => {
-            const c = await mutate("canvas_manage", {
-              projectId: s.project.id,
-              action: "create",
-              name,
-            });
+            const c = await mutate(
+              "canvas_manage",
+              {
+                projectId: s.project.id,
+                action: "create",
+                name,
+              },
+              { silentGlobalError: true },
+            );
             if (c) {
               setCanvasId(c.id);
               setView("canvas");
@@ -2079,9 +2153,11 @@ export function Workspace({
           initialValue={renameNote.data.title}
           onClose={() => setRenameNote(undefined)}
           onSave={async (title) => {
-            const saved = await patch("graph", [
-              { op: "note", id: renameNote.id, title: title.trim() },
-            ]);
+            const saved = await patch(
+              "graph",
+              [{ op: "note", id: renameNote.id, title: title.trim() }],
+              { silentGlobalError: true },
+            );
             if (!saved) throw new Error("Note was not renamed");
             setRenameNote(undefined);
           }}
@@ -2124,7 +2200,15 @@ export function Workspace({
         selected.every(
           (id) => c?.nodes.find((n) => n.id === id)?.type !== "workflow",
         ) && (
-          <Modal title="展开角色制作" onClose={() => setModal(null)}>
+          <Modal
+            title="展开角色制作"
+            error={templateError}
+            onDismissError={() => setTemplateError("")}
+            onClose={() => {
+              setTemplateError("");
+              setModal(null);
+            }}
+          >
             <div className="modal-body" style={{ padding: 0 }}>
               <div
                 style={{
@@ -2183,33 +2267,52 @@ export function Workspace({
                 ))}
               </div>
               <div className="modal-footer">
-                <button className="button small" onClick={() => setModal(null)}>
+                <button
+                  className="button small"
+                  onClick={() => {
+                    setTemplateError("");
+                    setModal(null);
+                  }}
+                >
                   取消
                 </button>
                 <button
                   className="button small primary"
                   disabled={saving}
                   onClick={async () => {
+                    setTemplateError("");
                     try {
-                      await patch("graph", [
-                        {
-                          op: "instantiate",
-                          inputNodeIds: selected,
-                          position: freePosition(
-                            c,
-                            {
-                              x: selectedNode.position.x + 320,
-                              y: selectedNode.position.y,
-                            },
-                            280,
-                            420,
-                          ),
-                        },
-                      ]);
+                      await patch(
+                        "graph",
+                        [
+                          {
+                            op: "instantiate",
+                            inputNodeIds: selected,
+                            position: freePosition(
+                              c,
+                              {
+                                x: selectedNode.position.x + 320,
+                                y: selectedNode.position.y,
+                              },
+                              280,
+                              420,
+                            ),
+                          },
+                        ],
+                        { silentGlobalError: true },
+                      );
+                      setTemplateError("");
                       setModal(null);
                       chooseNodes([]);
                       notify("已添加制作分组");
-                    } catch {}
+                    } catch (error) {
+                      setTemplateError(
+                        formatModalError(
+                          error,
+                          "展开角色制作模板失败，请重试",
+                        ),
+                      );
+                    }
                   }}
                 >
                   <Plus size={14} />
@@ -2523,17 +2626,26 @@ function TextModal({
 }) {
   const [value, setValue] = useState(initialValue);
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
   const save = async () => {
+    if (busy || !value.trim()) return;
+    setError("");
     setBusy(true);
     try {
       await onSave(value);
-    } catch {
+    } catch (err) {
+      setError(formatModalError(err, "保存失败，请重试"));
     } finally {
       setBusy(false);
     }
   };
   return (
-    <Modal title={title} onClose={onClose}>
+    <Modal
+      title={title}
+      error={error}
+      onDismissError={() => setError("")}
+      onClose={onClose}
+    >
       <form
         onSubmit={async (e) => {
           e.preventDefault();
@@ -2550,7 +2662,10 @@ function TextModal({
               rows={4}
               value={value}
               placeholder={placeholder}
-              onChange={(e) => setValue(e.target.value)}
+              onChange={(e) => {
+                setValue(e.target.value);
+                if (error) setError("");
+              }}
             />
           ) : (
             <input
@@ -2560,7 +2675,10 @@ function TextModal({
               maxLength={maxLength}
               value={value}
               placeholder={placeholder}
-              onChange={(e) => setValue(e.target.value)}
+              onChange={(e) => {
+                setValue(e.target.value);
+                if (error) setError("");
+              }}
             />
           )}
         </label>

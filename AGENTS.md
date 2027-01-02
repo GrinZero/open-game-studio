@@ -21,6 +21,18 @@
 - 优先使用已有服务的热更新方式，避免仅为更新界面重新安装整个插件或中断无关服务。
 - 如无法完成热更新，必须说明具体阻碍和当前未生效的部分，不能将仅完成源码修改描述为已完成更新。
 
+## Core CI 本地验证一致性
+
+- 为与 `.github/workflows/core-ci.yml` 及 `.github/workflows/documentation.yml` 保持一致，推送前可在本地依次执行以下验证命令（`npm run build` 已包含 `scripts/check-distribution.mjs`）：
+  ```sh
+  npm run check
+  npm run check:docs
+  npm run build
+  npx playwright install chromium
+  npm test
+  node scripts/ci-smoke.mjs
+  ```
+
 ## Monster CI 本地验证一致性
 
 - 为与 `.github/workflows/monster.yml` 保持一致，在本地运行 Monster 纯 CPU 检查前，使用固定版本清单安装依赖：
