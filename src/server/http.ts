@@ -26,6 +26,12 @@ import {
   MAX_IMPORT_FILES,
   type StagedImportFile,
 } from "./upload-sessions.js";
+import {
+  applyStarterTemplateToCanvas,
+  createProjectFromStarterTemplate,
+  getStarterTemplatePreview,
+  listStarterTemplates,
+} from "./starter-templates.js";
 const app = express();
 const core = new StudioCore();
 const changeHub = new ProjectChangeHub(core);
@@ -103,6 +109,34 @@ app.get("/api/health", (_req, res) =>
   }),
 );
 app.get("/api/projects", (_req, res) => res.json(core.listProjects()));
+app.get("/api/templates", (_req, res) =>
+  res.json({ templates: listStarterTemplates({ runtimeRoot: repo }) }),
+);
+app.get("/api/templates/:id/preview", (req, res) => {
+  const { filePath, mime } = getStarterTemplatePreview(req.params.id, repo);
+  res.setHeader("Content-Type", mime);
+  res.setHeader("Cache-Control", "public, max-age=3600");
+  res.setHeader("Content-Security-Policy", "default-src 'none'; sandbox");
+  res.sendFile(filePath);
+});
+app.post("/api/projects/from-template", (req, res) =>
+  res.json(
+    createProjectFromStarterTemplate(core, req.body, { runtimeRoot: repo }),
+  ),
+);
+app.post("/api/projects/:id/canvases/:canvasId/apply-template", (req, res) =>
+  res.json(
+    applyStarterTemplateToCanvas(
+      core,
+      {
+        ...(req.body && typeof req.body === "object" ? req.body : {}),
+        projectId: req.params.id,
+        canvasId: req.params.canvasId,
+      },
+      { runtimeRoot: repo },
+    ),
+  ),
+);
 app.get("/api/projects/:id/change-version", (req, res) =>
   res.json(
     projectChangeVersion(core, req.params.id, {

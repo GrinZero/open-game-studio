@@ -791,7 +791,7 @@ function cas(actual: number, expected: number) {
       409,
     );
 }
-function within(root: string, file: string) {
+export function within(root: string, file: string) {
   const resolved = realpathSync(file);
   const rel = path.relative(realpathSync(root), resolved);
   if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel))
@@ -814,7 +814,7 @@ function isWithinRoot(root: string, file: string): string | undefined {
     return undefined;
   }
 }
-function safeDir(root: string, dir: string) {
+export function safeDir(root: string, dir: string) {
   mkdirSync(dir, { recursive: true });
   return within(root, dir);
 }

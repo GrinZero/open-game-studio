@@ -30,6 +30,7 @@ import {
   importCharakitArchive,
   listClaimableDagNodes,
 } from "./character-workflow.js";
+import { createProjectFromStarterTemplate } from "./starter-templates.js";
 const id = z.string().min(1).max(100);
 export const tools = {
   studio_open: {
@@ -53,10 +54,18 @@ export const tools = {
   },
   project_manage: {
     description:
-      "创建、关联、更新或重定位本地项目。封面使用项目内图片的固定版本与文件索引，null 移除封面。移除登记不会删除外部文件。",
+      "创建、从内置模板创建、关联、更新或重定位本地项目。封面使用项目内图片的固定版本与文件索引，null 移除封面。移除登记不会删除外部文件。",
     schema: z.object({
-      action: z.enum(["create", "link", "update", "relocate"]),
+      action: z.enum([
+        "create",
+        "create_from_template",
+        "link",
+        "update",
+        "relocate",
+      ]),
       projectId: id.optional(),
+      templateId: id.optional(),
+      locale: z.enum(["en", "zh-CN"]).optional(),
       name: z.string().optional(),
       root: z.string().optional(),
       engine: z.enum(["godot", "unity", "unreal", "other"]).optional(),
@@ -432,6 +441,16 @@ export function dispatch(
       };
     }
     case "project_manage":
+      if (a.action === "create_from_template") {
+        return createProjectFromStarterTemplate(core, {
+          templateId: a.templateId,
+          name: a.name,
+          root: a.root,
+          engine: a.engine,
+          collection: a.collection,
+          locale: a.locale,
+        }).project;
+      }
       return core.projectManage(a);
     case "project_open":
       return core.projectProjection(a.projectId, {

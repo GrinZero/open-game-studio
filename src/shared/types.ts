@@ -254,3 +254,21 @@ export interface GenerationTask {
   createdAt: string;
   updatedAt: string;
 }
+
+export type StarterTemplateLocale = "en" | "zh-CN";
+export type LocalizedText = Record<StarterTemplateLocale, string>;
+export interface StarterTemplateSummary {
+  id: string;
+  titles: LocalizedText;
+  descriptions: LocalizedText;
+  tags: LocalizedText;
+  defaultNames: LocalizedText;
+  defaultCollection: LocalizedText;
+  defaultEngine: Engine;
+  canvasCount: number;
+  nodeCount: number;
+  canvasNodeCount: number;
+  previewFile: string;
+  previewUrl: string;
+}
+
