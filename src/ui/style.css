@@ -602,6 +602,51 @@ dialog form,
   line-height: 1.6;
 }
 
+.modal-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 14px 20px 10px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: var(--accent-red-bg);
+  border: 1px solid var(--accent-red-border);
+  color: var(--accent-red);
+  font-size: 12px;
+  line-height: 1.5;
+  flex-shrink: 0;
+}
+
+.modal-error + form {
+  padding-top: 10px;
+}
+
+.modal-error > svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.modal-error-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.modal-error-dismiss {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px;
+  border-radius: 4px;
+  color: var(--accent-red);
+  cursor: pointer;
+}
+
+.modal-error-dismiss:hover {
+  background: color-mix(in srgb, var(--accent-red) 14%, transparent);
+}
+
 .modal-footer {
   display: flex;
   align-items: center;
