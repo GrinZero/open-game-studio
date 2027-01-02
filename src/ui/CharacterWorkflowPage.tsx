@@ -592,10 +592,10 @@ export function CharacterWorkflowPage({
           style: {
             stroke:
               n.status === "succeeded" && !n.stale
-                ? "var(--success, #22c55e)"
+                ? "var(--accent-green)"
                 : n.status.startsWith("awaiting_")
-                  ? "var(--accent, #3b82f6)"
-                  : "var(--border-strong, #52525b)",
+                  ? "var(--accent-blue)"
+                  : "var(--border-strong)",
             strokeWidth: 1.75,
           },
         })),

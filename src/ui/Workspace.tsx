@@ -1903,21 +1903,11 @@ export function Workspace({
                               setImportName(base.replace(/\.[^.]+$/, ""));
                             }
                           }}
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            gap: "8px",
-                            padding: "5px 8px",
-                            background: checked
-                              ? "var(--bg-elevated)"
-                              : "transparent",
-                            border: "none",
-                            borderRadius: "4px",
-                            textAlign: "left",
-                            cursor: "pointer",
-                            fontSize: "12px",
-                            color: "var(--text-primary)",
-                          }}
+                          className={
+                            checked
+                              ? "local-path-import-row is-checked"
+                              : "local-path-import-row"
+                          }
                         >
                           <Check
                             size={13}
